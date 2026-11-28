@@ -825,6 +825,201 @@ describe('useStudySyncStore', () => {
       });
     });
 
+    it('commits dropFeedback from raw batch results even when Recent supersedes native or HTML5 document reconciliation (#130)', async () => {
+      // --- Native drop path ---
+      let emitDrop: ((event: FileDropEvent) => void) | undefined;
+      const listResolvers: Array<() => void> = [];
+      const baseListDocuments = backend.listDocuments.bind(backend);
+      let holdNextListDocuments = false;
+      const nativeBackend: StudyBackend = {
+        ...backend,
+        async listDocuments() {
+          const docs = await baseListDocuments();
+          if (holdNextListDocuments) {
+            holdNextListDocuments = false;
+            await new Promise<void>((resolve) => {
+              listResolvers.push(resolve);
+            });
+          }
+          return docs;
+        },
+        onFileDrop(listener) {
+          emitDrop = listener;
+          return () => undefined;
+        },
+      };
+      const nativeStore = createStudySyncStore(nativeBackend);
+      await nativeStore.getState().initialize();
+
+      const seeded = await nativeBackend.dropFiles([
+        new File(['known body'], 'known-recent.txt', { type: 'text/plain' }),
+      ]);
+      const knownDoc = seeded.documents[0]!;
+      nativeStore.setState({ documents: [knownDoc], openDocumentIds: [], activeDocumentId: null });
+
+      // Seed an existing alert (batchSeq 1).
+      emitDrop?.({
+        type: 'drop',
+        documents: [],
+        errors: [
+          {
+            fileName: 'initial.docx',
+            code: 'unsupported_format',
+            message: 'unsupported document format: docx',
+          },
+        ],
+        batchSeq: 1,
+      });
+      expect(nativeStore.getState().dropFeedback?.kind).toBe('error');
+
+      // 1) Pure-success native drop (batchSeq 3) hangs in `listDocuments()` while Recent opens the same TXT:
+      //    alert must clear, batch sequence must advance to 3, and late older batchSeq 2 must not resurrect an alert.
+      holdNextListDocuments = true;
+      emitDrop?.({ type: 'drop', documents: [knownDoc], errors: [], batchSeq: 3 });
+      await nativeStore.getState().reopenRecentDocument(knownDoc.id);
+      listResolvers.shift()?.();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(nativeStore.getState().openDocumentIds).toContain(knownDoc.id);
+      expect(nativeStore.getState().dropFeedback).toBeNull();
+
+      emitDrop?.({
+        type: 'drop',
+        documents: [],
+        errors: [
+          {
+            fileName: 'older.docx',
+            code: 'unsupported_format',
+            message: 'unsupported document format: docx',
+          },
+        ],
+        batchSeq: 2,
+      });
+      expect(nativeStore.getState().dropFeedback).toBeNull();
+
+      // 2) Mixed native drop (valid TXT + newer.docx, batchSeq 4) hangs in `listDocuments()` while Recent opens the same TXT:
+      //    feedback must stay 'partial' (yellow notice), never misclassified as 'error'.
+      nativeStore.getState().closeDocument(knownDoc.id);
+      holdNextListDocuments = true;
+      emitDrop?.({
+        type: 'drop',
+        documents: [knownDoc],
+        errors: [
+          {
+            fileName: 'newer.docx',
+            code: 'unsupported_format',
+            message: 'unsupported document format: docx',
+          },
+        ],
+        batchSeq: 4,
+      });
+      await nativeStore.getState().reopenRecentDocument(knownDoc.id);
+      listResolvers.shift()?.();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(nativeStore.getState().openDocumentIds).toContain(knownDoc.id);
+      expect(nativeStore.getState().dropFeedback).toMatchObject({
+        kind: 'partial',
+        message: "Couldn't open newer.docx. SynapseRead opens PDF, EPUB, TXT, and Markdown.",
+      });
+
+      // --- HTML5 drop path ---
+      const htmlKnownFile = new File(['html known body'], 'html-known.txt', {
+        type: 'text/plain',
+      });
+      await state().dropFiles([htmlKnownFile]);
+      const htmlKnownDoc = state().documents.find((d) => d.title === 'html-known')!;
+      state().closeDocument(htmlKnownDoc.id);
+
+      // Seed an existing alert on HTML5 channel.
+      await state().dropFiles([
+        new File(['bad'], 'first-html.docx', { type: 'application/octet-stream' }),
+      ]);
+      expect(state().dropFeedback?.kind).toBe('error');
+
+      let releaseHtmlOlder!: () => void;
+      const htmlOlderGate = new Promise<void>((resolve) => {
+        releaseHtmlOlder = resolve;
+      });
+      let releaseHtmlValid!: () => void;
+      const htmlValidGate = new Promise<void>((resolve) => {
+        releaseHtmlValid = resolve;
+      });
+      let releaseHtmlList!: () => void;
+      const htmlListGate = new Promise<void>((resolve) => {
+        releaseHtmlList = resolve;
+      });
+
+      const origDropFiles = backend.dropFiles.bind(backend);
+      const origListDocs = backend.listDocuments.bind(backend);
+      const htmlDropSpy = vi
+        .spyOn(backend, 'dropFiles')
+        .mockImplementationOnce(async (files, options) => {
+          const result = await origDropFiles(files, options);
+          await htmlOlderGate;
+          return result;
+        })
+        .mockImplementationOnce(async (files, options) => {
+          const result = await origDropFiles(files, options);
+          await htmlValidGate;
+          return result;
+        })
+        .mockImplementationOnce(async (files, options) => {
+          const result = await origDropFiles(files, options);
+          return result;
+        });
+      const htmlListSpy = vi.spyOn(backend, 'listDocuments').mockImplementationOnce(async () => {
+        const docs = await origListDocs();
+        await htmlListGate;
+        return docs;
+      });
+
+      try {
+        // Older failing HTML5 batch (seq N) hangs in dropFiles.
+        const olderHtmlPromise = state().dropFiles([
+          new File(['bad'], 'older-html.docx', { type: 'application/octet-stream' }),
+        ]);
+        await Promise.resolve();
+
+        // Newer pure-success HTML5 batch (seq N+1) hangs in dropFiles, then hits hasSeqConflict + empty resolved via Recent.
+        const validHtmlPromise = state().dropFiles([htmlKnownFile]);
+        await Promise.resolve();
+        await state().reopenRecentDocument(htmlKnownDoc.id);
+        releaseHtmlValid();
+        await Promise.resolve();
+        // Bump refreshSeq again while `listDocuments()` reconciliation is held so `resolved` becomes empty.
+        await state().reopenRecentDocument(htmlKnownDoc.id);
+        releaseHtmlList();
+        await validHtmlPromise;
+
+        expect(state().openDocumentIds).toContain(htmlKnownDoc.id);
+        expect(state().dropFeedback).toBeNull();
+
+        // Releasing the older failing HTML5 batch must not restore an alert after seq N+1 succeeded.
+        releaseHtmlOlder();
+        await olderHtmlPromise;
+        expect(state().dropFeedback).toBeNull();
+
+        // Mixed HTML5 batch where Recent supersedes document reconciliation still classifies as 'partial'.
+        state().closeDocument(htmlKnownDoc.id);
+        const mixedPromise = state().dropFiles([
+          htmlKnownFile,
+          new File(['bad'], 'mixed-html.docx', { type: 'application/octet-stream' }),
+        ]);
+        await state().reopenRecentDocument(htmlKnownDoc.id);
+        await mixedPromise;
+        expect(state().dropFeedback).toMatchObject({
+          kind: 'partial',
+          message: "Couldn't open mixed-html.docx. SynapseRead opens PDF, EPUB, TXT, and Markdown.",
+        });
+      } finally {
+        htmlDropSpy.mockRestore();
+        htmlListSpy.mockRestore();
+      }
+    });
+
     it('tracks native window drag state and opens documents from onFileDrop events', async () => {
       let emitDrop: ((event: FileDropEvent) => void) | undefined;
       const customBackend: StudyBackend = {
