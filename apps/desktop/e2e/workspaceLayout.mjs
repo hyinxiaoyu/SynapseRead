@@ -32,119 +32,24 @@ async function measure(page) {
   return page.evaluate(PANE_METRICS);
 }
 
-/**
- * Verifies #180 at the app's minimum window size (960 × 600):
- * - Hiding either side pane gives its width back to the reader, leaving the
- *   sibling pane unchanged (±1 px).
- * - Any sequence of Show/Hide MindMap and Show/Hide inspector restores identical
- *   widths without squeezing the reader below its minimum.
- * - With all three panes open at 960 × 600, both the active document tab and
- *   Excerpt to MindMap remain visible inside the reader panel.
- */
-export async function workspaceLayoutFlow(page) {
-  await page.setViewport(960, 600);
-  await page.clickButton('Open');
-  await page.waitFor(
-    'document.querySelector(\'[role="tab"][aria-selected="true"]\')',
-    'active document tab',
-  );
-
-  // Open both side panes.
-  await page.clickButton('Show MindMap');
-  await page.clickButton('Show inspector');
-  const allOpen = await measure(page);
-
+function assertReaderControlsVisible(metrics, context) {
   assert(
-    allOpen.reader.width >= 420,
-    `reader should stay >= 420 px at 960x600 with all panes open, got ${allOpen.reader.width}`,
-  );
-  assert(allOpen.mindmap.width > 0, `mindmap should be open, got ${allOpen.mindmap.width}`);
-  assert(allOpen.inspector.width > 0, `inspector should be open, got ${allOpen.inspector.width}`);
-  assert(
-    allOpen.activeTab && allOpen.activeTab.width > 20,
-    `active tab should remain visible, got ${JSON.stringify(allOpen.activeTab)}`,
+    metrics.reader.width >= 420,
+    `${context}: reader should stay >= 420 px, got ${metrics.reader.width}`,
   );
   assert(
-    allOpen.excerptButton &&
-      allOpen.excerptButton.left >= allOpen.reader.left - 0.5 &&
-      allOpen.excerptButton.right <= allOpen.reader.right + 0.5,
-    `Excerpt to MindMap (${JSON.stringify(allOpen.excerptButton)}) must stay inside reader (${JSON.stringify(allOpen.reader)})`,
-  );
-
-  // Hide MindMap: width returns to reader; Inspector stays unchanged (±1 px).
-  await page.clickButton('Hide MindMap');
-  const mindMapHidden = await measure(page);
-  approx(mindMapHidden.mindmap.width, 0, 1, 'MindMap collapsed width');
-  approx(
-    mindMapHidden.inspector.width,
-    allOpen.inspector.width,
-    1,
-    'Inspector width after hiding MindMap',
-  );
-  approx(
-    mindMapHidden.reader.width,
-    allOpen.reader.width + allOpen.mindmap.width,
-    2,
-    'Reader width after hiding MindMap',
-  );
-
-  // Hide Inspector, then bring both back: widths match initial all-open state.
-  await page.clickButton('Hide inspector');
-  const bothHidden = await measure(page);
-  approx(bothHidden.mindmap.width, 0, 1, 'MindMap width with both hidden');
-  approx(bothHidden.inspector.width, 0, 1, 'Inspector width with both hidden');
-
-  await page.clickButton('Show MindMap');
-  const onlyMindMap = await measure(page);
-  approx(onlyMindMap.mindmap.width, allOpen.mindmap.width, 1, 'MindMap width when re-shown');
-  approx(
-    onlyMindMap.reader.width,
-    allOpen.reader.width + allOpen.inspector.width,
-    2,
-    'Reader width with only MindMap open',
-  );
-
-  await page.clickButton('Show inspector');
-  const reopenedAll = await measure(page);
-  approx(reopenedAll.reader.width, allOpen.reader.width, 1, 'Reader width after full cycle');
-  approx(reopenedAll.mindmap.width, allOpen.mindmap.width, 1, 'MindMap width after full cycle');
-  approx(
-    reopenedAll.inspector.width,
-    allOpen.inspector.width,
-    1,
-    'Inspector width after full cycle',
+    metrics.activeTab && metrics.activeTab.width > 20,
+    `${context}: active tab should remain visible, got ${JSON.stringify(metrics.activeTab)}`,
   );
   assert(
-    reopenedAll.activeTab && reopenedAll.activeTab.width > 20,
-    `active tab should still be visible after full cycle, got ${JSON.stringify(reopenedAll.activeTab)}`,
+    metrics.excerptButton &&
+      metrics.excerptButton.left >= metrics.reader.left - 0.5 &&
+      metrics.excerptButton.right <= metrics.reader.right + 0.5,
+    `${context}: Excerpt to MindMap (${JSON.stringify(metrics.excerptButton)}) must stay inside reader (${JSON.stringify(metrics.reader)})`,
   );
-  assert(
-    reopenedAll.excerptButton && reopenedAll.excerptButton.right <= reopenedAll.reader.right + 0.5,
-    `Excerpt to MindMap should still fit inside reader after full cycle`,
-  );
+}
 
-  // Hide Inspector: width returns to reader; MindMap stays unchanged (±1 px).
-  await page.clickButton('Hide inspector');
-  const inspectorHidden = await measure(page);
-  approx(inspectorHidden.inspector.width, 0, 1, 'Inspector collapsed width');
-  approx(
-    inspectorHidden.mindmap.width,
-    allOpen.mindmap.width,
-    1,
-    'MindMap width after hiding Inspector',
-  );
-  approx(
-    inspectorHidden.reader.width,
-    allOpen.reader.width + allOpen.inspector.width,
-    2,
-    'Reader width after hiding Inspector',
-  );
-
-  // Reset to 1440 × 900 and verify a user handle drag still persists across show/hide (#119, #180).
-  await page.resetViewport();
-  await page.clickButton('Show inspector');
-  const beforeDrag = await measure(page);
-
+async function dragFirstSeparatorBy(page, deltaX) {
   const separatorBox = await page.evaluate(`(() => {
     const separators = [...document.querySelectorAll('[data-slot="resizable-handle"]')];
     const first = separators[0];
@@ -154,7 +59,6 @@ export async function workspaceLayoutFlow(page) {
   })()`);
   assert(separatorBox, 'expected first resize handle');
 
-  // Drag Reader | MindMap handle left by 100 px to widen MindMap.
   await page.cdp.send('Input.dispatchMouseEvent', {
     type: 'mouseMoved',
     x: separatorBox.x,
@@ -171,38 +75,208 @@ export async function workspaceLayoutFlow(page) {
     type: 'mouseMoved',
     button: 'left',
     buttons: 1,
-    x: separatorBox.x - 100,
+    x: separatorBox.x + deltaX,
     y: separatorBox.y,
   });
   await page.cdp.send('Input.dispatchMouseEvent', {
     type: 'mouseReleased',
     button: 'left',
     clickCount: 1,
-    x: separatorBox.x - 100,
+    x: separatorBox.x + deltaX,
     y: separatorBox.y,
   });
+}
 
-  const afterDrag = await measure(page);
-  assert(
-    afterDrag.mindmap.width > beforeDrag.mindmap.width + 60,
-    `dragging handle should widen MindMap (${beforeDrag.mindmap.width} -> ${afterDrag.mindmap.width})`,
+/**
+ * Verifies #180 across default and user-dragged widths at 960 × 600 and 1440 × 900:
+ * - Hiding either side pane gives its width back to the reader, leaving the
+ *   sibling pane unchanged (±1 px), even when a dragged width is constrained at 960 px.
+ * - Any sequence of Show/Hide MindMap and Show/Hide inspector restores identical
+ *   widths without squeezing the reader below its 420 px floor.
+ * - Direct widen, toggle-then-widen, and focus-mode-then-widen all restore the
+ *   user's dragged preferred width at 1440 × 900.
+ */
+export async function workspaceLayoutFlow(page) {
+  await page.setViewport(960, 600);
+  await page.clickButton('Open');
+  await page.waitFor(
+    'document.querySelector(\'[role="tab"][aria-selected="true"]\')',
+    'active document tab',
   );
 
-  // Hide and re-show MindMap: the user-dragged width is preserved.
-  await page.clickButton('Hide MindMap');
-  const afterHide = await measure(page);
-  approx(
-    afterHide.inspector.width,
-    afterDrag.inspector.width,
-    1,
-    'Inspector width stays unchanged when hiding resized MindMap',
-  );
+  // 1) Default widths at 960 × 600: full toggle sequence.
   await page.clickButton('Show MindMap');
-  const afterReshow = await measure(page);
+  await page.clickButton('Show inspector');
+  const allOpen = await measure(page);
+
+  assertReaderControlsVisible(allOpen, 'default 960x600 all panes open');
+  assert(allOpen.mindmap.width > 0, `mindmap should be open, got ${allOpen.mindmap.width}`);
+  assert(allOpen.inspector.width > 0, `inspector should be open, got ${allOpen.inspector.width}`);
+
+  await page.clickButton('Hide MindMap');
+  const mindMapHidden = await measure(page);
+  approx(mindMapHidden.mindmap.width, 0, 1, 'MindMap collapsed width');
   approx(
-    afterReshow.mindmap.width,
-    afterDrag.mindmap.width,
+    mindMapHidden.inspector.width,
+    allOpen.inspector.width,
+    1,
+    'Inspector width after hiding MindMap',
+  );
+  approx(
+    mindMapHidden.reader.width,
+    allOpen.reader.width + allOpen.mindmap.width,
     2,
-    'User-dragged MindMap width persists across hide/show',
+    'Reader width after hiding MindMap',
+  );
+
+  await page.clickButton('Hide inspector');
+  await page.clickButton('Show MindMap');
+  await page.clickButton('Show inspector');
+  const reopenedAll = await measure(page);
+  approx(reopenedAll.reader.width, allOpen.reader.width, 1, 'Reader width after full cycle');
+  approx(reopenedAll.mindmap.width, allOpen.mindmap.width, 1, 'MindMap width after full cycle');
+  approx(
+    reopenedAll.inspector.width,
+    allOpen.inspector.width,
+    1,
+    'Inspector width after full cycle',
+  );
+  assertReaderControlsVisible(reopenedAll, 'default 960x600 after full cycle');
+
+  // 2) Drag a non-default width at 1440 × 900, then shrink to 960 × 600.
+  await page.resetViewport();
+  const beforeDrag = await measure(page);
+  await dragFirstSeparatorBy(page, -100);
+  const draggedAllOpen = await measure(page);
+  assert(
+    draggedAllOpen.mindmap.width > beforeDrag.mindmap.width + 60,
+    `dragging handle should widen MindMap (${beforeDrag.mindmap.width} -> ${draggedAllOpen.mindmap.width})`,
+  );
+
+  // Shrink to 960 × 600: all three panes remain visible and reader stays >= 420 px.
+  await page.setViewport(960, 600);
+  const narrowDraggedAllOpen = await measure(page);
+  assertReaderControlsVisible(narrowDraggedAllOpen, 'dragged 960x600 all panes open');
+  assert(
+    narrowDraggedAllOpen.mindmap.width > 0 && narrowDraggedAllOpen.inspector.width > 0,
+    `all three panes should stay visible at 960x600, got ${JSON.stringify(narrowDraggedAllOpen)}`,
+  );
+
+  // Hide Inspector at 960 × 600: MindMap must stay unchanged (±1 px) and Reader gets Inspector's width.
+  await page.clickButton('Hide inspector');
+  const narrowInspectorHidden = await measure(page);
+  approx(narrowInspectorHidden.inspector.width, 0, 1, 'Inspector collapsed at 960x600');
+  approx(
+    narrowInspectorHidden.mindmap.width,
+    narrowDraggedAllOpen.mindmap.width,
+    1,
+    'MindMap stays unchanged when hiding Inspector at 960x600',
+  );
+  approx(
+    narrowInspectorHidden.reader.width,
+    narrowDraggedAllOpen.reader.width + narrowDraggedAllOpen.inspector.width,
+    2,
+    'Reader gets Inspector width at 960x600',
+  );
+  assertReaderControlsVisible(narrowInspectorHidden, 'dragged 960x600 Inspector hidden');
+
+  // Re-show Inspector, then hide MindMap at 960 × 600: Inspector must stay unchanged (±1 px).
+  await page.clickButton('Show inspector');
+  const narrowRestoredAfterInspector = await measure(page);
+  approx(
+    narrowRestoredAfterInspector.mindmap.width,
+    narrowDraggedAllOpen.mindmap.width,
+    1,
+    'MindMap restores constrained width on re-showing Inspector at 960x600',
+  );
+  await page.clickButton('Hide MindMap');
+  const narrowMindMapHidden = await measure(page);
+  approx(narrowMindMapHidden.mindmap.width, 0, 1, 'MindMap collapsed at 960x600');
+  approx(
+    narrowMindMapHidden.inspector.width,
+    narrowDraggedAllOpen.inspector.width,
+    1,
+    'Inspector stays unchanged when hiding MindMap at 960x600',
+  );
+  approx(
+    narrowMindMapHidden.reader.width,
+    narrowDraggedAllOpen.reader.width + narrowDraggedAllOpen.mindmap.width,
+    2,
+    'Reader gets MindMap width at 960x600',
+  );
+  assertReaderControlsVisible(narrowMindMapHidden, 'dragged 960x600 MindMap hidden');
+  await page.clickButton('Show MindMap');
+
+  // 3a) Direct widen 960 -> 1440 (no toggles) restores dragged preferred width.
+  await page.resetViewport();
+  const afterDirectWiden = await measure(page);
+  approx(
+    afterDirectWiden.mindmap.width,
+    draggedAllOpen.mindmap.width,
+    2,
+    'Direct widen restores dragged MindMap width',
+  );
+  approx(
+    afterDirectWiden.inspector.width,
+    draggedAllOpen.inspector.width,
+    2,
+    'Direct widen restores Inspector width',
+  );
+
+  // 3b) Shrink -> toggle side pane -> widen restores dragged preferred width.
+  await page.setViewport(960, 600);
+  await page.clickButton('Hide inspector');
+  await page.clickButton('Show inspector');
+  await page.resetViewport();
+  const afterToggleWiden = await measure(page);
+  approx(
+    afterToggleWiden.mindmap.width,
+    draggedAllOpen.mindmap.width,
+    2,
+    'Toggle-then-widen restores dragged MindMap width',
+  );
+  approx(
+    afterToggleWiden.inspector.width,
+    draggedAllOpen.inspector.width,
+    2,
+    'Toggle-then-widen restores Inspector width',
+  );
+
+  // 3c) Shrink -> enter/exit focus mode -> widen restores dragged preferred width.
+  await page.setViewport(960, 600);
+  await page.clickButton('Enter focus mode');
+  await page.clickButton('Exit focus mode');
+  await page.resetViewport();
+  const afterFocusWiden = await measure(page);
+  approx(
+    afterFocusWiden.mindmap.width,
+    draggedAllOpen.mindmap.width,
+    2,
+    'Focus-mode-then-widen restores dragged MindMap width',
+  );
+  approx(
+    afterFocusWiden.inspector.width,
+    draggedAllOpen.inspector.width,
+    2,
+    'Focus-mode-then-widen restores Inspector width',
+  );
+
+  // Also verify widening while inside focus mode, then exiting focus mode at 1440 × 900.
+  await page.setViewport(960, 600);
+  await page.clickButton('Enter focus mode');
+  await page.resetViewport();
+  await page.clickButton('Exit focus mode');
+  const afterWidenInFocus = await measure(page);
+  approx(
+    afterWidenInFocus.mindmap.width,
+    draggedAllOpen.mindmap.width,
+    2,
+    'Widen-inside-focus-mode then exit restores dragged MindMap width',
+  );
+  approx(
+    afterWidenInFocus.inspector.width,
+    draggedAllOpen.inspector.width,
+    2,
+    'Widen-inside-focus-mode then exit restores Inspector width',
   );
 }

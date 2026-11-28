@@ -46,11 +46,14 @@ export function effectiveMinReaderPercent(containerWidthPx?: number | null): num
 /**
  * Computes an explicit 3-panel layout (`reader + mindmap + inspector = 100`)
  * from persisted preferences and the current container width (#180):
- * - Hidden side panes return their width to the reader, never to the other side pane.
- * - Restored widths are clamped so stale or inflated values cannot squeeze the reader.
- * - When the container cannot fit all requested panes above `MIN_READER_PX`,
- *   side panes trim toward their minimums; if even minimums do not fit, the
- *   Inspector collapses first (unless `preferKeep === 'inspector'`).
+ * - When the container can fit all three panes at their minimums, both side
+ *   panes' preferred widths are first constrained against the 3-pane side
+ *   budget, then hidden panes return their exact share to the reader. This
+ *   guarantees hiding one side pane never widens the other side pane, and the
+ *   same open pane set always gets the same widths at a given window width.
+ * - When the container cannot fit all three panes at their minimums, the
+ *   Inspector collapses first (unless `preferKeep === 'inspector'`) and any
+ *   remaining single open pane is capped so the reader stays above `MIN_READER_PX`.
  */
 export function computePanelLayout(
   paneLayout: WorkspacePaneLayout,
@@ -64,17 +67,40 @@ export function computePanelLayout(
 
   const minReader = effectiveMinReaderPercent(containerWidthPx);
   const maxSideCombined = Math.max(0, roundPercent(100 - minReader));
+  const preferredMindMap = clampMindMapSize(paneLayout.mindMapSize);
+  const preferredInspector = clampInspectorSize(paneLayout.inspectorSize);
 
-  let mindmap = paneLayout.mindMapOpen ? clampMindMapSize(paneLayout.mindMapSize) : 0;
-  let inspector = paneLayout.inspectorOpen ? clampInspectorSize(paneLayout.inspectorSize) : 0;
+  const canFitAllThree = DEFAULT_MIND_MAP_SIZE + DEFAULT_INSPECTOR_SIZE <= maxSideCombined;
 
-  // If both panes are requested but their minimums cannot fit alongside the
-  // reader's minimum, collapse one side pane (Inspector first by default).
-  if (
-    mindmap > 0 &&
-    inspector > 0 &&
-    DEFAULT_MIND_MAP_SIZE + DEFAULT_INSPECTOR_SIZE > maxSideCombined
-  ) {
+  if (canFitAllThree) {
+    let constrainedMindMap = preferredMindMap;
+    let constrainedInspector = preferredInspector;
+    if (constrainedMindMap + constrainedInspector > maxSideCombined) {
+      let excess = roundPercent(constrainedMindMap + constrainedInspector - maxSideCombined);
+      const trimMindMap = Math.min(
+        excess,
+        Math.max(0, roundPercent(constrainedMindMap - DEFAULT_MIND_MAP_SIZE)),
+      );
+      constrainedMindMap = roundPercent(constrainedMindMap - trimMindMap);
+      excess = roundPercent(excess - trimMindMap);
+      if (excess > 0) {
+        const trimInspector = Math.min(
+          excess,
+          Math.max(0, roundPercent(constrainedInspector - DEFAULT_INSPECTOR_SIZE)),
+        );
+        constrainedInspector = roundPercent(constrainedInspector - trimInspector);
+      }
+    }
+    const mindmap = paneLayout.mindMapOpen ? constrainedMindMap : 0;
+    const inspector = paneLayout.inspectorOpen ? constrainedInspector : 0;
+    const reader = roundPercent(100 - mindmap - inspector);
+    return { reader, mindmap, inspector };
+  }
+
+  let mindmap = paneLayout.mindMapOpen ? preferredMindMap : 0;
+  let inspector = paneLayout.inspectorOpen ? preferredInspector : 0;
+
+  if (mindmap > 0 && inspector > 0) {
     if (preferKeep === 'inspector') {
       mindmap = 0;
     } else {
@@ -89,23 +115,11 @@ export function computePanelLayout(
     inspector = 0;
   }
 
-  if (mindmap + inspector > maxSideCombined) {
-    let excess = roundPercent(mindmap + inspector - maxSideCombined);
-    if (mindmap > 0 && excess > 0) {
-      const trimMindMap = Math.min(
-        excess,
-        Math.max(0, roundPercent(mindmap - DEFAULT_MIND_MAP_SIZE)),
-      );
-      mindmap = roundPercent(mindmap - trimMindMap);
-      excess = roundPercent(excess - trimMindMap);
-    }
-    if (inspector > 0 && excess > 0) {
-      const trimInspector = Math.min(
-        excess,
-        Math.max(0, roundPercent(inspector - DEFAULT_INSPECTOR_SIZE)),
-      );
-      inspector = roundPercent(inspector - trimInspector);
-    }
+  if (mindmap > 0) {
+    mindmap = Math.min(mindmap, maxSideCombined);
+  }
+  if (inspector > 0) {
+    inspector = Math.min(inspector, maxSideCombined);
   }
 
   const reader = roundPercent(100 - mindmap - inspector);

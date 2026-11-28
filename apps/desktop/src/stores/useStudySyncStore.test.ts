@@ -546,30 +546,134 @@ describe('useStudySyncStore', () => {
       expect(state().activeDocumentId).toBe(firstId);
     });
 
-    it('reports a dismissible notice for partial drop failures and an error when nothing opens (#130)', async () => {
-      const valid = new File(['hello'], 'Field notes.txt', { type: 'text/plain' });
-      const docx = new File(['doc'], 'Thesis draft.docx', { type: 'application/octet-stream' });
-      const jpg = new File(['img'], 'Scan.jpg', { type: 'image/jpeg' });
+    it('tracks unified dropFeedback across all-fail, partial, and clean HTML5 drop batches while preserving unrelated errors (#130)', async () => {
+      // Unrelated global error from another operation must never be cleared or overwritten by drops.
+      store.setState({ error: 'disk full' });
 
-      await state().dropFiles([docx, jpg, valid]);
+      // 1) All-fail batch sets dropFeedback.kind = 'error'.
+      await state().dropFiles([
+        new File(['doc'], 'First batch.docx', { type: 'application/octet-stream' }),
+      ]);
+      expect(state().error).toBe('disk full');
+      expect(state().dropFeedback).toMatchObject({
+        kind: 'error',
+        message: "Couldn't open First batch.docx. SynapseRead opens PDF, EPUB, TXT, and Markdown.",
+      });
 
-      expect(state().documents.map((d) => d.title)).toEqual(['Field notes']);
+      // 2) Partial-success batch replaces the previous all-fail drop feedback.
+      await state().dropFiles([
+        new File(['doc'], 'Second batch.docx', { type: 'application/octet-stream' }),
+        new File(['hello'], 'Second batch.txt', { type: 'text/plain' }),
+      ]);
+      expect(state().documents.map((d) => d.title)).toEqual(['Second batch']);
       expect(state().openDocumentIds).toHaveLength(1);
-      expect(state().error).toBeNull();
-      expect(state().dropNotice?.message).toBe(
-        "Couldn't open 2 files: Thesis draft.docx, Scan.jpg. SynapseRead opens PDF, EPUB, TXT, and Markdown.",
-      );
+      expect(state().error).toBe('disk full');
+      expect(state().dropFeedback).toMatchObject({
+        kind: 'partial',
+        message: "Couldn't open Second batch.docx. SynapseRead opens PDF, EPUB, TXT, and Markdown.",
+      });
 
-      state().dismissDropNotice();
-      expect(state().dropNotice).toBeNull();
+      // 3) Clean batch clears dropFeedback while preserving unrelated global error.
+      await state().dropFiles([new File(['clean'], 'Third batch.txt', { type: 'text/plain' })]);
+      expect(state().documents.map((d) => d.title)).toEqual(['Second batch', 'Third batch']);
+      expect(state().dropFeedback).toBeNull();
+      expect(state().error).toBe('disk full');
 
+      // 4) Dropped directory reports dedicated folder message and dismissDropFeedback clears it.
       await state().dropFiles([new File([], 'Course readings')], {
         directoryIndices: new Set([0]),
       });
-      expect(state().dropNotice).toBeNull();
-      expect(state().error).toBe(
-        "Couldn't open folder Course readings. Folders can't be opened; drop the files inside.",
-      );
+      expect(state().dropFeedback).toMatchObject({
+        kind: 'error',
+        message:
+          "Couldn't open folder Course readings. Folders can't be opened; drop the files inside.",
+      });
+      state().dismissDropFeedback();
+      expect(state().dropFeedback).toBeNull();
+      expect(state().error).toBe('disk full');
+    });
+
+    it('tracks unified dropFeedback across native onFileDrop batches while preserving unrelated errors (#130)', async () => {
+      let emitDrop: ((event: FileDropEvent) => void) | undefined;
+      const customBackend: StudyBackend = {
+        ...backend,
+        onFileDrop(listener) {
+          emitDrop = listener;
+          return () => undefined;
+        },
+      };
+      const nativeStore = createStudySyncStore(customBackend);
+      await nativeStore.getState().initialize();
+      nativeStore.setState({ error: 'unrelated save error' });
+
+      // All-fail native drop.
+      emitDrop?.({
+        type: 'drop',
+        documents: [],
+        errors: [
+          {
+            fileName: 'First batch.docx',
+            code: 'unsupported_format',
+            message: 'unsupported document format: docx',
+          },
+        ],
+      });
+      expect(nativeStore.getState().dropFeedback).toMatchObject({
+        kind: 'error',
+        message: "Couldn't open First batch.docx. SynapseRead opens PDF, EPUB, TXT, and Markdown.",
+      });
+      expect(nativeStore.getState().error).toBe('unrelated save error');
+
+      // Partial-success native drop replaces all-fail drop feedback.
+      emitDrop?.({
+        type: 'drop',
+        documents: [
+          {
+            id: 'doc-native-2',
+            title: 'Second batch',
+            filePath: '/native/Second batch.txt',
+            fileHash: 'hash-native-2',
+            format: 'txt',
+            encoding: 'utf-8',
+            lastCursorAnchor: null,
+            createdAt: '2026-01-01T00:00:00Z',
+          },
+        ],
+        errors: [
+          {
+            fileName: 'Second batch.docx',
+            code: 'unsupported_format',
+            message: 'unsupported document format: docx',
+          },
+        ],
+      });
+      expect(nativeStore.getState().openDocumentIds).toEqual(['doc-native-2']);
+      expect(nativeStore.getState().dropFeedback).toMatchObject({
+        kind: 'partial',
+        message: "Couldn't open Second batch.docx. SynapseRead opens PDF, EPUB, TXT, and Markdown.",
+      });
+      expect(nativeStore.getState().error).toBe('unrelated save error');
+
+      // Clean native drop clears dropFeedback while keeping global error untouched.
+      emitDrop?.({
+        type: 'drop',
+        documents: [
+          {
+            id: 'doc-native-3',
+            title: 'Third batch',
+            filePath: '/native/Third batch.txt',
+            fileHash: 'hash-native-3',
+            format: 'txt',
+            encoding: 'utf-8',
+            lastCursorAnchor: null,
+            createdAt: '2026-01-01T00:00:00Z',
+          },
+        ],
+        errors: [],
+      });
+      expect(nativeStore.getState().openDocumentIds).toEqual(['doc-native-2', 'doc-native-3']);
+      expect(nativeStore.getState().dropFeedback).toBeNull();
+      expect(nativeStore.getState().error).toBe('unrelated save error');
     });
 
     it('tracks native window drag state and opens documents from onFileDrop events', async () => {

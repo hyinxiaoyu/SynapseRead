@@ -140,17 +140,19 @@ export { estimateCardSize, nextNodePosition, type NodeSize };
 
 type LoadStatus = 'idle' | 'loading' | 'ready' | 'error';
 
-export interface DropNotice {
+export interface DropFeedback {
+  /** `'error'` when nothing in the drop could open; `'partial'` when some files opened and others failed. */
+  kind: 'error' | 'partial';
   message: string;
   nonce: number;
 }
 
 export interface StudySyncState {
   status: LoadStatus;
-  /** Latest failure, shown to the user until dismissed. */
+  /** Latest non-drop failure, shown to the user until dismissed. */
   error: string | null;
-  /** Dismissible notice when part of a file drop succeeded and other items failed (#130). */
-  dropNotice: DropNotice | null;
+  /** Latest batch drag-and-drop outcome (all-fail alert or partial-success notice, #130). */
+  dropFeedback: DropFeedback | null;
   backendKind: StudyBackend['kind'];
   /** What readers load documents through; they get nothing else from the backend. */
   content: DocumentContentReader;
@@ -237,7 +239,7 @@ export interface StudySyncState {
 
   initialize(): Promise<void>;
   dismissError(): void;
-  dismissDropNotice(): void;
+  dismissDropFeedback(): void;
 
   openDocument(): Promise<void>;
   reopenRecentDocument(documentId: string): Promise<void>;
@@ -941,6 +943,8 @@ export function createStudySyncStore(backend: StudyBackend) {
       return status;
     };
 
+    let dropFeedbackNonce = 0;
+
     const applyOpenedDocuments = (
       opened: readonly StudyDocument[],
       dropErrors?: readonly DroppedDocumentError[],
@@ -1019,15 +1023,14 @@ export function createStudySyncStore(backend: StudyBackend) {
           dropErrors === undefined
             ? {}
             : dropErrorMessage !== null
-              ? opened.length > 0
-                ? {
-                    dropNotice: {
-                      message: dropErrorMessage,
-                      nonce: (state.dropNotice?.nonce ?? 0) + 1,
-                    },
-                  }
-                : { error: dropErrorMessage, dropNotice: null }
-              : { dropNotice: null };
+              ? {
+                  dropFeedback: {
+                    kind: opened.length > 0 ? 'partial' : 'error',
+                    message: dropErrorMessage,
+                    nonce: ++dropFeedbackNonce,
+                  },
+                }
+              : { dropFeedback: null };
         return {
           documents,
           documentSourceStatuses,
@@ -1289,7 +1292,7 @@ export function createStudySyncStore(backend: StudyBackend) {
     return {
       status: 'idle',
       error: null,
-      dropNotice: null,
+      dropFeedback: null,
       backendKind: backend.kind,
       content: {
         loadDocumentSource: (document) => backend.loadDocumentSource(document),
@@ -1387,7 +1390,7 @@ export function createStudySyncStore(backend: StudyBackend) {
       },
 
       dismissError: () => set({ error: null }),
-      dismissDropNotice: () => set({ dropNotice: null }),
+      dismissDropFeedback: () => set({ dropFeedback: null }),
 
       async openDocument() {
         const epochsAtStart = new Map(documentLockEpochs);

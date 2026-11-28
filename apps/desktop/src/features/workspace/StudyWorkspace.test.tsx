@@ -1758,6 +1758,107 @@ describe('StudyWorkspace', () => {
 
       fireEvent.click(within(notice).getByRole('button', { name: 'Close notice' }));
       expect(screen.queryByTestId('drop-failure-notice')).not.toBeInTheDocument();
+      // Closing the notice clears the live region so stale text is not left behind.
+      expect(liveRegion).toHaveTextContent('');
+    });
+
+    it('replaces and clears feedback across all-fail -> partial -> all-valid batches, re-announces after dismiss, and preserves global errors', async () => {
+      await renderReady();
+      const main = screen.getByRole('main');
+      const liveRegion = screen.getByTestId('drop-status');
+
+      // Seed an unrelated global error (e.g. from a failed save) that drops must not erase.
+      act(() => useStudySyncStore.setState({ error: 'disk full' }));
+
+      // Batch 1: all-fail drop shows drop error alert (and keeps live region empty).
+      fireEvent.drop(main, {
+        dataTransfer: {
+          files: [new File(['doc'], 'First batch.docx', { type: 'application/octet-stream' })],
+          types: ['Files'],
+        },
+      });
+      const dropAlert = await screen.findByTestId('drop-error-alert');
+      expect(dropAlert).toHaveAttribute('role', 'alert');
+      expect(dropAlert).toHaveTextContent(
+        "Couldn't open First batch.docx. SynapseRead opens PDF, EPUB, TXT, and Markdown.",
+      );
+      expect(screen.queryByTestId('drop-failure-notice')).not.toBeInTheDocument();
+      expect(liveRegion).toHaveTextContent('');
+      expect(screen.getByText('disk full')).toBeInTheDocument();
+
+      // Batch 2: partial success replaces Batch 1's red drop alert with yellow notice and opens valid tab.
+      fireEvent.drop(main, {
+        dataTransfer: {
+          files: [
+            new File(['doc'], 'Second batch.docx', { type: 'application/octet-stream' }),
+            new File(['body 2'], 'Second batch.txt', { type: 'text/plain' }),
+          ],
+          types: ['Files'],
+        },
+      });
+      expect(await screen.findByRole('tab', { name: 'Second batch' })).toHaveAttribute(
+        'aria-selected',
+        'true',
+      );
+      expect(screen.queryByTestId('drop-error-alert')).not.toBeInTheDocument();
+      const partialNotice = await screen.findByTestId('drop-failure-notice');
+      expect(partialNotice).toHaveTextContent(
+        "Couldn't open Second batch.docx. SynapseRead opens PDF, EPUB, TXT, and Markdown.",
+      );
+      expect(liveRegion).toHaveTextContent(
+        "Couldn't open Second batch.docx. SynapseRead opens PDF, EPUB, TXT, and Markdown.",
+      );
+      expect(screen.getByText('disk full')).toBeInTheDocument();
+
+      // Dismissing the partial notice clears the live region; repeating the same partial batch re-announces it.
+      fireEvent.click(within(partialNotice).getByRole('button', { name: 'Close notice' }));
+      expect(screen.queryByTestId('drop-failure-notice')).not.toBeInTheDocument();
+      expect(liveRegion).toHaveTextContent('');
+
+      fireEvent.drop(main, {
+        dataTransfer: {
+          files: [
+            new File(['doc'], 'Second batch.docx', { type: 'application/octet-stream' }),
+            new File(['body 2'], 'Second batch.txt', { type: 'text/plain' }),
+          ],
+          types: ['Files'],
+        },
+      });
+      expect(await screen.findByTestId('drop-failure-notice')).toHaveTextContent(
+        "Couldn't open Second batch.docx. SynapseRead opens PDF, EPUB, TXT, and Markdown.",
+      );
+      expect(liveRegion).toHaveTextContent(
+        "Couldn't open Second batch.docx. SynapseRead opens PDF, EPUB, TXT, and Markdown.",
+      );
+
+      // Replacing partial notice with an all-fail batch clears the live region and shows the drop alert.
+      fireEvent.drop(main, {
+        dataTransfer: {
+          files: [new File(['doc'], 'Another bad.docx', { type: 'application/octet-stream' })],
+          types: ['Files'],
+        },
+      });
+      expect(await screen.findByTestId('drop-error-alert')).toHaveTextContent(
+        "Couldn't open Another bad.docx. SynapseRead opens PDF, EPUB, TXT, and Markdown.",
+      );
+      expect(screen.queryByTestId('drop-failure-notice')).not.toBeInTheDocument();
+      expect(liveRegion).toHaveTextContent('');
+
+      // Batch 3: all-valid drop clears drop alert & live region, opens tab, and keeps global error intact.
+      fireEvent.drop(main, {
+        dataTransfer: {
+          files: [new File(['body 3'], 'Third batch.txt', { type: 'text/plain' })],
+          types: ['Files'],
+        },
+      });
+      expect(await screen.findByRole('tab', { name: 'Third batch' })).toHaveAttribute(
+        'aria-selected',
+        'true',
+      );
+      expect(screen.queryByTestId('drop-error-alert')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('drop-failure-notice')).not.toBeInTheDocument();
+      expect(liveRegion).toHaveTextContent('');
+      expect(screen.getByText('disk full')).toBeInTheDocument();
     });
 
     it('summarizes more than three unsupported files with (+k more)', async () => {
@@ -1876,6 +1977,72 @@ describe('StudyWorkspace', () => {
         render(<StudyWorkspace />);
         await screen.findByRole('region', { name: 'Document reader' });
         expect(readWidths()).toEqual({ reader: 33, mindmap: 42, inspector: 25 });
+      } finally {
+        offsetWidthSpy.mockRestore();
+        clientWidthSpy.mockRestore();
+      }
+    });
+
+    it('relaunches at 960px with constrained dragged widths and keeps sibling width stable on hide', async () => {
+      const offsetWidthSpy = vi
+        .spyOn(HTMLElement.prototype, 'offsetWidth', 'get')
+        .mockImplementation(function (this: HTMLElement) {
+          if (this.hasAttribute('data-panel')) return 320;
+          if (this.dataset.slot === 'resizable-panel-group') return 960;
+          return 0;
+        });
+      const clientWidthSpy = vi
+        .spyOn(HTMLElement.prototype, 'clientWidth', 'get')
+        .mockImplementation(function (this: HTMLElement) {
+          return this.parentElement?.tagName === 'MAIN' && this.classList.contains('flex-1')
+            ? 960
+            : 0;
+        });
+      try {
+        useStudySyncStore.getState().setPaneLayout({
+          mindMapOpen: true,
+          inspectorOpen: true,
+          mindMapSize: 42,
+          inspectorSize: 20,
+        });
+        await Promise.resolve();
+
+        const first = render(<StudyWorkspace />);
+        await screen.findByRole('region', { name: 'Document reader' });
+
+        const readWidths = () => ({
+          reader: Number.parseFloat(
+            (document.getElementById('reader') as HTMLElement).style.flexGrow || '0',
+          ),
+          mindmap: Number.parseFloat(
+            (document.getElementById('mindmap') as HTMLElement).style.flexGrow || '0',
+          ),
+          inspector: Number.parseFloat(
+            (document.getElementById('inspector') as HTMLElement).style.flexGrow || '0',
+          ),
+        });
+
+        expect(readWidths()).toEqual({ reader: 43.9, mindmap: 36.1, inspector: 20 });
+
+        // Hiding Inspector at 960px keeps MindMap at 36.1% and returns 20% to Reader.
+        fireEvent.click(screen.getByRole('button', { name: 'Hide inspector' }));
+        expect(readWidths()).toEqual({ reader: 63.9, mindmap: 36.1, inspector: 0 });
+        expect(useStudySyncStore.getState().paneLayout).toEqual({
+          mindMapOpen: true,
+          inspectorOpen: false,
+          mindMapSize: 42,
+          inspectorSize: 20,
+        });
+
+        // Re-showing Inspector and relaunching at 960px produces the identical 960px layout.
+        fireEvent.click(screen.getByRole('button', { name: 'Show inspector' }));
+        expect(readWidths()).toEqual({ reader: 43.9, mindmap: 36.1, inspector: 20 });
+
+        first.unmount();
+        useStudySyncStore.setState(initialState, true);
+        render(<StudyWorkspace />);
+        await screen.findByRole('region', { name: 'Document reader' });
+        expect(readWidths()).toEqual({ reader: 43.9, mindmap: 36.1, inspector: 20 });
       } finally {
         offsetWidthSpy.mockRestore();
         clientWidthSpy.mockRestore();

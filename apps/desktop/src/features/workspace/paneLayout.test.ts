@@ -47,6 +47,43 @@ describe('paneLayout (#180)', () => {
     expect(inspectorHidden.reader - allOpen.reader).toBeCloseTo(allOpen.inspector, 1);
   });
 
+  it('keeps constrained side-pane widths stable when hiding a sibling at 960px and restores dragged sizes at 1440px', () => {
+    const dragged = {
+      mindMapOpen: true,
+      inspectorOpen: true,
+      mindMapSize: 42,
+      inspectorSize: 20,
+    };
+
+    const narrowAllOpen = computePanelLayout(dragged, false, 960);
+    expect(narrowAllOpen).toEqual({ reader: 43.9, mindmap: 36.1, inspector: 20 });
+
+    // Hiding Inspector at 960px must leave MindMap at 36.1%, not expand it back to 42%.
+    const narrowInspectorHidden = computePanelLayout(
+      { ...dragged, inspectorOpen: false },
+      false,
+      960,
+    );
+    expect(narrowInspectorHidden).toEqual({ reader: 63.9, mindmap: 36.1, inspector: 0 });
+    expect(narrowInspectorHidden.mindmap).toBe(narrowAllOpen.mindmap);
+    expect(narrowInspectorHidden.reader - narrowAllOpen.reader).toBeCloseTo(
+      narrowAllOpen.inspector,
+      1,
+    );
+
+    // Hiding MindMap at 960px leaves Inspector at 20% and returns 36.1% to Reader.
+    const narrowMindMapHidden = computePanelLayout({ ...dragged, mindMapOpen: false }, false, 960);
+    expect(narrowMindMapHidden).toEqual({ reader: 80, mindmap: 0, inspector: 20 });
+    expect(narrowMindMapHidden.inspector).toBe(narrowAllOpen.inspector);
+
+    // Widening back to 1440px restores the user's dragged 42% MindMap width.
+    expect(computePanelLayout(dragged, false, 1440)).toEqual({
+      reader: 38,
+      mindmap: 42,
+      inspector: 20,
+    });
+  });
+
   it('clamps inflated persisted widths so stale saved layouts cannot squeeze the reader', () => {
     expect(clampMindMapSize(75)).toBe(MAX_MIND_MAP_SIZE);
     expect(clampMindMapSize(10)).toBe(DEFAULT_MIND_MAP_SIZE);

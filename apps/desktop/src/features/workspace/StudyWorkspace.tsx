@@ -43,12 +43,12 @@ import {
   DEFAULT_MIND_MAP_SIZE,
   MAX_INSPECTOR_SIZE,
   MAX_MIND_MAP_SIZE,
+  MIN_READER_PX,
   type PanelLayout,
   type PreferredSidePane,
   clampInspectorSize,
   clampMindMapSize,
   computePanelLayout,
-  effectiveMinReaderPercent,
 } from '@/features/workspace/paneLayout';
 import { SUPPORTED_FORMAT_LIST } from '@/lib/documentFormats';
 import { flushBeforeClose } from '@/lib/flushBeforeClose';
@@ -66,13 +66,13 @@ const isFileDrag = (event: DragEvent): boolean =>
 export function StudyWorkspace() {
   const status = useStudySyncStore((state) => state.status);
   const error = useStudySyncStore((state) => state.error);
-  const dropNotice = useStudySyncStore((state) => state.dropNotice);
+  const dropFeedback = useStudySyncStore((state) => state.dropFeedback);
   const backendKind = useStudySyncStore((state) => state.backendKind);
   const notebookTitle = useStudySyncStore((state) => state.notebook?.title);
   const isDraggingFile = useStudySyncStore((state) => state.isDraggingFile);
   const initialize = useStudySyncStore((state) => state.initialize);
   const dismissError = useStudySyncStore((state) => state.dismissError);
-  const dismissDropNotice = useStudySyncStore((state) => state.dismissDropNotice);
+  const dismissDropFeedback = useStudySyncStore((state) => state.dismissDropFeedback);
   const dropFiles = useStudySyncStore((state) => state.dropFiles);
   const immersive = useStudySyncStore((state) => state.immersive);
   const setImmersive = useStudySyncStore((state) => state.setImmersive);
@@ -170,80 +170,6 @@ export function StudyWorkspace() {
     openPanesRef.current = { mindMap: mindMapOpen, inspector: inspectorOpen };
   }, [mindMapOpen, inspectorOpen]);
 
-  useLayoutEffect(() => {
-    const element = panelContainerRef.current;
-    if (!element) return;
-    const syncWidth = (width: number) => {
-      if (!Number.isFinite(width) || width <= 0) return;
-      const rounded = Math.round(width);
-      if (containerWidthRef.current === rounded) return;
-      containerWidthRef.current = rounded;
-      setContainerWidth(rounded);
-      const group = groupRef.current;
-      if (!group) return;
-      const current = group.getLayout();
-      const reader = current.reader;
-      const mindmap = current.mindmap ?? 0;
-      const inspector = current.inspector ?? 0;
-      if (reader === undefined || Number.isNaN(reader)) return;
-      const minReader = effectiveMinReaderPercent(rounded);
-      if ((mindmap > 0 || inspector > 0) && reader < minReader - 0.1) {
-        const storeLayout = useStudySyncStore.getState().paneLayout;
-        const safe = computePanelLayout(
-          {
-            mindMapOpen: mindmap > 0,
-            inspectorOpen: inspector > 0,
-            mindMapSize: mindmap > 0 ? mindmap : storeLayout.mindMapSize,
-            inspectorSize: inspector > 0 ? inspector : storeLayout.inspectorSize,
-          },
-          false,
-          rounded,
-          'mindmap',
-        );
-        suppressLayoutPersistRef.current = true;
-        try {
-          const applied = group.setLayout(safe);
-          const nextMindMap = (applied.mindmap ?? safe.mindmap) > 0;
-          const nextInspector = (applied.inspector ?? safe.inspector) > 0;
-          openPanesRef.current = { mindMap: nextMindMap, inspector: nextInspector };
-          setMindMapOpen(nextMindMap);
-          setInspectorOpen(nextInspector);
-        } finally {
-          queueMicrotask(() => {
-            suppressLayoutPersistRef.current = false;
-          });
-        }
-      }
-    };
-    syncWidth(element.clientWidth);
-    if (typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver((entries) => {
-      const width = entries[0]?.contentRect.width ?? element.clientWidth;
-      syncWidth(width);
-    });
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, [groupRef]);
-
-  useEffect(() => {
-    const statusNode = excerptStatusRef.current;
-    if (!statusNode || !ready || excerptNonce === 0) return;
-    return announceInLiveRegion(statusNode, excerptNoticeText(lastExcerptParentTitle));
-  }, [ready, excerptNonce, lastExcerptParentTitle]);
-
-  useEffect(() => {
-    const statusNode = dropStatusRef.current;
-    if (!statusNode || !ready || !dropNotice) return;
-    return announceInLiveRegion(statusNode, dropNotice.message);
-  }, [ready, dropNotice]);
-
-  // The webview's own context menu is a browser's, not the app's: it acts on the
-  // document the app is showing. The browser preview keeps it, which is a
-  // development tool there (#84).
-  useDefaultContextMenuGuard(backendKind === 'tauri' || !import.meta.env.DEV);
-
-  useNativeMenu(onMenuCommand, setMenuItemStates);
-
   // Applies a target 3-panel layout atomically when the group has measured dimensions
   // (all real browsers/webviews), and falls back to collapse/expand in zero-width
   // jsdom tests where `react-resizable-panels` defers `group.setLayout`.
@@ -268,6 +194,95 @@ export function StudyWorkspace() {
     },
     [groupRef, inspectorRef, mindMapRef],
   );
+
+  useLayoutEffect(() => {
+    const element = panelContainerRef.current;
+    if (!element) return;
+    const recordWidth = (width: number) => {
+      if (!Number.isFinite(width) || width <= 0) return;
+      const rounded = Math.round(width);
+      if (containerWidthRef.current === rounded) return;
+      containerWidthRef.current = rounded;
+      setContainerWidth(rounded);
+    };
+    recordWidth(element.clientWidth);
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver((entries) => {
+      const width = entries[0]?.contentRect.width ?? element.clientWidth;
+      recordWidth(width);
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+
+  // Re-apply persisted preferences whenever the container width changes, after
+  // child `<ResizablePanel>` has committed its updated `minSize` prop (#180).
+  useLayoutEffect(() => {
+    if (!ready || containerWidth <= 0) return;
+    const group = groupRef.current;
+    if (!group || Object.keys(group.getLayout()).length === 0) return;
+    const storeState = useStudySyncStore.getState();
+    const desiredVisibility = storeState.immersive
+      ? {
+          mindMapOpen: openPanesRef.current.mindMap,
+          inspectorOpen: openPanesRef.current.inspector,
+        }
+      : {
+          mindMapOpen: storeState.paneLayout.mindMapOpen,
+          inspectorOpen: storeState.paneLayout.inspectorOpen,
+        };
+    const nextLayout = computePanelLayout(
+      {
+        ...storeState.paneLayout,
+        ...desiredVisibility,
+      },
+      false,
+      containerWidth,
+      'mindmap',
+    );
+    const current = group.getLayout();
+    const differs =
+      Math.abs((current.reader ?? 0) - nextLayout.reader) > 0.05 ||
+      Math.abs((current.mindmap ?? 0) - nextLayout.mindmap) > 0.05 ||
+      Math.abs((current.inspector ?? 0) - nextLayout.inspector) > 0.05;
+    if (!differs) return;
+    suppressLayoutPersistRef.current = true;
+    try {
+      const applied = applyGroupLayout(nextLayout);
+      const nextMindMap = applied.mindmap > 0;
+      const nextInspector = applied.inspector > 0;
+      openPanesRef.current = { mindMap: nextMindMap, inspector: nextInspector };
+      setMindMapOpen(nextMindMap);
+      setInspectorOpen(nextInspector);
+    } finally {
+      queueMicrotask(() => {
+        suppressLayoutPersistRef.current = false;
+      });
+    }
+  }, [ready, containerWidth, applyGroupLayout, groupRef]);
+
+  useEffect(() => {
+    const statusNode = excerptStatusRef.current;
+    if (!statusNode || !ready || excerptNonce === 0) return;
+    return announceInLiveRegion(statusNode, excerptNoticeText(lastExcerptParentTitle));
+  }, [ready, excerptNonce, lastExcerptParentTitle]);
+
+  useEffect(() => {
+    const statusNode = dropStatusRef.current;
+    if (!statusNode || !ready) return;
+    if (dropFeedback?.kind !== 'partial') {
+      statusNode.textContent = '';
+      return;
+    }
+    return announceInLiveRegion(statusNode, dropFeedback.message);
+  }, [ready, dropFeedback]);
+
+  // The webview's own context menu is a browser's, not the app's: it acts on the
+  // document the app is showing. The browser preview keeps it, which is a
+  // development tool there (#84).
+  useDefaultContextMenuGuard(backendKind === 'tauri' || !import.meta.env.DEV);
+
+  useNativeMenu(onMenuCommand, setMenuItemStates);
 
   // Set the entire group layout explicitly on show/hide so hiding a side pane
   // returns its width to the reader instead of inflating the sibling pane (#180).
@@ -606,17 +621,18 @@ export function StudyWorkspace() {
       {excerptNoticeText(pendingReveal.parentTitle)}
     </ReaderNotice>
   ) : null;
-  const dropFailureNotice = dropNotice ? (
-    <ReaderNotice
-      key={`drop-failure-${dropNotice.nonce}`}
-      tone="warning"
-      testId="drop-failure-notice"
-      announce={false}
-      onDismiss={dismissDropNotice}
-    >
-      {dropNotice.message}
-    </ReaderNotice>
-  ) : null;
+  const dropFailureNotice =
+    dropFeedback?.kind === 'partial' ? (
+      <ReaderNotice
+        key={`drop-failure-${dropFeedback.nonce}`}
+        tone="warning"
+        testId="drop-failure-notice"
+        announce={false}
+        onDismiss={dismissDropFeedback}
+      >
+        {dropFeedback.message}
+      </ReaderNotice>
+    ) : null;
   const cardDeleted = useCardDeletedNotice();
   const immediateNotice =
     dropFailureNotice || cardDeleted.notice ? (
@@ -627,7 +643,6 @@ export function StudyWorkspace() {
     ) : null;
 
   const panelDefaultLayout = initialLayout ?? { reader: 100, mindmap: 0, inspector: 0 };
-  const minReaderPercent = effectiveMinReaderPercent(containerWidth);
 
   return (
     <ToolbarSlotsContext.Provider value={slots}>
@@ -732,6 +747,26 @@ export function StudyWorkspace() {
           </div>
         )}
 
+        {dropFeedback?.kind === 'error' && (
+          <div
+            key={`drop-error-${dropFeedback.nonce}`}
+            role="alert"
+            data-testid="drop-error-alert"
+            className="flex shrink-0 items-center gap-2 border-b bg-destructive/10 px-3 py-1.5 text-sm text-destructive"
+          >
+            <span className="min-w-0 flex-1">{dropFeedback.message}</span>
+            <Button
+              variant="ghost"
+              size="icon"
+              className="size-6"
+              aria-label="Dismiss drop error"
+              onClick={dismissDropFeedback}
+            >
+              <X />
+            </Button>
+          </div>
+        )}
+
         <div ref={panelContainerRef} className="relative min-h-0 flex-1">
           {status === 'ready' ? (
             <ResizablePanelGroup
@@ -743,7 +778,7 @@ export function StudyWorkspace() {
               <ResizablePanel
                 id="reader"
                 defaultSize={`${panelDefaultLayout.reader}%`}
-                minSize={`${minReaderPercent}%`}
+                minSize={MIN_READER_PX}
               >
                 <ReaderPane
                   notice={excerptNotice}
