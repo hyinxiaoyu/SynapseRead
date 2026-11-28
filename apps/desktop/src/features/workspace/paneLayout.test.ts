@@ -11,6 +11,7 @@ import {
   clampInspectorSize,
   clampMindMapSize,
   computePanelLayout,
+  computeSidePaneMaxSizes,
   effectiveMinReaderPercent,
 } from './paneLayout';
 
@@ -82,6 +83,50 @@ describe('paneLayout (#180)', () => {
       mindmap: 42,
       inspector: 20,
     });
+  });
+
+  it('caps single-pane drag limits to the same 3-pane budget that hide/show and relaunch restore', () => {
+    const defaults = {
+      mindMapOpen: true,
+      inspectorOpen: false,
+      mindMapSize: null,
+      inspectorSize: null,
+    };
+
+    // At 960px (side budget 56.1%), MindMap alone caps at 56.1 - 20 = 36.1%.
+    expect(
+      computeSidePaneMaxSizes(defaults, { mindMapOpen: true, inspectorOpen: false }, 960).mindmap,
+    ).toBe(36.1);
+
+    // At 960px, Inspector alone caps at 56.1 - 35 = 21.1%.
+    expect(
+      computeSidePaneMaxSizes(defaults, { mindMapOpen: false, inspectorOpen: true }, 960).inspector,
+    ).toBe(21.1);
+
+    // When both panes are open, separators can redistribute freely within shared 3-pane budget.
+    expect(
+      computeSidePaneMaxSizes(defaults, { mindMapOpen: true, inspectorOpen: true }, 960),
+    ).toEqual({
+      mindmap: MAX_MIND_MAP_SIZE,
+      inspector: MAX_INSPECTOR_SIZE,
+    });
+
+    // At 1440px (side budget 70.7%), MindMap alone can reach full 50% and Inspector alone 30%.
+    expect(
+      computeSidePaneMaxSizes(defaults, { mindMapOpen: true, inspectorOpen: false }, 1440).mindmap,
+    ).toBe(MAX_MIND_MAP_SIZE);
+    expect(
+      computeSidePaneMaxSizes(defaults, { mindMapOpen: false, inspectorOpen: true }, 1440)
+        .inspector,
+    ).toBe(MAX_INSPECTOR_SIZE);
+
+    // Narrower than 3-pane minimum (750px, side budget 43.8%): single pane caps at available budget.
+    expect(
+      computeSidePaneMaxSizes(defaults, { mindMapOpen: true, inspectorOpen: false }, 750).mindmap,
+    ).toBe(43.8);
+    expect(
+      computeSidePaneMaxSizes(defaults, { mindMapOpen: false, inspectorOpen: true }, 750).inspector,
+    ).toBe(MAX_INSPECTOR_SIZE);
   });
 
   it('clamps inflated persisted widths so stale saved layouts cannot squeeze the reader', () => {

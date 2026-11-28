@@ -944,6 +944,12 @@ export function createStudySyncStore(backend: StudyBackend) {
     };
 
     let dropFeedbackNonce = 0;
+    let nextHtmlDropBatchSeq = 0;
+    let latestAppliedHtmlDropSeq = 0;
+    let nextFallbackNativeDropSeq = 0;
+    let latestAppliedNativeDropSeq = 0;
+
+    type DropBatchMeta = { source: 'html' | 'native'; seq: number };
 
     const applyOpenedDocuments = (
       opened: readonly StudyDocument[],
@@ -951,10 +957,25 @@ export function createStudySyncStore(backend: StudyBackend) {
       epochsAtStart?: ReadonlyMap<string, number>,
       seqsAtStart?: ReadonlyMap<string, number>,
       recentOverlappedIds?: ReadonlySet<string>,
+      dropBatch?: DropBatchMeta,
     ): Set<string> => {
       const committedIds = new Set<string>();
       const dropErrorMessage =
         dropErrors !== undefined && dropErrors.length > 0 ? formatDropErrors(dropErrors) : null;
+      const canUpdateDropFeedback =
+        dropErrors !== undefined &&
+        (dropBatch === undefined ||
+          dropBatch.seq >
+            (dropBatch.source === 'native'
+              ? latestAppliedNativeDropSeq
+              : latestAppliedHtmlDropSeq));
+      if (canUpdateDropFeedback && dropBatch !== undefined) {
+        if (dropBatch.source === 'native') {
+          latestAppliedNativeDropSeq = dropBatch.seq;
+        } else {
+          latestAppliedHtmlDropSeq = dropBatch.seq;
+        }
+      }
       set((state) => {
         let documents = state.documents;
         let openDocumentIds = state.openDocumentIds;
@@ -1019,18 +1040,17 @@ export function createStudySyncStore(backend: StudyBackend) {
           committedIds.add(document.id);
         }
         const lastOpened = unlockedOpened.at(-1);
-        const dropFeedbackPatch: Partial<StudySyncState> =
-          dropErrors === undefined
-            ? {}
-            : dropErrorMessage !== null
-              ? {
-                  dropFeedback: {
-                    kind: opened.length > 0 ? 'partial' : 'error',
-                    message: dropErrorMessage,
-                    nonce: ++dropFeedbackNonce,
-                  },
-                }
-              : { dropFeedback: null };
+        const dropFeedbackPatch: Partial<StudySyncState> = !canUpdateDropFeedback
+          ? {}
+          : dropErrorMessage !== null
+            ? {
+                dropFeedback: {
+                  kind: opened.length > 0 ? 'partial' : 'error',
+                  message: dropErrorMessage,
+                  nonce: ++dropFeedbackNonce,
+                },
+              }
+            : { dropFeedback: null };
         return {
           documents,
           documentSourceStatuses,
@@ -1079,6 +1099,7 @@ export function createStudySyncStore(backend: StudyBackend) {
       seqsAtStart: ReadonlyMap<string, number>,
       recentSeqsAtStart?: ReadonlyMap<string, number>,
       recentActiveAtStart?: ReadonlyMap<string, number>,
+      dropBatch?: DropBatchMeta,
     ) => {
       const hasSeqConflict = opened.some(
         (doc) =>
@@ -1098,6 +1119,7 @@ export function createStudySyncStore(backend: StudyBackend) {
           epochsAtStart,
           seqsAtStart,
           overlappedIds,
+          dropBatch,
         );
         const toReconcile = [...overlappedIds].filter(
           (id) => committedIds.has(id) || (!isDocumentLocked(id) && recentNeedsReconcile.has(id)),
@@ -1143,6 +1165,7 @@ export function createStudySyncStore(backend: StudyBackend) {
         epochsAtStart,
         reconcileSeqs,
         overlappedIds,
+        dropBatch,
       );
       const toReconcile = [...overlappedIds].filter(
         (id) => committedIds.has(id) || (!isDocumentLocked(id) && recentNeedsReconcile.has(id)),
@@ -1155,7 +1178,13 @@ export function createStudySyncStore(backend: StudyBackend) {
     const openNativeDroppedDocuments = (
       dropped: readonly StudyDocument[],
       dropErrors: readonly DroppedDocumentError[],
+      batchSeq?: number,
     ) => {
+      const resolvedSeq =
+        batchSeq !== undefined
+          ? ((nextFallbackNativeDropSeq = Math.max(nextFallbackNativeDropSeq, batchSeq)), batchSeq)
+          : ++nextFallbackNativeDropSeq;
+      const dropBatch: DropBatchMeta = { source: 'native', seq: resolvedSeq };
       const knownIds = new Set(get().documents.map((doc) => doc.id));
       const hasUnlockedKnownDocument = dropped.some(
         (doc) => knownIds.has(doc.id) && !isDocumentLocked(doc.id),
@@ -1164,7 +1193,7 @@ export function createStudySyncStore(backend: StudyBackend) {
         // Either all dropped docs are brand new, or every known doc is currently
         // locked (so applyOpenedDocuments skips locked known docs without bumping
         // any refresh sequence and without interfering with in-lock refreshes).
-        applyOpenedDocuments(dropped, dropErrors);
+        applyOpenedDocuments(dropped, dropErrors, undefined, undefined, undefined, dropBatch);
         return;
       }
       // Native drop push events carry no request id and may race with sync or
@@ -1205,6 +1234,7 @@ export function createStudySyncStore(backend: StudyBackend) {
           epochsAtStart,
           seqsAtStart,
           overlappedIds,
+          dropBatch,
         );
         const toReconcile = [...overlappedIds].filter(
           (id) => committedIds.has(id) || (!isDocumentLocked(id) && recentNeedsReconcile.has(id)),
@@ -1269,7 +1299,7 @@ export function createStudySyncStore(backend: StudyBackend) {
         set({ isDraggingFile: false });
       } else {
         set({ isDraggingFile: false });
-        openNativeDroppedDocuments(event.documents, event.errors);
+        openNativeDroppedDocuments(event.documents, event.errors, event.batchSeq);
       }
     });
 
@@ -1612,6 +1642,7 @@ export function createStudySyncStore(backend: StudyBackend) {
 
       async dropFiles(files, options) {
         if (files.length === 0) return;
+        const batchSeq = ++nextHtmlDropBatchSeq;
         const epochsAtStart = new Map(documentLockEpochs);
         const seqsAtStart = new Map(documentRefreshSeqs);
         const recentSeqsAtStart = new Map(recentDocSeq);
@@ -1625,6 +1656,7 @@ export function createStudySyncStore(backend: StudyBackend) {
             seqsAtStart,
             recentSeqsAtStart,
             recentActiveAtStart,
+            { source: 'html', seq: batchSeq },
           );
         });
       },

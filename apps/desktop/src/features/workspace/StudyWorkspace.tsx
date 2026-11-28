@@ -41,14 +41,13 @@ import { UnifiedToolbar } from '@/features/workspace/UnifiedToolbar';
 import {
   DEFAULT_INSPECTOR_SIZE,
   DEFAULT_MIND_MAP_SIZE,
-  MAX_INSPECTOR_SIZE,
-  MAX_MIND_MAP_SIZE,
   MIN_READER_PX,
   type PanelLayout,
   type PreferredSidePane,
   clampInspectorSize,
   clampMindMapSize,
   computePanelLayout,
+  computeSidePaneMaxSizes,
 } from '@/features/workspace/paneLayout';
 import { SUPPORTED_FORMAT_LIST } from '@/lib/documentFormats';
 import { flushBeforeClose } from '@/lib/flushBeforeClose';
@@ -215,9 +214,16 @@ export function StudyWorkspace() {
     return () => observer.disconnect();
   }, []);
 
-  // Re-apply persisted preferences whenever the container width changes, after
-  // child `<ResizablePanel>` has committed its updated `minSize` prop (#180).
-  useLayoutEffect(() => {
+  const sidePaneMaxSizes = computeSidePaneMaxSizes(
+    paneLayout,
+    { mindMapOpen, inspectorOpen },
+    containerWidth,
+  );
+
+  // Re-apply persisted preferences whenever the container width changes, in a
+  // passive effect so `Group` has already committed any updated panel `maxSize`
+  // constraints before `group.setLayout` runs (#180).
+  useEffect(() => {
     if (!ready || containerWidth <= 0) return;
     const group = groupRef.current;
     if (!group || Object.keys(group.getLayout()).length === 0) return;
@@ -259,7 +265,14 @@ export function StudyWorkspace() {
         suppressLayoutPersistRef.current = false;
       });
     }
-  }, [ready, containerWidth, applyGroupLayout, groupRef]);
+  }, [
+    ready,
+    containerWidth,
+    sidePaneMaxSizes.mindmap,
+    sidePaneMaxSizes.inspector,
+    applyGroupLayout,
+    groupRef,
+  ]);
 
   useEffect(() => {
     const statusNode = excerptStatusRef.current;
@@ -792,7 +805,7 @@ export function StudyWorkspace() {
                 panelRef={mindMapRef}
                 defaultSize={`${panelDefaultLayout.mindmap}%`}
                 minSize={`${DEFAULT_MIND_MAP_SIZE}%`}
-                maxSize={`${MAX_MIND_MAP_SIZE}%`}
+                maxSize={`${sidePaneMaxSizes.mindmap}%`}
                 collapsible
                 onResize={(size) => {
                   if (!Number.isNaN(size.asPercentage)) setMindMapOpen(size.asPercentage > 0);
@@ -806,7 +819,7 @@ export function StudyWorkspace() {
                 panelRef={inspectorRef}
                 defaultSize={`${panelDefaultLayout.inspector}%`}
                 minSize={`${DEFAULT_INSPECTOR_SIZE}%`}
-                maxSize={`${MAX_INSPECTOR_SIZE}%`}
+                maxSize={`${sidePaneMaxSizes.inspector}%`}
                 collapsible
                 onResize={(size) => {
                   if (!Number.isNaN(size.asPercentage)) setInspectorOpen(size.asPercentage > 0);

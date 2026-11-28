@@ -106,6 +106,7 @@ export function createTauriBackend(): StudyBackend {
           type: 'drop',
           documents: payload.documents,
           errors: payload.errors,
+          ...(payload.batchSeq !== undefined ? { batchSeq: payload.batchSeq } : {}),
         });
       });
       return () => {

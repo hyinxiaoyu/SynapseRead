@@ -106,6 +106,8 @@ export interface DroppedDocumentError {
 export interface DroppedDocumentsPayload {
   documents: StudyDocument[];
   errors: DroppedDocumentError[];
+  /** Monotonic batch sequence assigned when the OS drop event arrived (#130). */
+  batchSeq?: number;
 }
 
 export interface WorkspacePaneLayout {

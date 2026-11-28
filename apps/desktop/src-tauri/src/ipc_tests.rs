@@ -13,8 +13,9 @@ use tauri::webview::InvokeRequest;
 use tauri::{App, Manager, WebviewWindow, WebviewWindowBuilder};
 
 use crate::access::{
-    grant_all, register_and_grant, register_and_grant_with_hasher, register_dropped_paths,
-    relink_and_grant, relink_and_grant_with_hasher,
+    grant_all, next_drop_batch_seq, register_and_grant, register_and_grant_with_hasher,
+    register_dropped_paths, register_dropped_paths_with_seq, relink_and_grant,
+    relink_and_grant_with_hasher,
 };
 use crate::close_flush::{CloseDecision, CloseFlushCoordinator};
 use crate::commands::db::verify_document_source_with_hasher;
@@ -364,6 +365,28 @@ fn dropped_paths_register_supported_files_and_report_errors() {
     assert_eq!(errors[1]["code"], "is_directory");
     assert_eq!(errors[2]["fileName"], "Scan.jpg");
     assert_eq!(errors[2]["code"], "unsupported_format");
+    let first_seq = payload["batchSeq"].as_u64().unwrap();
+    assert!(first_seq > 0);
+
+    // Pre-allocated sequence numbers increase monotonically and survive out-of-order execution.
+    let earlier_seq = next_drop_batch_seq();
+    let later_seq = next_drop_batch_seq();
+    assert!(later_seq > earlier_seq);
+    assert!(earlier_seq > first_seq);
+    let later_payload = serde_json::to_value(register_dropped_paths_with_seq(
+        h.app.handle(),
+        std::slice::from_ref(&docx),
+        Some(later_seq),
+    ))
+    .unwrap();
+    let earlier_payload = serde_json::to_value(register_dropped_paths_with_seq(
+        h.app.handle(),
+        std::slice::from_ref(&txt),
+        Some(earlier_seq),
+    ))
+    .unwrap();
+    assert_eq!(later_payload["batchSeq"], later_seq);
+    assert_eq!(earlier_payload["batchSeq"], earlier_seq);
 
     assert!(h.asset_allowed(&pdf));
     assert!(h.asset_allowed(&txt));

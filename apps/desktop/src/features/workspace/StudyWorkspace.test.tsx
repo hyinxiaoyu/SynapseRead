@@ -2048,5 +2048,94 @@ describe('StudyWorkspace', () => {
         clientWidthSpy.mockRestore();
       }
     });
+
+    it('keeps single-pane boundary widths identical across hide/show, focus mode, and 960px relaunch', async () => {
+      const offsetWidthSpy = vi
+        .spyOn(HTMLElement.prototype, 'offsetWidth', 'get')
+        .mockImplementation(function (this: HTMLElement) {
+          if (this.hasAttribute('data-panel')) return 320;
+          if (this.dataset.slot === 'resizable-panel-group') return 960;
+          return 0;
+        });
+      const clientWidthSpy = vi
+        .spyOn(HTMLElement.prototype, 'clientWidth', 'get')
+        .mockImplementation(function (this: HTMLElement) {
+          return this.parentElement?.tagName === 'MAIN' && this.classList.contains('flex-1')
+            ? 960
+            : 0;
+        });
+      try {
+        const readWidths = () => ({
+          reader: Number.parseFloat(
+            (document.getElementById('reader') as HTMLElement).style.flexGrow || '0',
+          ),
+          mindmap: Number.parseFloat(
+            (document.getElementById('mindmap') as HTMLElement).style.flexGrow || '0',
+          ),
+          inspector: Number.parseFloat(
+            (document.getElementById('inspector') as HTMLElement).style.flexGrow || '0',
+          ),
+        });
+
+        // 1) MindMap alone at its 960px boundary (36.1%): hide/show, focus mode, and relaunch match.
+        useStudySyncStore.getState().setPaneLayout({
+          mindMapOpen: true,
+          inspectorOpen: false,
+          mindMapSize: 36.1,
+          inspectorSize: null,
+        });
+        await Promise.resolve();
+
+        const mindMapSession = render(<StudyWorkspace />);
+        await screen.findByRole('region', { name: 'Document reader' });
+        expect(readWidths()).toEqual({ reader: 63.9, mindmap: 36.1, inspector: 0 });
+
+        fireEvent.click(screen.getByRole('button', { name: 'Hide MindMap' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Show MindMap' }));
+        expect(readWidths()).toEqual({ reader: 63.9, mindmap: 36.1, inspector: 0 });
+
+        fireEvent.click(screen.getByRole('button', { name: 'Enter focus mode' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Exit focus mode' }));
+        expect(readWidths()).toEqual({ reader: 63.9, mindmap: 36.1, inspector: 0 });
+
+        mindMapSession.unmount();
+        useStudySyncStore.setState(initialState, true);
+        const mindMapRelaunch = render(<StudyWorkspace />);
+        await screen.findByRole('region', { name: 'Document reader' });
+        expect(readWidths()).toEqual({ reader: 63.9, mindmap: 36.1, inspector: 0 });
+        mindMapRelaunch.unmount();
+
+        // 2) Inspector alone at its 960px boundary (21.1%): hide/show, focus mode, and relaunch match.
+        useStudySyncStore.getState().setPaneLayout({
+          mindMapOpen: false,
+          inspectorOpen: true,
+          mindMapSize: null,
+          inspectorSize: 21.1,
+        });
+        await Promise.resolve();
+        useStudySyncStore.setState(initialState, true);
+
+        const inspectorSession = render(<StudyWorkspace />);
+        await screen.findByRole('region', { name: 'Document reader' });
+        expect(readWidths()).toEqual({ reader: 78.9, mindmap: 0, inspector: 21.1 });
+
+        fireEvent.click(screen.getByRole('button', { name: 'Hide inspector' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Show inspector' }));
+        expect(readWidths()).toEqual({ reader: 78.9, mindmap: 0, inspector: 21.1 });
+
+        fireEvent.click(screen.getByRole('button', { name: 'Enter focus mode' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Exit focus mode' }));
+        expect(readWidths()).toEqual({ reader: 78.9, mindmap: 0, inspector: 21.1 });
+
+        inspectorSession.unmount();
+        useStudySyncStore.setState(initialState, true);
+        render(<StudyWorkspace />);
+        await screen.findByRole('region', { name: 'Document reader' });
+        expect(readWidths()).toEqual({ reader: 78.9, mindmap: 0, inspector: 21.1 });
+      } finally {
+        offsetWidthSpy.mockRestore();
+        clientWidthSpy.mockRestore();
+      }
+    });
   });
 });

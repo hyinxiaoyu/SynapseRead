@@ -49,15 +49,15 @@ function assertReaderControlsVisible(metrics, context) {
   );
 }
 
-async function dragFirstSeparatorBy(page, deltaX) {
+async function dragSeparatorBy(page, separatorIndex, deltaX) {
   const separatorBox = await page.evaluate(`(() => {
     const separators = [...document.querySelectorAll('[data-slot="resizable-handle"]')];
-    const first = separators[0];
-    if (!first) return null;
-    const rect = first.getBoundingClientRect();
+    const target = separators[${separatorIndex}];
+    if (!target) return null;
+    const rect = target.getBoundingClientRect();
     return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
   })()`);
-  assert(separatorBox, 'expected first resize handle');
+  assert(separatorBox, `expected resize handle #${separatorIndex}`);
 
   await page.cdp.send('Input.dispatchMouseEvent', {
     type: 'mouseMoved',
@@ -143,10 +143,60 @@ export async function workspaceLayoutFlow(page) {
   );
   assertReaderControlsVisible(reopenedAll, 'default 960x600 after full cycle');
 
-  // 2) Drag a non-default width at 1440 × 900, then shrink to 960 × 600.
+  // 1b) Single side pane open at 960 × 600: dragging to the constraint boundary
+  //     matches hide/show and focus mode without any width jump (<= 1 px).
+  await page.clickButton('Hide inspector');
+  await dragSeparatorBy(page, 0, -150);
+  const singleMindMapDragged = await measure(page);
+  assertReaderControlsVisible(singleMindMapDragged, '960x600 MindMap-alone dragged to limit');
+  await page.clickButton('Hide MindMap');
+  await page.clickButton('Show MindMap');
+  const singleMindMapReopened = await measure(page);
+  approx(
+    singleMindMapReopened.mindmap.width,
+    singleMindMapDragged.mindmap.width,
+    1,
+    'MindMap-alone hide/show matches dragged boundary width at 960x600',
+  );
+  await page.clickButton('Enter focus mode');
+  await page.clickButton('Exit focus mode');
+  const singleMindMapAfterFocus = await measure(page);
+  approx(
+    singleMindMapAfterFocus.mindmap.width,
+    singleMindMapDragged.mindmap.width,
+    1,
+    'MindMap-alone focus-mode restore matches dragged boundary width at 960x600',
+  );
+
+  await page.clickButton('Hide MindMap');
+  await page.clickButton('Show inspector');
+  await dragSeparatorBy(page, 1, -150);
+  const singleInspectorDragged = await measure(page);
+  assertReaderControlsVisible(singleInspectorDragged, '960x600 Inspector-alone dragged to limit');
+  await page.clickButton('Hide inspector');
+  await page.clickButton('Show inspector');
+  const singleInspectorReopened = await measure(page);
+  approx(
+    singleInspectorReopened.inspector.width,
+    singleInspectorDragged.inspector.width,
+    1,
+    'Inspector-alone hide/show matches dragged boundary width at 960x600',
+  );
+  await page.clickButton('Enter focus mode');
+  await page.clickButton('Exit focus mode');
+  const singleInspectorAfterFocus = await measure(page);
+  approx(
+    singleInspectorAfterFocus.inspector.width,
+    singleInspectorDragged.inspector.width,
+    1,
+    'Inspector-alone focus-mode restore matches dragged boundary width at 960x600',
+  );
+
+  // 2) Drag a non-default width at 1440 × 900 with both panes open, then shrink to 960 × 600.
+  await page.clickButton('Show MindMap');
   await page.resetViewport();
   const beforeDrag = await measure(page);
-  await dragFirstSeparatorBy(page, -100);
+  await dragSeparatorBy(page, 0, -100);
   const draggedAllOpen = await measure(page);
   assert(
     draggedAllOpen.mindmap.width > beforeDrag.mindmap.width + 60,

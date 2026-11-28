@@ -125,3 +125,45 @@ export function computePanelLayout(
   const reader = roundPercent(100 - mindmap - inspector);
   return { reader, mindmap, inspector };
 }
+
+/**
+ * Derives the interactive `maxSize` (%) for MindMap and Inspector handles from
+ * the same 3-pane budget used by `computePanelLayout` (#180):
+ * - When both side panes are visible, separators can redistribute freely within
+ *   the shared 3-pane budget (bounded by `MIN_READER_PX` and each pane's max).
+ * - When only one side pane is visible, its drag limit stops at the exact width
+ *   `computePanelLayout` will preserve on hide/show, focus mode, and relaunch.
+ */
+export function computeSidePaneMaxSizes(
+  paneLayout: WorkspacePaneLayout,
+  openPanes: { mindMapOpen: boolean; inspectorOpen: boolean },
+  containerWidthPx?: number | null,
+): { mindmap: number; inspector: number } {
+  const minReader = effectiveMinReaderPercent(containerWidthPx);
+  const maxSideCombined = Math.max(0, roundPercent(100 - minReader));
+  const canFitAllThree = DEFAULT_MIND_MAP_SIZE + DEFAULT_INSPECTOR_SIZE <= maxSideCombined;
+
+  if (openPanes.mindMapOpen && openPanes.inspectorOpen) {
+    return { mindmap: MAX_MIND_MAP_SIZE, inspector: MAX_INSPECTOR_SIZE };
+  }
+
+  const preferredInspector = clampInspectorSize(paneLayout.inspectorSize);
+  const singleMindMapMax = canFitAllThree
+    ? Math.min(
+        MAX_MIND_MAP_SIZE,
+        Math.max(DEFAULT_MIND_MAP_SIZE, roundPercent(maxSideCombined - preferredInspector)),
+      )
+    : Math.min(MAX_MIND_MAP_SIZE, Math.max(DEFAULT_MIND_MAP_SIZE, maxSideCombined));
+
+  const singleInspectorMax = canFitAllThree
+    ? Math.min(
+        MAX_INSPECTOR_SIZE,
+        Math.max(DEFAULT_INSPECTOR_SIZE, roundPercent(maxSideCombined - DEFAULT_MIND_MAP_SIZE)),
+      )
+    : Math.min(MAX_INSPECTOR_SIZE, Math.max(DEFAULT_INSPECTOR_SIZE, maxSideCombined));
+
+  return {
+    mindmap: openPanes.inspectorOpen ? MAX_MIND_MAP_SIZE : singleMindMapMax,
+    inspector: openPanes.mindMapOpen ? MAX_INSPECTOR_SIZE : singleInspectorMax,
+  };
+}

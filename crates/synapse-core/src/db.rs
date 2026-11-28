@@ -5849,10 +5849,12 @@ mod tests {
                 code: "is_directory".to_owned(),
                 message: plain_err.to_string(),
             }],
+            batch_seq: Some(7),
         };
         let encoded = serde_json::to_value(&payload).unwrap();
         assert_eq!(encoded["errors"][0]["fileName"], "CourseNotes");
         assert_eq!(encoded["errors"][0]["code"], "is_directory");
+        assert_eq!(encoded["batchSeq"], 7);
         let decoded: DroppedDocumentsPayload = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded, payload);
     }

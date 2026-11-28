@@ -332,6 +332,11 @@ pub struct DroppedDocumentError {
 pub struct DroppedDocumentsPayload {
     pub documents: Vec<Document>,
     pub errors: Vec<DroppedDocumentError>,
+    /// Monotonic sequence assigned when the native drop event arrived, before
+    /// background registration begins, so late completions cannot overwrite a
+    /// newer batch's feedback (#130).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_seq: Option<u64>,
 }
 
 /// Persisted MindMap and Inspector pane state across application restarts (#119).

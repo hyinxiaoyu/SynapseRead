@@ -134,8 +134,10 @@ pub fn run() {
             if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
                 let app = window.app_handle().clone();
                 let paths = paths.clone();
+                let batch_seq = access::next_drop_batch_seq();
                 tauri::async_runtime::spawn_blocking(move || {
-                    let payload = access::register_dropped_paths(&app, &paths);
+                    let payload =
+                        access::register_dropped_paths_with_seq(&app, &paths, Some(batch_seq));
                     let _ = tauri::Emitter::emit(&app, access::DOCUMENTS_DROPPED_EVENT, &payload);
                 });
             }
