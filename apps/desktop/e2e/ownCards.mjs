@@ -289,6 +289,7 @@ export async function ownCardsFlow(page) {
     `Boolean(${cardByText('Shortcut nested topic')})`,
     'shortcut card title to update',
   );
+  await assertNoCardOverlaps(page, 'after Shift+Cmd+N nested own card');
 
   // 8. Delete the own card and Undo: child excerpt survives re-rooted, then Undo restores
   //    the own card and its edges without turning it into "Source removed".

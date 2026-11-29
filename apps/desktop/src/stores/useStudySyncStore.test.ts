@@ -3765,6 +3765,37 @@ describe('nextNodePosition', () => {
     expect(second.y).toBeGreaterThan(first.y);
   });
 
+  it('checks full card dimensions and gap for children against offset roots and tall siblings (#186)', () => {
+    // Repro: parent at (40, 40) and offset root at (360, 10), 30 px above the child slot (360, 40).
+    const parent = node('p', null, 40, 40);
+    const offsetRoot = node('offset', null, 360, 10);
+    const childPos = nextNodePosition([parent, offsetRoot], 'p');
+    expect(childPos.x).toBe(360);
+    expect(
+      rectsOverlap(
+        { x: childPos.x, y: childPos.y, ...DEFAULT_CARD_SIZE },
+        { x: offsetRoot.posX, y: offsetRoot.posY, ...DEFAULT_CARD_SIZE },
+      ),
+    ).toBe(false);
+    expect(childPos.y).toBeGreaterThanOrEqual(
+      offsetRoot.posY + DEFAULT_CARD_SIZE.height + ROOT_CARD_GAP,
+    );
+
+    // Tall sibling (measured 240 px high) at (360, 40): next sibling clears its full height + gap.
+    const tallSibling = node('tall', 'p', 360, 40);
+    const nextChildPos = nextNodePosition([parent, tallSibling], 'p', {
+      nodeSizes: { tall: { width: 240, height: 240 } },
+    });
+    expect(nextChildPos.x).toBe(360);
+    expect(
+      rectsOverlap(
+        { x: nextChildPos.x, y: nextChildPos.y, ...DEFAULT_CARD_SIZE },
+        { x: tallSibling.posX, y: tallSibling.posY, width: 240, height: 240 },
+      ),
+    ).toBe(false);
+    expect(nextChildPos.y).toBeGreaterThanOrEqual(tallSibling.posY + 240 + ROOT_CARD_GAP);
+  });
+
   it('treats an unknown parent as no parent', () => {
     expect(nextNodePosition([], 'missing')).toEqual(nextNodePosition([], null));
   });
@@ -6292,6 +6323,278 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
       expect(store.getState().nodes.find((n) => n.id === excerptNode.id)?.parentNodeId).toBe(
         topic.node.id,
       );
+    });
+
+    it('avoids overlapping offset roots and tall siblings when creating nested own cards, preserving existing coordinates and edges (#186)', async () => {
+      const backend = createMemoryBackend();
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      const notebookId = store.getState().notebook!.id;
+
+      const parent = (await store
+        .getState()
+        .createOwnCard({ title: 'Parent', position: { x: 40, y: 40 } }))!;
+      // Place an offset root card 30 px above parent's default child slot (360, 40).
+      const offsetRoot = (await store
+        .getState()
+        .createOwnCard({ title: 'Offset root', position: { x: 360, y: 10 } }))!;
+
+      store.getState().selectNode(parent.node.id);
+      const firstChild = (await store.getState().createOwnCard({ title: 'Child 1' }))!;
+
+      // Mark Child 1 as taller than DEFAULT_CARD_SIZE.height (e.g., long notes/tags).
+      store.getState().reportNodeSizes({
+        [firstChild.node.id]: { width: DEFAULT_CARD_SIZE.width, height: 240 },
+      });
+      const secondChild = (await store.getState().createOwnCard({ title: 'Child 2' }))!;
+
+      const graph = await backend.loadNotebookGraph(notebookId);
+      const persistedParent = graph.nodes.find((n) => n.id === parent.node.id)!;
+      const persistedOffset = graph.nodes.find((n) => n.id === offsetRoot.node.id)!;
+      const persistedChild1 = graph.nodes.find((n) => n.id === firstChild.node.id)!;
+      const persistedChild2 = graph.nodes.find((n) => n.id === secondChild.node.id)!;
+
+      // Existing nodes keep their exact coordinates.
+      expect({ x: persistedParent.posX, y: persistedParent.posY }).toEqual({ x: 40, y: 40 });
+      expect({ x: persistedOffset.posX, y: persistedOffset.posY }).toEqual({ x: 360, y: 10 });
+
+      // Rectangles never intersect.
+      const rects = [
+        { x: persistedParent.posX, y: persistedParent.posY, ...DEFAULT_CARD_SIZE },
+        { x: persistedOffset.posX, y: persistedOffset.posY, ...DEFAULT_CARD_SIZE },
+        { x: persistedChild1.posX, y: persistedChild1.posY, width: 240, height: 240 },
+        { x: persistedChild2.posX, y: persistedChild2.posY, ...DEFAULT_CARD_SIZE },
+      ];
+      for (let i = 0; i < rects.length; i += 1) {
+        for (let j = i + 1; j < rects.length; j += 1) {
+          const a = rects[i]!;
+          const b = rects[j]!;
+          const overlaps =
+            a.x < b.x + b.width &&
+            a.x + a.width > b.x &&
+            a.y < b.y + b.height &&
+            a.y + a.height > b.y;
+          expect(overlaps).toBe(false);
+        }
+      }
+
+      // Parent-child links and edges are intact.
+      expect(persistedChild1.parentNodeId).toBe(parent.node.id);
+      expect(persistedChild2.parentNodeId).toBe(parent.node.id);
+      expect(
+        graph.edges.some(
+          (e) => e.sourceNodeId === parent.node.id && e.targetNodeId === firstChild.node.id,
+        ),
+      ).toBe(true);
+      expect(
+        graph.edges.some(
+          (e) => e.sourceNodeId === parent.node.id && e.targetNodeId === secondChild.node.id,
+        ),
+      ).toBe(true);
+    });
+
+    it('computes excerpt placement inside the queue so an excerpt triggered during an in-flight createCard never collides (#186)', async () => {
+      const backend = createMemoryBackend({
+        library: {
+          '/books/habits.txt': new TextEncoder().encode('Cue, craving, response, reward.'),
+        },
+      });
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      await store.getState().openDocument();
+      const docId = store.getState().activeDocumentId!;
+      const notebookId = store.getState().notebook!.id;
+
+      // 1) Empty graph: pause createCard, trigger excerptSelection, then release createCard.
+      const originalCreateCard = backend.createCard.bind(backend);
+      const createCardSpy = vi.spyOn(backend, 'createCard');
+      const createExcerptSpy = vi.spyOn(backend, 'createExcerpt');
+      let releaseFirstCard!: () => void;
+      createCardSpy.mockImplementationOnce(async (input) => {
+        await new Promise<void>((resolve) => {
+          releaseFirstCard = resolve;
+        });
+        return originalCreateCard(input);
+      });
+
+      const ownPromise = store.getState().createOwnCard({ title: 'First own' });
+      await vi.waitFor(() => expect(createCardSpy).toHaveBeenCalledTimes(1));
+
+      store.getState().setSelection({
+        documentId: docId,
+        anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 12, lineIndex: 0 },
+        text: 'Cue, craving',
+        imagePng: null,
+      });
+      const excerptPromise = store.getState().excerptSelection();
+      releaseFirstCard();
+      await Promise.all([ownPromise, excerptPromise]);
+
+      expect(createCardSpy).toHaveBeenCalledTimes(1);
+      expect(createExcerptSpy).toHaveBeenCalledTimes(1);
+
+      const graphAfterRoot = await backend.loadNotebookGraph(notebookId);
+      expect(graphAfterRoot.nodes).toHaveLength(2);
+      const ownNode = graphAfterRoot.nodes.find(
+        (n) => graphAfterRoot.cards.find((c) => c.id === n.cardId)?.origin === 'own',
+      )!;
+      const excerptNode = graphAfterRoot.nodes.find((n) => n.id !== ownNode.id)!;
+      const excerptCard = graphAfterRoot.cards.find((c) => c.id === excerptNode.cardId)!;
+      const excerptAnn = graphAfterRoot.annotations.find(
+        (a) => a.id === excerptCard.annotationIds[0],
+      )!;
+
+      expect(excerptAnn.documentId).toBe(docId);
+      expect(excerptAnn.excerptText).toBe('Cue, craving');
+      expect(excerptNode.parentNodeId).toBeNull();
+      const rootOverlaps =
+        ownNode.posX < excerptNode.posX + DEFAULT_CARD_SIZE.width &&
+        ownNode.posX + DEFAULT_CARD_SIZE.width > excerptNode.posX &&
+        ownNode.posY < excerptNode.posY + DEFAULT_CARD_SIZE.height &&
+        ownNode.posY + DEFAULT_CARD_SIZE.height > excerptNode.posY;
+      expect(rootOverlaps).toBe(false);
+
+      // 2) Nested case: pause createCard under `ownNode`, trigger excerpt under `ownNode`,
+      //    switch target away before releasing -> both nest under `ownNode` without overlapping.
+      store.getState().selectNode(ownNode.id);
+      let releaseNestedCard!: () => void;
+      createCardSpy.mockImplementationOnce(async (input) => {
+        await new Promise<void>((resolve) => {
+          releaseNestedCard = resolve;
+        });
+        return originalCreateCard(input);
+      });
+
+      const nestedOwnPromise = store.getState().createOwnCard({ title: 'Nested own' });
+      await vi.waitFor(() => expect(createCardSpy).toHaveBeenCalledTimes(2));
+
+      store.getState().setSelection({
+        documentId: docId,
+        anchor: { format: 'txt', startByteOffset: 14, endByteOffset: 22, lineIndex: 0 },
+        text: 'response',
+        imagePng: null,
+      });
+      const nestedExcerptPromise = store.getState().excerptSelection();
+      store.getState().selectNode(excerptNode.id);
+      releaseNestedCard();
+      const [nestedOwn] = await Promise.all([nestedOwnPromise, nestedExcerptPromise]);
+
+      const graphAfterNested = await backend.loadNotebookGraph(notebookId);
+      const nestedOwnNode = graphAfterNested.nodes.find((n) => n.id === nestedOwn!.node.id)!;
+      const nestedExcerptCard = graphAfterNested.cards.find((c) => c.title === 'response')!;
+      const nestedExcerptNode = graphAfterNested.nodes.find(
+        (n) => n.cardId === nestedExcerptCard.id,
+      )!;
+
+      expect(nestedOwnNode.parentNodeId).toBe(ownNode.id);
+      expect(nestedExcerptNode.parentNodeId).toBe(ownNode.id);
+      expect(
+        graphAfterNested.edges.some(
+          (e) => e.sourceNodeId === ownNode.id && e.targetNodeId === nestedExcerptNode.id,
+        ),
+      ).toBe(true);
+      const nestedOverlaps =
+        nestedOwnNode.posX < nestedExcerptNode.posX + DEFAULT_CARD_SIZE.width &&
+        nestedOwnNode.posX + DEFAULT_CARD_SIZE.width > nestedExcerptNode.posX &&
+        nestedOwnNode.posY < nestedExcerptNode.posY + DEFAULT_CARD_SIZE.height &&
+        nestedOwnNode.posY + DEFAULT_CARD_SIZE.height > nestedExcerptNode.posY;
+      expect(nestedOverlaps).toBe(false);
+    });
+
+    it('preserves the target captured at invocation time across target switch, target clear, and target deletion while queued (#186)', async () => {
+      const backend = createMemoryBackend();
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      const notebookId = store.getState().notebook!.id;
+
+      const cardA = (await store
+        .getState()
+        .createOwnCard({ title: 'Card A', position: { x: 40, y: 40 } }))!;
+      const cardB = (await store
+        .getState()
+        .createOwnCard({ title: 'Card B', position: { x: 40, y: 300 } }))!;
+
+      const originalCreateCard = backend.createCard.bind(backend);
+      const createCardSpy = vi.spyOn(backend, 'createCard');
+
+      // Case 1: switch target from A to B while second New Card is queued -> second still nests under A.
+      store.getState().selectNode(cardA.node.id);
+      let releaseSwitch!: () => void;
+      createCardSpy.mockImplementationOnce(async (input) => {
+        await new Promise<void>((resolve) => {
+          releaseSwitch = resolve;
+        });
+        return originalCreateCard(input);
+      });
+      const firstSwitchPromise = store.getState().createOwnCard({ title: 'A child 1' });
+      await vi.waitFor(() => expect(createCardSpy).toHaveBeenCalledTimes(1));
+      const secondSwitchPromise = store.getState().createOwnCard({ title: 'A child 2' });
+      store.getState().selectNode(cardB.node.id);
+      releaseSwitch();
+      const [, secondSwitch] = await Promise.all([firstSwitchPromise, secondSwitchPromise]);
+
+      const graphAfterSwitch = await backend.loadNotebookGraph(notebookId);
+      const secondSwitchNode = graphAfterSwitch.nodes.find((n) => n.id === secondSwitch!.node.id)!;
+      expect(secondSwitchNode.parentNodeId).toBe(cardA.node.id);
+      expect(
+        graphAfterSwitch.edges.filter((e) => e.targetNodeId === secondSwitchNode.id),
+      ).toMatchObject([{ sourceNodeId: cardA.node.id, targetNodeId: secondSwitchNode.id }]);
+
+      // Case 2: clear target while second New Card is queued -> second still nests under A.
+      store.getState().selectNode(cardA.node.id);
+      let releaseClear!: () => void;
+      createCardSpy.mockImplementationOnce(async (input) => {
+        await new Promise<void>((resolve) => {
+          releaseClear = resolve;
+        });
+        return originalCreateCard(input);
+      });
+      const firstClearPromise = store.getState().createOwnCard({ title: 'A child 3' });
+      await vi.waitFor(() => expect(createCardSpy).toHaveBeenCalledTimes(3));
+      const secondClearPromise = store.getState().createOwnCard({ title: 'A child 4' });
+      store.getState().selectNode(null);
+      releaseClear();
+      const [, secondClear] = await Promise.all([firstClearPromise, secondClearPromise]);
+
+      const graphAfterClear = await backend.loadNotebookGraph(notebookId);
+      const secondClearNode = graphAfterClear.nodes.find((n) => n.id === secondClear!.node.id)!;
+      expect(secondClearNode.parentNodeId).toBe(cardA.node.id);
+      expect(
+        graphAfterClear.edges.filter((e) => e.targetNodeId === secondClearNode.id),
+      ).toMatchObject([{ sourceNodeId: cardA.node.id, targetNodeId: secondClearNode.id }]);
+
+      // Case 3: delete original target A while second New Card is queued, then select B ->
+      // second is promoted cleanly to a root card and NEVER attached to B.
+      store.getState().selectNode(cardA.node.id);
+      let releaseDelete!: () => void;
+      createCardSpy.mockImplementationOnce(async (input) => {
+        await new Promise<void>((resolve) => {
+          releaseDelete = resolve;
+        });
+        return originalCreateCard(input);
+      });
+      const firstDeletePromise = store.getState().createOwnCard({ title: 'A child 5' });
+      await vi.waitFor(() => expect(createCardSpy).toHaveBeenCalledTimes(5));
+      const secondDeletePromise = store.getState().createOwnCard({ title: 'Orphaned queued card' });
+
+      const removePromise = store.getState().removeCard(cardA.card.id);
+      store.getState().selectNode(cardB.node.id);
+      releaseDelete();
+      const [, secondDelete] = await Promise.all([
+        firstDeletePromise,
+        secondDeletePromise,
+        removePromise,
+      ]);
+
+      const graphAfterDelete = await backend.loadNotebookGraph(notebookId);
+      const orphanedNode = graphAfterDelete.nodes.find((n) => n.id === secondDelete!.node.id)!;
+      expect(orphanedNode.parentNodeId).toBeNull();
+      expect(graphAfterDelete.edges.filter((e) => e.targetNodeId === orphanedNode.id)).toEqual([]);
+      expect(
+        graphAfterDelete.edges.some(
+          (e) => e.sourceNodeId === cardB.node.id && e.targetNodeId === orphanedNode.id,
+        ),
+      ).toBe(false);
     });
   });
 });

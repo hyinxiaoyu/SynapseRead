@@ -1963,44 +1963,60 @@ export function createStudySyncStore(backend: StudyBackend) {
       setSelection: (selection) => set({ selection }),
 
       async excerptSelection() {
-        const {
-          selection,
-          notebook,
-          isExcerpting,
-          nestingTargetNodeId,
-          nodes,
-          cards,
-          annotations,
-          nodeSizes,
-        } = get();
+        const { selection, notebook, isExcerpting, nestingTargetNodeId, nodes, cards } = get();
         if (!selection || !notebook || isExcerpting) return;
 
-        const parentNode = nestingTargetNodeId
-          ? nodes.find((node) => node.id === nestingTargetNodeId)
+        // Capture selection, target parent, and document version at trigger time so
+        // later target switches never redirect this excerpt, while deferring placement
+        // into the serialized queue so concurrent card writes cannot collide (#186).
+        const notebookIdAtCall = notebook.id;
+        const capturedParentNode = nestingTargetNodeId
+          ? nodes.find((node) => node.id === nestingTargetNodeId && node.notebookId === notebook.id)
           : undefined;
-        const parentNodeId = parentNode?.id ?? null;
-        const parentTitleBeforeWrite = parentNode
-          ? (cards.find((card) => card.id === parentNode.cardId)?.title ?? null)
+        const capturedParentNodeId = capturedParentNode?.id ?? null;
+        const parentTitleBeforeWrite = capturedParentNode
+          ? (cards.find((card) => card.id === capturedParentNode.cardId)?.title ?? null)
           : null;
 
-        const newSize = estimateCardSize({ hasCapture: selection.imagePng !== null });
-        const position = computeNextCardPosition(
-          nodes,
-          cards,
-          annotations,
-          nodeSizes,
-          parentNodeId,
-          newSize,
-        );
         const versionAtStart = getDocumentVersion(selection.documentId);
         const expectedFileHash = selection.sourceFileHash ?? versionAtStart.fileHash;
         activeSelectionExcerpt = true;
         set({ isExcerpting: true });
         const run = async () => {
           try {
+            const {
+              notebook: currentNotebook,
+              nodes: currentNodes,
+              cards: currentCards,
+              annotations: currentAnnotations,
+              nodeSizes: currentNodeSizes,
+            } = get();
+            if (!currentNotebook || currentNotebook.id !== notebookIdAtCall) {
+              activeSelectionExcerpt = false;
+              set((state) => ({ isExcerpting: state.excerptingAnnotationIds.length > 0 }));
+              return;
+            }
+
+            const liveParentNode = capturedParentNodeId
+              ? currentNodes.find(
+                  (node) =>
+                    node.id === capturedParentNodeId && node.notebookId === currentNotebook.id,
+                )
+              : undefined;
+            const parentNodeId = liveParentNode?.id ?? null;
+            const newSize = estimateCardSize({ hasCapture: selection.imagePng !== null });
+            const position = computeNextCardPosition(
+              currentNodes,
+              currentCards,
+              currentAnnotations,
+              currentNodeSizes,
+              parentNodeId,
+              newSize,
+            );
+
             const created = await backend.createExcerpt({
               documentId: selection.documentId,
-              notebookId: notebook.id,
+              notebookId: currentNotebook.id,
               anchor: selection.anchor,
               excerptText: selection.text,
               excerptImagePng: selection.imagePng,
@@ -2012,7 +2028,7 @@ export function createStudySyncStore(backend: StudyBackend) {
               expectedFileHash,
             });
             const reconciled = await reconcileAnnotationWithBackend(
-              notebook.id,
+              currentNotebook.id,
               created.annotation,
               selection.documentId,
               versionAtStart,
@@ -2025,8 +2041,8 @@ export function createStudySyncStore(backend: StudyBackend) {
             set((state) => {
               const final = resolveAnnotationForState(state, reconciled);
               needsBackendRefresh = final.stale;
-              resolvedParentTitle = parentNode
-                ? (state.cards.find((card) => card.id === parentNode.cardId)?.title ??
+              resolvedParentTitle = liveParentNode
+                ? (state.cards.find((card) => card.id === liveParentNode.cardId)?.title ??
                   parentTitleBeforeWrite)
                 : null;
               return {
@@ -2045,7 +2061,7 @@ export function createStudySyncStore(backend: StudyBackend) {
             get().revealNode(created.node.id, resolvedParentTitle);
             if (needsBackendRefresh) {
               await refreshAnnotationLocationFromBackend(
-                notebook.id,
+                currentNotebook.id,
                 created.annotation.id,
                 selection.documentId,
               );
@@ -2218,32 +2234,53 @@ export function createStudySyncStore(backend: StudyBackend) {
       },
 
       async createOwnCard(options) {
-        const notebookIdAtCall = get().notebook?.id;
+        const initial = get();
+        const notebookIdAtCall = initial.notebook?.id;
         if (!notebookIdAtCall) return null;
+
+        // Capture explicit position or the active nesting target at invocation time so
+        // changing, clearing, or deleting targets while queued never silently attaches
+        // this card to a different parent (#186).
+        const explicitPosition = options?.position
+          ? { x: options.position.x, y: options.position.y }
+          : null;
+        const capturedParentNodeId =
+          explicitPosition === null && initial.nestingTargetNodeId !== null
+            ? (initial.nodes.find(
+                (node) =>
+                  node.id === initial.nestingTargetNodeId && node.notebookId === notebookIdAtCall,
+              )?.id ?? null)
+            : null;
+        const title = options?.title?.trim() || DEFAULT_OWN_CARD_TITLE;
 
         let createdResult: CreatedCard | null = null;
         const run = async () => {
           try {
-            const { notebook, annotations, cards, nodes, nestingTargetNodeId, nodeSizes } = get();
+            const { notebook, annotations, cards, nodes, nodeSizes } = get();
             if (!notebook || notebook.id !== notebookIdAtCall) return;
 
             const newSize = estimateCardSize({});
             let parentNodeId: string | null = null;
             let position: { x: number; y: number };
-            if (options?.position) {
+            if (explicitPosition) {
               position = computeNonOverlappingPositionNear(
                 nodes,
                 cards,
                 annotations,
                 nodeSizes,
-                options.position,
+                explicitPosition,
                 newSize,
               );
             } else {
-              const parentNode = nestingTargetNodeId
-                ? nodes.find((node) => node.id === nestingTargetNodeId)
+              // Verify the captured parent still exists in this notebook; if it was
+              // deleted while queued, promote to a root card (matching `deleteCard`'s
+              // child-promotion semantics) rather than re-attaching to a later target.
+              const liveParentNode = capturedParentNodeId
+                ? nodes.find(
+                    (node) => node.id === capturedParentNodeId && node.notebookId === notebook.id,
+                  )
                 : undefined;
-              parentNodeId = parentNode?.id ?? null;
+              parentNodeId = liveParentNode?.id ?? null;
               position = computeNextCardPosition(
                 nodes,
                 cards,
@@ -2254,7 +2291,6 @@ export function createStudySyncStore(backend: StudyBackend) {
               );
             }
 
-            const title = options?.title?.trim() || DEFAULT_OWN_CARD_TITLE;
             const created = await backend.createCard({
               notebookId: notebook.id,
               title,

@@ -31,14 +31,6 @@ export const ROOT_COLUMN_STEP = DEFAULT_CARD_SIZE.width + ROOT_CARD_GAP;
 /** Maximum bottom coordinate before wrapping new roots into the next column to the right. */
 export const ROOT_COLUMN_MAX_BOTTOM = 600;
 
-const SLOT_EPSILON = 24;
-
-function isSlotOccupied(nodes: readonly MindMapNode[], x: number, y: number): boolean {
-  return nodes.some(
-    (node) => Math.abs(node.posX - x) < SLOT_EPSILON && Math.abs(node.posY - y) < SLOT_EPSILON,
-  );
-}
-
 /**
  * Conservative upper-bound size for a card whose DOM dimensions have not been
  * measured yet (for example, while the MindMap pane is collapsed).
@@ -135,27 +127,33 @@ export function resolveNonOverlappingPosition(
 }
 
 /**
- * Children stack to the right of their parent; roots fill columns from the top
- * down, choosing the first spot whose rectangle (with gap) does not intersect
- * any existing card (#116, #128). Existing cards are never moved.
+ * Children stack to the right of their parent, starting below existing siblings
+ * and clearing any overlapping card rectangle (with gap); roots fill columns
+ * from the top down, choosing the first spot whose rectangle (with gap) does
+ * not intersect any existing card (#116, #128, #186). Existing cards are never moved.
  */
 export function nextNodePosition(
   nodes: readonly MindMapNode[],
   parentNodeId: string | null,
   options?: PlacementOptions,
 ): { x: number; y: number } {
+  const obstacles = buildObstacles(nodes, options?.nodeSizes);
+  const newSize = options?.newSize ?? DEFAULT_CARD_SIZE;
+
   const parent = parentNodeId ? nodes.find((node) => node.id === parentNodeId) : undefined;
   if (parent) {
     const siblings = nodes.filter((node) => node.parentNodeId === parent.id).length;
     const x = parent.posX + CHILD_OFFSET_X;
-    for (let slot = siblings; ; slot += 1) {
-      const y = parent.posY + slot * SIBLING_OFFSET_Y;
-      if (!isSlotOccupied(nodes, x, y)) return { x, y };
+    let y = parent.posY + siblings * SIBLING_OFFSET_Y;
+    for (;;) {
+      const overlappingBottom = findMaxOverlappingBottom(obstacles, x, y, newSize, ROOT_CARD_GAP);
+      if (overlappingBottom === null) {
+        return { x, y };
+      }
+      y = overlappingBottom;
     }
   }
 
-  const obstacles = buildObstacles(nodes, options?.nodeSizes);
-  const newSize = options?.newSize ?? DEFAULT_CARD_SIZE;
   const columnStep = Math.max(ROOT_COLUMN_STEP, newSize.width + ROOT_CARD_GAP);
 
   for (let col = 0; ; col += 1) {
