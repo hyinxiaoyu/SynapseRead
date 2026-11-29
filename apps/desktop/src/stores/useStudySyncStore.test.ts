@@ -6596,5 +6596,336 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
         ),
       ).toBe(false);
     });
+
+    it('serializes child creation, parent deletion, delete-failure rollback, and immediate Undo across both createOwnCard and excerptSelection (#186)', async () => {
+      const assertMatchesBackend = async (
+        store: ReturnType<typeof createStudySyncStore>,
+        backend: ReturnType<typeof createMemoryBackend>,
+        notebookId: string,
+      ) => {
+        const state = store.getState();
+        const graph = await backend.loadNotebookGraph(notebookId);
+
+        // No duplicate card, node, or edge IDs in store or backend.
+        expect(new Set(state.cards.map((c) => c.id)).size).toBe(state.cards.length);
+        expect(new Set(state.nodes.map((n) => n.id)).size).toBe(state.nodes.length);
+        expect(new Set(state.edges.map((e) => e.id)).size).toBe(state.edges.length);
+        expect(new Set(graph.cards.map((c) => c.id)).size).toBe(graph.cards.length);
+        expect(new Set(graph.nodes.map((n) => n.id)).size).toBe(graph.nodes.length);
+        expect(new Set(graph.edges.map((e) => e.id)).size).toBe(graph.edges.length);
+
+        const sortById = <T extends { id: string }>(items: readonly T[]) =>
+          [...items].sort((a, b) => a.id.localeCompare(b.id));
+
+        expect(sortById(state.cards).map((c) => ({ id: c.id, origin: c.origin }))).toEqual(
+          sortById(graph.cards).map((c) => ({ id: c.id, origin: c.origin })),
+        );
+        expect(
+          sortById(state.nodes).map((n) => ({
+            id: n.id,
+            cardId: n.cardId,
+            parentNodeId: n.parentNodeId,
+          })),
+        ).toEqual(
+          sortById(graph.nodes).map((n) => ({
+            id: n.id,
+            cardId: n.cardId,
+            parentNodeId: n.parentNodeId,
+          })),
+        );
+        expect(
+          sortById(state.edges).map((e) => ({
+            id: e.id,
+            sourceNodeId: e.sourceNodeId,
+            targetNodeId: e.targetNodeId,
+          })),
+        ).toEqual(
+          sortById(graph.edges).map((e) => ({
+            id: e.id,
+            sourceNodeId: e.sourceNodeId,
+            targetNodeId: e.targetNodeId,
+          })),
+        );
+        return graph;
+      };
+
+      // 1) Own-card child already committed in backend with response held, then delete parent,
+      //    then release response -> child is promoted to root with zero edges in both store & backend;
+      //    immediate Undo after delete restores parent + edge identically in both.
+      {
+        const backend = createMemoryBackend();
+        const store = createStudySyncStore(backend);
+        await store.getState().initialize();
+        const notebookId = store.getState().notebook!.id;
+
+        const parent = (await store.getState().createOwnCard({ title: 'Parent' }))!;
+        store.getState().selectNode(parent.node.id);
+
+        const originalCreateCard = backend.createCard.bind(backend);
+        const deleteSpy = vi.spyOn(backend, 'deleteCard');
+        let markCommitted!: () => void;
+        const committed = new Promise<void>((resolve) => {
+          markCommitted = resolve;
+        });
+        let releaseCreateResponse!: () => void;
+        vi.spyOn(backend, 'createCard').mockImplementationOnce(async (input) => {
+          const created = await originalCreateCard(input);
+          markCommitted();
+          await new Promise<void>((resolve) => {
+            releaseCreateResponse = resolve;
+          });
+          return created;
+        });
+
+        const createPromise = store.getState().createOwnCard({ title: 'Committed child' });
+        await committed;
+        const removePromise = store.getState().removeCard(parent.card.id);
+        await Promise.resolve();
+        expect(deleteSpy).not.toHaveBeenCalled();
+
+        releaseCreateResponse();
+        const [child] = await Promise.all([createPromise, removePromise]);
+
+        const graphAfterDelete = await assertMatchesBackend(store, backend, notebookId);
+        expect(graphAfterDelete.cards.map((c) => c.id)).toEqual([child!.card.id]);
+        expect(graphAfterDelete.nodes[0]?.parentNodeId).toBeNull();
+        expect(graphAfterDelete.edges).toEqual([]);
+
+        // Now repeat with immediate Undo queued right behind delete while create response is held.
+        await store.getState().undoRemoveCard();
+        await assertMatchesBackend(store, backend, notebookId);
+        expect(store.getState().nodes.find((n) => n.id === child!.node.id)?.parentNodeId).toBe(
+          parent.node.id,
+        );
+
+        let markCommitted2!: () => void;
+        const committed2 = new Promise<void>((resolve) => {
+          markCommitted2 = resolve;
+        });
+        let releaseCreate2!: () => void;
+        vi.spyOn(backend, 'createCard').mockImplementationOnce(async (input) => {
+          const created = await originalCreateCard(input);
+          markCommitted2();
+          await new Promise<void>((resolve) => {
+            releaseCreate2 = resolve;
+          });
+          return created;
+        });
+
+        store.getState().selectNode(parent.node.id);
+        const create2Promise = store.getState().createOwnCard({ title: 'Child before undo' });
+        await committed2;
+        const remove2Promise = store.getState().removeCard(parent.card.id);
+        const undo2Promise = store.getState().undoRemoveCard();
+        releaseCreate2();
+        const [child2] = await Promise.all([create2Promise, remove2Promise, undo2Promise]);
+
+        const graphAfterUndo = await assertMatchesBackend(store, backend, notebookId);
+        expect(graphAfterUndo.nodes.find((n) => n.id === child2!.node.id)?.parentNodeId).toBe(
+          parent.node.id,
+        );
+        expect(
+          graphAfterUndo.edges.filter((e) => e.targetNodeId === child2!.node.id),
+        ).toMatchObject([{ sourceNodeId: parent.node.id, targetNodeId: child2!.node.id }]);
+      }
+
+      // 2) Delete parent fails and rolls back while a queued child waits -> child keeps parent A.
+      //    Covers both: (a) second child queued behind first child + paused failing delete,
+      //    and (b) delete starting first (paused & failing) with child queued right behind it.
+      {
+        const backend = createMemoryBackend();
+        const store = createStudySyncStore(backend);
+        await store.getState().initialize();
+        const notebookId = store.getState().notebook!.id;
+
+        const cardA = (await store
+          .getState()
+          .createOwnCard({ title: 'Parent A', position: { x: 40, y: 40 } }))!;
+        const cardB = (await store
+          .getState()
+          .createOwnCard({ title: 'Parent B', position: { x: 40, y: 300 } }))!;
+
+        // 2a) Child 1 paused, Child 2 queued under A, removeCard(A) queued and fails.
+        const originalCreateCard = backend.createCard.bind(backend);
+        let releaseChild1!: () => void;
+        vi.spyOn(backend, 'createCard').mockImplementationOnce(async (input) => {
+          await new Promise<void>((resolve) => {
+            releaseChild1 = resolve;
+          });
+          return originalCreateCard(input);
+        });
+        let failDelete2a!: (error: Error) => void;
+        vi.spyOn(backend, 'deleteCard').mockImplementationOnce(
+          () =>
+            new Promise((_resolve, reject) => {
+              failDelete2a = reject;
+            }),
+        );
+
+        store.getState().selectNode(cardA.node.id);
+        const c1Promise = store.getState().createOwnCard({ title: 'Child 1' });
+        await vi.waitFor(() => expect(releaseChild1).toBeDefined());
+        const c2Promise = store.getState().createOwnCard({ title: 'Child 2' });
+        const del2aPromise = store.getState().removeCard(cardA.card.id);
+
+        releaseChild1();
+        await vi.waitFor(() => expect(failDelete2a).toBeDefined());
+        failDelete2a(new Error('delete failed'));
+        const [c1, c2] = await Promise.all([c1Promise, c2Promise, del2aPromise]);
+
+        const graph2a = await assertMatchesBackend(store, backend, notebookId);
+        expect(graph2a.nodes.find((n) => n.id === c1!.node.id)?.parentNodeId).toBe(cardA.node.id);
+        expect(graph2a.nodes.find((n) => n.id === c2!.node.id)?.parentNodeId).toBe(cardA.node.id);
+        expect(graph2a.edges.filter((e) => e.sourceNodeId === cardA.node.id)).toHaveLength(2);
+
+        // 2b) Delete A starts first (paused & fails), Child 3 queued right behind it ->
+        //     Child 3 waits for delete rollback, sees A restored, and nests under A (never B).
+        let failDelete2b!: (error: Error) => void;
+        vi.spyOn(backend, 'deleteCard').mockImplementationOnce(
+          () =>
+            new Promise((_resolve, reject) => {
+              failDelete2b = reject;
+            }),
+        );
+        store.getState().selectNode(cardA.node.id);
+        const del2bPromise = store.getState().removeCard(cardA.card.id);
+        const c3Promise = store.getState().createOwnCard({ title: 'Child 3' });
+        await vi.waitFor(() => expect(failDelete2b).toBeDefined());
+        store.getState().selectNode(cardB.node.id);
+        failDelete2b(new Error('disk busy'));
+        const [, c3] = await Promise.all([del2bPromise, c3Promise]);
+
+        const graph2b = await assertMatchesBackend(store, backend, notebookId);
+        expect(graph2b.nodes.find((n) => n.id === c3!.node.id)?.parentNodeId).toBe(cardA.node.id);
+        expect(graph2b.edges.filter((e) => e.targetNodeId === c3!.node.id)).toMatchObject([
+          { sourceNodeId: cardA.node.id, targetNodeId: c3!.node.id },
+        ]);
+
+        // 2c) Delete A starts first (paused & succeeds), Child 4 queued right behind it while
+        //     user selects B -> Child 4 waits for delete success and becomes a root (never B).
+        const originalDeleteCard = backend.deleteCard.bind(backend);
+        let finishDelete2c!: () => void;
+        vi.spyOn(backend, 'deleteCard').mockImplementationOnce(async (id) => {
+          await new Promise<void>((resolve) => {
+            finishDelete2c = resolve;
+          });
+          return originalDeleteCard(id);
+        });
+        store.getState().selectNode(cardA.node.id);
+        const del2cPromise = store.getState().removeCard(cardA.card.id);
+        const c4Promise = store.getState().createOwnCard({ title: 'Child 4 root fallback' });
+        await vi.waitFor(() => expect(finishDelete2c).toBeDefined());
+        store.getState().selectNode(cardB.node.id);
+        finishDelete2c();
+        const [, c4] = await Promise.all([del2cPromise, c4Promise]);
+
+        const graph2c = await assertMatchesBackend(store, backend, notebookId);
+        expect(graph2c.nodes.find((n) => n.id === c4!.node.id)?.parentNodeId).toBeNull();
+        expect(graph2c.edges.filter((e) => e.targetNodeId === c4!.node.id)).toEqual([]);
+      }
+
+      // 3) Cross-regression with `excerptSelection()` sharing the same queue:
+      //    in-flight committed excerpt -> delete parent -> immediate Undo, plus delete-failure rollback.
+      {
+        const backend = createMemoryBackend({
+          library: {
+            '/books/habits.txt': new TextEncoder().encode(
+              'Cue, craving, response, reward, and repetition.',
+            ),
+          },
+        });
+        const store = createStudySyncStore(backend);
+        await store.getState().initialize();
+        await store.getState().openDocument();
+        const docId = store.getState().activeDocumentId!;
+        const notebookId = store.getState().notebook!.id;
+
+        const parent = (await store.getState().createOwnCard({ title: 'Habit loop' }))!;
+        const other = (await store
+          .getState()
+          .createOwnCard({ title: 'Other topic', position: { x: 40, y: 300 } }))!;
+
+        // 3a) Excerpt committed in backend (response held) -> delete parent -> release ->
+        //     excerpt promoted to root, then Undo restores parent + edge cleanly.
+        const originalCreateExcerpt = backend.createExcerpt.bind(backend);
+        let markExcerptCommitted!: () => void;
+        const excerptCommitted = new Promise<void>((resolve) => {
+          markExcerptCommitted = resolve;
+        });
+        let releaseExcerptResponse!: () => void;
+        vi.spyOn(backend, 'createExcerpt').mockImplementationOnce(async (input) => {
+          const created = await originalCreateExcerpt(input);
+          markExcerptCommitted();
+          await new Promise<void>((resolve) => {
+            releaseExcerptResponse = resolve;
+          });
+          return created;
+        });
+
+        store.getState().selectNode(parent.node.id);
+        store.getState().setSelection({
+          documentId: docId,
+          anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 12, lineIndex: 0 },
+          text: 'Cue, craving',
+          imagePng: null,
+        });
+        const excerpt1Promise = store.getState().excerptSelection();
+        await excerptCommitted;
+        const deleteParentPromise = store.getState().removeCard(parent.card.id);
+        releaseExcerptResponse();
+        await Promise.all([excerpt1Promise, deleteParentPromise]);
+
+        const graphAfterExcerptDelete = await assertMatchesBackend(store, backend, notebookId);
+        const excerpt1Card = graphAfterExcerptDelete.cards.find((c) => c.title === 'Cue, craving')!;
+        const excerpt1Node = graphAfterExcerptDelete.nodes.find(
+          (n) => n.cardId === excerpt1Card.id,
+        )!;
+        expect(excerpt1Node.parentNodeId).toBeNull();
+        expect(graphAfterExcerptDelete.edges).toEqual([]);
+
+        // Undo restores parent and re-attaches the excerpt edge identically in store & backend.
+        await store.getState().undoRemoveCard();
+        const graphAfterExcerptUndo = await assertMatchesBackend(store, backend, notebookId);
+        expect(
+          graphAfterExcerptUndo.nodes.find((n) => n.id === excerpt1Node.id)?.parentNodeId,
+        ).toBe(parent.node.id);
+        expect(
+          graphAfterExcerptUndo.edges.filter((e) => e.targetNodeId === excerpt1Node.id),
+        ).toMatchObject([{ sourceNodeId: parent.node.id, targetNodeId: excerpt1Node.id }]);
+
+        // 3b) Delete parent paused & fails while excerptSelection is queued right behind it ->
+        //     excerpt waits for rollback and still nests under `parent`, never `other`.
+        let failExcerptDelete!: (error: Error) => void;
+        vi.spyOn(backend, 'deleteCard').mockImplementationOnce(
+          () =>
+            new Promise((_resolve, reject) => {
+              failExcerptDelete = reject;
+            }),
+        );
+        store.getState().selectNode(parent.node.id);
+        store.getState().setSelection({
+          documentId: docId,
+          anchor: { format: 'txt', startByteOffset: 14, endByteOffset: 22, lineIndex: 0 },
+          text: 'response',
+          imagePng: null,
+        });
+        const delFailPromise = store.getState().removeCard(parent.card.id);
+        const excerpt2Promise = store.getState().excerptSelection();
+        await vi.waitFor(() => expect(failExcerptDelete).toBeDefined());
+        store.getState().selectNode(other.node.id);
+        failExcerptDelete(new Error('delete aborted'));
+        await Promise.all([delFailPromise, excerpt2Promise]);
+
+        const graphAfterExcerptRollback = await assertMatchesBackend(store, backend, notebookId);
+        const excerpt2Card = graphAfterExcerptRollback.cards.find((c) => c.title === 'response')!;
+        const excerpt2Node = graphAfterExcerptRollback.nodes.find(
+          (n) => n.cardId === excerpt2Card.id,
+        )!;
+        expect(excerpt2Node.parentNodeId).toBe(parent.node.id);
+        expect(
+          graphAfterExcerptRollback.edges.filter((e) => e.targetNodeId === excerpt2Node.id),
+        ).toMatchObject([{ sourceNodeId: parent.node.id, targetNodeId: excerpt2Node.id }]);
+      }
+    });
   });
 });

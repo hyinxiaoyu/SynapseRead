@@ -580,11 +580,14 @@ export function createStudySyncStore(backend: StudyBackend) {
     }
 
     /**
-     * Deletes still on their way to the backend, by annotation or card id. Undo
-     * waits for one, so a quick ⌘Z cannot reach the backend before the delete it undoes.
+     * Deletes still on their way to the backend, by annotation id. Undo waits for
+     * one, so a quick ⌘Z cannot reach the backend before the delete it undoes.
      */
     const pendingDeletes = new Map<string, PendingAnnotationDelete>();
-    const pendingCardDeletes = new Map<string, Promise<void>>();
+    /** Card ids with a `removeCard` queued or in flight on `cardGraphQueue`. */
+    const queuedCardDeletes: string[] = [];
+    /** Card ids already claimed by a queued `undoRemoveCard` on `cardGraphQueue`. */
+    const pendingCardUndos = new Set<string>();
     /** In-flight `updateDocumentCursor` writes, by document id. */
     const pendingCursorWrites = new Map<string, Set<Promise<void>>>();
     /** Active mounted `<Viewer>` counts, registered by sibling `<UnmountSentinel>`. */
@@ -632,8 +635,21 @@ export function createStudySyncStore(backend: StudyBackend) {
      */
     const latestNoteWrites = new Map<string, LatestNoteWrite>();
     let noteWriteSeq = 0;
-    /** Serializes card-creation writes so queued annotation excerpts never drop or overlap (#124). */
-    let excerptQueue: Promise<void> = Promise.resolve();
+    /**
+     * Single FIFO queue serializing all card-graph mutations (own card creation,
+     * selection/annotation excerpts, card deletion, and card undo) across both
+     * backend writes and store commits so parent/child links and placements never
+     * diverge from the backend graph (#124, #186).
+     */
+    let cardGraphQueue: Promise<void> = Promise.resolve();
+    const enqueueCardGraphOp = <T>(work: () => Promise<T>): Promise<T> => {
+      const next = cardGraphQueue.then(work, work);
+      cardGraphQueue = next.then(
+        () => undefined,
+        () => undefined,
+      );
+      return next;
+    };
     let activeSelectionExcerpt = false;
 
     const nextDocumentTitleSeq = (documentId: string): number => {
@@ -2046,10 +2062,19 @@ export function createStudySyncStore(backend: StudyBackend) {
                   parentTitleBeforeWrite)
                 : null;
               return {
-                annotations: [...state.annotations, final.annotation],
-                cards: [...state.cards, created.card],
-                nodes: [...state.nodes, created.node],
-                edges: created.edge ? [...state.edges, created.edge] : state.edges,
+                annotations: state.annotations.some((a) => a.id === final.annotation.id)
+                  ? state.annotations
+                  : [...state.annotations, final.annotation],
+                cards: state.cards.some((c) => c.id === created.card.id)
+                  ? state.cards
+                  : [...state.cards, created.card],
+                nodes: state.nodes.some((n) => n.id === created.node.id)
+                  ? state.nodes
+                  : [...state.nodes, created.node],
+                edges:
+                  created.edge && !state.edges.some((e) => e.id === created.edge!.id)
+                    ? [...state.edges, created.edge]
+                    : state.edges,
                 selection: state.selection === selection ? null : state.selection,
                 isExcerpting: state.excerptingAnnotationIds.length > 0,
                 excerptNonce: state.excerptNonce + 1,
@@ -2080,12 +2105,7 @@ export function createStudySyncStore(backend: StudyBackend) {
             }));
           }
         };
-        const next = excerptQueue.then(run, run);
-        excerptQueue = next.then(
-          () => undefined,
-          () => undefined,
-        );
-        await next;
+        await enqueueCardGraphOp(run);
       },
 
       async excerptAnnotation(annotationId) {
@@ -2100,11 +2120,18 @@ export function createStudySyncStore(backend: StudyBackend) {
         if (!initial.annotations.some((candidate) => candidate.id === annotationId)) return;
 
         const notebookIdAtCall = initial.notebook.id;
+        const capturedParentNodeId =
+          initial.nestingTargetNodeId !== null
+            ? (initial.nodes.find(
+                (node) =>
+                  node.id === initial.nestingTargetNodeId && node.notebookId === notebookIdAtCall,
+              )?.id ?? null)
+            : null;
         const pendingAtCall = pendingAnnotationUpdates.get(annotationId);
         const noteAtCall = latestNoteWrites.get(annotationId);
         // Watch any note write already in flight (or part of an active update chain) when
         // this excerpt is requested, plus any note write started while this excerpt waits in
-        // `excerptQueue`. Historical failures that already settled before this request do not
+        // `cardGraphQueue`. Historical failures that already settled before this request do not
         // poison future excerpts (e.g., after the user cancels a failed draft) (#124).
         const minRelevantNoteSeq =
           pendingAtCall?.noteSeq ??
@@ -2132,7 +2159,7 @@ export function createStudySyncStore(backend: StudyBackend) {
             // Drain any queued note/color edits for this highlight so the new card's
             // seeded `markdownNotes` reflects the latest saved note, and abort if the
             // latest relevant note write failed — even if it already settled while this
-            // excerpt was waiting in `excerptQueue` (#124).
+            // excerpt was waiting in `cardGraphQueue` (#124).
             for (;;) {
               const priorUpdates = pendingAnnotationUpdates.get(annotationId);
               if (priorUpdates) {
@@ -2158,7 +2185,7 @@ export function createStudySyncStore(backend: StudyBackend) {
               break;
             }
 
-            const { notebook, annotations, cards, nodes, nestingTargetNodeId, nodeSizes } = get();
+            const { notebook, annotations, cards, nodes, nodeSizes } = get();
             if (!notebook || notebook.id !== notebookIdAtCall || pendingDeletes.has(annotationId)) {
               releaseExcerpting();
               return;
@@ -2174,8 +2201,10 @@ export function createStudySyncStore(backend: StudyBackend) {
               return;
             }
 
-            const parentNode = nestingTargetNodeId
-              ? nodes.find((node) => node.id === nestingTargetNodeId)
+            const parentNode = capturedParentNodeId
+              ? nodes.find(
+                  (node) => node.id === capturedParentNodeId && node.notebookId === notebook.id,
+                )
               : undefined;
             const parentNodeId = parentNode?.id ?? null;
             const parentTitleBeforeWrite = parentNode
@@ -2210,9 +2239,16 @@ export function createStudySyncStore(backend: StudyBackend) {
                   parentTitleBeforeWrite)
                 : null;
               return {
-                cards: [...state.cards, created.card],
-                nodes: [...state.nodes, created.node],
-                edges: created.edge ? [...state.edges, created.edge] : state.edges,
+                cards: state.cards.some((c) => c.id === created.card.id)
+                  ? state.cards
+                  : [...state.cards, created.card],
+                nodes: state.nodes.some((n) => n.id === created.node.id)
+                  ? state.nodes
+                  : [...state.nodes, created.node],
+                edges:
+                  created.edge && !state.edges.some((e) => e.id === created.edge!.id)
+                    ? [...state.edges, created.edge]
+                    : state.edges,
                 isExcerpting: activeSelectionExcerpt || remaining.length > 0,
                 excerptingAnnotationIds: remaining,
                 excerptNonce: state.excerptNonce + 1,
@@ -2225,12 +2261,7 @@ export function createStudySyncStore(backend: StudyBackend) {
           }
         };
 
-        const next = excerptQueue.then(run, run);
-        excerptQueue = next.then(
-          () => undefined,
-          () => undefined,
-        );
-        await next;
+        await enqueueCardGraphOp(run);
       },
 
       async createOwnCard(options) {
@@ -2302,9 +2333,16 @@ export function createStudySyncStore(backend: StudyBackend) {
             revealNonce += 1;
             inspectNonce += 1;
             set((state) => ({
-              cards: [...state.cards, created.card],
-              nodes: [...state.nodes, created.node],
-              edges: created.edge ? [...state.edges, created.edge] : state.edges,
+              cards: state.cards.some((c) => c.id === created.card.id)
+                ? state.cards
+                : [...state.cards, created.card],
+              nodes: state.nodes.some((n) => n.id === created.node.id)
+                ? state.nodes
+                : [...state.nodes, created.node],
+              edges:
+                created.edge && !state.edges.some((e) => e.id === created.edge!.id)
+                  ? [...state.edges, created.edge]
+                  : state.edges,
               selectedNodeId: created.node.id,
               revealRequest: {
                 nonce: revealNonce,
@@ -2322,12 +2360,7 @@ export function createStudySyncStore(backend: StudyBackend) {
           }
         };
 
-        const next = excerptQueue.then(run, run);
-        excerptQueue = next.then(
-          () => undefined,
-          () => undefined,
-        );
-        await next;
+        await enqueueCardGraphOp(run);
         return createdResult;
       },
 
@@ -2840,156 +2873,198 @@ export function createStudySyncStore(backend: StudyBackend) {
       },
 
       async removeCard(cardId) {
-        // Flush any pending Inspector edits first so Undo preserves them and no stale
-        // `updateCard` races with the deletion (#116, #117).
-        if (hasPendingBeforeCloseFlush()) {
-          await flushBeforeClose();
-        }
-        const current = get();
-        const removedCard = current.cards.find((candidate) => candidate.id === cardId);
-        if (!removedCard) return;
+        queuedCardDeletes.push(cardId);
+        const run = async () => {
+          try {
+            // Flush any pending Inspector edits first so Undo preserves them and no stale
+            // `updateCard` races with the deletion (#116, #117).
+            if (hasPendingBeforeCloseFlush()) {
+              await flushBeforeClose();
+            }
+            const current = get();
+            const removedCard = current.cards.find((candidate) => candidate.id === cardId);
+            if (!removedCard) return;
 
-        const removedNodes = current.nodes.filter((node) => node.cardId === cardId);
-        const removedNodeIds = new Set(removedNodes.map((node) => node.id));
-        const removedEdges = current.edges.filter(
-          (edge) => removedNodeIds.has(edge.sourceNodeId) || removedNodeIds.has(edge.targetNodeId),
-        );
-        const removedEdgeIds = new Set(removedEdges.map((edge) => edge.id));
-        const childParentLinks: Array<[string, string]> = [];
-        for (const node of current.nodes) {
-          if (
-            !removedNodeIds.has(node.id) &&
-            node.parentNodeId !== null &&
-            removedNodeIds.has(node.parentNodeId)
-          ) {
-            childParentLinks.push([node.id, node.parentNodeId]);
+            const removedNodes = current.nodes.filter((node) => node.cardId === cardId);
+            const removedNodeIds = new Set(removedNodes.map((node) => node.id));
+            const removedEdges = current.edges.filter(
+              (edge) =>
+                removedNodeIds.has(edge.sourceNodeId) || removedNodeIds.has(edge.targetNodeId),
+            );
+            const removedEdgeIds = new Set(removedEdges.map((edge) => edge.id));
+            const childParentLinks: Array<[string, string]> = [];
+            for (const node of current.nodes) {
+              if (
+                !removedNodeIds.has(node.id) &&
+                node.parentNodeId !== null &&
+                removedNodeIds.has(node.parentNodeId)
+              ) {
+                childParentLinks.push([node.id, node.parentNodeId]);
+              }
+            }
+            const rerootedIds = new Set(childParentLinks.map(([childId]) => childId));
+
+            const snapshot: DeletedCardSnapshot = {
+              card: removedCard,
+              nodes: removedNodes,
+              edges: removedEdges,
+              childParentLinks,
+            };
+
+            set((state) => ({
+              cards: state.cards.filter((candidate) => candidate.id !== cardId),
+              nodes: state.nodes
+                .filter((node) => !removedNodeIds.has(node.id))
+                .map((node) => (rerootedIds.has(node.id) ? { ...node, parentNodeId: null } : node)),
+              edges: state.edges.filter((edge) => !removedEdgeIds.has(edge.id)),
+              selectedNodeId:
+                state.selectedNodeId !== null && removedNodeIds.has(state.selectedNodeId)
+                  ? null
+                  : state.selectedNodeId,
+              nestingTargetNodeId:
+                state.nestingTargetNodeId !== null && removedNodeIds.has(state.nestingTargetNodeId)
+                  ? null
+                  : state.nestingTargetNodeId,
+              nestingTargetNonce:
+                state.nestingTargetNodeId !== null && removedNodeIds.has(state.nestingTargetNodeId)
+                  ? state.nestingTargetNonce + 1
+                  : state.nestingTargetNonce,
+              revealRequest:
+                state.revealRequest && removedNodeIds.has(state.revealRequest.nodeId)
+                  ? null
+                  : state.revealRequest,
+              inspectRequest:
+                state.inspectRequest && removedNodeIds.has(state.inspectRequest.nodeId)
+                  ? null
+                  : state.inspectRequest,
+              nodeSizes: Object.fromEntries(
+                Object.entries(state.nodeSizes).filter(([nodeId]) => !removedNodeIds.has(nodeId)),
+              ),
+              deletedCardHistory: [...state.deletedCardHistory, snapshot],
+              deletionOrder: [...state.deletionOrder, 'card'],
+            }));
+
+            await guarded(
+              async () => {
+                await backend.deleteCard(cardId);
+              },
+              () => {
+                const parentByChild = new Map(childParentLinks);
+                set((state) => ({
+                  cards: state.cards.some((c) => c.id === removedCard.id)
+                    ? state.cards
+                    : [...state.cards, removedCard],
+                  nodes: [
+                    ...state.nodes.map((node) => {
+                      const formerParent = parentByChild.get(node.id);
+                      return formerParent !== undefined && node.parentNodeId === null
+                        ? { ...node, parentNodeId: formerParent }
+                        : node;
+                    }),
+                    ...removedNodes.filter(
+                      (n) => !state.nodes.some((existing) => existing.id === n.id),
+                    ),
+                  ],
+                  edges: [
+                    ...state.edges,
+                    ...removedEdges.filter(
+                      (e) => !state.edges.some((existing) => existing.id === e.id),
+                    ),
+                  ],
+                  deletedCardHistory: state.deletedCardHistory.filter(
+                    (entry) => entry.card.id !== removedCard.id,
+                  ),
+                  deletionOrder: withoutLastDeletion(state.deletionOrder, 'card'),
+                }));
+              },
+            );
+          } finally {
+            const idx = queuedCardDeletes.indexOf(cardId);
+            if (idx !== -1) queuedCardDeletes.splice(idx, 1);
           }
-        }
-        const rerootedIds = new Set(childParentLinks.map(([childId]) => childId));
-
-        const snapshot: DeletedCardSnapshot = {
-          card: removedCard,
-          nodes: removedNodes,
-          edges: removedEdges,
-          childParentLinks,
         };
 
-        set((state) => ({
-          cards: state.cards.filter((candidate) => candidate.id !== cardId),
-          nodes: state.nodes
-            .filter((node) => !removedNodeIds.has(node.id))
-            .map((node) => (rerootedIds.has(node.id) ? { ...node, parentNodeId: null } : node)),
-          edges: state.edges.filter((edge) => !removedEdgeIds.has(edge.id)),
-          selectedNodeId:
-            state.selectedNodeId !== null && removedNodeIds.has(state.selectedNodeId)
-              ? null
-              : state.selectedNodeId,
-          nestingTargetNodeId:
-            state.nestingTargetNodeId !== null && removedNodeIds.has(state.nestingTargetNodeId)
-              ? null
-              : state.nestingTargetNodeId,
-          nestingTargetNonce:
-            state.nestingTargetNodeId !== null && removedNodeIds.has(state.nestingTargetNodeId)
-              ? state.nestingTargetNonce + 1
-              : state.nestingTargetNonce,
-          revealRequest:
-            state.revealRequest && removedNodeIds.has(state.revealRequest.nodeId)
-              ? null
-              : state.revealRequest,
-          inspectRequest:
-            state.inspectRequest && removedNodeIds.has(state.inspectRequest.nodeId)
-              ? null
-              : state.inspectRequest,
-          nodeSizes: Object.fromEntries(
-            Object.entries(state.nodeSizes).filter(([nodeId]) => !removedNodeIds.has(nodeId)),
-          ),
-          deletedCardHistory: [...state.deletedCardHistory, snapshot],
-          deletionOrder: [...state.deletionOrder, 'card'],
-        }));
-
-        const deleting = guarded(
-          async () => {
-            await backend.deleteCard(cardId);
-          },
-          () => {
-            const parentByChild = new Map(childParentLinks);
-            set((state) => ({
-              cards: state.cards.some((c) => c.id === removedCard.id)
-                ? state.cards
-                : [...state.cards, removedCard],
-              nodes: [
-                ...state.nodes.map((node) => {
-                  const formerParent = parentByChild.get(node.id);
-                  return formerParent !== undefined && node.parentNodeId === null
-                    ? { ...node, parentNodeId: formerParent }
-                    : node;
-                }),
-                ...removedNodes.filter(
-                  (n) => !state.nodes.some((existing) => existing.id === n.id),
-                ),
-              ],
-              edges: [
-                ...state.edges,
-                ...removedEdges.filter(
-                  (e) => !state.edges.some((existing) => existing.id === e.id),
-                ),
-              ],
-              deletedCardHistory: state.deletedCardHistory.filter(
-                (entry) => entry.card.id !== removedCard.id,
-              ),
-              deletionOrder: withoutLastDeletion(state.deletionOrder, 'card'),
-            }));
-          },
-        );
-        pendingCardDeletes.set(cardId, deleting);
-        await deleting;
-        pendingCardDeletes.delete(cardId);
+        await enqueueCardGraphOp(run);
       },
 
       async undoRemoveCard() {
-        const last = get().deletedCardHistory.at(-1);
-        if (!last) return null;
-        const cardId = last.card.id;
-        set((state) => ({
-          deletedCardHistory: state.deletedCardHistory.slice(0, -1),
-          deletionOrder: withoutLastDeletion(state.deletionOrder, 'card'),
-        }));
-        await pendingCardDeletes.get(cardId);
-        // The delete failed and was rolled back: the card is already back.
-        if (get().cards.some((card) => card.id === cardId)) return null;
+        const undoCandidates = [
+          ...get().deletedCardHistory.map((entry) => entry.card.id),
+          ...queuedCardDeletes,
+        ];
+        let targetCardId: string | null = null;
+        for (let index = undoCandidates.length - 1; index >= 0; index -= 1) {
+          const candidate = undoCandidates[index];
+          if (candidate !== undefined && !pendingCardUndos.has(candidate)) {
+            targetCardId = candidate;
+            break;
+          }
+        }
+        if (targetCardId === null) return null;
 
+        pendingCardUndos.add(targetCardId);
         let restored: RestoredCard | null = null;
-        await guarded(
-          async () => {
-            const result = await backend.restoreCard(cardId);
-            restored = result;
-            const reparented = new Map(result.reparentedChildren.map((child) => [child.id, child]));
-            set((state) => ({
-              cards: [...state.cards.filter((c) => c.id !== result.card.id), result.card],
-              nodes: [
-                ...state.nodes
-                  .filter((n) => !result.nodes.some((restoredNode) => restoredNode.id === n.id))
-                  .map((n) => reparented.get(n.id) ?? n),
-                ...result.nodes,
-              ],
-              edges: [
-                ...state.edges.filter(
-                  (e) => !result.edges.some((restoredEdge) => restoredEdge.id === e.id),
-                ),
-                ...result.edges,
-              ],
-            }));
-            const restoredNode = result.nodes[0];
-            if (restoredNode) {
-              get().revealNode(restoredNode.id);
+        const cardId = targetCardId;
+        const run = async () => {
+          try {
+            const history = get().deletedCardHistory;
+            let historyIndex = -1;
+            for (let index = history.length - 1; index >= 0; index -= 1) {
+              if (history[index]?.card.id === cardId) {
+                historyIndex = index;
+                break;
+              }
             }
-          },
-          () =>
+            // The delete failed and rolled back, or the card was already restored.
+            if (historyIndex === -1 || get().cards.some((card) => card.id === cardId)) return;
+
+            const last = history[historyIndex]!;
             set((state) => ({
-              deletedCardHistory: [...state.deletedCardHistory, last],
-              deletionOrder: [...state.deletionOrder, 'card'],
-            })),
-        );
+              deletedCardHistory: state.deletedCardHistory.filter(
+                (_entry, idx) => idx !== historyIndex,
+              ),
+              deletionOrder: withoutLastDeletion(state.deletionOrder, 'card'),
+            }));
+
+            await guarded(
+              async () => {
+                const result = await backend.restoreCard(cardId);
+                restored = result;
+                const reparented = new Map(
+                  result.reparentedChildren.map((child) => [child.id, child]),
+                );
+                set((state) => ({
+                  cards: [...state.cards.filter((c) => c.id !== result.card.id), result.card],
+                  nodes: [
+                    ...state.nodes
+                      .filter((n) => !result.nodes.some((restoredNode) => restoredNode.id === n.id))
+                      .map((n) => reparented.get(n.id) ?? n),
+                    ...result.nodes,
+                  ],
+                  edges: [
+                    ...state.edges.filter(
+                      (e) => !result.edges.some((restoredEdge) => restoredEdge.id === e.id),
+                    ),
+                    ...result.edges,
+                  ],
+                }));
+                const restoredNode = result.nodes[0];
+                if (restoredNode) {
+                  get().revealNode(restoredNode.id);
+                }
+              },
+              () =>
+                set((state) => ({
+                  deletedCardHistory: [...state.deletedCardHistory, last],
+                  deletionOrder: [...state.deletionOrder, 'card'],
+                })),
+            );
+          } finally {
+            pendingCardUndos.delete(cardId);
+          }
+        };
+
+        await enqueueCardGraphOp(run);
         return restored;
       },
 
