@@ -1860,4 +1860,76 @@ describe('memory backend card delete and restore', () => {
     expect(restored.card.annotationIds).toEqual([]);
     expect(restored.reparentedChildren).toHaveLength(2);
   });
+
+  it('deletes and restores cross-links and nesting links while validating conflicts (#183)', async () => {
+    const backend = createMemoryBackend({
+      library: { '/books/links.txt': new TextEncoder().encode('parent child peer') },
+    });
+    const doc = (await backend.pickDocument())!;
+    const nb = await backend.createNotebook('Links');
+
+    const parent = await backend.createExcerpt({
+      documentId: doc.id,
+      notebookId: nb.id,
+      anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 6, lineIndex: 0 },
+      excerptText: 'parent',
+      excerptImagePng: null,
+      color: '#fde047',
+      parentNodeId: null,
+      posX: 40,
+      posY: 40,
+    });
+    const child = await backend.createExcerpt({
+      documentId: doc.id,
+      notebookId: nb.id,
+      anchor: { format: 'txt', startByteOffset: 7, endByteOffset: 12, lineIndex: 0 },
+      excerptText: 'child',
+      excerptImagePng: null,
+      color: '#fde047',
+      parentNodeId: parent.node.id,
+      posX: 360,
+      posY: 40,
+    });
+    const peer = await backend.createExcerpt({
+      documentId: doc.id,
+      notebookId: nb.id,
+      anchor: { format: 'txt', startByteOffset: 13, endByteOffset: 17, lineIndex: 0 },
+      excerptText: 'peer',
+      excerptImagePng: null,
+      color: '#fde047',
+      parentNodeId: null,
+      posX: 360,
+      posY: 220,
+    });
+
+    // Cross-link delete + restore preserves id, label, and endpoints without changing parentNodeId.
+    const cross = await backend.createEdge(nb.id, child.node.id, peer.node.id, 'supports');
+    const deletedCross = await backend.deleteEdge(cross.id);
+    expect(deletedCross).toEqual({ edgeId: cross.id, unnestedNodeId: null });
+
+    const restoredCross = await backend.restoreEdge(cross.id);
+    expect(restoredCross).toEqual({ edge: cross, reparentedNode: null });
+    await expect(backend.restoreEdge(cross.id)).rejects.toMatchObject({ code: 'not_found' });
+
+    // Nesting-link delete clears target parentNodeId; restore brings back both edge and parentNodeId.
+    const nestingEdge = child.edge!;
+    const deletedNesting = await backend.deleteEdge(nestingEdge.id);
+    expect(deletedNesting).toEqual({ edgeId: nestingEdge.id, unnestedNodeId: child.node.id });
+    const afterUnnest = await backend.loadNotebookGraph(nb.id);
+    expect(afterUnnest.nodes.find((n) => n.id === child.node.id)?.parentNodeId).toBeNull();
+
+    const restoredNesting = await backend.restoreEdge(nestingEdge.id);
+    expect(restoredNesting.edge).toEqual(nestingEdge);
+    expect(restoredNesting.reparentedNode?.parentNodeId).toBe(parent.node.id);
+
+    // Duplicate endpoint conflict rejects with invalid_graph without consuming the snapshot.
+    await backend.deleteEdge(cross.id);
+    const replacement = await backend.createEdge(nb.id, child.node.id, peer.node.id, null);
+    await expect(backend.restoreEdge(cross.id)).rejects.toMatchObject({ code: 'invalid_graph' });
+    await backend.deleteEdge(replacement.id);
+
+    // Missing endpoint rejects with not_found.
+    await backend.deleteCard(peer.card.id);
+    await expect(backend.restoreEdge(replacement.id)).rejects.toMatchObject({ code: 'not_found' });
+  });
 });

@@ -211,7 +211,9 @@ fn excerpt_flow_round_trips_through_every_graph_command() {
     assert_eq!(graph["nodes"][0]["isCollapsed"], true);
     assert_eq!(graph["edges"].as_array().unwrap().len(), 2);
 
-    h.ok("delete_edge", json!({ "edgeId": link["id"] }));
+    let deleted = h.ok("delete_edge", json!({ "edgeId": link["id"] }));
+    assert_eq!(deleted["edgeId"], link["id"]);
+    assert_eq!(deleted["unnestedNodeId"], Value::Null);
     let graph = h.ok(
         "load_notebook_graph",
         json!({ "notebookId": notebook["id"] }),
@@ -2830,4 +2832,84 @@ fn create_card_round_trips_over_ipc() {
         )
         .unwrap_err();
     assert_eq!(missing_nb_err["code"], "not_found");
+}
+
+#[test]
+fn delete_edge_and_restore_edge_round_trip_over_ipc() {
+    let h = Harness::new();
+    let doc = h.register("notes.txt", "parent child peer");
+    let notebook = h.ok("create_notebook", json!({ "title": "Study" }));
+
+    let parent = h.excerpt(&doc, &notebook, None);
+    let child = h.excerpt(&doc, &notebook, Some(&parent["node"]));
+    let peer = h.excerpt(&doc, &notebook, None);
+
+    // Cross-link delete and restore round-trips without altering parentNodeId.
+    let cross = h.ok(
+        "create_edge",
+        json!({
+            "notebookId": notebook["id"],
+            "sourceNodeId": child["node"]["id"],
+            "targetNodeId": peer["node"]["id"],
+            "label": "supports",
+        }),
+    );
+    let deleted_cross = h.ok("delete_edge", json!({ "edgeId": cross["id"] }));
+    assert_eq!(deleted_cross["edgeId"], cross["id"]);
+    assert_eq!(deleted_cross["unnestedNodeId"], Value::Null);
+
+    let missing_cross = h
+        .call("delete_edge", json!({ "edgeId": cross["id"] }))
+        .unwrap_err();
+    assert_eq!(missing_cross["code"], "not_found");
+
+    let restored_cross = h.ok("restore_edge", json!({ "edgeId": cross["id"] }));
+    assert_eq!(restored_cross["edge"], cross);
+    assert_eq!(restored_cross["reparentedNode"], Value::Null);
+
+    let already_restored = h
+        .call("restore_edge", json!({ "edgeId": cross["id"] }))
+        .unwrap_err();
+    assert_eq!(already_restored["code"], "not_found");
+
+    // Nesting-link delete clears target's parentNodeId; restore re-attaches both.
+    let nesting_edge = &child["edge"];
+    let deleted_nesting = h.ok("delete_edge", json!({ "edgeId": nesting_edge["id"] }));
+    assert_eq!(deleted_nesting["edgeId"], nesting_edge["id"]);
+    assert_eq!(deleted_nesting["unnestedNodeId"], child["node"]["id"]);
+
+    let graph_after_unnest = h.ok(
+        "load_notebook_graph",
+        json!({ "notebookId": notebook["id"] }),
+    );
+    let unnested = graph_after_unnest["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == child["node"]["id"])
+        .unwrap();
+    assert_eq!(unnested["parentNodeId"], Value::Null);
+
+    let restored_nesting = h.ok("restore_edge", json!({ "edgeId": nesting_edge["id"] }));
+    assert_eq!(restored_nesting["edge"], *nesting_edge);
+    assert_eq!(
+        restored_nesting["reparentedNode"]["parentNodeId"],
+        parent["node"]["id"]
+    );
+
+    // Restoring when another edge with the same endpoints already exists returns invalid_graph.
+    h.ok("delete_edge", json!({ "edgeId": cross["id"] }));
+    h.ok(
+        "create_edge",
+        json!({
+            "notebookId": notebook["id"],
+            "sourceNodeId": child["node"]["id"],
+            "targetNodeId": peer["node"]["id"],
+            "label": null,
+        }),
+    );
+    let conflict = h
+        .call("restore_edge", json!({ "edgeId": cross["id"] }))
+        .unwrap_err();
+    assert_eq!(conflict["code"], "invalid_graph");
 }

@@ -44,6 +44,7 @@ import {
   DEFAULT_WORKSPACE_PANE_LAYOUT,
   defaultBookmarkLabel,
   type DeletedCard,
+  type DeletedEdge,
   type DocumentFormat,
   type DroppedDocumentError,
   type IpcError,
@@ -58,6 +59,7 @@ import {
   type PdfZoomMode,
   type ReadingPreferences,
   type RestoredCard,
+  type RestoredEdge,
   type StudyDocument,
   type StudyNotebook,
   type WorkspacePaneLayout,
@@ -278,6 +280,8 @@ export function createMemoryBackendWithPreview({
       childParentLinks: Array<[string, string]>;
     }
   >();
+  /** Deleted edges this session, along with whether they unnested their target node (#183). */
+  const deletedEdges = new Map<string, { edge: MindMapEdge; clearedParent: boolean }>();
   const bookmarks = new Map<string, Bookmark>();
   const menuListeners = new Set<(commandId: string) => void>();
   const beforeCloseListeners = new Set<() => Promise<void> | void>();
@@ -1246,9 +1250,54 @@ export function createMemoryBackendWithPreview({
       return edge;
     },
 
-    async deleteEdge(edgeId) {
-      require(edges, edgeId, 'edge');
+    async deleteEdge(edgeId): Promise<DeletedEdge> {
+      const edge = require(edges, edgeId, 'edge');
+      const targetNode = nodes.get(edge.targetNodeId);
+      const clearedParent =
+        targetNode !== undefined && targetNode.parentNodeId === edge.sourceNodeId;
+      if (clearedParent && targetNode) {
+        nodes.set(targetNode.id, { ...targetNode, parentNodeId: null });
+      }
+      deletedEdges.set(edgeId, { edge: { ...edge }, clearedParent });
       edges.delete(edgeId);
+      return {
+        edgeId: edge.id,
+        unnestedNodeId: clearedParent ? edge.targetNodeId : null,
+      };
+    },
+
+    async restoreEdge(edgeId): Promise<RestoredEdge> {
+      const snapshot = require(deletedEdges, edgeId, 'deleted edge');
+      require(notebooks, snapshot.edge.notebookId, 'notebook');
+      const source = require(nodes, snapshot.edge.sourceNodeId, 'node');
+      const target = require(nodes, snapshot.edge.targetNodeId, 'node');
+      if (
+        source.notebookId !== snapshot.edge.notebookId ||
+        target.notebookId !== snapshot.edge.notebookId
+      ) {
+        throw fail('invalid_graph', 'edge endpoint belongs to another notebook');
+      }
+      const duplicate = [...edges.values()].some(
+        (existing) =>
+          existing.sourceNodeId === snapshot.edge.sourceNodeId &&
+          existing.targetNodeId === snapshot.edge.targetNodeId,
+      );
+      if (duplicate) {
+        throw fail('invalid_graph', 'these nodes are already linked');
+      }
+      deletedEdges.delete(edgeId);
+
+      const restoredEdge: MindMapEdge = { ...snapshot.edge };
+      edges.set(restoredEdge.id, restoredEdge);
+
+      let reparentedNode: MindMapNode | null = null;
+      if (snapshot.clearedParent && target.parentNodeId === null) {
+        const updated: MindMapNode = { ...target, parentNodeId: snapshot.edge.sourceNodeId };
+        nodes.set(updated.id, updated);
+        reparentedNode = { ...updated };
+      }
+
+      return { edge: restoredEdge, reparentedNode };
     },
 
     async captureUrl(annotationId) {

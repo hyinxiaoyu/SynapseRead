@@ -14,11 +14,11 @@ use crate::domain::{
     AnchorLocation, Annotation, AnnotationPatch, AnnotationStyle, Bookmark, BookmarkImportReport,
     BookmarkSkipReason, CardOrigin, CardPatch, CreateAnnotationInput, CreateBookmarkInput,
     CreateCardForAnnotationInput, CreateCardInput, CreateExcerptInput, CreatedCard, CreatedExcerpt,
-    CursorSnapshot, DeletedCard, Document, DocumentFormat, DocumentSourceState,
+    CursorSnapshot, DeletedCard, DeletedEdge, Document, DocumentFormat, DocumentSourceState,
     DocumentSourceStatus, ExportBookmark, ExportCatalogBook, ExportPosition, ImportBookmarkEntry,
     ImportDocumentResult, ImportLimits, MindMapEdge, MindMapNode, NodeLayoutPatch, NoteCard,
     NotebookGraph, PageTransition, PdfDisplayMode, PdfLayout, PdfZoomMode, ReadingPreferences,
-    RelinkDocumentResult, ReplaceCursorResult, RestoredAnnotation, RestoredCard,
+    RelinkDocumentResult, ReplaceCursorResult, RestoredAnnotation, RestoredCard, RestoredEdge,
     ScrollPageTransition, SkippedBookmark, StudyNotebook, Viewport, WorkspacePaneLayout,
     WorkspaceSession, sanitize_import_title, sanitize_single_line, truncate_chars,
 };
@@ -50,6 +50,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0017_document_display_title.sql"),
     include_str!("../migrations/0018_annotation_location_label.sql"),
     include_str!("../migrations/0019_card_origin.sql"),
+    include_str!("../migrations/0020_edge_undo_snapshots.sql"),
 ];
 
 const CARD_TITLE_MAX_CHARS: usize = 80;
@@ -66,6 +67,15 @@ struct DeletedCardSnapshot {
     edges: Vec<MindMapEdge>,
     /// `(child_node_id, former_parent_node_id)` pairs re-rooted when this card was deleted.
     child_parent_links: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeletedEdgeSnapshot {
+    edge: MindMapEdge,
+    /// True when deleting this edge also cleared `target_node.parent_node_id`
+    /// because `target_node.parent_node_id == source_node_id` (#183).
+    cleared_parent: bool,
 }
 
 /// Owns the single SQLite connection.
@@ -151,6 +161,7 @@ impl Database {
         if is_sole_connection {
             database.purge_deleted_annotations()?;
             database.purge_deleted_card_snapshots()?;
+            database.purge_deleted_edge_snapshots()?;
             database.reconcile_managed_library()?;
         }
         Ok(database)
@@ -1509,6 +1520,12 @@ impl Database {
         Ok(())
     }
 
+    fn purge_deleted_edge_snapshots(&mut self) -> CoreResult<()> {
+        self.conn
+            .execute("DELETE FROM deleted_edge_snapshots", [])?;
+        Ok(())
+    }
+
     // ---- Graph -----------------------------------------------------------
 
     pub fn update_node_layout(&self, node_id: &str, patch: &NodeLayoutPatch) -> CoreResult<()> {
@@ -1539,11 +1556,126 @@ impl Database {
         Ok(edge)
     }
 
-    pub fn delete_edge(&self, edge_id: &str) -> CoreResult<()> {
-        let changed = self
-            .conn
-            .execute("DELETE FROM mindmap_edges WHERE id = ?1", [edge_id])?;
-        expect_changed(changed, "edge", edge_id)
+    /// Removes an edge and saves an ephemeral snapshot for session Undo (`restore_edge`).
+    /// When the edge represents a parent → child nesting link (`target.parent_node_id == source`),
+    /// clears the child's `parent_node_id` in the same transaction so the stored hierarchy
+    /// matches the canvas (#127, #183).
+    pub fn delete_edge(&mut self, edge_id: &str) -> CoreResult<DeletedEdge> {
+        let tx = self.conn.transaction()?;
+        let edge = tx
+            .query_row(&format!("{EDGE_SELECT} WHERE id = ?1"), [edge_id], map_edge)
+            .optional()?
+            .ok_or_else(|| not_found("edge", edge_id))?;
+
+        let cleared = tx.execute(
+            "UPDATE mindmap_nodes SET parent_node_id = NULL
+             WHERE id = ?1 AND parent_node_id = ?2",
+            params![edge.target_node_id, edge.source_node_id],
+        )?;
+        let cleared_parent = cleared > 0;
+
+        let snapshot = DeletedEdgeSnapshot {
+            edge: edge.clone(),
+            cleared_parent,
+        };
+        let snapshot_json = serde_json::to_string(&snapshot)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO deleted_edge_snapshots (edge_id, snapshot_json)
+             VALUES (?1, ?2)",
+            params![edge_id, snapshot_json],
+        )?;
+
+        let changed = tx.execute("DELETE FROM mindmap_edges WHERE id = ?1", [edge_id])?;
+        expect_changed(changed, "edge", edge_id)?;
+        tx.commit()?;
+
+        Ok(DeletedEdge {
+            edge_id: edge.id,
+            unnested_node_id: cleared_parent.then_some(edge.target_node_id),
+        })
+    }
+
+    /// Undoes `delete_edge` within the same session: restores the edge with its
+    /// original id and endpoints, and re-attaches `parent_node_id` if deleting
+    /// this edge unnested the child (#183).
+    pub fn restore_edge(&mut self, edge_id: &str) -> CoreResult<RestoredEdge> {
+        let tx = self.conn.transaction()?;
+        let snapshot: DeletedEdgeSnapshot = tx
+            .query_row(
+                "SELECT snapshot_json FROM deleted_edge_snapshots WHERE edge_id = ?1",
+                [edge_id],
+                |row| json_column(row, 0),
+            )
+            .optional()?
+            .ok_or_else(|| not_found("deleted edge", edge_id))?;
+
+        check_notebook_exists(&tx, &snapshot.edge.notebook_id)?;
+        check_node_in_notebook(
+            &tx,
+            &snapshot.edge.source_node_id,
+            &snapshot.edge.notebook_id,
+        )?;
+        check_node_in_notebook(
+            &tx,
+            &snapshot.edge.target_node_id,
+            &snapshot.edge.notebook_id,
+        )?;
+
+        let duplicate: Option<String> = tx
+            .query_row(
+                "SELECT id FROM mindmap_edges WHERE source_node_id = ?1 AND target_node_id = ?2",
+                params![snapshot.edge.source_node_id, snapshot.edge.target_node_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if duplicate.is_some() {
+            return Err(CoreError::InvalidGraph(
+                "these nodes are already linked".to_owned(),
+            ));
+        }
+
+        tx.execute(
+            "INSERT INTO mindmap_edges
+                 (id, notebook_id, source_node_id, target_node_id, label)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                snapshot.edge.id,
+                snapshot.edge.notebook_id,
+                snapshot.edge.source_node_id,
+                snapshot.edge.target_node_id,
+                snapshot.edge.label,
+            ],
+        )?;
+
+        let reparented_node = if snapshot.cleared_parent {
+            let changed = tx.execute(
+                "UPDATE mindmap_nodes SET parent_node_id = ?2
+                 WHERE id = ?1 AND parent_node_id IS NULL",
+                params![snapshot.edge.target_node_id, snapshot.edge.source_node_id],
+            )?;
+            if changed > 0 {
+                Some(tx.query_row(
+                    &format!("{NODE_SELECT} WHERE id = ?1"),
+                    [&snapshot.edge.target_node_id],
+                    map_node,
+                )?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        tx.execute(
+            "DELETE FROM deleted_edge_snapshots WHERE edge_id = ?1",
+            [edge_id],
+        )?;
+        tx.commit()?;
+
+        Ok(RestoredEdge {
+            edge: snapshot.edge,
+            reparented_node,
+        })
     }
 
     // ---- Reading Preferences ---------------------------------------------
@@ -3050,6 +3182,10 @@ mod tests {
             (
                 "deleted_card_snapshots",
                 &["card_id", "snapshot_json", "deleted_at"],
+            ),
+            (
+                "deleted_edge_snapshots",
+                &["edge_id", "snapshot_json", "deleted_at"],
             ),
         ];
         for (table, columns) in expected {
@@ -7306,6 +7442,120 @@ mod tests {
         assert_eq!(
             excerpt_node.parent_node_id.as_deref(),
             Some(own_node_id.as_str())
+        );
+    }
+
+    #[test]
+    fn migration_0020_adds_edge_undo_snapshots_from_v19() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_v19.sqlite3");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+            for (version, sql) in (1_u32..).zip(&MIGRATIONS[..19]) {
+                conn.execute_batch(sql).unwrap();
+                conn.pragma_update(None, "user_version", version).unwrap();
+            }
+        }
+
+        let db = Database::open(&db_path).unwrap();
+        assert_eq!(db.schema_version().unwrap() as usize, MIGRATIONS.len());
+    }
+
+    #[test]
+    fn delete_edge_and_restore_edge_handle_cross_links_nesting_errors_and_relaunch() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("edges.sqlite3");
+        let file = dir.path().join("book.txt");
+        std::fs::write(&file, "parent child peer").unwrap();
+
+        let (notebook_id, unlinked_edge_id) = {
+            let mut db = Database::open(&db_path).unwrap();
+            let doc = db.register_document(&file).unwrap();
+            let nb = db.create_notebook("Study").unwrap();
+
+            let parent = db
+                .create_excerpt(&excerpt_input(&doc.id, &nb.id, None))
+                .unwrap();
+            let child = db
+                .create_excerpt(&excerpt_input(&doc.id, &nb.id, Some(&parent.node.id)))
+                .unwrap();
+            let peer = db
+                .create_excerpt(&excerpt_input(&doc.id, &nb.id, None))
+                .unwrap();
+
+            // 1. Cross-link delete + restore preserves id/label/endpoints without altering parent_node_id.
+            let cross = db
+                .create_edge(&nb.id, &child.node.id, &peer.node.id, Some("supports"))
+                .unwrap();
+            let deleted_cross = db.delete_edge(&cross.id).unwrap();
+            assert_eq!(deleted_cross.edge_id, cross.id);
+            assert_eq!(deleted_cross.unnested_node_id, None);
+
+            let restored_cross = db.restore_edge(&cross.id).unwrap();
+            assert_eq!(restored_cross.edge, cross);
+            assert_eq!(restored_cross.reparented_node, None);
+            assert_eq!(db.restore_edge(&cross.id).unwrap_err().code(), "not_found");
+
+            // 2. Nesting-link delete clears target's parent_node_id; restore brings back both.
+            let nesting_edge = child.edge.clone().unwrap();
+            let deleted_nesting = db.delete_edge(&nesting_edge.id).unwrap();
+            assert_eq!(deleted_nesting.edge_id, nesting_edge.id);
+            assert_eq!(
+                deleted_nesting.unnested_node_id.as_deref(),
+                Some(child.node.id.as_str())
+            );
+            let after_unnest = db.load_notebook_graph(&nb.id).unwrap();
+            assert_eq!(
+                after_unnest
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == child.node.id)
+                    .unwrap()
+                    .parent_node_id,
+                None
+            );
+
+            let restored_nesting = db.restore_edge(&nesting_edge.id).unwrap();
+            assert_eq!(restored_nesting.edge, nesting_edge);
+            assert_eq!(
+                restored_nesting
+                    .reparented_node
+                    .as_ref()
+                    .and_then(|n| n.parent_node_id.as_deref()),
+                Some(parent.node.id.as_str())
+            );
+
+            // 3. Conflict check: if another edge with the same endpoints exists, restore fails with InvalidGraph.
+            db.delete_edge(&cross.id).unwrap();
+            let replacement = db
+                .create_edge(&nb.id, &child.node.id, &peer.node.id, None)
+                .unwrap();
+            assert!(matches!(
+                db.restore_edge(&cross.id),
+                Err(CoreError::InvalidGraph(_))
+            ));
+            db.delete_edge(&replacement.id).unwrap();
+
+            // 4. Missing endpoint node returns NotFound on restore.
+            db.delete_card(&peer.card.id).unwrap();
+            assert!(matches!(
+                db.restore_edge(&replacement.id),
+                Err(CoreError::NotFound { entity: "node", .. })
+            ));
+            db.restore_card(&peer.card.id).unwrap();
+
+            // Leave `cross` and `replacement` snapshots un-restored before closing to verify relaunch purge.
+            (nb.id, cross.id)
+        };
+
+        let mut reopened = Database::open(&db_path).unwrap();
+        let graph = reopened.load_notebook_graph(&notebook_id).unwrap();
+        assert_eq!(graph.edges.len(), 1);
+        assert_eq!(
+            reopened.restore_edge(&unlinked_edge_id).unwrap_err().code(),
+            "not_found"
         );
     }
 }

@@ -499,4 +499,88 @@ describe('CardNode face content (#118)', () => {
     expect(screen.queryByTestId('card-source-attribution')).toBeNull();
     expect(screen.queryByRole('button', { name: /Jump to source/i })).toBeNull();
   });
+
+  it('renders labeled 24x24 handles with visibility synced to selection and linkRole states (#183)', () => {
+    useStudySyncStore.setState({
+      cards: [
+        {
+          id: 'card-link',
+          notebookId: 'nb-1',
+          title: 'Linkable card',
+          markdownNotes: '',
+          tags: [],
+          annotationIds: [],
+          origin: 'own',
+          createdAt: '2026-01-01T00:00:00Z',
+        },
+      ],
+    });
+
+    const propsUnselected = {
+      id: 'node-link',
+      data: { cardId: 'card-link' },
+      selected: false,
+    } as NodeProps<CardFlowNode>;
+
+    const { rerender } = render(
+      <ReactFlowProvider>
+        <CardNode {...propsUnselected} />
+      </ReactFlowProvider>,
+    );
+
+    const targetHandle = screen.getByTestId('card-handle-target');
+    const sourceHandle = screen.getByTestId('card-handle-source');
+    expect(targetHandle).toHaveClass('mindmap-handle');
+    expect(sourceHandle).toHaveClass('mindmap-handle');
+    expect(targetHandle).toHaveAttribute('title', 'Drop a link here');
+    expect(sourceHandle).toHaveAttribute('title', 'Drag or click to link to another card');
+    expect(targetHandle).not.toHaveAttribute('data-visible');
+    expect(sourceHandle).not.toHaveAttribute('data-visible');
+
+    rerender(
+      <ReactFlowProvider>
+        <CardNode {...({ ...propsUnselected, selected: true } as NodeProps<CardFlowNode>)} />
+      </ReactFlowProvider>,
+    );
+    expect(screen.getByTestId('card-handle-target')).toHaveAttribute('data-visible', 'true');
+    expect(screen.getByTestId('card-handle-source')).toHaveAttribute('data-visible', 'true');
+
+    rerender(
+      <ReactFlowProvider>
+        <CardNode
+          {...({
+            ...propsUnselected,
+            data: { cardId: 'card-link', linkRole: 'source' },
+          } as NodeProps<CardFlowNode>)}
+        />
+      </ReactFlowProvider>,
+    );
+    expect(screen.getByText('Linkable card').closest('.w-60')?.className).toContain('ring-primary');
+
+    rerender(
+      <ReactFlowProvider>
+        <CardNode
+          {...({
+            ...propsUnselected,
+            data: { cardId: 'card-link', linkRole: 'candidate' },
+          } as NodeProps<CardFlowNode>)}
+        />
+      </ReactFlowProvider>,
+    );
+    expect(screen.getByText('Linkable card').closest('.w-60')?.className).toContain(
+      'cursor-pointer',
+    );
+
+    rerender(
+      <ReactFlowProvider>
+        <CardNode
+          {...({
+            ...propsUnselected,
+            data: { cardId: 'card-link', linkRole: 'linked' },
+          } as NodeProps<CardFlowNode>)}
+        />
+      </ReactFlowProvider>,
+    );
+    expect(screen.getByText('Linkable card').closest('.w-60')?.className).toContain('opacity-60');
+  });
 });

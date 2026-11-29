@@ -24,6 +24,7 @@ import {
   selectBookmarks,
   selectDocumentAnnotations,
   selectHighlights,
+  selectLatestUndoableDeletionKind,
   selectNestingTargetTitle,
   selectRecentDocuments,
   selectReopenableDocumentId,
@@ -6926,6 +6927,127 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
           graphAfterExcerptRollback.edges.filter((e) => e.targetNodeId === excerpt2Node.id),
         ).toMatchObject([{ sourceNodeId: parent.node.id, targetNodeId: excerpt2Node.id }]);
       }
+    });
+  });
+
+  describe('edge deletion and undo (#183)', () => {
+    it('deletes and undoes cross-links with exact id and endpoints', async () => {
+      const a = (await state().createOwnCard({ title: 'Card A', position: { x: 40, y: 40 } }))!;
+      const b = (await state().createOwnCard({ title: 'Card B', position: { x: 360, y: 40 } }))!;
+      await state().connectNodes(a.node.id, b.node.id);
+      const edge = state().edges[0]!;
+
+      await state().removeEdge(edge.id);
+      expect(state().edges).toEqual([]);
+      expect(state().deletedEdgeHistory).toHaveLength(1);
+      expect(selectLatestUndoableDeletionKind(state())).toBe('edge');
+
+      const restored = await state().undoRemoveEdge();
+      expect(restored?.edge).toEqual(edge);
+      expect(restored?.reparentedNode).toBeNull();
+      expect(state().edges).toEqual([edge]);
+      expect(state().deletedEdgeHistory).toEqual([]);
+      expect(selectLatestUndoableDeletionKind(state())).toBeNull();
+    });
+
+    it('clears parentNodeId when deleting a nesting link and restores both edge and hierarchy on undo', async () => {
+      const parent = (await state().createOwnCard({
+        title: 'Parent',
+        position: { x: 40, y: 40 },
+      }))!;
+      state().selectNode(parent.node.id);
+      const child = (await state().createOwnCard({ title: 'Child' }))!;
+      const nestingEdge = child.edge!;
+      expect(state().nodes.find((n) => n.id === child.node.id)?.parentNodeId).toBe(parent.node.id);
+
+      await state().removeEdge(nestingEdge.id);
+      expect(state().edges).toEqual([]);
+      expect(state().nodes.find((n) => n.id === child.node.id)?.parentNodeId).toBeNull();
+
+      const restored = await state().undoRemoveEdge();
+      expect(restored?.edge).toEqual(nestingEdge);
+      expect(restored?.reparentedNode?.parentNodeId).toBe(parent.node.id);
+      expect(state().edges).toEqual([nestingEdge]);
+      expect(state().nodes.find((n) => n.id === child.node.id)?.parentNodeId).toBe(parent.node.id);
+    });
+
+    it('rolls back failed nesting-link deletion and preserves chronological order on failed restore', async () => {
+      const parent = (await state().createOwnCard({
+        title: 'Parent',
+        position: { x: 40, y: 40 },
+      }))!;
+      state().selectNode(parent.node.id);
+      const child = (await state().createOwnCard({ title: 'Child' }))!;
+      const edge = child.edge!;
+
+      // Failed deleteEdge rolls back edge, parentNodeId, and undo history.
+      vi.spyOn(backend, 'deleteEdge').mockRejectedValueOnce(new Error('disk error'));
+      await state().removeEdge(edge.id);
+      expect(state().edges).toEqual([edge]);
+      expect(state().nodes.find((n) => n.id === child.node.id)?.parentNodeId).toBe(parent.node.id);
+      expect(state().deletedEdgeHistory).toEqual([]);
+      expect(state().undoableDeletions).toEqual([]);
+      expect(state().error).toBe('disk error');
+      state().dismissError();
+
+      const peer = (await state().createOwnCard({ title: 'Peer', position: { x: 40, y: 240 } }))!;
+
+      // Succeed deleteEdge, then queue a newer card deletion while restoreEdge is in flight and fails.
+      await state().removeEdge(edge.id);
+      const edgeOpId = state().undoableDeletions[0]!.opId;
+
+      let rejectRestore!: (err: Error) => void;
+      vi.spyOn(backend, 'restoreEdge').mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectRestore = reject;
+          }),
+      );
+      const undoPromise = state().undoRemoveEdge(edgeOpId);
+      await vi.waitFor(() => expect(rejectRestore).toBeDefined());
+      const removePeerPromise = state().removeCard(peer.card.id);
+      rejectRestore(new Error('restore blocked'));
+      await Promise.all([undoPromise, removePeerPromise]);
+
+      expect(state().error).toBe('restore blocked');
+      expect(selectLatestUndoableDeletionKind(state())).toBe('card');
+      expect(state().undoableDeletions.map((u) => u.kind)).toEqual(['edge', 'card']);
+
+      await state().undoRemoveCard();
+      expect(selectLatestUndoableDeletionKind(state())).toBe('edge');
+      await state().undoRemoveEdge();
+      expect(state().edges).toEqual([edge]);
+      expect(state().nodes.find((n) => n.id === child.node.id)?.parentNodeId).toBe(parent.node.id);
+    });
+
+    it('serializes queued removeEdge followed immediately by undoRemoveEdge on cardGraphQueue', async () => {
+      const a = (await state().createOwnCard({ title: 'A', position: { x: 40, y: 40 } }))!;
+      const b = (await state().createOwnCard({ title: 'B', position: { x: 360, y: 40 } }))!;
+      await state().connectNodes(a.node.id, b.node.id);
+      const edge = state().edges[0]!;
+
+      const originalDeleteEdge = backend.deleteEdge.bind(backend);
+      let releaseDelete!: () => void;
+      vi.spyOn(backend, 'deleteEdge').mockImplementationOnce(async (id) => {
+        await new Promise<void>((resolve) => {
+          releaseDelete = resolve;
+        });
+        return originalDeleteEdge(id);
+      });
+
+      const deletePromise = state().removeEdge(edge.id);
+      await vi.waitFor(() => expect(releaseDelete).toBeDefined());
+      expect(selectLatestUndoableDeletionKind(state())).toBe('edge');
+
+      const undoPromise = state().undoRemoveEdge();
+      expect(selectLatestUndoableDeletionKind(state())).toBeNull();
+
+      releaseDelete();
+      await Promise.all([deletePromise, undoPromise]);
+
+      const graph = await backend.loadNotebookGraph(state().notebook!.id);
+      expect(graph.edges).toEqual([edge]);
+      expect(state().edges).toEqual([edge]);
     });
   });
 });

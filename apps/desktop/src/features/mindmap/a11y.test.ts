@@ -134,6 +134,7 @@ describe('MindMap accessibility helpers (#185)', () => {
       const edgeDesc = config['edge.a11yDescription.default'];
       expect(edgeDesc).toContain('Return or Space to select this link');
       expect(edgeDesc).toContain('Delete or Forward Delete to remove it');
+      expect(edgeDesc).toContain('Command+Z to undo');
       expect(edgeDesc).toContain('Escape to deselect');
 
       const live = config['node.a11yDescription.ariaLiveMessage']?.({
@@ -152,6 +153,11 @@ describe('MindMap accessibility helpers (#185)', () => {
       expect(nodeDesc).toContain('Enter to edit card');
       expect(nodeDesc).toContain('Backspace or Delete to delete it');
       expect(nodeDesc).toContain('Control+Z to undo');
+
+      const edgeDesc = config['edge.a11yDescription.default'];
+      expect(edgeDesc).toContain('Enter or Space to select this link');
+      expect(edgeDesc).toContain('Backspace or Delete to remove it');
+      expect(edgeDesc).toContain('Control+Z to undo');
     });
   });
 });

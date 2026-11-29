@@ -3000,4 +3000,88 @@ describe('StudyWorkspace', () => {
       }
     });
   });
+
+  describe('card links and link Undo (#183)', () => {
+    it('shows Link deleted · Undo notice, announces in live region, routes Cmd/Ctrl+Z to Undo Delete Link, and interleaves with card deletions', async () => {
+      await renderReady();
+      fireEvent.click(screen.getByRole('button', { name: 'Open' }));
+      await screen.findByRole('button', { name: 'Simulate selection' });
+
+      const linkStatus = screen.getByTestId('link-deleted-status');
+      expect(linkStatus).toHaveTextContent('');
+
+      const a = (await act(async () =>
+        useStudySyncStore.getState().createOwnCard({ title: 'First', position: { x: 40, y: 40 } }),
+      ))!;
+      const b = (await act(async () =>
+        useStudySyncStore
+          .getState()
+          .createOwnCard({ title: 'Second', position: { x: 360, y: 40 } }),
+      ))!;
+      const c = (await act(async () =>
+        useStudySyncStore
+          .getState()
+          .createOwnCard({ title: 'Third', position: { x: 360, y: 220 } }),
+      ))!;
+      await act(async () => {
+        await useStudySyncStore.getState().connectNodes(a.node.id, b.node.id);
+      });
+      const edge = useStudySyncStore
+        .getState()
+        .edges.find((e) => e.sourceNodeId === a.node.id && e.targetNodeId === b.node.id)!;
+
+      // Delete the link -> shows notice, populates status, sets menu command title to Undo Delete Link.
+      await act(async () => {
+        await useStudySyncStore.getState().removeEdge(edge.id);
+      });
+      const linkNotice = await screen.findByTestId('link-deleted-notice');
+      expect(linkNotice).toHaveTextContent('Link deleted');
+      expect(linkStatus).toHaveTextContent('Link deleted');
+      expect(commandState('edit.undoDelete')).toEqual({
+        id: 'edit.undoDelete',
+        enabled: true,
+        title: 'Undo Delete Link',
+      });
+
+      // Click Undo on the notice -> restores the exact link and dismisses the notice.
+      fireEvent.click(within(linkNotice).getByRole('button', { name: 'Undo' }));
+      await waitFor(() => {
+        expect(useStudySyncStore.getState().edges).toContainEqual(edge);
+      });
+      expect(screen.queryByTestId('link-deleted-notice')).not.toBeInTheDocument();
+
+      // Interleaving: delete Card C, then delete Link A->B -> Link takes precedence over Card notice & Undo.
+      await act(async () => {
+        await useStudySyncStore.getState().removeCard(c.card.id);
+      });
+      expect(await screen.findByTestId('card-deleted-notice')).toBeInTheDocument();
+      expect(commandState('edit.undoDelete').title).toBe('Undo Delete Card');
+
+      await act(async () => {
+        await useStudySyncStore.getState().removeEdge(edge.id);
+      });
+      expect(await screen.findByTestId('link-deleted-notice')).toBeInTheDocument();
+      expect(screen.queryByTestId('card-deleted-notice')).not.toBeInTheDocument();
+      expect(commandState('edit.undoDelete').title).toBe('Undo Delete Link');
+
+      // First Cmd+Z restores Link A->B, yielding Undo back to Card C.
+      if (document.activeElement instanceof HTMLElement) {
+        document.activeElement.blur();
+      }
+      forgetRecentCommandRuns();
+      fireEvent.keyDown(window, { key: 'z', code: 'KeyZ', metaKey: true });
+      await waitFor(() => {
+        expect(useStudySyncStore.getState().edges).toContainEqual(edge);
+      });
+      expect(commandState('edit.undoDelete').title).toBe('Undo Delete Card');
+
+      // Second Cmd+Z restores Card C.
+      forgetRecentCommandRuns();
+      fireEvent.keyDown(window, { key: 'z', code: 'KeyZ', metaKey: true });
+      await waitFor(() => {
+        expect(useStudySyncStore.getState().cards.some((card) => card.id === c.card.id)).toBe(true);
+      });
+      expect(commandState('edit.undoDelete').enabled).toBe(false);
+    });
+  });
 });

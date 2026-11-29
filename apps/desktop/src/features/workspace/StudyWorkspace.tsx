@@ -26,6 +26,7 @@ import { LanShareIndicator } from '@/features/lanSync/LanShareIndicator';
 import { MindMapPane } from '@/features/mindmap/MindMapPane';
 import { excerptNoticeText } from '@/features/mindmap/nestingLabel';
 import { useCardDeletedNotice } from '@/features/mindmap/useCardDeletedNotice';
+import { useLinkDeletedNotice } from '@/features/mindmap/useLinkDeletedNotice';
 import { ReaderNotice } from '@/features/reader/ReaderNotice';
 import { ReaderPane } from '@/features/reader/ReaderPane';
 import {
@@ -667,11 +668,13 @@ export function StudyWorkspace() {
       </ReaderNotice>
     ) : null;
   const cardDeleted = useCardDeletedNotice();
+  const linkDeleted = useLinkDeletedNotice();
   const immediateNotice =
-    dropFailureNotice || cardDeleted.notice ? (
+    dropFailureNotice || cardDeleted.notice || linkDeleted.notice ? (
       <>
         {dropFailureNotice}
         {cardDeleted.notice}
+        {linkDeleted.notice}
       </>
     ) : null;
 
@@ -884,6 +887,7 @@ export function StudyWorkspace() {
           className="sr-only"
         />
         {cardDeleted.liveRegion}
+        {linkDeleted.liveRegion}
       </main>
     </ToolbarSlotsContext.Provider>
   );

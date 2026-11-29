@@ -29,16 +29,24 @@ export function useCardDeletedNotice(): { notice: ReactNode; liveRegion: ReactNo
   useEffect(
     () =>
       useStudySyncStore.subscribe((state, previous) => {
-        if (state.deletedCardHistory === previous.deletedCardHistory) return;
-        const snapshot = state.deletedCardHistory.at(-1);
-        if (snapshot && !announced.current.has(snapshot)) {
-          announced.current.add(snapshot);
-          sequence.current += 1;
-          setShown({ snapshot, key: sequence.current });
+        if (state.deletedCardHistory !== previous.deletedCardHistory) {
+          const snapshot = state.deletedCardHistory.at(-1);
+          if (snapshot && !announced.current.has(snapshot)) {
+            announced.current.add(snapshot);
+            sequence.current += 1;
+            setShown({ snapshot, key: sequence.current });
+            return;
+          }
+          // Undone, rolled back, or overtaken: Undo no longer restores this card.
+          setShown((current) => (current && current.snapshot === snapshot ? current : null));
           return;
         }
-        // Undone, rolled back, or overtaken: Undo no longer restores this card.
-        setShown((current) => (current && current.snapshot === snapshot ? current : null));
+        if (state.undoableDeletions !== previous.undoableDeletions) {
+          const latest = state.undoableDeletions.at(-1);
+          if (state.undoableDeletions.length > 0 && latest?.kind !== 'card') {
+            setShown(null);
+          }
+        }
       }),
     [],
   );
