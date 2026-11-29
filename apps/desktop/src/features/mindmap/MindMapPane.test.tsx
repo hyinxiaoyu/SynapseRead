@@ -39,6 +39,7 @@ const card = (id: string): NoteCard => ({
   markdownNotes: '',
   tags: [],
   annotationIds: [],
+  origin: 'excerpt',
   createdAt: '2026-01-01T00:00:00Z',
 });
 
@@ -1422,6 +1423,7 @@ describe('MindMapPane', () => {
           markdownNotes: '',
           tags: [],
           annotationIds: [annParent.id],
+          origin: 'excerpt',
           createdAt: '2026-01-01T00:00:00Z',
         };
         const childCard: NoteCard = {
@@ -1431,6 +1433,7 @@ describe('MindMapPane', () => {
           markdownNotes: 'Important takeaway',
           tags: ['focus', 'routine'],
           annotationIds: [annChild.id],
+          origin: 'excerpt',
           createdAt: '2026-01-01T00:00:00Z',
         };
         const peerCard: NoteCard = {
@@ -1440,6 +1443,7 @@ describe('MindMapPane', () => {
           markdownNotes: '',
           tags: [],
           annotationIds: [],
+          origin: 'excerpt',
           createdAt: '2026-01-01T00:00:00Z',
         };
         const parentNode: MindMapNode = {
@@ -1564,6 +1568,76 @@ describe('MindMapPane', () => {
           Object.defineProperty(HTMLElement.prototype, 'offsetHeight', originalOffsetHeight);
         }
       }
+    });
+  });
+
+  describe('own cards (#186)', () => {
+    it('creates an own card from the empty-canvas hint button via edit.newCard', () => {
+      const createOwnCard = vi.fn(async () => null);
+      seed([], { createOwnCard });
+      render(<MindMapPane open />);
+
+      const hint = screen.getByTestId('mindmap-empty-hint');
+      const newCardButton = within(hint).getByRole('button', { name: 'New Card' });
+      const ran = vi.fn();
+      const stop = onCommandRun(ran);
+      try {
+        fireEvent.click(newCardButton);
+        expect(createOwnCard).toHaveBeenCalledTimes(1);
+        expect(createOwnCard).toHaveBeenCalledWith();
+        expect(ran).toHaveBeenCalledWith('edit.newCard', 'toolbar');
+      } finally {
+        stop();
+      }
+    });
+
+    it('creates an own card at the double-clicked empty-canvas spot without zooming', () => {
+      const createOwnCard = vi.fn(async () => null);
+      seed([node('a', 40, 40)], { createOwnCard });
+      render(<MindMapPane open />);
+
+      const beforeTransform = viewportTransform();
+      const pane = document.querySelector('.react-flow__pane') as HTMLElement;
+      fireEvent.doubleClick(pane, { clientX: 320, clientY: 210 });
+
+      expect(createOwnCard).toHaveBeenCalledTimes(1);
+      expect(createOwnCard).toHaveBeenCalledWith({ position: { x: 320, y: 210 } });
+      expect(viewportTransform()).toBe(beforeTransform);
+    });
+
+    it('opens a canvas context menu with New Card Here on empty-canvas right-click and closes on Esc', () => {
+      const createOwnCard = vi.fn(async () => null);
+      seed([node('a', 40, 40)], { createOwnCard });
+      render(<MindMapPane open />);
+
+      const pane = document.querySelector('.react-flow__pane') as HTMLElement;
+      fireEvent.contextMenu(pane, { clientX: 410, clientY: 180 });
+
+      const menu = screen.getByTestId('canvas-context-menu');
+      expect(within(menu).getByRole('menuitem', { name: 'New Card Here' })).toBeVisible();
+
+      // Esc closes the canvas menu before clearing selection.
+      fireEvent.keyDown(document.activeElement ?? menu, { key: 'Escape', code: 'Escape' });
+      expect(screen.queryByTestId('canvas-context-menu')).toBeNull();
+      expect(createOwnCard).not.toHaveBeenCalled();
+
+      // Re-open and invoke New Card Here -> creates at the right-clicked coordinates.
+      fireEvent.contextMenu(pane, { clientX: 410, clientY: 180 });
+      fireEvent.click(screen.getByRole('menuitem', { name: 'New Card Here' }));
+      expect(screen.queryByTestId('canvas-context-menu')).toBeNull();
+      expect(createOwnCard).toHaveBeenCalledTimes(1);
+      expect(createOwnCard).toHaveBeenCalledWith({ position: { x: 410, y: 180 } });
+    });
+
+    it('handles the edit.newCard command even while the MindMap pane is collapsed', () => {
+      const createOwnCard = vi.fn(async () => null);
+      seed([node('a', 40, 40)], { createOwnCard, nestingTargetNodeId: 'a' });
+      render(<MindMapPane open={false} />);
+
+      const ok = runCommand('edit.newCard', 'menu');
+      expect(ok).toBe(true);
+      expect(createOwnCard).toHaveBeenCalledTimes(1);
+      expect(createOwnCard).toHaveBeenCalledWith();
     });
   });
 });

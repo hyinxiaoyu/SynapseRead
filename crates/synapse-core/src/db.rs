@@ -12,12 +12,12 @@ use uuid::Uuid;
 use crate::captures::{CaptureStore, decode_capture};
 use crate::domain::{
     AnchorLocation, Annotation, AnnotationPatch, AnnotationStyle, Bookmark, BookmarkImportReport,
-    BookmarkSkipReason, CardPatch, CreateAnnotationInput, CreateBookmarkInput,
-    CreateCardForAnnotationInput, CreateExcerptInput, CreatedCard, CreatedExcerpt, CursorSnapshot,
-    DeletedCard, Document, DocumentFormat, DocumentSourceState, DocumentSourceStatus,
-    ExportBookmark, ExportCatalogBook, ExportPosition, ImportBookmarkEntry, ImportDocumentResult,
-    ImportLimits, MindMapEdge, MindMapNode, NodeLayoutPatch, NoteCard, NotebookGraph,
-    PageTransition, PdfDisplayMode, PdfLayout, PdfZoomMode, ReadingPreferences,
+    BookmarkSkipReason, CardOrigin, CardPatch, CreateAnnotationInput, CreateBookmarkInput,
+    CreateCardForAnnotationInput, CreateCardInput, CreateExcerptInput, CreatedCard, CreatedExcerpt,
+    CursorSnapshot, DeletedCard, Document, DocumentFormat, DocumentSourceState,
+    DocumentSourceStatus, ExportBookmark, ExportCatalogBook, ExportPosition, ImportBookmarkEntry,
+    ImportDocumentResult, ImportLimits, MindMapEdge, MindMapNode, NodeLayoutPatch, NoteCard,
+    NotebookGraph, PageTransition, PdfDisplayMode, PdfLayout, PdfZoomMode, ReadingPreferences,
     RelinkDocumentResult, ReplaceCursorResult, RestoredAnnotation, RestoredCard,
     ScrollPageTransition, SkippedBookmark, StudyNotebook, Viewport, WorkspacePaneLayout,
     WorkspaceSession, sanitize_import_title, sanitize_single_line, truncate_chars,
@@ -49,6 +49,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0016_document_hidden_from_recent.sql"),
     include_str!("../migrations/0017_document_display_title.sql"),
     include_str!("../migrations/0018_annotation_location_label.sql"),
+    include_str!("../migrations/0019_card_origin.sql"),
 ];
 
 const CARD_TITLE_MAX_CHARS: usize = 80;
@@ -777,11 +778,12 @@ impl Database {
 
         let card_id = new_id();
         tx.execute(
-            "INSERT INTO note_cards (id, notebook_id, title) VALUES (?1, ?2, ?3)",
+            "INSERT INTO note_cards (id, notebook_id, title, origin) VALUES (?1, ?2, ?3, ?4)",
             params![
                 card_id,
                 input.notebook_id,
-                card_title(input.excerpt_text.as_deref(), location_label.as_deref())
+                card_title(input.excerpt_text.as_deref(), location_label.as_deref()),
+                CardOrigin::Excerpt.as_str(),
             ],
         )?;
         tx.execute(
@@ -904,39 +906,29 @@ impl Database {
 
         let card_id = new_id();
         tx.execute(
-            "INSERT INTO note_cards (id, notebook_id, title, markdown_notes)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![card_id, input.notebook_id, title, markdown_notes],
+            "INSERT INTO note_cards (id, notebook_id, title, markdown_notes, origin)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                card_id,
+                input.notebook_id,
+                title,
+                markdown_notes,
+                CardOrigin::Excerpt.as_str(),
+            ],
         )?;
         tx.execute(
             "INSERT INTO card_annotations (card_id, annotation_id) VALUES (?1, ?2)",
             params![card_id, annotation.id],
         )?;
 
-        let node_id = new_id();
-        tx.execute(
-            "INSERT INTO mindmap_nodes (id, notebook_id, card_id, parent_node_id, pos_x, pos_y)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                node_id,
-                input.notebook_id,
-                card_id,
-                input.parent_node_id,
-                input.pos_x,
-                input.pos_y,
-            ],
+        let (node, edge) = insert_card_node(
+            &tx,
+            &input.notebook_id,
+            &card_id,
+            input.parent_node_id.as_deref(),
+            input.pos_x,
+            input.pos_y,
         )?;
-
-        let edge = match &input.parent_node_id {
-            Some(parent_id) => Some(insert_edge(
-                &tx,
-                &input.notebook_id,
-                parent_id,
-                &node_id,
-                None,
-            )?),
-            None => None,
-        };
 
         let mut card = tx.query_row(
             &format!("{CARD_SELECT} WHERE id = ?1"),
@@ -944,10 +936,54 @@ impl Database {
             map_card,
         )?;
         card.annotation_ids = vec![annotation.id];
-        let node = tx.query_row(
-            &format!("{NODE_SELECT} WHERE id = ?1"),
-            [&node_id],
-            map_node,
+
+        tx.commit()?;
+        Ok(CreatedCard { card, node, edge })
+    }
+
+    /// Creates a reader-authored `NoteCard` (`origin = 'own'`), its `MindMapNode`,
+    /// and any parent edge in one transaction (#186).
+    ///
+    /// Rejects blank titles, non-finite coordinates, unknown notebooks, and
+    /// missing or cross-notebook parent nodes.
+    pub fn create_card(&mut self, input: &CreateCardInput) -> CoreResult<CreatedCard> {
+        if !input.pos_x.is_finite() || !input.pos_y.is_finite() {
+            return Err(CoreError::InvalidGraph(
+                "node position must be finite".to_owned(),
+            ));
+        }
+        let title = input.title.trim();
+        if title.is_empty() {
+            return Err(CoreError::InvalidGraph(
+                "card title cannot be empty".to_owned(),
+            ));
+        }
+
+        let tx = self.conn.transaction()?;
+        check_notebook_exists(&tx, &input.notebook_id)?;
+        if let Some(parent_id) = &input.parent_node_id {
+            check_node_in_notebook(&tx, parent_id, &input.notebook_id)?;
+        }
+
+        let card_id = new_id();
+        tx.execute(
+            "INSERT INTO note_cards (id, notebook_id, title, origin) VALUES (?1, ?2, ?3, ?4)",
+            params![card_id, input.notebook_id, title, CardOrigin::Own.as_str()],
+        )?;
+
+        let (node, edge) = insert_card_node(
+            &tx,
+            &input.notebook_id,
+            &card_id,
+            input.parent_node_id.as_deref(),
+            input.pos_x,
+            input.pos_y,
+        )?;
+
+        let card = tx.query_row(
+            &format!("{CARD_SELECT} WHERE id = ?1"),
+            [&card_id],
+            map_card,
         )?;
 
         tx.commit()?;
@@ -1333,14 +1369,16 @@ impl Database {
 
         let tags_json = serde_json::to_string(&snapshot.card.tags)?;
         tx.execute(
-            "INSERT INTO note_cards (id, notebook_id, title, markdown_notes, tags_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO note_cards
+                 (id, notebook_id, title, markdown_notes, tags_json, origin, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 snapshot.card.id,
                 snapshot.card.notebook_id,
                 snapshot.card.title,
                 snapshot.card.markdown_notes,
                 tags_json,
+                snapshot.card.origin.as_str(),
                 snapshot.card.created_at,
             ],
         )?;
@@ -2416,6 +2454,34 @@ fn check_node_in_notebook(
     Ok(())
 }
 
+fn insert_card_node(
+    tx: &Transaction<'_>,
+    notebook_id: &str,
+    card_id: &str,
+    parent_node_id: Option<&str>,
+    pos_x: f64,
+    pos_y: f64,
+) -> CoreResult<(MindMapNode, Option<MindMapEdge>)> {
+    let node_id = new_id();
+    tx.execute(
+        "INSERT INTO mindmap_nodes (id, notebook_id, card_id, parent_node_id, pos_x, pos_y)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![node_id, notebook_id, card_id, parent_node_id, pos_x, pos_y],
+    )?;
+
+    let edge = match parent_node_id {
+        Some(parent_id) => Some(insert_edge(tx, notebook_id, parent_id, &node_id, None)?),
+        None => None,
+    };
+
+    let node = tx.query_row(
+        &format!("{NODE_SELECT} WHERE id = ?1"),
+        [&node_id],
+        map_node,
+    )?;
+    Ok((node, edge))
+}
+
 fn insert_edge(
     tx: &Transaction<'_>,
     notebook_id: &str,
@@ -2743,7 +2809,7 @@ fn map_pdf_layout(row: &Row<'_>) -> rusqlite::Result<PdfLayout> {
 }
 
 const CARD_SELECT: &str =
-    "SELECT id, notebook_id, title, markdown_notes, tags_json, created_at FROM note_cards";
+    "SELECT id, notebook_id, title, markdown_notes, tags_json, origin, created_at FROM note_cards";
 
 /// `annotation_ids` is left empty; callers fill it from the join table.
 fn map_card(row: &Row<'_>) -> rusqlite::Result<NoteCard> {
@@ -2754,7 +2820,8 @@ fn map_card(row: &Row<'_>) -> rusqlite::Result<NoteCard> {
         markdown_notes: row.get(3)?,
         tags: json_column(row, 4)?,
         annotation_ids: Vec::new(),
-        created_at: row.get(5)?,
+        origin: CardOrigin::from_column(&row.get::<_, String>(5)?),
+        created_at: row.get(6)?,
     })
 }
 
@@ -2911,6 +2978,7 @@ mod tests {
                     "markdown_notes",
                     "tags_json",
                     "created_at",
+                    "origin",
                 ],
             ),
             ("card_annotations", &["card_id", "annotation_id"]),
@@ -7033,5 +7101,211 @@ mod tests {
             })
             .unwrap();
         assert_eq!(repromoted.card.annotation_ids, vec![highlight.id]);
+    }
+
+    #[test]
+    fn migration_0019_adds_card_origin_and_preserves_existing_cards_as_excerpt() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_v18.sqlite3");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+            for (version, sql) in (1_u32..).zip(&MIGRATIONS[..18]) {
+                conn.execute_batch(sql).unwrap();
+                conn.pragma_update(None, "user_version", version).unwrap();
+            }
+            conn.execute(
+                "INSERT INTO study_notebooks (id, title) VALUES ('nb-1', 'Study')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO note_cards (id, notebook_id, title, markdown_notes)
+                 VALUES ('card-1', 'nb-1', 'Existing excerpt card', 'notes')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let db = Database::open(&db_path).unwrap();
+        assert_eq!(db.schema_version().unwrap() as usize, MIGRATIONS.len());
+        let graph = db.load_notebook_graph("nb-1").unwrap();
+        assert_eq!(graph.cards.len(), 1);
+        assert_eq!(graph.cards[0].id, "card-1");
+        assert_eq!(graph.cards[0].origin, CardOrigin::Excerpt);
+        assert_eq!(graph.cards[0].markdown_notes, "notes");
+    }
+
+    #[test]
+    fn create_card_creates_own_cards_validates_nests_excerpts_and_survives_relaunch_and_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("own_cards.sqlite3");
+        let doc_path = dir.path().join("habits.txt");
+        std::fs::write(&doc_path, "Cue, craving, response, reward.").unwrap();
+
+        let (notebook_id, own_card_id, own_node_id, excerpt_node_id) = {
+            let mut db = Database::open(&db_path).unwrap();
+            let doc = db.register_document(&doc_path).unwrap();
+            let nb = db.create_notebook("Habits").unwrap();
+            let other_nb = db.create_notebook("Other").unwrap();
+
+            // Validation: blank title, non-finite coords, unknown notebook, unknown/cross-notebook parent.
+            assert!(matches!(
+                db.create_card(&CreateCardInput {
+                    notebook_id: nb.id.clone(),
+                    title: "   \n\t  ".to_owned(),
+                    parent_node_id: None,
+                    pos_x: 0.0,
+                    pos_y: 0.0,
+                }),
+                Err(CoreError::InvalidGraph(_))
+            ));
+            assert!(matches!(
+                db.create_card(&CreateCardInput {
+                    notebook_id: nb.id.clone(),
+                    title: "Topic".to_owned(),
+                    parent_node_id: None,
+                    pos_x: f64::NAN,
+                    pos_y: 0.0,
+                }),
+                Err(CoreError::InvalidGraph(_))
+            ));
+            assert!(matches!(
+                db.create_card(&CreateCardInput {
+                    notebook_id: "missing-nb".to_owned(),
+                    title: "Topic".to_owned(),
+                    parent_node_id: None,
+                    pos_x: 0.0,
+                    pos_y: 0.0,
+                }),
+                Err(CoreError::NotFound {
+                    entity: "notebook",
+                    ..
+                })
+            ));
+            assert!(matches!(
+                db.create_card(&CreateCardInput {
+                    notebook_id: nb.id.clone(),
+                    title: "Topic".to_owned(),
+                    parent_node_id: Some("missing-node".to_owned()),
+                    pos_x: 0.0,
+                    pos_y: 0.0,
+                }),
+                Err(CoreError::NotFound { entity: "node", .. })
+            ));
+
+            let other_root = db
+                .create_card(&CreateCardInput {
+                    notebook_id: other_nb.id.clone(),
+                    title: "Foreign root".to_owned(),
+                    parent_node_id: None,
+                    pos_x: 0.0,
+                    pos_y: 0.0,
+                })
+                .unwrap();
+            assert!(matches!(
+                db.create_card(&CreateCardInput {
+                    notebook_id: nb.id.clone(),
+                    title: "Cross-notebook child".to_owned(),
+                    parent_node_id: Some(other_root.node.id.clone()),
+                    pos_x: 0.0,
+                    pos_y: 0.0,
+                }),
+                Err(CoreError::InvalidGraph(_))
+            ));
+
+            // Create a root own card; surrounding whitespace is trimmed.
+            let own = db
+                .create_card(&CreateCardInput {
+                    notebook_id: nb.id.clone(),
+                    title: "  Why do habits stick?  ".to_owned(),
+                    parent_node_id: None,
+                    pos_x: 120.0,
+                    pos_y: 80.0,
+                })
+                .unwrap();
+            assert_eq!(own.card.title, "Why do habits stick?");
+            assert_eq!(own.card.origin, CardOrigin::Own);
+            assert!(own.card.annotation_ids.is_empty());
+            assert_eq!(own.node.parent_node_id, None);
+            assert_eq!(own.node.pos_x, 120.0);
+            assert_eq!(own.node.pos_y, 80.0);
+            assert!(own.edge.is_none());
+
+            // Nest both a child own card and an excerpt under the own card.
+            let nested_own = db
+                .create_card(&CreateCardInput {
+                    notebook_id: nb.id.clone(),
+                    title: "Loop stages".to_owned(),
+                    parent_node_id: Some(own.node.id.clone()),
+                    pos_x: 440.0,
+                    pos_y: 80.0,
+                })
+                .unwrap();
+            assert_eq!(nested_own.card.origin, CardOrigin::Own);
+            assert_eq!(nested_own.node.parent_node_id, Some(own.node.id.clone()));
+            let nested_edge = nested_own.edge.as_ref().unwrap();
+            assert_eq!(nested_edge.source_node_id, own.node.id);
+            assert_eq!(nested_edge.target_node_id, nested_own.node.id);
+
+            let excerpt = db
+                .create_excerpt(&CreateExcerptInput {
+                    document_id: doc.id,
+                    notebook_id: nb.id.clone(),
+                    anchor: txt_anchor(),
+                    excerpt_text: Some("Cue, craving".to_owned()),
+                    excerpt_image_png: None,
+                    color: "#fde047".to_owned(),
+                    parent_node_id: Some(own.node.id.clone()),
+                    pos_x: 440.0,
+                    pos_y: 220.0,
+                    location_label: None,
+                    expected_file_hash: None,
+                })
+                .unwrap();
+            assert_eq!(excerpt.card.origin, CardOrigin::Excerpt);
+            assert_eq!(excerpt.node.parent_node_id, Some(own.node.id.clone()));
+
+            // Update notes/tags on the own card, delete it, then restore via Undo.
+            db.update_card(
+                &own.card.id,
+                &CardPatch {
+                    title: None,
+                    markdown_notes: Some("My synthesis".to_owned()),
+                    tags: Some(vec!["habits".to_owned()]),
+                },
+            )
+            .unwrap();
+            let deleted = db.delete_card(&own.card.id).unwrap();
+            assert_eq!(deleted.rerooted_child_node_ids.len(), 2);
+
+            let restored = db.restore_card(&own.card.id).unwrap();
+            assert_eq!(restored.card.origin, CardOrigin::Own);
+            assert_eq!(restored.card.markdown_notes, "My synthesis");
+            assert_eq!(restored.card.tags, vec!["habits"]);
+            assert!(restored.card.annotation_ids.is_empty());
+            assert_eq!(restored.reparented_children.len(), 2);
+            assert_eq!(restored.edges.len(), 2);
+
+            (nb.id, own.card.id, own.node.id, excerpt.node.id)
+        };
+
+        // Reopen database (relaunch): own card keeps origin = Own and its children.
+        let reopened = Database::open(&db_path).unwrap();
+        let graph = reopened.load_notebook_graph(&notebook_id).unwrap();
+        let own_card = graph.cards.iter().find(|c| c.id == own_card_id).unwrap();
+        assert_eq!(own_card.origin, CardOrigin::Own);
+        assert!(own_card.annotation_ids.is_empty());
+        assert_eq!(own_card.markdown_notes, "My synthesis");
+        let excerpt_node = graph
+            .nodes
+            .iter()
+            .find(|n| n.id == excerpt_node_id)
+            .unwrap();
+        assert_eq!(
+            excerpt_node.parent_node_id.as_deref(),
+            Some(own_node_id.as_str())
+        );
     }
 }

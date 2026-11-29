@@ -122,6 +122,7 @@ describe('CardNode source', () => {
           markdownNotes: '',
           tags: [],
           annotationIds: ['ann-1'],
+          origin: 'excerpt',
           createdAt: '2026-01-01T00:00:00Z',
         },
       ],
@@ -201,6 +202,7 @@ describe('CardNode source', () => {
           markdownNotes: '',
           tags: [],
           annotationIds: ['ann-legacy'],
+          origin: 'excerpt',
           createdAt: '2026-01-01T00:00:00Z',
         },
       ],
@@ -302,6 +304,7 @@ describe('CardNode face content (#118)', () => {
           markdownNotes: '## Key idea\n\n**Foxes** are [very quick](https://example.com) animals.',
           tags: ['animals', 'speed', 'biology', 'mammals', 'extra'],
           annotationIds: [],
+          origin: 'excerpt',
           createdAt: '2026-01-01T00:00:00Z',
         },
       ],
@@ -342,6 +345,7 @@ describe('CardNode face content (#118)', () => {
           markdownNotes: '   \n  ',
           tags: [],
           annotationIds: [],
+          origin: 'excerpt',
           createdAt: '2026-01-01T00:00:00Z',
         },
       ],
@@ -388,6 +392,7 @@ describe('CardNode face content (#118)', () => {
           markdownNotes: '',
           tags: [],
           annotationIds: ['ann-img'],
+          origin: 'excerpt',
           createdAt: '2026-01-01T00:00:00Z',
         },
       ],
@@ -441,6 +446,7 @@ describe('CardNode face content (#118)', () => {
           markdownNotes: '',
           tags: [],
           annotationIds: ['ann-missing'],
+          origin: 'excerpt',
           createdAt: '2026-01-01T00:00:00Z',
         },
       ],
@@ -454,5 +460,43 @@ describe('CardNode face content (#118)', () => {
 
   it('flattens Markdown formatting cleanly', () => {
     expect(summarizeMarkdownNotes('> - **Bold** and `code`')).toBe('Bold and code');
+  });
+
+  it('shows neither a jump button nor Source removed for an own card (#186)', () => {
+    useStudySyncStore.setState({
+      cards: [
+        {
+          id: 'card-own',
+          notebookId: 'nb-1',
+          title: 'Why do habits stick?',
+          markdownNotes: 'Synthesized across three books.',
+          tags: ['habits'],
+          annotationIds: [],
+          origin: 'own',
+          createdAt: '2026-01-01T00:00:00Z',
+        },
+      ],
+      nodes: [
+        {
+          id: 'node-own',
+          notebookId: 'nb-1',
+          cardId: 'card-own',
+          parentNodeId: null,
+          posX: 0,
+          posY: 0,
+          isCollapsed: false,
+          style: null,
+        },
+      ],
+    });
+    renderCard('node-own', 'card-own', false);
+
+    expect(screen.getByText('Why do habits stick?')).toBeVisible();
+    expect(screen.getByTestId('card-notes-preview')).toHaveTextContent(
+      'Synthesized across three books.',
+    );
+    expect(screen.queryByTestId('card-source-removed')).toBeNull();
+    expect(screen.queryByTestId('card-source-attribution')).toBeNull();
+    expect(screen.queryByRole('button', { name: /Jump to source/i })).toBeNull();
   });
 });

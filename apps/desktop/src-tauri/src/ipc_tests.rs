@@ -2721,3 +2721,113 @@ fn create_card_for_annotation_round_trips_over_ipc() {
     assert_eq!(restored["cards"][0]["id"], root["card"]["id"]);
     assert_eq!(restored["cards"][0]["annotationIds"], json!([first["id"]]));
 }
+
+#[test]
+fn create_card_round_trips_over_ipc() {
+    let h = Harness::new();
+    let document = h.register("habits.txt", "Cue, craving, response, reward.");
+    let notebook = h.ok("create_notebook", json!({ "title": "Habits" }));
+
+    let own = h.ok(
+        "create_card",
+        json!({ "input": {
+            "notebookId": notebook["id"],
+            "title": "Why do habits stick?",
+            "parentNodeId": null,
+            "posX": 140.0,
+            "posY": 90.0,
+        }}),
+    );
+    assert_eq!(own["card"]["title"], "Why do habits stick?");
+    assert_eq!(own["card"]["origin"], "own");
+    assert_eq!(own["card"]["annotationIds"], json!([]));
+    assert_eq!(own["node"]["parentNodeId"], Value::Null);
+    assert_eq!(own["node"]["posX"], 140.0);
+    assert_eq!(own["node"]["posY"], 90.0);
+    assert_eq!(own["edge"], Value::Null);
+
+    let nested = h.ok(
+        "create_card",
+        json!({ "input": {
+            "notebookId": notebook["id"],
+            "title": "Cue-response loop",
+            "parentNodeId": own["node"]["id"],
+            "posX": 460.0,
+            "posY": 90.0,
+        }}),
+    );
+    assert_eq!(nested["card"]["origin"], "own");
+    assert_eq!(nested["node"]["parentNodeId"], own["node"]["id"]);
+    assert_eq!(nested["edge"]["sourceNodeId"], own["node"]["id"]);
+    assert_eq!(nested["edge"]["targetNodeId"], nested["node"]["id"]);
+
+    // Nest an excerpt under the own card and check origin distinction on graph load.
+    let excerpt = h.ok(
+        "create_excerpt",
+        json!({ "input": {
+            "documentId": document["id"],
+            "notebookId": notebook["id"],
+            "anchor": { "format": "txt", "startByteOffset": 0, "endByteOffset": 12, "lineIndex": 0 },
+            "excerptText": "Cue, craving",
+            "excerptImagePng": null,
+            "color": "#fde047",
+            "parentNodeId": own["node"]["id"],
+            "posX": 460.0,
+            "posY": 230.0,
+        }}),
+    );
+    assert_eq!(excerpt["card"]["origin"], "excerpt");
+
+    let graph = h.ok(
+        "load_notebook_graph",
+        json!({ "notebookId": notebook["id"] }),
+    );
+    let cards = graph["cards"].as_array().unwrap();
+    assert_eq!(cards.len(), 3);
+    assert_eq!(
+        cards.iter().find(|c| c["id"] == own["card"]["id"]).unwrap()["origin"],
+        "own"
+    );
+    assert_eq!(
+        cards
+            .iter()
+            .find(|c| c["id"] == excerpt["card"]["id"])
+            .unwrap()["origin"],
+        "excerpt"
+    );
+
+    // Delete and Undo restore preserves `origin: "own"`.
+    h.ok("delete_card", json!({ "cardId": own["card"]["id"] }));
+    let restored = h.ok("restore_card", json!({ "cardId": own["card"]["id"] }));
+    assert_eq!(restored["card"]["origin"], "own");
+    assert_eq!(restored["reparentedChildren"].as_array().unwrap().len(), 2);
+
+    // Validation errors match core codes.
+    let blank_err = h
+        .call(
+            "create_card",
+            json!({ "input": {
+                "notebookId": notebook["id"],
+                "title": "   ",
+                "parentNodeId": null,
+                "posX": 0.0,
+                "posY": 0.0,
+            }}),
+        )
+        .unwrap_err();
+    assert_eq!(blank_err["code"], "invalid_graph");
+
+    let missing_nb_err = h
+        .call(
+            "create_card",
+            json!({ "input": {
+                "notebookId": "missing",
+                "title": "Topic",
+                "parentNodeId": null,
+                "posX": 0.0,
+                "posY": 0.0,
+            }}),
+        )
+        .unwrap_err();
+    assert_eq!(missing_nb_err["code"], "not_found");
+}

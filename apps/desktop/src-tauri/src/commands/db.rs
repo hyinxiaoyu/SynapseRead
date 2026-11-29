@@ -8,9 +8,9 @@ use synapse_core::fs_reader::hash_file;
 
 use synapse_core::domain::{
     AnchorLocation, Annotation, AnnotationPatch, Bookmark, CardPatch, CreateAnnotationInput,
-    CreateBookmarkInput, CreateCardForAnnotationInput, CreateExcerptInput, CreatedCard,
-    CreatedExcerpt, DeletedCard, Document, DocumentSourceStatus, MindMapEdge, NodeLayoutPatch,
-    NoteCard, NotebookGraph, PdfLayout, ReadingPreferences, RelinkDocumentResult,
+    CreateBookmarkInput, CreateCardForAnnotationInput, CreateCardInput, CreateExcerptInput,
+    CreatedCard, CreatedExcerpt, DeletedCard, Document, DocumentSourceStatus, MindMapEdge,
+    NodeLayoutPatch, NoteCard, NotebookGraph, PdfLayout, ReadingPreferences, RelinkDocumentResult,
     RestoredAnnotation, RestoredCard, StudyNotebook, Viewport, WorkspaceSession,
 };
 use tauri::{AppHandle, Manager, Runtime, State};
@@ -97,6 +97,11 @@ pub fn create_excerpt(
     state: State<'_, AppState>,
 ) -> IpcResult<CreatedExcerpt> {
     Ok(state.database()?.create_excerpt(&input)?)
+}
+
+#[tauri::command]
+pub fn create_card(input: CreateCardInput, state: State<'_, AppState>) -> IpcResult<CreatedCard> {
+    Ok(state.database()?.create_card(&input)?)
 }
 
 #[tauri::command]

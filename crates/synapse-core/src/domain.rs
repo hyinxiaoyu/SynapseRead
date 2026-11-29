@@ -488,6 +488,31 @@ pub struct AnnotationPatch {
     pub style: Option<AnnotationStyle>,
 }
 
+/// How a card was created: from a document excerpt or directly by the reader (#186).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CardOrigin {
+    #[default]
+    Excerpt,
+    Own,
+}
+
+impl CardOrigin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Excerpt => "excerpt",
+            Self::Own => "own",
+        }
+    }
+
+    pub fn from_column(value: &str) -> Self {
+        match value {
+            "own" => Self::Own,
+            _ => Self::Excerpt,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NoteCard {
@@ -498,6 +523,8 @@ pub struct NoteCard {
     pub tags: Vec<String>,
     /// Ordered by excerpt creation time; more than one after a merge.
     pub annotation_ids: Vec<String>,
+    #[serde(default)]
+    pub origin: CardOrigin,
     pub created_at: String,
 }
 
@@ -569,6 +596,17 @@ pub struct CreatedExcerpt {
     pub edge: Option<MindMapEdge>,
 }
 
+/// Input for creating a reader-authored MindMap card without a source excerpt (#186).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreateCardInput {
+    pub notebook_id: String,
+    pub title: String,
+    pub parent_node_id: Option<String>,
+    pub pos_x: f64,
+    pub pos_y: f64,
+}
+
 /// Input for sending an existing highlight or underline to the MindMap (#124).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -580,7 +618,7 @@ pub struct CreateCardForAnnotationInput {
     pub pos_y: f64,
 }
 
-/// The rows created when an existing annotation is promoted to a MindMap card (#124).
+/// The rows created for a new MindMap card (either an own card or a promoted annotation).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreatedCard {

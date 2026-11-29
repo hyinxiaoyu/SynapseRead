@@ -1752,4 +1752,112 @@ describe('memory backend card delete and restore', () => {
     expect(restored.cards.map((c) => c.id)).toEqual([root.card.id]);
     expect(restored.cards[0]?.annotationIds).toEqual([highlight.id]);
   });
+
+  it('creates own cards, validates inputs, nests excerpts under them, and preserves origin across delete/restore (#186)', async () => {
+    const backend = createMemoryBackend({
+      library: { '/books/habits.txt': new TextEncoder().encode('Cue, craving, response, reward.') },
+    });
+    const doc = (await backend.pickDocument())!;
+    const nb = await backend.createNotebook('Habits');
+    const otherNb = await backend.createNotebook('Other');
+
+    // Validation matches core.
+    await expect(
+      backend.createCard({
+        notebookId: nb.id,
+        title: '   \n\t  ',
+        parentNodeId: null,
+        posX: 0,
+        posY: 0,
+      }),
+    ).rejects.toMatchObject({ code: 'invalid_graph' });
+    await expect(
+      backend.createCard({
+        notebookId: nb.id,
+        title: 'Topic',
+        parentNodeId: null,
+        posX: Number.NaN,
+        posY: 0,
+      }),
+    ).rejects.toMatchObject({ code: 'invalid_graph' });
+    await expect(
+      backend.createCard({
+        notebookId: 'missing',
+        title: 'Topic',
+        parentNodeId: null,
+        posX: 0,
+        posY: 0,
+      }),
+    ).rejects.toMatchObject({ code: 'not_found' });
+    await expect(
+      backend.createCard({
+        notebookId: nb.id,
+        title: 'Topic',
+        parentNodeId: 'missing-node',
+        posX: 0,
+        posY: 0,
+      }),
+    ).rejects.toMatchObject({ code: 'not_found' });
+
+    const foreign = await backend.createCard({
+      notebookId: otherNb.id,
+      title: 'Foreign',
+      parentNodeId: null,
+      posX: 0,
+      posY: 0,
+    });
+    await expect(
+      backend.createCard({
+        notebookId: nb.id,
+        title: 'Cross-notebook child',
+        parentNodeId: foreign.node.id,
+        posX: 0,
+        posY: 0,
+      }),
+    ).rejects.toMatchObject({ code: 'invalid_graph' });
+
+    const own = await backend.createCard({
+      notebookId: nb.id,
+      title: '  Why do habits stick?  ',
+      parentNodeId: null,
+      posX: 120,
+      posY: 80,
+    });
+    expect(own.card.title).toBe('Why do habits stick?');
+    expect(own.card.origin).toBe('own');
+    expect(own.card.annotationIds).toEqual([]);
+    expect(own.edge).toBeNull();
+
+    const childOwn = await backend.createCard({
+      notebookId: nb.id,
+      title: 'Loop stages',
+      parentNodeId: own.node.id,
+      posX: 440,
+      posY: 80,
+    });
+    expect(childOwn.card.origin).toBe('own');
+    expect(childOwn.edge?.sourceNodeId).toBe(own.node.id);
+    expect(childOwn.edge?.targetNodeId).toBe(childOwn.node.id);
+
+    const excerpt = await backend.createExcerpt({
+      documentId: doc.id,
+      notebookId: nb.id,
+      anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 12, lineIndex: 0 },
+      excerptText: 'Cue, craving',
+      excerptImagePng: null,
+      color: '#fde047',
+      parentNodeId: own.node.id,
+      posX: 440,
+      posY: 220,
+    });
+    expect(excerpt.card.origin).toBe('excerpt');
+
+    // Delete + restore preserves `origin: 'own'` and re-attaches children.
+    const deleted = await backend.deleteCard(own.card.id);
+    expect(deleted.rerootedChildNodeIds).toHaveLength(2);
+    const restored = await backend.restoreCard(own.card.id);
+    expect(restored.card.origin).toBe('own');
+    expect(restored.card.annotationIds).toEqual([]);
+    expect(restored.reparentedChildren).toHaveLength(2);
+  });
 });

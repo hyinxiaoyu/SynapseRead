@@ -818,6 +818,7 @@ export function createMemoryBackendWithPreview({
         markdownNotes: '',
         tags: [],
         annotationIds: [annotation.id],
+        origin: 'excerpt',
         createdAt: now(),
       };
       const node: MindMapNode = {
@@ -845,6 +846,58 @@ export function createMemoryBackendWithPreview({
       nodes.set(node.id, node);
       if (edge) edges.set(edge.id, edge);
       return { annotation, card, node, edge };
+    },
+
+    async createCard(input) {
+      if (!Number.isFinite(input.posX) || !Number.isFinite(input.posY)) {
+        throw fail('invalid_graph', 'node position must be finite');
+      }
+      const title = input.title.trim();
+      if (!title) {
+        throw fail('invalid_graph', 'card title cannot be empty');
+      }
+      require(notebooks, input.notebookId, 'notebook');
+      if (input.parentNodeId) {
+        const parent = require(nodes, input.parentNodeId, 'node');
+        if (parent.notebookId !== input.notebookId) {
+          throw fail('invalid_graph', `node ${input.parentNodeId} belongs to another notebook`);
+        }
+      }
+
+      const card: NoteCard = {
+        id: crypto.randomUUID(),
+        notebookId: input.notebookId,
+        title,
+        markdownNotes: '',
+        tags: [],
+        annotationIds: [],
+        origin: 'own',
+        createdAt: now(),
+      };
+      const node: MindMapNode = {
+        id: crypto.randomUUID(),
+        notebookId: input.notebookId,
+        cardId: card.id,
+        parentNodeId: input.parentNodeId,
+        posX: input.posX,
+        posY: input.posY,
+        isCollapsed: false,
+        style: null,
+      };
+      const edge: MindMapEdge | null = input.parentNodeId
+        ? {
+            id: crypto.randomUUID(),
+            notebookId: input.notebookId,
+            sourceNodeId: input.parentNodeId,
+            targetNodeId: node.id,
+            label: null,
+          }
+        : null;
+
+      cards.set(card.id, card);
+      nodes.set(node.id, node);
+      if (edge) edges.set(edge.id, edge);
+      return { card, node, edge };
     },
 
     async createCardForAnnotation(input) {
@@ -875,6 +928,7 @@ export function createMemoryBackendWithPreview({
         markdownNotes: annotation.note?.trim() ?? '',
         tags: [],
         annotationIds: [annotation.id],
+        origin: 'excerpt',
         createdAt: now(),
       };
       const node: MindMapNode = {

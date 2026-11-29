@@ -12,10 +12,12 @@ import {
   useReactFlow,
   useStore,
 } from '@xyflow/react';
-import { Link2, Pencil, Trash2 } from 'lucide-react';
+import { Link2, Pencil, Plus, Trash2 } from 'lucide-react';
 import {
   type FocusEvent as ReactFocusEvent,
   type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+  type RefObject,
   useCallback,
   useEffect,
   useMemo,
@@ -23,7 +25,8 @@ import {
   useState,
 } from 'react';
 
-import { commandDefinition, formatShortcut } from '@/features/commands/commands';
+import { Button } from '@/components/ui/button';
+import { commandDefinition, commandTooltip, formatShortcut } from '@/features/commands/commands';
 import { ESCAPE_LAYER, useEscapeLayer } from '@/features/commands/escape';
 import { isEditableShortcutTarget, runCommand, useCommands } from '@/features/commands/registry';
 import { cardAriaLabel, edgeAriaLabel, mindMapAriaLabelConfig } from '@/features/mindmap/a11y';
@@ -46,11 +49,9 @@ const UNMEASURED_CARD = { width: 240, height: 96 };
 /** Coalesces rapid arrow-key nudges into one layout write (#182). */
 export const KEYBOARD_MOVE_COMMIT_DEBOUNCE_MS = 300;
 
-interface CardMenuState {
-  nodeId: string;
-  x: number;
-  y: number;
-}
+type CanvasMenuState =
+  | { kind: 'card'; nodeId: string; x: number; y: number }
+  | { kind: 'pane'; x: number; y: number; flowX: number; flowY: number };
 
 interface ActiveDrag {
   origin: { posX: number; posY: number };
@@ -107,6 +108,7 @@ export function MindMapPane({
   open: boolean;
   inspectorOpen?: boolean;
 }) {
+  const notebook = useStudySyncStore((state) => state.notebook);
   const nodes = useStudySyncStore((state) => state.nodes);
   const cards = useStudySyncStore((state) => state.cards);
   const edges = useStudySyncStore((state) => state.edges);
@@ -116,6 +118,7 @@ export function MindMapPane({
   const deletedCardCount = useStudySyncStore((state) => state.deletedCardHistory.length);
   const lastDeletionKind = useStudySyncStore((state) => state.deletionOrder.at(-1) ?? null);
   const initialViewport = useStudySyncStore((state) => state.notebook?.viewport);
+  const createOwnCard = useStudySyncStore((state) => state.createOwnCard);
   const selectNode = useStudySyncStore((state) => state.selectNode);
   const setSelectedNode = useStudySyncStore((state) => state.setSelectedNode);
   const setNestingTarget = useStudySyncStore((state) => state.setNestingTarget);
@@ -131,6 +134,9 @@ export function MindMapPane({
   const saveViewport = useStudySyncStore((state) => state.saveViewport);
 
   const sectionRef = useRef<HTMLElement>(null);
+  const screenToFlowRef = useRef<
+    ((position: { x: number; y: number }) => { x: number; y: number }) | null
+  >(null);
   const clickSequenceRef = useRef<{
     nodeId: string;
     previousTarget: string | null;
@@ -139,7 +145,7 @@ export function MindMapPane({
   const [measured, setMeasured] = useState<Record<string, Measured>>({});
   const [selectedEdgeIds, setSelectedEdgeIds] = useState<ReadonlySet<string>>(new Set());
   const [focusedNodeId, setFocusedNodeId] = useState<string | null>(null);
-  const [contextMenu, setContextMenu] = useState<CardMenuState | null>(null);
+  const [contextMenu, setContextMenu] = useState<CanvasMenuState | null>(null);
 
   const pendingLayoutsRef = useRef<Map<string, { posX: number; posY: number }>>(new Map());
   const activeDragsRef = useRef<Map<string, ActiveDrag>>(new Map());
@@ -570,6 +576,13 @@ export function MindMapPane({
   const canvasKeyboardScope = () => (open ? sectionRef.current : null);
 
   useCommands({
+    'edit.newCard': {
+      run: () => {
+        closeContextMenu();
+        void createOwnCard();
+      },
+      enabled: notebook !== null,
+    },
     'edit.editCard': {
       run: () => {
         const target = resolveTargetNode();
@@ -608,8 +621,8 @@ export function MindMapPane({
     canUndoCard,
   );
 
-  const activeMenu = useMemo(() => {
-    if (!open || !contextMenu) return null;
+  const activeCardMenu = useMemo(() => {
+    if (!open || !contextMenu || contextMenu.kind !== 'card') return null;
     const node = nodes.find((candidate) => candidate.id === contextMenu.nodeId);
     if (!node) return null;
     const card = cards.find((candidate) => candidate.id === node.cardId);
@@ -617,10 +630,13 @@ export function MindMapPane({
     return { ...contextMenu, card };
   }, [open, contextMenu, nodes, cards]);
 
-  // Esc closes the card context menu before it clears selection on the canvas.
+  const activePaneMenu =
+    open && contextMenu?.kind === 'pane' && notebook !== null ? contextMenu : null;
+
+  // Esc closes any open canvas context menu before it clears selection on the canvas.
   useEscapeLayer(
     ESCAPE_LAYER.mindMapMenu,
-    activeMenu
+    activeCardMenu || activePaneMenu
       ? () => {
           closeContextMenu();
           return true;
@@ -645,6 +661,21 @@ export function MindMapPane({
       : null,
   );
 
+  const handleSectionDoubleClick = useCallback(
+    (event: ReactMouseEvent<HTMLElement>) => {
+      if (!notebook) return;
+      if (!(event.target instanceof Element)) return;
+      if (!event.target.classList.contains('react-flow__pane')) return;
+      closeContextMenu();
+      const flowPos = screenToFlowRef.current?.({
+        x: event.clientX,
+        y: event.clientY,
+      });
+      void createOwnCard(flowPos ? { position: { x: flowPos.x, y: flowPos.y } } : undefined);
+    },
+    [notebook, closeContextMenu, createOwnCard],
+  );
+
   const isEmpty = nodes.length === 0;
 
   return (
@@ -655,6 +686,7 @@ export function MindMapPane({
       onFocus={handleSectionFocus}
       onBlur={handleSectionBlur}
       onKeyDownCapture={handleSectionKeyDownCapture}
+      onDoubleClick={handleSectionDoubleClick}
     >
       <ReactFlow<CardFlowNode>
         colorMode="system"
@@ -665,6 +697,7 @@ export function MindMapPane({
         onNodesChange={onNodesChange}
         onEdgesChange={onEdgesChange}
         onConnect={onConnect}
+        zoomOnDoubleClick={false}
         // React Flow reports no change for a click on a card that is already
         // selected, as one an excerpt selected is; a plain click still chooses it.
         onNodeClick={(event, node) => {
@@ -704,12 +737,27 @@ export function MindMapPane({
         onNodeContextMenu={(event, node) => {
           event.preventDefault();
           setSelectedNode(node.id);
-          setContextMenu({ nodeId: node.id, x: event.clientX, y: event.clientY });
+          setContextMenu({ kind: 'card', nodeId: node.id, x: event.clientX, y: event.clientY });
         }}
         onPaneClick={() => {
           clickSequenceRef.current = null;
           closeContextMenu();
           selectNode(null);
+        }}
+        onPaneContextMenu={(event) => {
+          event.preventDefault();
+          if (!notebook) return;
+          const flowPos = screenToFlowRef.current?.({
+            x: event.clientX,
+            y: event.clientY,
+          });
+          setContextMenu({
+            kind: 'pane',
+            x: event.clientX,
+            y: event.clientY,
+            flowX: flowPos?.x ?? event.clientX,
+            flowY: flowPos?.y ?? event.clientY,
+          });
         }}
         onNodeDragStart={(event, node) => {
           clickSequenceRef.current = null;
@@ -755,20 +803,28 @@ export function MindMapPane({
         <Controls />
         {!isEmpty && <MiniMap pannable zoomable />}
         <RevealOnRequest open={open} />
+        <FlowBridge screenToFlowRef={screenToFlowRef} />
       </ReactFlow>
-      {isEmpty && <EmptyCanvasHint />}
-      {activeMenu && (
+      {isEmpty && (
+        <EmptyCanvasHint
+          canCreate={notebook !== null}
+          onNewCard={() => {
+            runCommand('edit.newCard', 'toolbar');
+          }}
+        />
+      )}
+      {activeCardMenu && (
         <CardContextMenu
-          x={activeMenu.x}
-          y={activeMenu.y}
-          hasSource={activeMenu.card.annotationIds.length > 0}
+          x={activeCardMenu.x}
+          y={activeCardMenu.y}
+          hasSource={activeCardMenu.card.annotationIds.length > 0}
           onEdit={() => {
             closeContextMenu();
             runCommand('edit.editCard', 'toolbar');
           }}
           onJump={() => {
             closeContextMenu();
-            jumpToNode(activeMenu.nodeId);
+            jumpToNode(activeCardMenu.nodeId);
           }}
           onDelete={() => {
             closeContextMenu();
@@ -777,30 +833,108 @@ export function MindMapPane({
           onClose={closeContextMenu}
         />
       )}
+      {activePaneMenu && (
+        <PaneContextMenu
+          x={activePaneMenu.x}
+          y={activePaneMenu.y}
+          onNewCardHere={() => {
+            const position = { x: activePaneMenu.flowX, y: activePaneMenu.flowY };
+            closeContextMenu();
+            void createOwnCard({ position });
+          }}
+          onClose={closeContextMenu}
+        />
+      )}
     </section>
   );
 }
 
-/** Non-interactive onboarding hint shown while a notebook has no cards (#120). */
-function EmptyCanvasHint() {
+/** Onboarding hint shown while a notebook has no cards (#120, #186). */
+function EmptyCanvasHint({ canCreate, onNewCard }: { canCreate: boolean; onNewCard: () => void }) {
   const excerpt = commandDefinition('edit.excerpt');
   const shortcut = excerpt.shortcut ? formatShortcut(excerpt.shortcut) : null;
+  const newCard = commandDefinition('edit.newCard');
   return (
     <div
       data-testid="mindmap-empty-hint"
       className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center p-6 select-none"
     >
-      <p className="max-w-xs rounded-md bg-background/85 px-4 py-3 text-center text-sm text-muted-foreground">
-        Select text in the reader and choose{' '}
-        <span className="font-medium text-foreground">{excerpt.title}</span>
-        {shortcut && (
-          <>
-            {' '}
-            (<kbd className="font-sans text-foreground">{shortcut}</kbd>)
-          </>
-        )}{' '}
-        to add a card.
-      </p>
+      <div className="flex max-w-xs flex-col items-center gap-3 rounded-md bg-background/90 px-4 py-3 text-center text-sm text-muted-foreground">
+        <p>
+          Select text in the reader and choose{' '}
+          <span className="font-medium text-foreground">{excerpt.title}</span>
+          {shortcut && (
+            <>
+              {' '}
+              (<kbd className="font-sans text-foreground">{shortcut}</kbd>)
+            </>
+          )}{' '}
+          to add an excerpt, or double-click the canvas to add your own card.
+        </p>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          disabled={!canCreate}
+          title={commandTooltip(newCard.title, 'edit.newCard')}
+          className="pointer-events-auto text-foreground"
+          onClick={onNewCard}
+        >
+          <Plus className="size-3.5" />
+          {newCard.title}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+function PaneContextMenu({
+  x,
+  y,
+  onNewCardHere,
+  onClose,
+}: {
+  x: number;
+  y: number;
+  onNewCardHere: () => void;
+  onClose: () => void;
+}) {
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const first = menuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]');
+    first?.focus();
+
+    const onPointerDown = (event: PointerEvent) => {
+      if (event.target instanceof Node && menuRef.current?.contains(event.target)) return;
+      onClose();
+    };
+    window.addEventListener('pointerdown', onPointerDown, true);
+    return () => window.removeEventListener('pointerdown', onPointerDown, true);
+  }, [onClose]);
+
+  const left =
+    typeof window === 'undefined' ? x : Math.max(8, Math.min(x, window.innerWidth - 208));
+  const top = typeof window === 'undefined' ? y : Math.max(8, Math.min(y, window.innerHeight - 64));
+
+  return (
+    <div
+      ref={menuRef}
+      role="menu"
+      aria-label="Canvas actions"
+      data-testid="canvas-context-menu"
+      style={{ left, top }}
+      className="fixed z-50 min-w-48 rounded-md border bg-background p-1 text-foreground shadow-md"
+    >
+      <button
+        type="button"
+        role="menuitem"
+        className="flex w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-xs hover:bg-accent hover:text-accent-foreground focus:bg-accent focus:text-accent-foreground focus:outline-none"
+        onClick={onNewCardHere}
+      >
+        <Plus className="size-3.5 shrink-0" />
+        <span className="flex-1">New Card Here</span>
+      </button>
     </div>
   );
 }
@@ -903,6 +1037,24 @@ function CardContextMenu({
       </button>
     </div>
   );
+}
+
+/** Exposes React Flow's `screenToFlowPosition` to the enclosing pane. */
+function FlowBridge({
+  screenToFlowRef,
+}: {
+  screenToFlowRef: RefObject<
+    ((position: { x: number; y: number }) => { x: number; y: number }) | null
+  >;
+}) {
+  const { screenToFlowPosition } = useReactFlow();
+  useEffect(() => {
+    screenToFlowRef.current = screenToFlowPosition;
+    return () => {
+      screenToFlowRef.current = null;
+    };
+  }, [screenToFlowPosition, screenToFlowRef]);
+  return null;
 }
 
 /** Pans to a card the store asks to reveal, if it is not already fully in view. */

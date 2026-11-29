@@ -15,6 +15,7 @@ const snapshot = (id: string): DeletedCardSnapshot => ({
     markdownNotes: '',
     tags: [],
     annotationIds: [],
+    origin: 'excerpt',
     createdAt: '2026-01-01T00:00:00Z',
   },
   nodes: [],

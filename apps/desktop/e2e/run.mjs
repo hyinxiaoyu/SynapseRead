@@ -13,6 +13,7 @@ import { lanSyncFlow } from './lanSync.mjs';
 import { linkPeekFlow } from './linkPeek.mjs';
 import { markdownFlow } from './markdown.mjs';
 import { mindmapFlow } from './mindmap.mjs';
+import { ownCardsFlow } from './ownCards.mjs';
 import { pagingFlow } from './paging.mjs';
 import { pagingModesFlow } from './pagingModes.mjs';
 import { pdfFlow, pdfLayoutFlow, pdfZoomFlow } from './pdf.mjs';
@@ -45,6 +46,7 @@ const FLOWS = {
   'link-peek': linkPeekFlow,
   markdown: markdownFlow,
   mindmap: mindmapFlow,
+  'own-cards': ownCardsFlow,
   paging: pagingFlow,
   'paging-modes': pagingModesFlow,
   'recent-list': recentListFlow,

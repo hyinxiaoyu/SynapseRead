@@ -145,6 +145,7 @@ export function createTauriBackend(): StudyBackend {
     loadNotebookGraph: (notebookId) => invoke<NotebookGraph>('load_notebook_graph', { notebookId }),
 
     createExcerpt: (input) => invoke<CreatedExcerpt>('create_excerpt', { input }),
+    createCard: (input) => invoke<CreatedCard>('create_card', { input }),
     createCardForAnnotation: (input) =>
       invoke<CreatedCard>('create_card_for_annotation', { input }),
     createAnnotation: (input) => invoke<Annotation>('create_annotation', { input }),

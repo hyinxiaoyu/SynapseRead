@@ -390,21 +390,34 @@ export function StudyWorkspace() {
     else openInspector();
   }, [openInspector, closeInspector]);
 
-  // Double-clicking a card or invoking Edit Card opens the Inspector if collapsed (#119).
-  useEffect(() => {
-    if (!ready || !inspectRequest) return;
-    if (inspectorRef.current?.isCollapsed() || !inspectorOpen) {
-      openInspector();
-    }
-  }, [ready, inspectRequest, inspectorRef, inspectorOpen, openInspector]);
+  const handledInspectNonceRef = useRef<number | null>(null);
+  const handledRevealNonceRef = useRef<number | null>(null);
 
-  // "Show in MindMap" from a highlight opens the MindMap if collapsed (#124).
+  // Opening a card for editing (`inspectRequest`) or explicitly showing it
+  // (`revealRequest.openMindMap`) opens the requested pane(s) in one layout
+  // pass, preferring Inspector if a narrow window cannot fit both (#119, #124, #186).
   useEffect(() => {
-    if (!ready || !revealRequest?.openMindMap) return;
-    if (mindMapRef.current?.isCollapsed() || !mindMapOpen) {
-      openMindMap();
-    }
-  }, [ready, revealRequest, mindMapRef, mindMapOpen, openMindMap]);
+    if (!ready) return;
+    const newInspect =
+      inspectRequest !== null && handledInspectNonceRef.current !== inspectRequest.nonce;
+    const newReveal =
+      Boolean(revealRequest?.openMindMap) && handledRevealNonceRef.current !== revealRequest?.nonce;
+    if (!newInspect && !newReveal) return;
+    if (newInspect && inspectRequest) handledInspectNonceRef.current = inspectRequest.nonce;
+    if (newReveal && revealRequest) handledRevealNonceRef.current = revealRequest.nonce;
+
+    const wantMindMap = newReveal || openPanesRef.current.mindMap;
+    const wantInspector = newInspect || openPanesRef.current.inspector;
+    const needMindMap =
+      wantMindMap && (mindMapRef.current?.isCollapsed() || !openPanesRef.current.mindMap);
+    const needInspector =
+      wantInspector && (inspectorRef.current?.isCollapsed() || !openPanesRef.current.inspector);
+    if (!needMindMap && !needInspector) return;
+    applyPaneVisibility(
+      { mindMapOpen: wantMindMap, inspectorOpen: wantInspector },
+      { preferKeep: newInspect ? 'inspector' : 'mindmap' },
+    );
+  }, [ready, inspectRequest, revealRequest, inspectorRef, mindMapRef, applyPaneVisibility]);
 
   const handleLayoutChanged = useCallback(
     (layout: Layout, meta?: LayoutChangedMeta) => {

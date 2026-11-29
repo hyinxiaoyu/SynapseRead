@@ -6182,4 +6182,116 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
       ).toBe('Final A2');
     }
   });
+
+  describe('own cards (#186)', () => {
+    it('creates a root own card, selects it, requests MindMap reveal and Inspector Title focus', async () => {
+      const backend = createMemoryBackend();
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+
+      const created = await store.getState().createOwnCard();
+      expect(created).not.toBeNull();
+      expect(created?.card.origin).toBe('own');
+      expect(created?.card.title).toBe('Untitled card');
+      expect(created?.card.annotationIds).toEqual([]);
+      expect(created?.edge).toBeNull();
+
+      const state = store.getState();
+      expect(state.selectedNodeId).toBe(created?.node.id);
+      expect(state.nestingTargetNodeId).toBeNull();
+      expect(state.revealRequest).toMatchObject({
+        nodeId: created?.node.id,
+        openMindMap: true,
+      });
+      expect(state.inspectRequest).toMatchObject({
+        nodeId: created?.node.id,
+        focusField: 'title',
+      });
+    });
+
+    it('nests a command-created own card under the active nesting target like an excerpt', async () => {
+      const backend = createMemoryBackend();
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+
+      const parent = (await store.getState().createOwnCard({ title: 'Why do habits stick?' }))!;
+      store.getState().selectNode(parent.node.id);
+
+      const child = (await store.getState().createOwnCard({ title: 'Reward loop' }))!;
+      expect(child.card.origin).toBe('own');
+      expect(child.node.parentNodeId).toBe(parent.node.id);
+      expect(child.edge?.sourceNodeId).toBe(parent.node.id);
+      expect(child.edge?.targetNodeId).toBe(child.node.id);
+      expect(child.node.posX).toBeGreaterThan(parent.node.posX);
+    });
+
+    it('places an explicitly positioned own card where asked without overlapping existing cards', async () => {
+      const backend = createMemoryBackend();
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+
+      const first = (await store
+        .getState()
+        .createOwnCard({ title: 'First', position: { x: 200, y: 150 } }))!;
+      expect(first.node.posX).toBe(200);
+      expect(first.node.posY).toBe(150);
+
+      // Asking for an overlapping spot shifts cleanly below the first card without overlap.
+      const second = (await store
+        .getState()
+        .createOwnCard({ title: 'Second', position: { x: 220, y: 170 } }))!;
+      expect(second.node.parentNodeId).toBeNull();
+      expect(second.node.posY).toBeGreaterThanOrEqual(first.node.posY + 112 + 20);
+
+      // Asking for a clear spot lands exactly where requested.
+      const third = (await store
+        .getState()
+        .createOwnCard({ title: 'Third', position: { x: 600, y: 150 } }))!;
+      expect(third.node.posX).toBe(600);
+      expect(third.node.posY).toBe(150);
+    });
+
+    it('allows excerpts to nest under an own card and supports delete + Undo preserving origin', async () => {
+      const backend = createMemoryBackend({
+        library: {
+          '/books/habits.txt': new TextEncoder().encode('Cue, craving, response, reward.'),
+        },
+      });
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      await store.getState().openDocument();
+      const docId = store.getState().activeDocumentId!;
+
+      const topic = (await store.getState().createOwnCard({ title: 'Why do habits stick?' }))!;
+      store.getState().selectNode(topic.node.id);
+
+      store.getState().setSelection({
+        documentId: docId,
+        anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 12, lineIndex: 0 },
+        text: 'Cue, craving',
+        imagePng: null,
+      });
+      await store.getState().excerptSelection();
+
+      const excerptNode = store.getState().nodes.find((n) => n.id !== topic.node.id)!;
+      expect(excerptNode.parentNodeId).toBe(topic.node.id);
+      expect(
+        store
+          .getState()
+          .edges.some((e) => e.sourceNodeId === topic.node.id && e.targetNodeId === excerptNode.id),
+      ).toBe(true);
+
+      // Deleting the own card re-roots the excerpt; Undo restores the own card with origin = 'own'.
+      await store.getState().removeCard(topic.card.id);
+      expect(store.getState().cards.some((c) => c.id === topic.card.id)).toBe(false);
+      expect(store.getState().nodes.find((n) => n.id === excerptNode.id)?.parentNodeId).toBeNull();
+
+      const restored = await store.getState().undoRemoveCard();
+      expect(restored?.card.origin).toBe('own');
+      expect(store.getState().cards.find((c) => c.id === topic.card.id)?.origin).toBe('own');
+      expect(store.getState().nodes.find((n) => n.id === excerptNode.id)?.parentNodeId).toBe(
+        topic.node.id,
+      );
+    });
+  });
 });

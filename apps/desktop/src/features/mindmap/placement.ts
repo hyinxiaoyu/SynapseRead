@@ -80,6 +80,60 @@ function findMaxOverlappingBottom(
   return maxBottom;
 }
 
+function buildObstacles(
+  nodes: readonly MindMapNode[],
+  nodeSizes?: Readonly<Record<string, NodeSize>>,
+): Rect[] {
+  return nodes.map((node) => {
+    const measured = nodeSizes?.[node.id];
+    const width =
+      measured && Number.isFinite(measured.width) && measured.width > 0
+        ? measured.width
+        : DEFAULT_CARD_SIZE.width;
+    const height =
+      measured && Number.isFinite(measured.height) && measured.height > 0
+        ? measured.height
+        : DEFAULT_CARD_SIZE.height;
+    return { x: node.posX, y: node.posY, width, height };
+  });
+}
+
+/**
+ * Places a card at `preferred` when that rectangle (with `ROOT_CARD_GAP`) is
+ * clear, or shifts it to the nearest non-overlapping spot below (spilling into
+ * the next column to the right if the column is crowded) (#186).
+ */
+export function resolveNonOverlappingPosition(
+  nodes: readonly MindMapNode[],
+  preferred: { x: number; y: number },
+  options?: PlacementOptions,
+): { x: number; y: number } {
+  if (!Number.isFinite(preferred.x) || !Number.isFinite(preferred.y)) {
+    return nextNodePosition(nodes, null, options);
+  }
+  const obstacles = buildObstacles(nodes, options?.nodeSizes);
+  const newSize = options?.newSize ?? DEFAULT_CARD_SIZE;
+  const originX = Math.round(preferred.x);
+  const originY = Math.round(preferred.y);
+  const columnStep = Math.max(ROOT_COLUMN_STEP, newSize.width + ROOT_CARD_GAP);
+  const maxDriftY = Math.max(ROOT_COLUMN_MAX_BOTTOM, newSize.height * 3);
+
+  for (let col = 0; ; col += 1) {
+    const x = originX + col * columnStep;
+    let y = originY;
+    for (;;) {
+      const overlappingBottom = findMaxOverlappingBottom(obstacles, x, y, newSize, ROOT_CARD_GAP);
+      if (overlappingBottom === null) {
+        return { x, y };
+      }
+      y = overlappingBottom;
+      if (y - originY > maxDriftY) {
+        break;
+      }
+    }
+  }
+}
+
 /**
  * Children stack to the right of their parent; roots fill columns from the top
  * down, choosing the first spot whose rectangle (with gap) does not intersect
@@ -100,18 +154,7 @@ export function nextNodePosition(
     }
   }
 
-  const obstacles: Rect[] = nodes.map((node) => {
-    const measured = options?.nodeSizes?.[node.id];
-    const width =
-      measured && Number.isFinite(measured.width) && measured.width > 0
-        ? measured.width
-        : DEFAULT_CARD_SIZE.width;
-    const height =
-      measured && Number.isFinite(measured.height) && measured.height > 0
-        ? measured.height
-        : DEFAULT_CARD_SIZE.height;
-    return { x: node.posX, y: node.posY, width, height };
-  });
+  const obstacles = buildObstacles(nodes, options?.nodeSizes);
   const newSize = options?.newSize ?? DEFAULT_CARD_SIZE;
   const columnStep = Math.max(ROOT_COLUMN_STEP, newSize.width + ROOT_CARD_GAP);
 

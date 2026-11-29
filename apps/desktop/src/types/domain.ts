@@ -200,6 +200,9 @@ export interface CreateAnnotationOptions {
   style?: AnnotationStyle;
 }
 
+/** How a card was created: from a document excerpt or directly by the reader (#186). */
+export type CardOrigin = 'excerpt' | 'own';
+
 export interface NoteCard {
   id: string;
   notebookId: string;
@@ -208,7 +211,13 @@ export interface NoteCard {
   tags: string[];
   /** More than one after excerpts are merged into a card. */
   annotationIds: string[];
+  origin: CardOrigin;
   createdAt: string;
+}
+
+/** True for an excerpt card whose highlight was deleted; false for own cards (#186). */
+export function isSourceRemovedCard(card: Pick<NoteCard, 'origin' | 'annotationIds'>): boolean {
+  return card.origin !== 'own' && card.annotationIds.length === 0;
 }
 
 export interface MindMapNode {
@@ -261,6 +270,14 @@ export interface CreatedExcerpt {
   card: NoteCard;
   node: MindMapNode;
   edge: MindMapEdge | null;
+}
+
+export interface CreateCardInput {
+  notebookId: string;
+  title: string;
+  parentNodeId: string | null;
+  posX: number;
+  posY: number;
 }
 
 export interface CreateCardForAnnotationInput {

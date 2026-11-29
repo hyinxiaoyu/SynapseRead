@@ -2138,4 +2138,40 @@ describe('StudyWorkspace', () => {
       }
     });
   });
+
+  describe('own cards (#186)', () => {
+    it('opens MindMap and Inspector with Title focused when edit.newCard runs while both panes are collapsed', async () => {
+      await renderReady();
+      const cardCountBefore = useStudySyncStore.getState().cards.length;
+      expect(screen.getByRole('button', { name: 'Show MindMap' })).toHaveAttribute(
+        'aria-pressed',
+        'false',
+      );
+      expect(screen.getByRole('button', { name: 'Show inspector' })).toHaveAttribute(
+        'aria-pressed',
+        'false',
+      );
+
+      act(() => {
+        expect(runCommand('edit.newCard', 'menu')).toBe(true);
+      });
+
+      await waitFor(() => {
+        expect(useStudySyncStore.getState().cards).toHaveLength(cardCountBefore + 1);
+        expect(screen.getByRole('button', { name: 'Hide MindMap' })).toHaveAttribute(
+          'aria-pressed',
+          'true',
+        );
+        expect(screen.getByRole('button', { name: 'Hide inspector' })).toHaveAttribute(
+          'aria-pressed',
+          'true',
+        );
+      });
+
+      const titleInput = screen.getByLabelText('Title') as HTMLInputElement;
+      expect(document.activeElement).toBe(titleInput);
+      expect(titleInput.value).toBe('Untitled card');
+      expect(useStudySyncStore.getState().cards.at(-1)?.origin).toBe('own');
+    });
+  });
 });

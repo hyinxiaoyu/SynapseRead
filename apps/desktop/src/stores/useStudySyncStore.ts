@@ -1,6 +1,11 @@
 import { create } from 'zustand';
 
-import { estimateCardSize, nextNodePosition, type NodeSize } from '@/features/mindmap/placement';
+import {
+  estimateCardSize,
+  nextNodePosition,
+  resolveNonOverlappingPosition,
+  type NodeSize,
+} from '@/features/mindmap/placement';
 import { formatDropErrors } from '@/features/workspace/dropErrors';
 import { createDefaultBackend, type StudyBackend } from '@/lib/backend';
 import type { DropFilesOptions, MenuItemState, WindowChromeStyle } from '@/lib/backend/types';
@@ -17,6 +22,7 @@ import {
   type CardPatch,
   type CatalogBookClassification,
   type CreateAnnotationOptions,
+  type CreatedCard,
   DEFAULT_READING_PREFERENCES,
   DEFAULT_WORKSPACE_PANE_LAYOUT,
   type DocumentContentReader,
@@ -57,6 +63,14 @@ import {
 
 export const DEFAULT_NOTEBOOK_TITLE = 'My Notebook';
 export const DEFAULT_EXCERPT_COLOR = '#fde047';
+export const DEFAULT_OWN_CARD_TITLE = 'Untitled card';
+
+export interface CreateOwnCardOptions {
+  /** Initial card title; defaults to `DEFAULT_OWN_CARD_TITLE`. */
+  title?: string;
+  /** Explicit canvas coordinates (e.g. double-click or "New Card Here"). Creates a root card near this point without overlapping existing cards. */
+  position?: { x: number; y: number };
+}
 
 export interface DeletedAnnotationSnapshot {
   annotation: Annotation;
@@ -136,7 +150,7 @@ function toIpcError(error: unknown): IpcError {
 /** Reopen Closed Tab keeps a bounded history: nobody reopens the 21st-last tab. */
 const MAX_CLOSED_TABS = 20;
 
-export { estimateCardSize, nextNodePosition, type NodeSize };
+export { estimateCardSize, nextNodePosition, resolveNonOverlappingPosition, type NodeSize };
 
 type LoadStatus = 'idle' | 'loading' | 'ready' | 'error';
 
@@ -308,6 +322,8 @@ export interface StudySyncState {
   excerptSelection(): Promise<void>;
   /** Sends an existing highlight or underline to the MindMap without duplicating it (#124). */
   excerptAnnotation(annotationId: string): Promise<void>;
+  /** Creates a reader-authored card without a source excerpt (#186). */
+  createOwnCard(options?: CreateOwnCardOptions): Promise<CreatedCard | null>;
   /** Opens the MindMap and reveals and selects the card backed by `annotationId` (#124). */
   showAnnotationCard(annotationId: string): void;
   createAnnotationFromSelection(options?: CreateAnnotationOptions): Promise<Annotation | null>;
@@ -328,8 +344,8 @@ export interface StudySyncState {
   /** Selects a card without making it the nesting target, and asks the canvas to show it. */
   revealNode(nodeId: string, parentTitle?: string | null): void;
   completeReveal(nonce: number): void;
-  /** Selects a card (without changing nesting target) and asks Inspector to open and focus Notes. */
-  inspectNode(nodeId: string): void;
+  /** Selects a card (without changing nesting target) and asks Inspector to open and focus Notes (or Title). */
+  inspectNode(nodeId: string, focusField?: 'title' | 'notes'): void;
   completeInspect(nonce: number): void;
   /** Records measured DOM card sizes from the canvas for non-overlapping placement (#128). */
   reportNodeSizes(sizes: Readonly<Record<string, NodeSize>>): void;
@@ -387,6 +403,8 @@ export interface RevealRequest {
 export interface InspectRequest {
   nonce: number;
   nodeId: string;
+  /** Which field to focus once the Inspector opens (`'notes'` by default, `'title'` for new own cards #186). */
+  focusField?: 'title' | 'notes';
 }
 
 /** Resolves the active nesting target card's title, or `null` when none is set (#127). */
@@ -473,18 +491,12 @@ function withoutLastDeletion(order: readonly DeletionKind[], kind: DeletionKind)
   return [...order.slice(0, index), ...order.slice(index + 1)];
 }
 
-/**
- * Reserves measured or content-estimated sizes for every existing card so a new
- * excerpt never lands on top of an unmeasured card or an unloaded capture (#128).
- */
-function computeNextCardPosition(
+function buildEffectiveNodeSizes(
   nodes: readonly MindMapNode[],
   cards: readonly NoteCard[],
   annotations: readonly Annotation[],
   nodeSizes: Readonly<Record<string, NodeSize>>,
-  parentNodeId: string | null,
-  newSize: NodeSize,
-) {
+): Record<string, NodeSize> {
   const effectiveSizes: Record<string, NodeSize> = { ...nodeSizes };
   const captureAnnotationIds = new Set(
     annotations
@@ -511,7 +523,38 @@ function computeNextCardPosition(
       };
     }
   }
+  return effectiveSizes;
+}
+
+/**
+ * Reserves measured or content-estimated sizes for every existing card so a new
+ * excerpt never lands on top of an unmeasured card or an unloaded capture (#128).
+ */
+function computeNextCardPosition(
+  nodes: readonly MindMapNode[],
+  cards: readonly NoteCard[],
+  annotations: readonly Annotation[],
+  nodeSizes: Readonly<Record<string, NodeSize>>,
+  parentNodeId: string | null,
+  newSize: NodeSize,
+) {
+  const effectiveSizes = buildEffectiveNodeSizes(nodes, cards, annotations, nodeSizes);
   return nextNodePosition(nodes, parentNodeId, {
+    nodeSizes: effectiveSizes,
+    newSize,
+  });
+}
+
+function computeNonOverlappingPositionNear(
+  nodes: readonly MindMapNode[],
+  cards: readonly NoteCard[],
+  annotations: readonly Annotation[],
+  nodeSizes: Readonly<Record<string, NodeSize>>,
+  preferred: { x: number; y: number },
+  newSize: NodeSize,
+) {
+  const effectiveSizes = buildEffectiveNodeSizes(nodes, cards, annotations, nodeSizes);
+  return resolveNonOverlappingPosition(nodes, preferred, {
     nodeSizes: effectiveSizes,
     newSize,
   });
@@ -2174,6 +2217,84 @@ export function createStudySyncStore(backend: StudyBackend) {
         await next;
       },
 
+      async createOwnCard(options) {
+        const notebookIdAtCall = get().notebook?.id;
+        if (!notebookIdAtCall) return null;
+
+        let createdResult: CreatedCard | null = null;
+        const run = async () => {
+          try {
+            const { notebook, annotations, cards, nodes, nestingTargetNodeId, nodeSizes } = get();
+            if (!notebook || notebook.id !== notebookIdAtCall) return;
+
+            const newSize = estimateCardSize({});
+            let parentNodeId: string | null = null;
+            let position: { x: number; y: number };
+            if (options?.position) {
+              position = computeNonOverlappingPositionNear(
+                nodes,
+                cards,
+                annotations,
+                nodeSizes,
+                options.position,
+                newSize,
+              );
+            } else {
+              const parentNode = nestingTargetNodeId
+                ? nodes.find((node) => node.id === nestingTargetNodeId)
+                : undefined;
+              parentNodeId = parentNode?.id ?? null;
+              position = computeNextCardPosition(
+                nodes,
+                cards,
+                annotations,
+                nodeSizes,
+                parentNodeId,
+                newSize,
+              );
+            }
+
+            const title = options?.title?.trim() || DEFAULT_OWN_CARD_TITLE;
+            const created = await backend.createCard({
+              notebookId: notebook.id,
+              title,
+              parentNodeId,
+              posX: position.x,
+              posY: position.y,
+            });
+            createdResult = created;
+            revealNonce += 1;
+            inspectNonce += 1;
+            set((state) => ({
+              cards: [...state.cards, created.card],
+              nodes: [...state.nodes, created.node],
+              edges: created.edge ? [...state.edges, created.edge] : state.edges,
+              selectedNodeId: created.node.id,
+              revealRequest: {
+                nonce: revealNonce,
+                nodeId: created.node.id,
+                openMindMap: true,
+              },
+              inspectRequest: {
+                nonce: inspectNonce,
+                nodeId: created.node.id,
+                focusField: 'title',
+              },
+            }));
+          } catch (error) {
+            set({ error: describeError(error) });
+          }
+        };
+
+        const next = excerptQueue.then(run, run);
+        excerptQueue = next.then(
+          () => undefined,
+          () => undefined,
+        );
+        await next;
+        return createdResult;
+      },
+
       showAnnotationCard(annotationId) {
         const { cards, nodes } = get();
         const node = nodes.find((candidate) => {
@@ -2589,9 +2710,16 @@ export function createStudySyncStore(backend: StudyBackend) {
         if (get().revealRequest?.nonce === nonce) set({ revealRequest: null });
       },
 
-      inspectNode(nodeId) {
+      inspectNode(nodeId, focusField) {
         inspectNonce += 1;
-        set({ selectedNodeId: nodeId, inspectRequest: { nonce: inspectNonce, nodeId } });
+        set({
+          selectedNodeId: nodeId,
+          inspectRequest: {
+            nonce: inspectNonce,
+            nodeId,
+            ...(focusField !== undefined ? { focusField } : {}),
+          },
+        });
       },
 
       completeInspect(nonce) {
