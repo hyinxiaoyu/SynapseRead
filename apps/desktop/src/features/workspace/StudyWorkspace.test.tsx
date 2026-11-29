@@ -4,7 +4,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { MENUS } from '@/features/commands/commands';
 import { dispatchEscape } from '@/features/commands/escape';
-import { commandState, forgetRecentCommandRuns, runCommand } from '@/features/commands/registry';
+import {
+  commandState,
+  forgetRecentCommandRuns,
+  runCommand,
+  useCommands,
+} from '@/features/commands/registry';
 import { INFO_NOTICE_MS, NOTICE_FADE_MS } from '@/features/reader/ReaderNotice';
 import { TOOLBAR_HEIGHT_PX } from '@/features/reader/ReaderToolbar';
 import { AUTO_HIDE_DELAY_MS } from '@/features/workspace/UnifiedToolbar';
@@ -34,10 +39,14 @@ const SAMPLE_ANCHOR: Record<DocumentFormat, AnchorLocation> = {
  */
 function FakeViewer({
   document,
+  isActive,
   highlights,
   jumpRequest,
   onSelectionChange,
   onJumpHandled,
+  canUndoAnnotationDelete,
+  canUndoAnnotationCommand,
+  onUndoAnnotationDelete,
   onExcerptAnnotation,
   onShowAnnotationCard,
 }: DocumentViewerProps) {
@@ -48,6 +57,16 @@ function FakeViewer({
     const timer = window.setTimeout(() => onJumpHandled(jumpRequest.nonce), 1000);
     return () => window.clearTimeout(timer);
   }, [jumpRequest, onJumpHandled]);
+  // Mirror real viewers (`useReaderCommands`): only claim global `edit.undoDelete`
+  // when `canUndoAnnotationCommand` grants ownership, while the panel button follows
+  // `canUndoAnnotationDelete`.
+  const claimsGlobalUndo = canUndoAnnotationCommand ?? Boolean(canUndoAnnotationDelete);
+  useCommands(
+    claimsGlobalUndo && onUndoAnnotationDelete
+      ? { 'edit.undoDelete': { run: onUndoAnnotationDelete, enabled: true } }
+      : {},
+    isActive,
+  );
   if (document.title.includes('corrupted-crash')) {
     throw new Error('corrupted document stream');
   }
@@ -70,6 +89,16 @@ function FakeViewer({
       >
         Simulate selection
       </button>
+      {canUndoAnnotationDelete && onUndoAnnotationDelete && (
+        <button
+          type="button"
+          aria-label="Undo annotation deletion"
+          data-testid="undo-delete-annotation-button"
+          onClick={onUndoAnnotationDelete}
+        >
+          Undo
+        </button>
+      )}
       <section aria-label="Highlights">
         {highlights.map(({ annotationId }) => (
           <p
@@ -2135,6 +2164,839 @@ describe('StudyWorkspace', () => {
       } finally {
         offsetWidthSpy.mockRestore();
         clientWidthSpy.mockRestore();
+      }
+    });
+  });
+
+  describe('own cards (#186)', () => {
+    it('opens MindMap and Inspector with Title focused when edit.newCard runs while both panes are collapsed', async () => {
+      await renderReady();
+      const cardCountBefore = useStudySyncStore.getState().cards.length;
+      expect(screen.getByRole('button', { name: 'Show MindMap' })).toHaveAttribute(
+        'aria-pressed',
+        'false',
+      );
+      expect(screen.getByRole('button', { name: 'Show inspector' })).toHaveAttribute(
+        'aria-pressed',
+        'false',
+      );
+
+      act(() => {
+        expect(runCommand('edit.newCard', 'menu')).toBe(true);
+      });
+
+      await waitFor(() => {
+        expect(useStudySyncStore.getState().cards).toHaveLength(cardCountBefore + 1);
+        expect(screen.getByRole('button', { name: 'Hide MindMap' })).toHaveAttribute(
+          'aria-pressed',
+          'true',
+        );
+        expect(screen.getByRole('button', { name: 'Hide inspector' })).toHaveAttribute(
+          'aria-pressed',
+          'true',
+        );
+      });
+
+      const titleInput = screen.getByLabelText('Title') as HTMLInputElement;
+      expect(document.activeElement).toBe(titleInput);
+      expect(titleInput.value).toBe('Untitled card');
+      expect(useStudySyncStore.getState().cards.at(-1)?.origin).toBe('own');
+    });
+
+    it('exposes queued card deletions to Edit menu and Cmd/Ctrl+Z Undo across empty history, earlier highlight delete, delete failure, and interleaved highlight delete', async () => {
+      const unbindRef: { current: (() => void) | null } = { current: null };
+      const setupWorkspace = async () => {
+        unbindRef.current?.();
+        const { backend } = createMemoryBackendWithPreview({
+          library: {
+            '/books/habits.txt': new TextEncoder().encode(
+              'Cue, craving, response, reward, and repetition.',
+            ),
+          },
+        });
+        const temp = createStudySyncStore(backend);
+        useStudySyncStore.setState(temp.getState(), true);
+        unbindRef.current = temp.subscribe((next) => {
+          useStudySyncStore.setState(next);
+        });
+        const rendered = render(<StudyWorkspace />);
+        await screen.findByRole('region', { name: 'Document reader' });
+        await act(async () => {
+          await temp.getState().openDocument();
+        });
+        fireEvent.click(screen.getByRole('button', { name: 'Show MindMap' }));
+        const notebookId = temp.getState().notebook!.id;
+        const docId = temp.getState().activeDocumentId!;
+        return { backend, temp, notebookId, docId, unmount: rendered.unmount };
+      };
+
+      const blurActiveField = () => {
+        if (document.activeElement instanceof HTMLElement) {
+          document.activeElement.blur();
+        }
+      };
+
+      try {
+        // 1) No earlier deletion: queued card delete immediately enables Edit ▸ Undo Delete Card
+        //    and works from both Edit menu and Cmd/Ctrl+Z.
+        for (const trigger of ['menu', 'shortcut'] as const) {
+          forgetRecentCommandRuns();
+          const { backend, temp, notebookId, unmount } = await setupWorkspace();
+          const parent = (await act(async () =>
+            temp.getState().createOwnCard({ title: `Parent ${trigger}` }),
+          ))!;
+          act(() => temp.getState().selectNode(parent.node.id));
+          blurActiveField();
+
+          const originalCreateCard = backend.createCard.bind(backend);
+          const restoreCardSpy = vi.spyOn(backend, 'restoreCard');
+          let releaseCreate!: () => void;
+          let markCommitted!: () => void;
+          const committed = new Promise<void>((resolve) => {
+            markCommitted = resolve;
+          });
+          vi.spyOn(backend, 'createCard').mockImplementationOnce(async (input) => {
+            const created = await originalCreateCard(input);
+            markCommitted();
+            await new Promise<void>((resolve) => {
+              releaseCreate = resolve;
+            });
+            return created;
+          });
+
+          const childPromise = temp.getState().createOwnCard({ title: `Child ${trigger}` });
+          await committed;
+
+          // Delete parent via Edit menu while child response is still paused.
+          act(() => {
+            expect(runCommand('edit.deleteCard', 'menu')).toBe(true);
+          });
+
+          await waitFor(() => {
+            expect(commandState('edit.undoDelete')).toEqual({
+              id: 'edit.undoDelete',
+              enabled: true,
+              title: 'Undo Delete Card',
+            });
+          });
+
+          // Trigger Undo while parent delete is still queued behind child create.
+          blurActiveField();
+          act(() => {
+            if (trigger === 'menu') {
+              expect(runCommand('edit.undoDelete', 'menu')).toBe(true);
+            } else {
+              fireEvent.keyDown(window, { key: 'z', code: 'KeyZ', ctrlKey: true });
+            }
+          });
+          await waitFor(() => {
+            expect(commandState('edit.undoDelete').enabled).toBe(false);
+          });
+
+          releaseCreate();
+          const child = (await childPromise)!;
+          await waitFor(async () => {
+            const graph = await backend.loadNotebookGraph(notebookId);
+            expect(graph.cards.some((c) => c.id === parent.card.id)).toBe(true);
+            expect(graph.nodes.find((n) => n.id === child.node.id)?.parentNodeId).toBe(
+              parent.node.id,
+            );
+            expect(graph.edges).toMatchObject([
+              { sourceNodeId: parent.node.id, targetNodeId: child.node.id },
+            ]);
+          });
+          expect(restoreCardSpy).toHaveBeenCalledWith(parent.card.id);
+          expect(temp.getState().nodes.find((n) => n.id === child.node.id)?.parentNodeId).toBe(
+            parent.node.id,
+          );
+          unmount();
+        }
+
+        // 2) Earlier highlight deletion exists: queued card delete takes over Edit ▸ Undo Delete Card,
+        //    Undo restores the card + edge without touching the earlier highlight, and the earlier
+        //    highlight stays undoable afterwards.
+        {
+          forgetRecentCommandRuns();
+          const { backend, temp, notebookId, docId, unmount } = await setupWorkspace();
+          const annOld = (await act(async () => {
+            temp.getState().setSelection({
+              documentId: docId,
+              anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 12, lineIndex: 0 },
+              text: 'Cue, craving',
+              imagePng: null,
+            });
+            return temp.getState().createAnnotationFromSelection();
+          }))!;
+          await act(async () => {
+            await temp.getState().removeAnnotation(annOld.id);
+          });
+          await waitFor(() => {
+            expect(commandState('edit.undoDelete')).toEqual({
+              id: 'edit.undoDelete',
+              enabled: true,
+              title: 'Undo Delete',
+            });
+          });
+
+          const parent = (await act(async () =>
+            temp.getState().createOwnCard({ title: 'Parent with old highlight' }),
+          ))!;
+          act(() => temp.getState().selectNode(parent.node.id));
+          blurActiveField();
+
+          const originalCreateCard = backend.createCard.bind(backend);
+          const restoreAnnSpy = vi.spyOn(backend, 'restoreAnnotation');
+          let releaseCreate!: () => void;
+          let markCommitted!: () => void;
+          const committed = new Promise<void>((resolve) => {
+            markCommitted = resolve;
+          });
+          vi.spyOn(backend, 'createCard').mockImplementationOnce(async (input) => {
+            const created = await originalCreateCard(input);
+            markCommitted();
+            await new Promise<void>((resolve) => {
+              releaseCreate = resolve;
+            });
+            return created;
+          });
+
+          const childPromise = temp.getState().createOwnCard({ title: 'Child under parent' });
+          await committed;
+
+          act(() => {
+            expect(runCommand('edit.deleteCard', 'menu')).toBe(true);
+          });
+          await waitFor(() => {
+            expect(commandState('edit.undoDelete')).toEqual({
+              id: 'edit.undoDelete',
+              enabled: true,
+              title: 'Undo Delete Card',
+            });
+          });
+
+          // Trigger Undo from Edit menu while delete is queued -> locks card delete, leaves annOld deleted.
+          act(() => {
+            expect(runCommand('edit.undoDelete', 'menu')).toBe(true);
+          });
+          expect(restoreAnnSpy).not.toHaveBeenCalled();
+
+          releaseCreate();
+          const child = (await childPromise)!;
+          await waitFor(async () => {
+            const graph = await backend.loadNotebookGraph(notebookId);
+            expect(graph.cards.some((c) => c.id === parent.card.id)).toBe(true);
+            expect(graph.nodes.find((n) => n.id === child.node.id)?.parentNodeId).toBe(
+              parent.node.id,
+            );
+            expect(graph.edges).toMatchObject([
+              { sourceNodeId: parent.node.id, targetNodeId: child.node.id },
+            ]);
+            expect(graph.annotations.some((a) => a.id === annOld.id)).toBe(false);
+          });
+          expect(restoreAnnSpy).not.toHaveBeenCalled();
+
+          // Earlier highlight deletion is still available for the next Undo.
+          await waitFor(() => {
+            expect(commandState('edit.undoDelete')).toEqual({
+              id: 'edit.undoDelete',
+              enabled: true,
+              title: 'Undo Delete',
+            });
+          });
+          act(() => {
+            expect(runCommand('edit.undoDelete', 'menu')).toBe(true);
+          });
+          await waitFor(async () => {
+            const graph = await backend.loadNotebookGraph(notebookId);
+            expect(graph.annotations.some((a) => a.id === annOld.id)).toBe(true);
+          });
+          unmount();
+        }
+
+        // 3) Queued card delete fails while an earlier highlight deletion exists:
+        //    Undo triggered while queued locks onto the failed card delete, finishes cleanly
+        //    without restoring the earlier highlight, and keeps the earlier highlight undoable.
+        {
+          forgetRecentCommandRuns();
+          const { backend, temp, notebookId, docId, unmount } = await setupWorkspace();
+          const annOld = (await act(async () => {
+            temp.getState().setSelection({
+              documentId: docId,
+              anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 12, lineIndex: 0 },
+              text: 'Cue, craving',
+              imagePng: null,
+            });
+            return temp.getState().createAnnotationFromSelection();
+          }))!;
+          await act(async () => {
+            await temp.getState().removeAnnotation(annOld.id);
+          });
+
+          const parent = (await act(async () =>
+            temp.getState().createOwnCard({ title: 'Parent whose delete fails' }),
+          ))!;
+          act(() => temp.getState().selectNode(parent.node.id));
+          blurActiveField();
+
+          const originalCreateCard = backend.createCard.bind(backend);
+          const restoreCardSpy = vi.spyOn(backend, 'restoreCard');
+          const restoreAnnSpy = vi.spyOn(backend, 'restoreAnnotation');
+          let releaseCreate!: () => void;
+          let markCommitted!: () => void;
+          const committed = new Promise<void>((resolve) => {
+            markCommitted = resolve;
+          });
+          vi.spyOn(backend, 'createCard').mockImplementationOnce(async (input) => {
+            const created = await originalCreateCard(input);
+            markCommitted();
+            await new Promise<void>((resolve) => {
+              releaseCreate = resolve;
+            });
+            return created;
+          });
+          vi.spyOn(backend, 'deleteCard').mockRejectedValueOnce(new Error('delete failed'));
+
+          const childPromise = temp.getState().createOwnCard({ title: 'Child kept on fail' });
+          await committed;
+
+          act(() => {
+            expect(runCommand('edit.deleteCard', 'menu')).toBe(true);
+          });
+          await waitFor(() => {
+            expect(commandState('edit.undoDelete')).toEqual({
+              id: 'edit.undoDelete',
+              enabled: true,
+              title: 'Undo Delete Card',
+            });
+          });
+
+          // Press Cmd+Z while parent delete is queued.
+          blurActiveField();
+          act(() => {
+            fireEvent.keyDown(window, { key: 'z', code: 'KeyZ', metaKey: true });
+          });
+
+          releaseCreate();
+          const child = (await childPromise)!;
+          await waitFor(() => {
+            expect(temp.getState().error).toContain('delete failed');
+          });
+          const graphAfterFail = await backend.loadNotebookGraph(notebookId);
+          expect(graphAfterFail.cards.some((c) => c.id === parent.card.id)).toBe(true);
+          expect(graphAfterFail.nodes.find((n) => n.id === child.node.id)?.parentNodeId).toBe(
+            parent.node.id,
+          );
+          expect(graphAfterFail.annotations.some((a) => a.id === annOld.id)).toBe(false);
+          expect(restoreCardSpy).not.toHaveBeenCalled();
+          expect(restoreAnnSpy).not.toHaveBeenCalled();
+
+          // Earlier highlight deletion survived and is restored by the next Undo.
+          expect(commandState('edit.undoDelete')).toEqual({
+            id: 'edit.undoDelete',
+            enabled: true,
+            title: 'Undo Delete',
+          });
+          // Clear the 150ms menu/keyboard key-equivalent dedup window between distinct user Undos.
+          forgetRecentCommandRuns();
+          act(() => {
+            expect(runCommand('edit.undoDelete', 'menu')).toBe(true);
+          });
+          await waitFor(async () => {
+            const graph = await backend.loadNotebookGraph(notebookId);
+            expect(graph.annotations.some((a) => a.id === annOld.id)).toBe(true);
+          });
+          unmount();
+        }
+
+        // 3b) Queued card delete fails WITHOUT prior Undo: failed card record is removed
+        //     and Edit ▸ Undo reverts cleanly to the earlier highlight deletion.
+        {
+          forgetRecentCommandRuns();
+          const { backend, temp, notebookId, docId, unmount } = await setupWorkspace();
+          const annOld = (await act(async () => {
+            temp.getState().setSelection({
+              documentId: docId,
+              anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 12, lineIndex: 0 },
+              text: 'Cue, craving',
+              imagePng: null,
+            });
+            return temp.getState().createAnnotationFromSelection();
+          }))!;
+          await act(async () => {
+            await temp.getState().removeAnnotation(annOld.id);
+          });
+
+          const parent = (await act(async () =>
+            temp.getState().createOwnCard({ title: 'Parent whose delete fails passively' }),
+          ))!;
+          act(() => temp.getState().selectNode(parent.node.id));
+          blurActiveField();
+
+          const originalCreateCard = backend.createCard.bind(backend);
+          let releaseCreate!: () => void;
+          let markCommitted!: () => void;
+          const committed = new Promise<void>((resolve) => {
+            markCommitted = resolve;
+          });
+          vi.spyOn(backend, 'createCard').mockImplementationOnce(async (input) => {
+            const created = await originalCreateCard(input);
+            markCommitted();
+            await new Promise<void>((resolve) => {
+              releaseCreate = resolve;
+            });
+            return created;
+          });
+          vi.spyOn(backend, 'deleteCard').mockRejectedValueOnce(new Error('passive delete failed'));
+
+          const childPromise = temp.getState().createOwnCard({ title: 'Child kept passively' });
+          await committed;
+
+          act(() => {
+            expect(runCommand('edit.deleteCard', 'menu')).toBe(true);
+          });
+          await waitFor(() => {
+            expect(commandState('edit.undoDelete')).toEqual({
+              id: 'edit.undoDelete',
+              enabled: true,
+              title: 'Undo Delete Card',
+            });
+          });
+
+          releaseCreate();
+          await childPromise;
+          await waitFor(() => {
+            expect(temp.getState().error).toContain('passive delete failed');
+            expect(commandState('edit.undoDelete')).toEqual({
+              id: 'edit.undoDelete',
+              enabled: true,
+              title: 'Undo Delete',
+            });
+          });
+
+          act(() => {
+            expect(runCommand('edit.undoDelete', 'menu')).toBe(true);
+          });
+          await waitFor(async () => {
+            const graph = await backend.loadNotebookGraph(notebookId);
+            expect(graph.annotations.some((a) => a.id === annOld.id)).toBe(true);
+            expect(graph.cards.some((c) => c.id === parent.card.id)).toBe(true);
+          });
+          unmount();
+        }
+
+        // 4) Highlight deleted WHILE card deletion is still queued:
+        //    Undo routes to the newer highlight first, then flips back to the queued card delete.
+        {
+          forgetRecentCommandRuns();
+          const { backend, temp, notebookId, docId, unmount } = await setupWorkspace();
+          const annDuringQueue = (await act(async () => {
+            temp.getState().setSelection({
+              documentId: docId,
+              anchor: { format: 'txt', startByteOffset: 14, endByteOffset: 22, lineIndex: 0 },
+              text: 'response',
+              imagePng: null,
+            });
+            return temp.getState().createAnnotationFromSelection();
+          }))!;
+
+          const parent = (await act(async () =>
+            temp.getState().createOwnCard({ title: 'Parent queued before highlight' }),
+          ))!;
+          act(() => temp.getState().selectNode(parent.node.id));
+          blurActiveField();
+
+          const originalCreateCard = backend.createCard.bind(backend);
+          let releaseCreate!: () => void;
+          let markCommitted!: () => void;
+          const committed = new Promise<void>((resolve) => {
+            markCommitted = resolve;
+          });
+          vi.spyOn(backend, 'createCard').mockImplementationOnce(async (input) => {
+            const created = await originalCreateCard(input);
+            markCommitted();
+            await new Promise<void>((resolve) => {
+              releaseCreate = resolve;
+            });
+            return created;
+          });
+
+          const childPromise = temp.getState().createOwnCard({ title: 'Child interleaved' });
+          await committed;
+
+          // Queue parent card delete first -> Undo Delete Card is active.
+          act(() => {
+            expect(runCommand('edit.deleteCard', 'menu')).toBe(true);
+          });
+          await waitFor(() => {
+            expect(commandState('edit.undoDelete')).toEqual({
+              id: 'edit.undoDelete',
+              enabled: true,
+              title: 'Undo Delete Card',
+            });
+          });
+
+          // While card delete is still queued, delete a highlight -> highlight Undo takes precedence.
+          await act(async () => {
+            await temp.getState().removeAnnotation(annDuringQueue.id);
+          });
+          await waitFor(() => {
+            expect(commandState('edit.undoDelete')).toEqual({
+              id: 'edit.undoDelete',
+              enabled: true,
+              title: 'Undo Delete',
+            });
+          });
+
+          // First Undo (Edit menu) restores the newer highlight, then exposes queued card delete again.
+          act(() => {
+            expect(runCommand('edit.undoDelete', 'menu')).toBe(true);
+          });
+          await waitFor(() => {
+            expect(temp.getState().annotations.some((a) => a.id === annDuringQueue.id)).toBe(true);
+            expect(commandState('edit.undoDelete')).toEqual({
+              id: 'edit.undoDelete',
+              enabled: true,
+              title: 'Undo Delete Card',
+            });
+          });
+
+          // Second Undo (Cmd/Ctrl+Z) locks and restores the queued card delete once queue finishes.
+          blurActiveField();
+          forgetRecentCommandRuns();
+          act(() => {
+            fireEvent.keyDown(window, { key: 'z', code: 'KeyZ', ctrlKey: true });
+          });
+
+          releaseCreate();
+          const child = (await childPromise)!;
+          await waitFor(async () => {
+            const graph = await backend.loadNotebookGraph(notebookId);
+            expect(graph.annotations.some((a) => a.id === annDuringQueue.id)).toBe(true);
+            expect(graph.cards.some((c) => c.id === parent.card.id)).toBe(true);
+            expect(graph.nodes.find((n) => n.id === child.node.id)?.parentNodeId).toBe(
+              parent.node.id,
+            );
+            expect(graph.edges).toMatchObject([
+              { sourceNodeId: parent.node.id, targetNodeId: child.node.id },
+            ]);
+          });
+          unmount();
+        }
+      } finally {
+        unbindRef.current?.();
+      }
+    });
+
+    it('keeps Highlights & Notes panel Undo visible after deleting a card and restores only the highlight while preserving card Undo', async () => {
+      const unbindRef: { current: (() => void) | null } = { current: null };
+      try {
+        const { backend } = createMemoryBackendWithPreview({
+          library: {
+            '/books/habits.txt': new TextEncoder().encode(
+              'Cue, craving, response, reward, and repetition.',
+            ),
+          },
+        });
+        const temp = createStudySyncStore(backend);
+        useStudySyncStore.setState(temp.getState(), true);
+        unbindRef.current = temp.subscribe((next) => {
+          useStudySyncStore.setState(next);
+        });
+
+        render(<StudyWorkspace />);
+        await screen.findByRole('region', { name: 'Document reader' });
+        await act(async () => {
+          await temp.getState().openDocument();
+        });
+        fireEvent.click(screen.getByRole('button', { name: 'Show MindMap' }));
+        const notebookId = temp.getState().notebook!.id;
+        const docId = temp.getState().activeDocumentId!;
+
+        // 1) Delete an independent highlight: panel Undo button appears and global Undo targets it.
+        const annOld = (await act(async () => {
+          temp.getState().setSelection({
+            documentId: docId,
+            anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 12, lineIndex: 0 },
+            text: 'Cue, craving',
+            imagePng: null,
+          });
+          return temp.getState().createAnnotationFromSelection();
+        }))!;
+        await act(async () => {
+          await temp.getState().removeAnnotation(annOld.id);
+        });
+        expect(screen.getByTestId('undo-delete-annotation-button')).toBeInTheDocument();
+        expect(commandState('edit.undoDelete')).toEqual({
+          id: 'edit.undoDelete',
+          enabled: true,
+          title: 'Undo Delete',
+        });
+
+        // 2) Create and delete an own card: global Undo switches to the card, but the panel's
+        //    dedicated Undo annotation deletion button remains visible.
+        const ownCard = (await act(async () =>
+          temp.getState().createOwnCard({ title: 'Own card to keep deleted' }),
+        ))!;
+        act(() => temp.getState().selectNode(ownCard.node.id));
+        if (document.activeElement instanceof HTMLElement) {
+          document.activeElement.blur();
+        }
+        await act(async () => {
+          await temp.getState().removeCard(ownCard.card.id);
+        });
+
+        await waitFor(() => {
+          expect(commandState('edit.undoDelete')).toEqual({
+            id: 'edit.undoDelete',
+            enabled: true,
+            title: 'Undo Delete Card',
+          });
+        });
+        const panelUndoButton = screen.getByTestId('undo-delete-annotation-button');
+        expect(panelUndoButton).toBeInTheDocument();
+
+        // 3) Click the panel button: only the highlight is restored; the card stays deleted
+        //    and remains undoable via global Edit ▸ Undo / Cmd+Z.
+        fireEvent.click(panelUndoButton);
+        await waitFor(async () => {
+          const graph = await backend.loadNotebookGraph(notebookId);
+          expect(graph.annotations.some((a) => a.id === annOld.id)).toBe(true);
+          expect(graph.cards.some((c) => c.id === ownCard.card.id)).toBe(false);
+        });
+        expect(temp.getState().annotations.some((a) => a.id === annOld.id)).toBe(true);
+        expect(temp.getState().cards.some((c) => c.id === ownCard.card.id)).toBe(false);
+        expect(screen.queryByTestId('undo-delete-annotation-button')).not.toBeInTheDocument();
+        expect(commandState('edit.undoDelete')).toEqual({
+          id: 'edit.undoDelete',
+          enabled: true,
+          title: 'Undo Delete Card',
+        });
+
+        // 4) Global Undo now restores the deleted own card.
+        forgetRecentCommandRuns();
+        act(() => {
+          expect(runCommand('edit.undoDelete', 'menu')).toBe(true);
+        });
+        await waitFor(async () => {
+          const graph = await backend.loadNotebookGraph(notebookId);
+          expect(graph.cards.some((c) => c.id === ownCard.card.id)).toBe(true);
+          expect(graph.annotations.some((a) => a.id === annOld.id)).toBe(true);
+        });
+        expect(commandState('edit.undoDelete').enabled).toBe(false);
+      } finally {
+        unbindRef.current?.();
+      }
+    });
+
+    it('preserves chronological opId order when restoring an older deletion fails while a newer deletion happens', async () => {
+      const unbindRef: { current: (() => void) | null } = { current: null };
+      const setupWorkspace = async () => {
+        unbindRef.current?.();
+        const { backend } = createMemoryBackendWithPreview({
+          library: {
+            '/books/habits.txt': new TextEncoder().encode(
+              'Cue, craving, response, reward, and repetition.',
+            ),
+          },
+        });
+        const temp = createStudySyncStore(backend);
+        useStudySyncStore.setState(temp.getState(), true);
+        unbindRef.current = temp.subscribe((next) => {
+          useStudySyncStore.setState(next);
+        });
+        const rendered = render(<StudyWorkspace />);
+        await screen.findByRole('region', { name: 'Document reader' });
+        await act(async () => {
+          await temp.getState().openDocument();
+        });
+        fireEvent.click(screen.getByRole('button', { name: 'Show MindMap' }));
+        const notebookId = temp.getState().notebook!.id;
+        const docId = temp.getState().activeDocumentId!;
+        return { backend, temp, notebookId, docId, unmount: rendered.unmount };
+      };
+
+      try {
+        // Direction 1: Highlight restore fails while a newer card deletion happens in flight.
+        {
+          forgetRecentCommandRuns();
+          const { backend, temp, notebookId, docId, unmount } = await setupWorkspace();
+          const annOld = (await act(async () => {
+            temp.getState().setSelection({
+              documentId: docId,
+              anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 12, lineIndex: 0 },
+              text: 'Cue, craving',
+              imagePng: null,
+            });
+            return temp.getState().createAnnotationFromSelection();
+          }))!;
+          await act(async () => {
+            await temp.getState().removeAnnotation(annOld.id);
+          });
+
+          const cardNew = (await act(async () =>
+            temp.getState().createOwnCard({ title: 'Newer deleted card' }),
+          ))!;
+
+          let rejectAnnRestore!: (err: Error) => void;
+          let markAnnRestoreStarted!: () => void;
+          const annRestoreStarted = new Promise<void>((resolve) => {
+            markAnnRestoreStarted = resolve;
+          });
+          vi.spyOn(backend, 'restoreAnnotation').mockImplementationOnce(
+            () =>
+              new Promise((_resolve, reject) => {
+                markAnnRestoreStarted();
+                rejectAnnRestore = reject;
+              }),
+          );
+
+          // Start restoring annOld via Edit menu.
+          act(() => {
+            expect(runCommand('edit.undoDelete', 'menu')).toBe(true);
+          });
+          await annRestoreStarted;
+
+          // Delete cardNew while annOld restore is in flight.
+          await act(async () => {
+            await temp.getState().removeCard(cardNew.card.id);
+          });
+          await waitFor(() => {
+            expect(commandState('edit.undoDelete')).toEqual({
+              id: 'edit.undoDelete',
+              enabled: true,
+              title: 'Undo Delete Card',
+            });
+          });
+
+          // Fail annOld restore: annOld must re-enter BELOW cardNew, not jump ahead of it.
+          rejectAnnRestore(new Error('restore highlight failed'));
+          await waitFor(() => {
+            expect(temp.getState().error).toContain('restore highlight failed');
+          });
+          expect(commandState('edit.undoDelete')).toEqual({
+            id: 'edit.undoDelete',
+            enabled: true,
+            title: 'Undo Delete Card',
+          });
+          expect(screen.getByTestId('undo-delete-annotation-button')).toBeInTheDocument();
+
+          // First Edit ▸ Undo restores cardNew; second Edit ▸ Undo restores annOld.
+          forgetRecentCommandRuns();
+          act(() => {
+            expect(runCommand('edit.undoDelete', 'menu')).toBe(true);
+          });
+          await waitFor(async () => {
+            const graph = await backend.loadNotebookGraph(notebookId);
+            expect(graph.cards.some((c) => c.id === cardNew.card.id)).toBe(true);
+            expect(graph.annotations.some((a) => a.id === annOld.id)).toBe(false);
+          });
+          expect(commandState('edit.undoDelete')).toEqual({
+            id: 'edit.undoDelete',
+            enabled: true,
+            title: 'Undo Delete',
+          });
+
+          forgetRecentCommandRuns();
+          act(() => {
+            expect(runCommand('edit.undoDelete', 'menu')).toBe(true);
+          });
+          await waitFor(async () => {
+            const graph = await backend.loadNotebookGraph(notebookId);
+            expect(graph.annotations.some((a) => a.id === annOld.id)).toBe(true);
+          });
+          unmount();
+        }
+
+        // Direction 2: Card restore fails while a newer highlight deletion happens in flight.
+        {
+          forgetRecentCommandRuns();
+          const { backend, temp, notebookId, docId, unmount } = await setupWorkspace();
+          const cardOld = (await act(async () =>
+            temp.getState().createOwnCard({ title: 'Older deleted card' }),
+          ))!;
+          const annNew = (await act(async () => {
+            temp.getState().setSelection({
+              documentId: docId,
+              anchor: { format: 'txt', startByteOffset: 14, endByteOffset: 22, lineIndex: 0 },
+              text: 'response',
+              imagePng: null,
+            });
+            return temp.getState().createAnnotationFromSelection();
+          }))!;
+          await act(async () => {
+            await temp.getState().removeCard(cardOld.card.id);
+          });
+
+          let rejectCardRestore!: (err: Error) => void;
+          let markCardRestoreStarted!: () => void;
+          const cardRestoreStarted = new Promise<void>((resolve) => {
+            markCardRestoreStarted = resolve;
+          });
+          vi.spyOn(backend, 'restoreCard').mockImplementationOnce(
+            () =>
+              new Promise((_resolve, reject) => {
+                markCardRestoreStarted();
+                rejectCardRestore = reject;
+              }),
+          );
+
+          // Start restoring cardOld via Edit menu.
+          act(() => {
+            expect(runCommand('edit.undoDelete', 'menu')).toBe(true);
+          });
+          await cardRestoreStarted;
+
+          // Delete annNew while cardOld restore is in flight.
+          await act(async () => {
+            await temp.getState().removeAnnotation(annNew.id);
+          });
+          await waitFor(() => {
+            expect(commandState('edit.undoDelete')).toEqual({
+              id: 'edit.undoDelete',
+              enabled: true,
+              title: 'Undo Delete',
+            });
+          });
+
+          // Fail cardOld restore: cardOld must re-enter BELOW annNew, not jump ahead of it.
+          rejectCardRestore(new Error('restore card failed'));
+          await waitFor(() => {
+            expect(temp.getState().error).toContain('restore card failed');
+          });
+          expect(commandState('edit.undoDelete')).toEqual({
+            id: 'edit.undoDelete',
+            enabled: true,
+            title: 'Undo Delete',
+          });
+
+          // First Edit ▸ Undo restores annNew; second Edit ▸ Undo restores cardOld.
+          forgetRecentCommandRuns();
+          act(() => {
+            expect(runCommand('edit.undoDelete', 'menu')).toBe(true);
+          });
+          await waitFor(async () => {
+            const graph = await backend.loadNotebookGraph(notebookId);
+            expect(graph.annotations.some((a) => a.id === annNew.id)).toBe(true);
+            expect(graph.cards.some((c) => c.id === cardOld.card.id)).toBe(false);
+          });
+          expect(commandState('edit.undoDelete')).toEqual({
+            id: 'edit.undoDelete',
+            enabled: true,
+            title: 'Undo Delete Card',
+          });
+
+          forgetRecentCommandRuns();
+          act(() => {
+            expect(runCommand('edit.undoDelete', 'menu')).toBe(true);
+          });
+          await waitFor(async () => {
+            const graph = await backend.loadNotebookGraph(notebookId);
+            expect(graph.cards.some((c) => c.id === cardOld.card.id)).toBe(true);
+          });
+          unmount();
+        }
+      } finally {
+        unbindRef.current?.();
       }
     });
   });

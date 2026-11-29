@@ -10,6 +10,7 @@ const baseCard = (overrides: Partial<NoteCard> = {}): NoteCard => ({
   markdownNotes: '',
   tags: [],
   annotationIds: ['ann-1'],
+  origin: 'excerpt',
   createdAt: '2026-01-01T00:00:00Z',
   ...overrides,
 });
@@ -33,15 +34,27 @@ describe('MindMap accessibility helpers (#185)', () => {
       expect(label).not.toContain('ann-1');
     });
 
-    it('uses singular tag grammar and reports source removed when no annotations remain', () => {
+    it('uses singular tag grammar and reports source removed only for excerpt cards without annotations', () => {
       const label = cardAriaLabel({
         card: baseCard({
           annotationIds: [],
+          origin: 'excerpt',
           tags: ['solo'],
         }),
       });
 
       expect(label).toBe('Card: The quick brown fox, source removed, 1 tag');
+
+      const ownLabel = cardAriaLabel({
+        card: baseCard({
+          title: 'Why do habits stick?',
+          annotationIds: [],
+          origin: 'own',
+          tags: ['habits'],
+        }),
+      });
+      expect(ownLabel).toBe('Card: Why do habits stick?, 1 tag');
+      expect(ownLabel).not.toContain('source removed');
     });
 
     it('falls back to Untitled card for missing or blank titles and truncates long titles', () => {

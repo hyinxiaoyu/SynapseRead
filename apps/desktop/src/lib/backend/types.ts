@@ -8,6 +8,7 @@ import type {
   CreateAnnotationInput,
   CreateBookmarkInput,
   CreateCardForAnnotationInput,
+  CreateCardInput,
   CreatedCard,
   CreatedExcerpt,
   CreateExcerptInput,
@@ -126,6 +127,7 @@ export interface StudyBackend extends DocumentContentReader {
   loadNotebookGraph(notebookId: string): Promise<NotebookGraph>;
 
   createExcerpt(input: CreateExcerptInput): Promise<CreatedExcerpt>;
+  createCard(input: CreateCardInput): Promise<CreatedCard>;
   createCardForAnnotation(input: CreateCardForAnnotationInput): Promise<CreatedCard>;
   createAnnotation(input: CreateAnnotationInput): Promise<Annotation>;
   updateAnnotation(annotationId: string, patch: AnnotationPatch): Promise<Annotation>;

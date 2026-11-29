@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button';
 import { formatCardSource } from '@/lib/sourceAttribution';
 import { cn } from '@/lib/utils';
 import { useStudySyncStore } from '@/stores/useStudySyncStore';
+import { isSourceRemovedCard } from '@/types/domain';
 
 export type CardFlowNode = Node<{ cardId: string }, 'card'>;
 
@@ -164,7 +165,7 @@ export function CardNode({ id, data, selected }: NodeProps<CardFlowNode>) {
             )}
           </div>
         )}
-        {card && !hasSource && (
+        {card && isSourceRemovedCard(card) && (
           // A card whose highlight was deleted stays on the canvas until deleted or undone (#97).
           <p data-testid="card-source-removed" className="mt-1 text-xs text-muted-foreground">
             Source removed

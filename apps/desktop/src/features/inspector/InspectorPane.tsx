@@ -10,7 +10,12 @@ import { runCommand } from '@/features/commands/registry';
 import { registerBeforeCloseFlush } from '@/lib/flushBeforeClose';
 import { formatAnnotationSource } from '@/lib/sourceAttribution';
 import { useStudySyncStore } from '@/stores/useStudySyncStore';
-import type { Annotation, CardPatch, NoteCard } from '@/types/domain';
+import {
+  isSourceRemovedCard,
+  type Annotation,
+  type CardPatch,
+  type NoteCard,
+} from '@/types/domain';
 
 /** Idle delay before typing in the Inspector persists without a blur (#117). */
 export const CARD_SAVE_DEBOUNCE_MS = 600;
@@ -146,6 +151,7 @@ function CardEditor({
   const inspectRequest = useStudySyncStore((state) => state.inspectRequest);
   const completeInspect = useStudySyncStore((state) => state.completeInspect);
 
+  const titleRef = useRef<HTMLInputElement>(null);
   const notesRef = useRef<HTMLTextAreaElement>(null);
   const [draft, setDraft] = useState({
     title: card.title,
@@ -263,14 +269,23 @@ function CardEditor({
     };
   }, []);
 
-  // Opening the Inspector from a card (double-click or Edit Card) focuses Notes (#119).
+  // Opening the Inspector from an existing card focuses Notes (#119); creating a
+  // new own card focuses Title with its default text selected (#186).
   useEffect(() => {
     if (!open || !inspectRequest || inspectRequest.nodeId !== nodeId) return;
-    const notes = notesRef.current;
-    if (notes) {
-      notes.focus();
-      const end = notes.value.length;
-      notes.setSelectionRange(end, end);
+    if (inspectRequest.focusField === 'title') {
+      const title = titleRef.current;
+      if (title) {
+        title.focus();
+        title.select();
+      }
+    } else {
+      const notes = notesRef.current;
+      if (notes) {
+        notes.focus();
+        const end = notes.value.length;
+        notes.setSelectionRange(end, end);
+      }
     }
     completeInspect(inspectRequest.nonce);
   }, [open, inspectRequest, nodeId, completeInspect]);
@@ -297,12 +312,14 @@ function CardEditor({
   const excerpts = card.annotationIds
     .map((id) => annotations.find((annotation) => annotation.id === id))
     .filter((annotation) => annotation !== undefined);
+  const showSourceRemoved = isSourceRemovedCard(card);
 
   return (
     <div className="flex flex-1 flex-col gap-4 p-4">
       <label className="flex flex-col gap-1.5 text-sm font-medium">
         Title
         <Input
+          ref={titleRef}
           value={draft.title}
           onChange={(event) => edit({ ...draft, title: event.target.value })}
           onBlur={() => void commit()}
@@ -327,52 +344,54 @@ function CardEditor({
           onBlur={() => void commit()}
         />
       </label>
-      <div className="flex flex-col gap-2">
-        <h3 className="text-sm font-medium">Excerpts</h3>
-        {excerpts.length === 0 && (
-          <p data-testid="inspector-source-removed" className="text-xs text-muted-foreground">
-            Source removed. The highlight this card came from was deleted; its notes and tags are
-            kept.
-          </p>
-        )}
-        {excerpts.map((annotation) => {
-          const sourceLabel = formatAnnotationSource(annotation, documents);
-          return (
-            <div
-              key={annotation.id}
-              data-testid="inspector-excerpt-row"
-              className="flex items-start gap-1.5 rounded-md bg-muted p-2"
-            >
-              <div className="flex min-w-0 flex-1 flex-col gap-1">
-                {sourceLabel && (
-                  <p
-                    data-testid="inspector-excerpt-source"
-                    className="text-[11px] leading-snug break-words text-muted-foreground"
-                  >
-                    {sourceLabel}
-                  </p>
-                )}
-                {annotation.excerptImagePath ? (
-                  <ExcerptImage annotation={annotation} />
-                ) : (
-                  <p className="text-xs break-words">{annotation.excerptText}</p>
-                )}
-              </div>
-              <Button
-                variant="ghost"
-                size="icon"
-                aria-label={
-                  sourceLabel ? `Jump to this excerpt (${sourceLabel})` : 'Jump to this excerpt'
-                }
-                className="size-6 shrink-0"
-                onClick={() => jumpToNode(nodeId, annotation.id)}
+      {(excerpts.length > 0 || showSourceRemoved) && (
+        <div className="flex flex-col gap-2">
+          <h3 className="text-sm font-medium">Excerpts</h3>
+          {showSourceRemoved && (
+            <p data-testid="inspector-source-removed" className="text-xs text-muted-foreground">
+              Source removed. The highlight this card came from was deleted; its notes and tags are
+              kept.
+            </p>
+          )}
+          {excerpts.map((annotation) => {
+            const sourceLabel = formatAnnotationSource(annotation, documents);
+            return (
+              <div
+                key={annotation.id}
+                data-testid="inspector-excerpt-row"
+                className="flex items-start gap-1.5 rounded-md bg-muted p-2"
               >
-                <Link2 />
-              </Button>
-            </div>
-          );
-        })}
-      </div>
+                <div className="flex min-w-0 flex-1 flex-col gap-1">
+                  {sourceLabel && (
+                    <p
+                      data-testid="inspector-excerpt-source"
+                      className="text-[11px] leading-snug break-words text-muted-foreground"
+                    >
+                      {sourceLabel}
+                    </p>
+                  )}
+                  {annotation.excerptImagePath ? (
+                    <ExcerptImage annotation={annotation} />
+                  ) : (
+                    <p className="text-xs break-words">{annotation.excerptText}</p>
+                  )}
+                </div>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  aria-label={
+                    sourceLabel ? `Jump to this excerpt (${sourceLabel})` : 'Jump to this excerpt'
+                  }
+                  className="size-6 shrink-0"
+                  onClick={() => jumpToNode(nodeId, annotation.id)}
+                >
+                  <Link2 />
+                </Button>
+              </div>
+            );
+          })}
+        </div>
+      )}
       <div className="mt-auto border-t pt-3">
         <Button
           type="button"

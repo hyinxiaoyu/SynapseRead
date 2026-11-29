@@ -32,6 +32,7 @@
         "edit.highlightMode",
         "edit.excerpt",
         "separator",
+        "edit.newCard",
         "edit.editCard",
         "edit.deleteCard"
       ]
@@ -142,6 +143,7 @@
       "shortcutOther": "Ctrl+Alt+H"
     },
     "edit.excerpt": { "title": "Excerpt to MindMap", "shortcut": "Shift+CmdOrCtrl+E" },
+    "edit.newCard": { "title": "New Card", "shortcut": "Shift+CmdOrCtrl+N" },
     "edit.editCard": { "title": "Edit Card", "shortcut": "Enter", "accelerator": false },
     "edit.deleteCard": {
       "title": "Delete Card",

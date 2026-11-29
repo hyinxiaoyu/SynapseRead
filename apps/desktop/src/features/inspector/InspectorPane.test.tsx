@@ -30,6 +30,7 @@ function seedCard(overrides: Partial<NoteCard> = {}) {
     markdownNotes: '',
     tags: [],
     annotationIds: [annotation.id],
+    origin: 'excerpt',
     createdAt: '2026-01-01T00:00:00Z',
     ...overrides,
   };
@@ -414,6 +415,7 @@ describe('InspectorPane', () => {
             markdownNotes: '',
             tags: [],
             annotationIds: ['ann-1', 'ann-2'],
+            origin: 'excerpt',
             createdAt: '2026-01-01T00:00:00Z',
           },
         ],
@@ -452,6 +454,35 @@ describe('InspectorPane', () => {
       fireEvent.click(secondJump);
       expect(jumpToNode).toHaveBeenNthCalledWith(1, 'node-1', 'ann-1');
       expect(jumpToNode).toHaveBeenNthCalledWith(2, 'node-1', 'ann-2');
+    });
+  });
+
+  describe('own cards (#186)', () => {
+    it('shows neither Excerpts nor Source removed for an own card, and focuses Title with text selected', () => {
+      seedCard({ title: 'Untitled card', annotationIds: [], origin: 'own' });
+      const completeInspect = vi.fn();
+      useStudySyncStore.setState({
+        inspectRequest: { nonce: 7, nodeId: 'node-1', focusField: 'title' },
+        completeInspect,
+      });
+
+      render(<InspectorPane open />);
+
+      const titleInput = screen.getByLabelText('Title') as HTMLInputElement;
+      expect(document.activeElement).toBe(titleInput);
+      expect(titleInput.selectionStart).toBe(0);
+      expect(titleInput.selectionEnd).toBe('Untitled card'.length);
+      expect(completeInspect).toHaveBeenCalledWith(7);
+      expect(screen.queryByTestId('inspector-source-removed')).toBeNull();
+      expect(screen.queryByText('Excerpts')).toBeNull();
+    });
+
+    it('still shows Source removed for an excerpt card whose highlight was deleted', () => {
+      seedCard({ title: 'Orphaned excerpt', annotationIds: [], origin: 'excerpt' });
+
+      render(<InspectorPane open />);
+
+      expect(screen.getByTestId('inspector-source-removed')).toHaveTextContent('Source removed');
     });
   });
 });

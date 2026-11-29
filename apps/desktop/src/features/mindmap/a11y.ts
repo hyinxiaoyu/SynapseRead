@@ -3,7 +3,7 @@ import type { AriaLabelConfig } from '@xyflow/react';
 import { commandBindings, commandDefinition, parseShortcut } from '@/features/commands/commands';
 import { summarizeMarkdownNotes } from '@/features/mindmap/CardNode';
 import { detectPlatform, type Platform } from '@/lib/platform';
-import type { NoteCard } from '@/types/domain';
+import { isSourceRemovedCard, type NoteCard } from '@/types/domain';
 
 const MAX_ARIA_TITLE_CHARS = 80;
 
@@ -74,7 +74,7 @@ function spokenBindings(bindings: readonly string[], platform: Platform): string
 }
 
 export interface CardAriaInput {
-  card: Pick<NoteCard, 'title' | 'markdownNotes' | 'tags' | 'annotationIds'> | undefined;
+  card: Pick<NoteCard, 'title' | 'markdownNotes' | 'tags' | 'annotationIds' | 'origin'> | undefined;
   parentTitle?: string | null;
   sourceLabel?: string | null;
 }
@@ -88,7 +88,7 @@ export function cardAriaLabel({ card, parentTitle, sourceLabel }: CardAriaInput)
   const cleanSource = sourceLabel?.trim();
   if (cleanSource) {
     parts.push(`from ${cleanSource}`);
-  } else if (card && card.annotationIds.length === 0) {
+  } else if (card && isSourceRemovedCard(card)) {
     parts.push('source removed');
   }
   if (parentTitle?.trim()) {

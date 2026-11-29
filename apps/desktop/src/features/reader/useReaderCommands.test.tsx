@@ -2,7 +2,12 @@ import { act, render, screen } from '@testing-library/react';
 import { useRef } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { forgetRecentCommandRuns, runCommand } from '@/features/commands/registry';
+import {
+  commandState,
+  forgetRecentCommandRuns,
+  runCommand,
+  useCommands,
+} from '@/features/commands/registry';
 import type { AnnotationsController } from '@/features/reader/AnnotationsPanel';
 import type { BookmarksController } from '@/features/reader/BookmarksPanel';
 import type {
@@ -206,4 +211,97 @@ describe('useReaderCommands sidebar focus (#65)', () => {
       }
     });
   }
+});
+
+describe('useReaderCommands global Undo delegation (#186)', () => {
+  it('defers global edit.undoDelete when canUndoAnnotationCommand is false even while panel Undo stays available', () => {
+    const undoCard = vi.fn();
+    const undoAnnotation = vi.fn();
+
+    function CardUndoLayer() {
+      useCommands({
+        'edit.undoDelete': { run: undoCard, enabled: true, title: 'Undo Delete Card' },
+      });
+      return null;
+    }
+
+    function ReaderLayer({ canUndoAnnotationCommand }: { canUndoAnnotationCommand: boolean }) {
+      const pageRef = useRef<HTMLDivElement>(null);
+      const focusPage = useFocusPageOnActivate(pageRef, true);
+      const navigator = useNavigator('txt', ['contents', 'notes', 'bookmarks']);
+      const markup = useMarkupToolbar();
+      const search = stubSearch();
+      const bookmarks = stubBookmarks();
+      const annotations: AnnotationsController = {
+        ...stubAnnotations(),
+        canUndoDelete: true,
+        undoDelete: undoAnnotation,
+      };
+      const popover = stubPopover();
+
+      useReaderCommands({
+        isActive: true,
+        focusPage,
+        search,
+        navigator,
+        bookmarks,
+        annotations,
+        canUndoAnnotationCommand,
+        selectionText: null,
+        markup,
+        popover,
+      });
+
+      return (
+        <div>
+          <button
+            type="button"
+            data-testid="panel-undo"
+            disabled={!annotations.canUndoDelete}
+            onClick={annotations.undoDelete}
+          >
+            Undo annotation deletion
+          </button>
+          <div ref={pageRef} tabIndex={-1} />
+        </div>
+      );
+    }
+
+    const { rerender } = render(
+      <>
+        <CardUndoLayer />
+        <ReaderLayer canUndoAnnotationCommand={false} />
+      </>,
+    );
+
+    expect(screen.getByTestId('panel-undo')).toBeEnabled();
+    expect(commandState('edit.undoDelete')).toEqual({
+      id: 'edit.undoDelete',
+      enabled: true,
+      title: 'Undo Delete Card',
+    });
+
+    act(() => {
+      expect(runCommand('edit.undoDelete', 'menu')).toBe(true);
+    });
+    expect(undoCard).toHaveBeenCalledTimes(1);
+    expect(undoAnnotation).not.toHaveBeenCalled();
+
+    // Once card Undo yields, the reader claims global edit.undoDelete again.
+    rerender(
+      <>
+        <CardUndoLayer />
+        <ReaderLayer canUndoAnnotationCommand={true} />
+      </>,
+    );
+    expect(commandState('edit.undoDelete')).toEqual({
+      id: 'edit.undoDelete',
+      enabled: true,
+      title: 'Undo Delete',
+    });
+    act(() => {
+      expect(runCommand('edit.undoDelete', 'menu')).toBe(true);
+    });
+    expect(undoAnnotation).toHaveBeenCalledTimes(1);
+  });
 });

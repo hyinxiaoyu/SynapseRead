@@ -1,6 +1,11 @@
 import { create } from 'zustand';
 
-import { estimateCardSize, nextNodePosition, type NodeSize } from '@/features/mindmap/placement';
+import {
+  estimateCardSize,
+  nextNodePosition,
+  resolveNonOverlappingPosition,
+  type NodeSize,
+} from '@/features/mindmap/placement';
 import { formatDropErrors } from '@/features/workspace/dropErrors';
 import { createDefaultBackend, type StudyBackend } from '@/lib/backend';
 import type { DropFilesOptions, MenuItemState, WindowChromeStyle } from '@/lib/backend/types';
@@ -17,6 +22,7 @@ import {
   type CardPatch,
   type CatalogBookClassification,
   type CreateAnnotationOptions,
+  type CreatedCard,
   DEFAULT_READING_PREFERENCES,
   DEFAULT_WORKSPACE_PANE_LAYOUT,
   type DocumentContentReader,
@@ -57,9 +63,18 @@ import {
 
 export const DEFAULT_NOTEBOOK_TITLE = 'My Notebook';
 export const DEFAULT_EXCERPT_COLOR = '#fde047';
+export const DEFAULT_OWN_CARD_TITLE = 'Untitled card';
+
+export interface CreateOwnCardOptions {
+  /** Initial card title; defaults to `DEFAULT_OWN_CARD_TITLE`. */
+  title?: string;
+  /** Explicit canvas coordinates (e.g. double-click or "New Card Here"). Creates a root card near this point without overlapping existing cards. */
+  position?: { x: number; y: number };
+}
 
 export interface DeletedAnnotationSnapshot {
   annotation: Annotation;
+  opId?: number;
 }
 
 export interface DeletedCardSnapshot {
@@ -67,9 +82,17 @@ export interface DeletedCardSnapshot {
   nodes: MindMapNode[];
   edges: MindMapEdge[];
   childParentLinks: Array<[string, string]>;
+  opId?: number;
 }
 
 export type DeletionKind = 'annotation' | 'card';
+
+/** Subscribable undoable deletion record, registered synchronously when a delete is queued (#186). */
+export interface UndoableDeletion {
+  opId: number;
+  kind: DeletionKind;
+  targetId: string;
+}
 
 export interface LanShareSliceState {
   interfaces: LanInterface[];
@@ -136,7 +159,7 @@ function toIpcError(error: unknown): IpcError {
 /** Reopen Closed Tab keeps a bounded history: nobody reopens the 21st-last tab. */
 const MAX_CLOSED_TABS = 20;
 
-export { estimateCardSize, nextNodePosition, type NodeSize };
+export { estimateCardSize, nextNodePosition, resolveNonOverlappingPosition, type NodeSize };
 
 type LoadStatus = 'idle' | 'loading' | 'ready' | 'error';
 
@@ -198,6 +221,12 @@ export interface StudySyncState {
   annotations: Annotation[];
   deletedAnnotationHistory: DeletedAnnotationSnapshot[];
   deletedCardHistory: DeletedCardSnapshot[];
+  /**
+   * Ordered stack of currently undoable deletions (including card deletions still
+   * queued on `cardGraphQueue`), newest last. Drives `edit.undoDelete` availability,
+   * menu title, and routing so queued deletes are immediately visible to Undo (#186).
+   */
+  undoableDeletions: UndoableDeletion[];
   /** Order of undoable deletions across highlights and cards, newest last. */
   deletionOrder: DeletionKind[];
   cards: NoteCard[];
@@ -308,13 +337,15 @@ export interface StudySyncState {
   excerptSelection(): Promise<void>;
   /** Sends an existing highlight or underline to the MindMap without duplicating it (#124). */
   excerptAnnotation(annotationId: string): Promise<void>;
+  /** Creates a reader-authored card without a source excerpt (#186). */
+  createOwnCard(options?: CreateOwnCardOptions): Promise<CreatedCard | null>;
   /** Opens the MindMap and reveals and selects the card backed by `annotationId` (#124). */
   showAnnotationCard(annotationId: string): void;
   createAnnotationFromSelection(options?: CreateAnnotationOptions): Promise<Annotation | null>;
   /** Persists an annotation edit; resolves to `false` when the backend write fails (#124). */
   updateAnnotation(annotationId: string, patch: AnnotationPatch): Promise<boolean>;
   removeAnnotation(annotationId: string): Promise<void>;
-  undoRemoveAnnotation(): Promise<Annotation | null>;
+  undoRemoveAnnotation(opId?: number): Promise<Annotation | null>;
   jumpToAnnotation(annotationId: string): void;
   jumpToNode(nodeId: string, annotationId?: string): void;
   completeJump(nonce: number): void;
@@ -328,8 +359,8 @@ export interface StudySyncState {
   /** Selects a card without making it the nesting target, and asks the canvas to show it. */
   revealNode(nodeId: string, parentTitle?: string | null): void;
   completeReveal(nonce: number): void;
-  /** Selects a card (without changing nesting target) and asks Inspector to open and focus Notes. */
-  inspectNode(nodeId: string): void;
+  /** Selects a card (without changing nesting target) and asks Inspector to open and focus Notes (or Title). */
+  inspectNode(nodeId: string, focusField?: 'title' | 'notes'): void;
   completeInspect(nonce: number): void;
   /** Records measured DOM card sizes from the canvas for non-overlapping placement (#128). */
   reportNodeSizes(sizes: Readonly<Record<string, NodeSize>>): void;
@@ -342,7 +373,7 @@ export interface StudySyncState {
   /** Persists a card edit; resolves to `false` when the backend write fails. */
   updateCard(cardId: string, patch: CardPatch): Promise<boolean>;
   removeCard(cardId: string): Promise<void>;
-  undoRemoveCard(): Promise<RestoredCard | null>;
+  undoRemoveCard(opId?: number): Promise<RestoredCard | null>;
   saveViewport(viewport: Viewport): Promise<void>;
   updateReadingPreferences(patch: Partial<ReadingPreferences>): Promise<void>;
   /** Loads a PDF's layout into `pdfLayouts`, falling back to the default on failure. */
@@ -387,6 +418,8 @@ export interface RevealRequest {
 export interface InspectRequest {
   nonce: number;
   nodeId: string;
+  /** Which field to focus once the Inspector opens (`'notes'` by default, `'title'` for new own cards #186). */
+  focusField?: 'title' | 'notes';
 }
 
 /** Resolves the active nesting target card's title, or `null` when none is set (#127). */
@@ -467,24 +500,119 @@ export function selectReopenableDocumentId(
   return null;
 }
 
+/**
+ * Returns the latest undoable deletion (including card deletions still queued on
+ * `cardGraphQueue`), so Undo availability, menu title, and routing all read one
+ * source of truth (#186). Falls back to legacy history arrays if a unit test
+ * seeds them directly via `setState`.
+ */
+export function selectLatestUndoableDeletion(
+  state: Pick<
+    StudySyncState,
+    'undoableDeletions' | 'deletedCardHistory' | 'deletedAnnotationHistory' | 'deletionOrder'
+  >,
+): UndoableDeletion | null {
+  const latest = state.undoableDeletions.at(-1);
+  if (latest) return latest;
+  const lastKind = state.deletionOrder.at(-1);
+  if (lastKind === 'card') {
+    const card = state.deletedCardHistory.at(-1)?.card;
+    return card ? { opId: -1, kind: 'card', targetId: card.id } : null;
+  }
+  if (lastKind === 'annotation') {
+    const ann = state.deletedAnnotationHistory.at(-1)?.annotation;
+    return ann ? { opId: -1, kind: 'annotation', targetId: ann.id } : null;
+  }
+  const fallbackAnn = state.deletedAnnotationHistory.at(-1)?.annotation;
+  if (fallbackAnn) return { opId: -1, kind: 'annotation', targetId: fallbackAnn.id };
+  const fallbackCard = state.deletedCardHistory.at(-1)?.card;
+  if (fallbackCard) return { opId: -1, kind: 'card', targetId: fallbackCard.id };
+  return null;
+}
+
+/** Referentially stable primitive selector for the latest undoable deletion kind (#186). */
+export function selectLatestUndoableDeletionKind(
+  state: Pick<
+    StudySyncState,
+    'undoableDeletions' | 'deletedCardHistory' | 'deletedAnnotationHistory' | 'deletionOrder'
+  >,
+): DeletionKind | null {
+  return selectLatestUndoableDeletion(state)?.kind ?? null;
+}
+
+/**
+ * Latest undoable highlight/annotation deletion, even when a newer card deletion
+ * sits above it in `undoableDeletions`. Powers the reader's dedicated Highlights &
+ * Notes Undo button so readers can restore a highlight without undoing a newer
+ * card deletion (#186).
+ */
+export function selectLatestUndoableAnnotationDeletion(
+  state: Pick<StudySyncState, 'undoableDeletions' | 'deletedAnnotationHistory'>,
+): UndoableDeletion | null {
+  for (let index = state.undoableDeletions.length - 1; index >= 0; index -= 1) {
+    const entry = state.undoableDeletions[index];
+    if (entry?.kind === 'annotation') return entry;
+  }
+  const fallback = state.deletedAnnotationHistory.at(-1)?.annotation;
+  return fallback ? { opId: -1, kind: 'annotation', targetId: fallback.id } : null;
+}
+
+/** Referentially stable boolean selector for the reader's highlight Undo button (#186). */
+export function selectHasUndoableAnnotationDeletion(
+  state: Pick<StudySyncState, 'undoableDeletions' | 'deletedAnnotationHistory'>,
+): boolean {
+  return selectLatestUndoableAnnotationDeletion(state) !== null;
+}
+
+function removeUndoableDeletion(
+  entries: readonly UndoableDeletion[],
+  opId: number,
+): UndoableDeletion[] {
+  return entries.filter((entry) => entry.opId !== opId);
+}
+
+/**
+ * Re-inserts a rolled-back deletion at its original chronological position by
+ * `opId`, so a failed restore of an older deletion never jumps ahead of newer
+ * deletions made while the restore was in flight (#186).
+ */
+function insertUndoableDeletionByOpId(
+  entries: readonly UndoableDeletion[],
+  entry: UndoableDeletion,
+): UndoableDeletion[] {
+  if (entries.some((candidate) => candidate.opId === entry.opId)) {
+    return [...entries];
+  }
+  const index = entries.findIndex((candidate) => candidate.opId > entry.opId);
+  if (index === -1) return [...entries, entry];
+  return [...entries.slice(0, index), entry, ...entries.slice(index)];
+}
+
+function insertHistoryByOpId<T extends { opId?: number }>(entries: readonly T[], entry: T): T[] {
+  const opId = entry.opId;
+  if (opId === undefined) return [...entries, entry];
+  if (entries.some((candidate) => candidate.opId === opId)) {
+    return [...entries];
+  }
+  const index = entries.findIndex(
+    (candidate) => candidate.opId !== undefined && candidate.opId > opId,
+  );
+  if (index === -1) return [...entries, entry];
+  return [...entries.slice(0, index), entry, ...entries.slice(index)];
+}
+
 function withoutLastDeletion(order: readonly DeletionKind[], kind: DeletionKind): DeletionKind[] {
   const index = order.lastIndexOf(kind);
   if (index === -1) return [...order];
   return [...order.slice(0, index), ...order.slice(index + 1)];
 }
 
-/**
- * Reserves measured or content-estimated sizes for every existing card so a new
- * excerpt never lands on top of an unmeasured card or an unloaded capture (#128).
- */
-function computeNextCardPosition(
+function buildEffectiveNodeSizes(
   nodes: readonly MindMapNode[],
   cards: readonly NoteCard[],
   annotations: readonly Annotation[],
   nodeSizes: Readonly<Record<string, NodeSize>>,
-  parentNodeId: string | null,
-  newSize: NodeSize,
-) {
+): Record<string, NodeSize> {
   const effectiveSizes: Record<string, NodeSize> = { ...nodeSizes };
   const captureAnnotationIds = new Set(
     annotations
@@ -511,7 +639,38 @@ function computeNextCardPosition(
       };
     }
   }
+  return effectiveSizes;
+}
+
+/**
+ * Reserves measured or content-estimated sizes for every existing card so a new
+ * excerpt never lands on top of an unmeasured card or an unloaded capture (#128).
+ */
+function computeNextCardPosition(
+  nodes: readonly MindMapNode[],
+  cards: readonly NoteCard[],
+  annotations: readonly Annotation[],
+  nodeSizes: Readonly<Record<string, NodeSize>>,
+  parentNodeId: string | null,
+  newSize: NodeSize,
+) {
+  const effectiveSizes = buildEffectiveNodeSizes(nodes, cards, annotations, nodeSizes);
   return nextNodePosition(nodes, parentNodeId, {
+    nodeSizes: effectiveSizes,
+    newSize,
+  });
+}
+
+function computeNonOverlappingPositionNear(
+  nodes: readonly MindMapNode[],
+  cards: readonly NoteCard[],
+  annotations: readonly Annotation[],
+  nodeSizes: Readonly<Record<string, NodeSize>>,
+  preferred: { x: number; y: number },
+  newSize: NodeSize,
+) {
+  const effectiveSizes = buildEffectiveNodeSizes(nodes, cards, annotations, nodeSizes);
+  return resolveNonOverlappingPosition(nodes, preferred, {
     nodeSizes: effectiveSizes,
     newSize,
   });
@@ -537,11 +696,21 @@ export function createStudySyncStore(backend: StudyBackend) {
     }
 
     /**
-     * Deletes still on their way to the backend, by annotation or card id. Undo
-     * waits for one, so a quick ⌘Z cannot reach the backend before the delete it undoes.
+     * Deletes still on their way to the backend, by annotation id. Undo waits for
+     * one, so a quick ⌘Z cannot reach the backend before the delete it undoes.
      */
     const pendingDeletes = new Map<string, PendingAnnotationDelete>();
-    const pendingCardDeletes = new Map<string, Promise<void>>();
+    /** Monotonic operation IDs for `undoableDeletions` across annotations and cards (#186). */
+    let deletionOpSeq = 0;
+    interface CardDeleteOp {
+      opId: number;
+      cardId: string;
+      status: 'pending' | 'deleted' | 'failed' | 'noop';
+      snapshot: DeletedCardSnapshot | null;
+      claimedByUndo: boolean;
+    }
+    /** Active or queued card-delete operations keyed by `opId` (#186). */
+    const cardDeleteOps = new Map<number, CardDeleteOp>();
     /** In-flight `updateDocumentCursor` writes, by document id. */
     const pendingCursorWrites = new Map<string, Set<Promise<void>>>();
     /** Active mounted `<Viewer>` counts, registered by sibling `<UnmountSentinel>`. */
@@ -589,8 +758,21 @@ export function createStudySyncStore(backend: StudyBackend) {
      */
     const latestNoteWrites = new Map<string, LatestNoteWrite>();
     let noteWriteSeq = 0;
-    /** Serializes card-creation writes so queued annotation excerpts never drop or overlap (#124). */
-    let excerptQueue: Promise<void> = Promise.resolve();
+    /**
+     * Single FIFO queue serializing all card-graph mutations (own card creation,
+     * selection/annotation excerpts, card deletion, and card undo) across both
+     * backend writes and store commits so parent/child links and placements never
+     * diverge from the backend graph (#124, #186).
+     */
+    let cardGraphQueue: Promise<void> = Promise.resolve();
+    const enqueueCardGraphOp = <T>(work: () => Promise<T>): Promise<T> => {
+      const next = cardGraphQueue.then(work, work);
+      cardGraphQueue = next.then(
+        () => undefined,
+        () => undefined,
+      );
+      return next;
+    };
     let activeSelectionExcerpt = false;
 
     const nextDocumentTitleSeq = (documentId: string): number => {
@@ -1342,6 +1524,7 @@ export function createStudySyncStore(backend: StudyBackend) {
       annotations: [],
       deletedAnnotationHistory: [],
       deletedCardHistory: [],
+      undoableDeletions: [],
       deletionOrder: [],
       cards: [],
       nodes: [],
@@ -1920,44 +2103,60 @@ export function createStudySyncStore(backend: StudyBackend) {
       setSelection: (selection) => set({ selection }),
 
       async excerptSelection() {
-        const {
-          selection,
-          notebook,
-          isExcerpting,
-          nestingTargetNodeId,
-          nodes,
-          cards,
-          annotations,
-          nodeSizes,
-        } = get();
+        const { selection, notebook, isExcerpting, nestingTargetNodeId, nodes, cards } = get();
         if (!selection || !notebook || isExcerpting) return;
 
-        const parentNode = nestingTargetNodeId
-          ? nodes.find((node) => node.id === nestingTargetNodeId)
+        // Capture selection, target parent, and document version at trigger time so
+        // later target switches never redirect this excerpt, while deferring placement
+        // into the serialized queue so concurrent card writes cannot collide (#186).
+        const notebookIdAtCall = notebook.id;
+        const capturedParentNode = nestingTargetNodeId
+          ? nodes.find((node) => node.id === nestingTargetNodeId && node.notebookId === notebook.id)
           : undefined;
-        const parentNodeId = parentNode?.id ?? null;
-        const parentTitleBeforeWrite = parentNode
-          ? (cards.find((card) => card.id === parentNode.cardId)?.title ?? null)
+        const capturedParentNodeId = capturedParentNode?.id ?? null;
+        const parentTitleBeforeWrite = capturedParentNode
+          ? (cards.find((card) => card.id === capturedParentNode.cardId)?.title ?? null)
           : null;
 
-        const newSize = estimateCardSize({ hasCapture: selection.imagePng !== null });
-        const position = computeNextCardPosition(
-          nodes,
-          cards,
-          annotations,
-          nodeSizes,
-          parentNodeId,
-          newSize,
-        );
         const versionAtStart = getDocumentVersion(selection.documentId);
         const expectedFileHash = selection.sourceFileHash ?? versionAtStart.fileHash;
         activeSelectionExcerpt = true;
         set({ isExcerpting: true });
         const run = async () => {
           try {
+            const {
+              notebook: currentNotebook,
+              nodes: currentNodes,
+              cards: currentCards,
+              annotations: currentAnnotations,
+              nodeSizes: currentNodeSizes,
+            } = get();
+            if (!currentNotebook || currentNotebook.id !== notebookIdAtCall) {
+              activeSelectionExcerpt = false;
+              set((state) => ({ isExcerpting: state.excerptingAnnotationIds.length > 0 }));
+              return;
+            }
+
+            const liveParentNode = capturedParentNodeId
+              ? currentNodes.find(
+                  (node) =>
+                    node.id === capturedParentNodeId && node.notebookId === currentNotebook.id,
+                )
+              : undefined;
+            const parentNodeId = liveParentNode?.id ?? null;
+            const newSize = estimateCardSize({ hasCapture: selection.imagePng !== null });
+            const position = computeNextCardPosition(
+              currentNodes,
+              currentCards,
+              currentAnnotations,
+              currentNodeSizes,
+              parentNodeId,
+              newSize,
+            );
+
             const created = await backend.createExcerpt({
               documentId: selection.documentId,
-              notebookId: notebook.id,
+              notebookId: currentNotebook.id,
               anchor: selection.anchor,
               excerptText: selection.text,
               excerptImagePng: selection.imagePng,
@@ -1969,7 +2168,7 @@ export function createStudySyncStore(backend: StudyBackend) {
               expectedFileHash,
             });
             const reconciled = await reconcileAnnotationWithBackend(
-              notebook.id,
+              currentNotebook.id,
               created.annotation,
               selection.documentId,
               versionAtStart,
@@ -1982,15 +2181,24 @@ export function createStudySyncStore(backend: StudyBackend) {
             set((state) => {
               const final = resolveAnnotationForState(state, reconciled);
               needsBackendRefresh = final.stale;
-              resolvedParentTitle = parentNode
-                ? (state.cards.find((card) => card.id === parentNode.cardId)?.title ??
+              resolvedParentTitle = liveParentNode
+                ? (state.cards.find((card) => card.id === liveParentNode.cardId)?.title ??
                   parentTitleBeforeWrite)
                 : null;
               return {
-                annotations: [...state.annotations, final.annotation],
-                cards: [...state.cards, created.card],
-                nodes: [...state.nodes, created.node],
-                edges: created.edge ? [...state.edges, created.edge] : state.edges,
+                annotations: state.annotations.some((a) => a.id === final.annotation.id)
+                  ? state.annotations
+                  : [...state.annotations, final.annotation],
+                cards: state.cards.some((c) => c.id === created.card.id)
+                  ? state.cards
+                  : [...state.cards, created.card],
+                nodes: state.nodes.some((n) => n.id === created.node.id)
+                  ? state.nodes
+                  : [...state.nodes, created.node],
+                edges:
+                  created.edge && !state.edges.some((e) => e.id === created.edge!.id)
+                    ? [...state.edges, created.edge]
+                    : state.edges,
                 selection: state.selection === selection ? null : state.selection,
                 isExcerpting: state.excerptingAnnotationIds.length > 0,
                 excerptNonce: state.excerptNonce + 1,
@@ -2002,7 +2210,7 @@ export function createStudySyncStore(backend: StudyBackend) {
             get().revealNode(created.node.id, resolvedParentTitle);
             if (needsBackendRefresh) {
               await refreshAnnotationLocationFromBackend(
-                notebook.id,
+                currentNotebook.id,
                 created.annotation.id,
                 selection.documentId,
               );
@@ -2021,12 +2229,7 @@ export function createStudySyncStore(backend: StudyBackend) {
             }));
           }
         };
-        const next = excerptQueue.then(run, run);
-        excerptQueue = next.then(
-          () => undefined,
-          () => undefined,
-        );
-        await next;
+        await enqueueCardGraphOp(run);
       },
 
       async excerptAnnotation(annotationId) {
@@ -2041,11 +2244,18 @@ export function createStudySyncStore(backend: StudyBackend) {
         if (!initial.annotations.some((candidate) => candidate.id === annotationId)) return;
 
         const notebookIdAtCall = initial.notebook.id;
+        const capturedParentNodeId =
+          initial.nestingTargetNodeId !== null
+            ? (initial.nodes.find(
+                (node) =>
+                  node.id === initial.nestingTargetNodeId && node.notebookId === notebookIdAtCall,
+              )?.id ?? null)
+            : null;
         const pendingAtCall = pendingAnnotationUpdates.get(annotationId);
         const noteAtCall = latestNoteWrites.get(annotationId);
         // Watch any note write already in flight (or part of an active update chain) when
         // this excerpt is requested, plus any note write started while this excerpt waits in
-        // `excerptQueue`. Historical failures that already settled before this request do not
+        // `cardGraphQueue`. Historical failures that already settled before this request do not
         // poison future excerpts (e.g., after the user cancels a failed draft) (#124).
         const minRelevantNoteSeq =
           pendingAtCall?.noteSeq ??
@@ -2073,7 +2283,7 @@ export function createStudySyncStore(backend: StudyBackend) {
             // Drain any queued note/color edits for this highlight so the new card's
             // seeded `markdownNotes` reflects the latest saved note, and abort if the
             // latest relevant note write failed — even if it already settled while this
-            // excerpt was waiting in `excerptQueue` (#124).
+            // excerpt was waiting in `cardGraphQueue` (#124).
             for (;;) {
               const priorUpdates = pendingAnnotationUpdates.get(annotationId);
               if (priorUpdates) {
@@ -2099,7 +2309,7 @@ export function createStudySyncStore(backend: StudyBackend) {
               break;
             }
 
-            const { notebook, annotations, cards, nodes, nestingTargetNodeId, nodeSizes } = get();
+            const { notebook, annotations, cards, nodes, nodeSizes } = get();
             if (!notebook || notebook.id !== notebookIdAtCall || pendingDeletes.has(annotationId)) {
               releaseExcerpting();
               return;
@@ -2115,8 +2325,10 @@ export function createStudySyncStore(backend: StudyBackend) {
               return;
             }
 
-            const parentNode = nestingTargetNodeId
-              ? nodes.find((node) => node.id === nestingTargetNodeId)
+            const parentNode = capturedParentNodeId
+              ? nodes.find(
+                  (node) => node.id === capturedParentNodeId && node.notebookId === notebook.id,
+                )
               : undefined;
             const parentNodeId = parentNode?.id ?? null;
             const parentTitleBeforeWrite = parentNode
@@ -2151,9 +2363,16 @@ export function createStudySyncStore(backend: StudyBackend) {
                   parentTitleBeforeWrite)
                 : null;
               return {
-                cards: [...state.cards, created.card],
-                nodes: [...state.nodes, created.node],
-                edges: created.edge ? [...state.edges, created.edge] : state.edges,
+                cards: state.cards.some((c) => c.id === created.card.id)
+                  ? state.cards
+                  : [...state.cards, created.card],
+                nodes: state.nodes.some((n) => n.id === created.node.id)
+                  ? state.nodes
+                  : [...state.nodes, created.node],
+                edges:
+                  created.edge && !state.edges.some((e) => e.id === created.edge!.id)
+                    ? [...state.edges, created.edge]
+                    : state.edges,
                 isExcerpting: activeSelectionExcerpt || remaining.length > 0,
                 excerptingAnnotationIds: remaining,
                 excerptNonce: state.excerptNonce + 1,
@@ -2166,12 +2385,107 @@ export function createStudySyncStore(backend: StudyBackend) {
           }
         };
 
-        const next = excerptQueue.then(run, run);
-        excerptQueue = next.then(
-          () => undefined,
-          () => undefined,
-        );
-        await next;
+        await enqueueCardGraphOp(run);
+      },
+
+      async createOwnCard(options) {
+        const initial = get();
+        const notebookIdAtCall = initial.notebook?.id;
+        if (!notebookIdAtCall) return null;
+
+        // Capture explicit position or the active nesting target at invocation time so
+        // changing, clearing, or deleting targets while queued never silently attaches
+        // this card to a different parent (#186).
+        const explicitPosition = options?.position
+          ? { x: options.position.x, y: options.position.y }
+          : null;
+        const capturedParentNodeId =
+          explicitPosition === null && initial.nestingTargetNodeId !== null
+            ? (initial.nodes.find(
+                (node) =>
+                  node.id === initial.nestingTargetNodeId && node.notebookId === notebookIdAtCall,
+              )?.id ?? null)
+            : null;
+        const title = options?.title?.trim() || DEFAULT_OWN_CARD_TITLE;
+
+        let createdResult: CreatedCard | null = null;
+        const run = async () => {
+          try {
+            const { notebook, annotations, cards, nodes, nodeSizes } = get();
+            if (!notebook || notebook.id !== notebookIdAtCall) return;
+
+            const newSize = estimateCardSize({});
+            let parentNodeId: string | null = null;
+            let position: { x: number; y: number };
+            if (explicitPosition) {
+              position = computeNonOverlappingPositionNear(
+                nodes,
+                cards,
+                annotations,
+                nodeSizes,
+                explicitPosition,
+                newSize,
+              );
+            } else {
+              // Verify the captured parent still exists in this notebook; if it was
+              // deleted while queued, promote to a root card (matching `deleteCard`'s
+              // child-promotion semantics) rather than re-attaching to a later target.
+              const liveParentNode = capturedParentNodeId
+                ? nodes.find(
+                    (node) => node.id === capturedParentNodeId && node.notebookId === notebook.id,
+                  )
+                : undefined;
+              parentNodeId = liveParentNode?.id ?? null;
+              position = computeNextCardPosition(
+                nodes,
+                cards,
+                annotations,
+                nodeSizes,
+                parentNodeId,
+                newSize,
+              );
+            }
+
+            const created = await backend.createCard({
+              notebookId: notebook.id,
+              title,
+              parentNodeId,
+              posX: position.x,
+              posY: position.y,
+            });
+            createdResult = created;
+            revealNonce += 1;
+            inspectNonce += 1;
+            set((state) => ({
+              cards: state.cards.some((c) => c.id === created.card.id)
+                ? state.cards
+                : [...state.cards, created.card],
+              nodes: state.nodes.some((n) => n.id === created.node.id)
+                ? state.nodes
+                : [...state.nodes, created.node],
+              edges:
+                created.edge && !state.edges.some((e) => e.id === created.edge!.id)
+                  ? [...state.edges, created.edge]
+                  : state.edges,
+              selectedNodeId: created.node.id,
+              revealRequest: {
+                nonce: revealNonce,
+                nodeId: created.node.id,
+                openMindMap: true,
+              },
+              inspectRequest: {
+                nonce: inspectNonce,
+                nodeId: created.node.id,
+                focusField: 'title',
+              },
+            }));
+          } catch (error) {
+            set({ error: describeError(error) });
+          }
+        };
+
+        await enqueueCardGraphOp(run);
+        return createdResult;
       },
 
       showAnnotationCard(annotationId) {
@@ -2347,19 +2661,30 @@ export function createStudySyncStore(backend: StudyBackend) {
             .cards.filter((card) => card.annotationIds.includes(annotationId))
             .map((card) => [card.id, card.annotationIds.indexOf(annotationId)]),
         );
-        set((state) => ({
-          annotations: state.annotations.filter((annotation) => annotation.id !== annotationId),
-          deletedAnnotationHistory: [...state.deletedAnnotationHistory, { annotation: removed }],
-          deletionOrder: [...state.deletionOrder, 'annotation'],
-          cards: state.cards.map((card) =>
-            removedFromCards.has(card.id)
-              ? {
-                  ...card,
-                  annotationIds: card.annotationIds.filter((id) => id !== annotationId),
-                }
-              : card,
-          ),
-        }));
+        const opId = ++deletionOpSeq;
+        set((state) => {
+          const undoableDeletions: UndoableDeletion[] = [
+            ...state.undoableDeletions,
+            { opId, kind: 'annotation', targetId: annotationId },
+          ];
+          return {
+            annotations: state.annotations.filter((annotation) => annotation.id !== annotationId),
+            deletedAnnotationHistory: [
+              ...state.deletedAnnotationHistory,
+              { annotation: removed, opId },
+            ],
+            undoableDeletions,
+            deletionOrder: undoableDeletions.map((entry) => entry.kind),
+            cards: state.cards.map((card) =>
+              removedFromCards.has(card.id)
+                ? {
+                    ...card,
+                    annotationIds: card.annotationIds.filter((id) => id !== annotationId),
+                  }
+                : card,
+            ),
+          };
+        });
         const pendingDelete: PendingAnnotationDelete = {
           promise: Promise.resolve(),
           snapshot: removed,
@@ -2381,19 +2706,21 @@ export function createStudySyncStore(backend: StudyBackend) {
               )
                 ? { ...latestRemoved, locationLabel: null }
                 : latestRemoved;
+              const undoableDeletions = removeUndoableDeletion(state.undoableDeletions, opId);
               const wasInHistory = state.deletedAnnotationHistory.some(
-                (entry) => entry.annotation.id === removed.id,
+                (entry) => entry.opId === opId || entry.annotation.id === removed.id,
               );
               return {
-                annotations: [...state.annotations, restoredAnnotation],
+                annotations: state.annotations.some((a) => a.id === restoredAnnotation.id)
+                  ? state.annotations
+                  : [...state.annotations, restoredAnnotation],
                 deletedAnnotationHistory: wasInHistory
                   ? state.deletedAnnotationHistory.filter(
-                      (entry) => entry.annotation.id !== removed.id,
+                      (entry) => entry.opId !== opId && entry.annotation.id !== removed.id,
                     )
                   : state.deletedAnnotationHistory,
-                deletionOrder: wasInHistory
-                  ? withoutLastDeletion(state.deletionOrder, 'annotation')
-                  : state.deletionOrder,
+                undoableDeletions,
+                deletionOrder: undoableDeletions.map((entry) => entry.kind),
                 cards: state.cards.map((card) => {
                   const index = removedFromCards.get(card.id);
                   if (index === undefined || card.annotationIds.includes(annotationId)) return card;
@@ -2413,17 +2740,68 @@ export function createStudySyncStore(backend: StudyBackend) {
         }
       },
 
-      async undoRemoveAnnotation() {
-        const last = get().deletedAnnotationHistory.at(-1);
-        if (!last) return null;
+      async undoRemoveAnnotation(requestedOpId) {
+        const initial = get();
+        let entryOpId: number | null = null;
+        let historyIndex = -1;
+        if (requestedOpId !== undefined) {
+          const matching = initial.undoableDeletions.find(
+            (entry) => entry.opId === requestedOpId && entry.kind === 'annotation',
+          );
+          if (!matching) return null;
+          entryOpId = matching.opId;
+          for (let index = initial.deletedAnnotationHistory.length - 1; index >= 0; index -= 1) {
+            const candidate = initial.deletedAnnotationHistory[index];
+            if (
+              candidate?.opId === matching.opId ||
+              candidate?.annotation.id === matching.targetId
+            ) {
+              historyIndex = index;
+              break;
+            }
+          }
+        } else {
+          for (let index = initial.undoableDeletions.length - 1; index >= 0; index -= 1) {
+            const candidate = initial.undoableDeletions[index];
+            if (candidate?.kind === 'annotation') {
+              entryOpId = candidate.opId;
+              for (let h = initial.deletedAnnotationHistory.length - 1; h >= 0; h -= 1) {
+                const snap = initial.deletedAnnotationHistory[h];
+                if (snap?.opId === candidate.opId || snap?.annotation.id === candidate.targetId) {
+                  historyIndex = h;
+                  break;
+                }
+              }
+              break;
+            }
+          }
+          if (historyIndex === -1 && initial.deletedAnnotationHistory.length > 0) {
+            historyIndex = initial.deletedAnnotationHistory.length - 1;
+          }
+        }
+        if (historyIndex === -1) return null;
+        const last = initial.deletedAnnotationHistory[historyIndex]!;
         const annotationId = last.annotation.id;
         const documentId = last.annotation.documentId;
         const versionAtStart = getDocumentVersion(documentId);
         const pendingDelete = pendingDeletes.get(annotationId);
-        set((state) => ({
-          deletedAnnotationHistory: state.deletedAnnotationHistory.slice(0, -1),
-          deletionOrder: withoutLastDeletion(state.deletionOrder, 'annotation'),
-        }));
+        const effectiveOpId = entryOpId ?? last.opId ?? null;
+        set((state) => {
+          const undoableDeletions =
+            effectiveOpId !== null
+              ? removeUndoableDeletion(state.undoableDeletions, effectiveOpId)
+              : state.undoableDeletions;
+          return {
+            deletedAnnotationHistory: state.deletedAnnotationHistory.filter(
+              (_entry, index) => index !== historyIndex,
+            ),
+            undoableDeletions,
+            deletionOrder:
+              effectiveOpId !== null
+                ? undoableDeletions.map((entry) => entry.kind)
+                : withoutLastDeletion(state.deletionOrder, 'annotation'),
+          };
+        });
         await pendingDelete?.promise;
         // The delete failed and was rolled back: the highlight is already back.
         if (get().annotations.some((annotation) => annotation.id === annotationId)) return null;
@@ -2448,7 +2826,9 @@ export function createStudySyncStore(backend: StudyBackend) {
               restored = final.annotation;
               needsBackendRefresh = final.stale;
               return {
-                annotations: [...state.annotations, final.annotation],
+                annotations: state.annotations.some((a) => a.id === final.annotation.id)
+                  ? state.annotations
+                  : [...state.annotations, final.annotation],
                 cards: state.cards.map((card) => {
                   const restoredCard = restoredCards.get(card.id);
                   return restoredCard
@@ -2469,12 +2849,35 @@ export function createStudySyncStore(backend: StudyBackend) {
           () => {
             set((state) => {
               const baseAnnotation = pendingDelete?.snapshot ?? last.annotation;
-              const rolledBack = hasStateDocumentContentChanged(state, documentId, versionAtStart)
+              const rolledBackBase: DeletedAnnotationSnapshot = hasStateDocumentContentChanged(
+                state,
+                documentId,
+                versionAtStart,
+              )
                 ? { ...last, annotation: { ...baseAnnotation, locationLabel: null } }
                 : { ...last, annotation: baseAnnotation };
+              const rolledBack: DeletedAnnotationSnapshot =
+                effectiveOpId !== null
+                  ? { ...rolledBackBase, opId: effectiveOpId }
+                  : rolledBackBase;
+              const undoableDeletions: UndoableDeletion[] =
+                effectiveOpId !== null
+                  ? insertUndoableDeletionByOpId(state.undoableDeletions, {
+                      opId: effectiveOpId,
+                      kind: 'annotation',
+                      targetId: annotationId,
+                    })
+                  : state.undoableDeletions;
               return {
-                deletedAnnotationHistory: [...state.deletedAnnotationHistory, rolledBack],
-                deletionOrder: [...state.deletionOrder, 'annotation'],
+                deletedAnnotationHistory: insertHistoryByOpId(
+                  state.deletedAnnotationHistory,
+                  rolledBack,
+                ),
+                undoableDeletions,
+                deletionOrder:
+                  effectiveOpId !== null
+                    ? undoableDeletions.map((entry) => entry.kind)
+                    : [...state.deletionOrder, 'annotation'],
               };
             });
           },
@@ -2589,9 +2992,16 @@ export function createStudySyncStore(backend: StudyBackend) {
         if (get().revealRequest?.nonce === nonce) set({ revealRequest: null });
       },
 
-      inspectNode(nodeId) {
+      inspectNode(nodeId, focusField) {
         inspectNonce += 1;
-        set({ selectedNodeId: nodeId, inspectRequest: { nonce: inspectNonce, nodeId } });
+        set({
+          selectedNodeId: nodeId,
+          inspectRequest: {
+            nonce: inspectNonce,
+            nodeId,
+            ...(focusField !== undefined ? { focusField } : {}),
+          },
+        });
       },
 
       completeInspect(nonce) {
@@ -2676,156 +3086,293 @@ export function createStudySyncStore(backend: StudyBackend) {
       },
 
       async removeCard(cardId) {
-        // Flush any pending Inspector edits first so Undo preserves them and no stale
-        // `updateCard` races with the deletion (#116, #117).
-        if (hasPendingBeforeCloseFlush()) {
-          await flushBeforeClose();
-        }
-        const current = get();
-        const removedCard = current.cards.find((candidate) => candidate.id === cardId);
-        if (!removedCard) return;
-
-        const removedNodes = current.nodes.filter((node) => node.cardId === cardId);
-        const removedNodeIds = new Set(removedNodes.map((node) => node.id));
-        const removedEdges = current.edges.filter(
-          (edge) => removedNodeIds.has(edge.sourceNodeId) || removedNodeIds.has(edge.targetNodeId),
-        );
-        const removedEdgeIds = new Set(removedEdges.map((edge) => edge.id));
-        const childParentLinks: Array<[string, string]> = [];
-        for (const node of current.nodes) {
+        if (!get().cards.some((candidate) => candidate.id === cardId)) return;
+        for (const existing of cardDeleteOps.values()) {
           if (
-            !removedNodeIds.has(node.id) &&
-            node.parentNodeId !== null &&
-            removedNodeIds.has(node.parentNodeId)
-          ) {
-            childParentLinks.push([node.id, node.parentNodeId]);
-          }
+            existing.cardId === cardId &&
+            existing.status === 'pending' &&
+            !existing.claimedByUndo
+          )
+            return;
         }
-        const rerootedIds = new Set(childParentLinks.map(([childId]) => childId));
 
-        const snapshot: DeletedCardSnapshot = {
-          card: removedCard,
-          nodes: removedNodes,
-          edges: removedEdges,
-          childParentLinks,
+        // Register a subscribable undoable record immediately on enqueue so Edit ▸ Undo,
+        // Cmd/Ctrl+Z, and command routing see this queued deletion before `cardGraphQueue`
+        // reaches it (#186).
+        const opId = ++deletionOpSeq;
+        const op: CardDeleteOp = {
+          opId,
+          cardId,
+          status: 'pending',
+          snapshot: null,
+          claimedByUndo: false,
+        };
+        cardDeleteOps.set(opId, op);
+        set((state) => {
+          const undoableDeletions: UndoableDeletion[] = [
+            ...state.undoableDeletions,
+            { opId, kind: 'card', targetId: cardId },
+          ];
+          return {
+            undoableDeletions,
+            deletionOrder: undoableDeletions.map((entry) => entry.kind),
+          };
+        });
+
+        const run = async () => {
+          // Flush any pending Inspector edits first so Undo preserves them and no stale
+          // `updateCard` races with the deletion (#116, #117).
+          if (hasPendingBeforeCloseFlush()) {
+            await flushBeforeClose();
+          }
+          const current = get();
+          const removedCard = current.cards.find((candidate) => candidate.id === cardId);
+          if (!removedCard) {
+            op.status = 'noop';
+            set((state) => {
+              const undoableDeletions = removeUndoableDeletion(state.undoableDeletions, opId);
+              return {
+                undoableDeletions,
+                deletionOrder: undoableDeletions.map((entry) => entry.kind),
+              };
+            });
+            if (!op.claimedByUndo) cardDeleteOps.delete(opId);
+            return;
+          }
+
+          const removedNodes = current.nodes.filter((node) => node.cardId === cardId);
+          const removedNodeIds = new Set(removedNodes.map((node) => node.id));
+          const removedEdges = current.edges.filter(
+            (edge) =>
+              removedNodeIds.has(edge.sourceNodeId) || removedNodeIds.has(edge.targetNodeId),
+          );
+          const removedEdgeIds = new Set(removedEdges.map((edge) => edge.id));
+          const childParentLinks: Array<[string, string]> = [];
+          for (const node of current.nodes) {
+            if (
+              !removedNodeIds.has(node.id) &&
+              node.parentNodeId !== null &&
+              removedNodeIds.has(node.parentNodeId)
+            ) {
+              childParentLinks.push([node.id, node.parentNodeId]);
+            }
+          }
+          const rerootedIds = new Set(childParentLinks.map(([childId]) => childId));
+
+          const snapshot: DeletedCardSnapshot = {
+            card: removedCard,
+            nodes: removedNodes,
+            edges: removedEdges,
+            childParentLinks,
+            opId,
+          };
+          op.snapshot = snapshot;
+
+          set((state) => ({
+            cards: state.cards.filter((candidate) => candidate.id !== cardId),
+            nodes: state.nodes
+              .filter((node) => !removedNodeIds.has(node.id))
+              .map((node) => (rerootedIds.has(node.id) ? { ...node, parentNodeId: null } : node)),
+            edges: state.edges.filter((edge) => !removedEdgeIds.has(edge.id)),
+            selectedNodeId:
+              state.selectedNodeId !== null && removedNodeIds.has(state.selectedNodeId)
+                ? null
+                : state.selectedNodeId,
+            nestingTargetNodeId:
+              state.nestingTargetNodeId !== null && removedNodeIds.has(state.nestingTargetNodeId)
+                ? null
+                : state.nestingTargetNodeId,
+            nestingTargetNonce:
+              state.nestingTargetNodeId !== null && removedNodeIds.has(state.nestingTargetNodeId)
+                ? state.nestingTargetNonce + 1
+                : state.nestingTargetNonce,
+            revealRequest:
+              state.revealRequest && removedNodeIds.has(state.revealRequest.nodeId)
+                ? null
+                : state.revealRequest,
+            inspectRequest:
+              state.inspectRequest && removedNodeIds.has(state.inspectRequest.nodeId)
+                ? null
+                : state.inspectRequest,
+            nodeSizes: Object.fromEntries(
+              Object.entries(state.nodeSizes).filter(([nodeId]) => !removedNodeIds.has(nodeId)),
+            ),
+            deletedCardHistory: op.claimedByUndo
+              ? state.deletedCardHistory
+              : [...state.deletedCardHistory, snapshot],
+          }));
+
+          let deletedOk = false;
+          await guarded(
+            async () => {
+              await backend.deleteCard(cardId);
+              deletedOk = true;
+            },
+            () => {
+              op.status = 'failed';
+              const parentByChild = new Map(childParentLinks);
+              set((state) => {
+                const undoableDeletions = removeUndoableDeletion(state.undoableDeletions, opId);
+                return {
+                  cards: state.cards.some((c) => c.id === removedCard.id)
+                    ? state.cards
+                    : [...state.cards, removedCard],
+                  nodes: [
+                    ...state.nodes.map((node) => {
+                      const formerParent = parentByChild.get(node.id);
+                      return formerParent !== undefined && node.parentNodeId === null
+                        ? { ...node, parentNodeId: formerParent }
+                        : node;
+                    }),
+                    ...removedNodes.filter(
+                      (n) => !state.nodes.some((existing) => existing.id === n.id),
+                    ),
+                  ],
+                  edges: [
+                    ...state.edges,
+                    ...removedEdges.filter(
+                      (e) => !state.edges.some((existing) => existing.id === e.id),
+                    ),
+                  ],
+                  deletedCardHistory: state.deletedCardHistory.filter(
+                    (entry) => entry.opId !== opId && entry.card.id !== removedCard.id,
+                  ),
+                  undoableDeletions,
+                  deletionOrder: undoableDeletions.map((entry) => entry.kind),
+                };
+              });
+              if (!op.claimedByUndo) cardDeleteOps.delete(opId);
+            },
+          );
+          if (deletedOk) {
+            op.status = 'deleted';
+          }
         };
 
-        set((state) => ({
-          cards: state.cards.filter((candidate) => candidate.id !== cardId),
-          nodes: state.nodes
-            .filter((node) => !removedNodeIds.has(node.id))
-            .map((node) => (rerootedIds.has(node.id) ? { ...node, parentNodeId: null } : node)),
-          edges: state.edges.filter((edge) => !removedEdgeIds.has(edge.id)),
-          selectedNodeId:
-            state.selectedNodeId !== null && removedNodeIds.has(state.selectedNodeId)
-              ? null
-              : state.selectedNodeId,
-          nestingTargetNodeId:
-            state.nestingTargetNodeId !== null && removedNodeIds.has(state.nestingTargetNodeId)
-              ? null
-              : state.nestingTargetNodeId,
-          nestingTargetNonce:
-            state.nestingTargetNodeId !== null && removedNodeIds.has(state.nestingTargetNodeId)
-              ? state.nestingTargetNonce + 1
-              : state.nestingTargetNonce,
-          revealRequest:
-            state.revealRequest && removedNodeIds.has(state.revealRequest.nodeId)
-              ? null
-              : state.revealRequest,
-          inspectRequest:
-            state.inspectRequest && removedNodeIds.has(state.inspectRequest.nodeId)
-              ? null
-              : state.inspectRequest,
-          nodeSizes: Object.fromEntries(
-            Object.entries(state.nodeSizes).filter(([nodeId]) => !removedNodeIds.has(nodeId)),
-          ),
-          deletedCardHistory: [...state.deletedCardHistory, snapshot],
-          deletionOrder: [...state.deletionOrder, 'card'],
-        }));
-
-        const deleting = guarded(
-          async () => {
-            await backend.deleteCard(cardId);
-          },
-          () => {
-            const parentByChild = new Map(childParentLinks);
-            set((state) => ({
-              cards: state.cards.some((c) => c.id === removedCard.id)
-                ? state.cards
-                : [...state.cards, removedCard],
-              nodes: [
-                ...state.nodes.map((node) => {
-                  const formerParent = parentByChild.get(node.id);
-                  return formerParent !== undefined && node.parentNodeId === null
-                    ? { ...node, parentNodeId: formerParent }
-                    : node;
-                }),
-                ...removedNodes.filter(
-                  (n) => !state.nodes.some((existing) => existing.id === n.id),
-                ),
-              ],
-              edges: [
-                ...state.edges,
-                ...removedEdges.filter(
-                  (e) => !state.edges.some((existing) => existing.id === e.id),
-                ),
-              ],
-              deletedCardHistory: state.deletedCardHistory.filter(
-                (entry) => entry.card.id !== removedCard.id,
-              ),
-              deletionOrder: withoutLastDeletion(state.deletionOrder, 'card'),
-            }));
-          },
-        );
-        pendingCardDeletes.set(cardId, deleting);
-        await deleting;
-        pendingCardDeletes.delete(cardId);
+        await enqueueCardGraphOp(run);
       },
 
-      async undoRemoveCard() {
-        const last = get().deletedCardHistory.at(-1);
-        if (!last) return null;
-        const cardId = last.card.id;
-        set((state) => ({
-          deletedCardHistory: state.deletedCardHistory.slice(0, -1),
-          deletionOrder: withoutLastDeletion(state.deletionOrder, 'card'),
-        }));
-        await pendingCardDeletes.get(cardId);
-        // The delete failed and was rolled back: the card is already back.
-        if (get().cards.some((card) => card.id === cardId)) return null;
+      async undoRemoveCard(requestedOpId) {
+        const initial = get();
+        let targetEntry: UndoableDeletion | null = null;
+        if (requestedOpId !== undefined) {
+          targetEntry =
+            initial.undoableDeletions.find(
+              (entry) => entry.opId === requestedOpId && entry.kind === 'card',
+            ) ?? null;
+          if (!targetEntry) return null;
+        } else {
+          for (let index = initial.undoableDeletions.length - 1; index >= 0; index -= 1) {
+            const candidate = initial.undoableDeletions[index];
+            if (candidate?.kind === 'card') {
+              targetEntry = candidate;
+              break;
+            }
+          }
+        }
+
+        const legacySnapshot =
+          targetEntry === null ? (initial.deletedCardHistory.at(-1) ?? null) : null;
+        if (targetEntry === null && legacySnapshot === null) return null;
+
+        const cardId = targetEntry ? targetEntry.targetId : legacySnapshot!.card.id;
+        const opId = targetEntry ? targetEntry.opId : (legacySnapshot?.opId ?? null);
+        const trackedOp = opId !== null ? (cardDeleteOps.get(opId) ?? null) : null;
+        if (trackedOp) {
+          trackedOp.claimedByUndo = true;
+        }
+
+        // Lock this exact deletion synchronously so no second Undo or highlight Undo can
+        // claim or overtake it while waiting in `cardGraphQueue` (#186).
+        set((state) => {
+          const undoableDeletions =
+            opId !== null
+              ? removeUndoableDeletion(state.undoableDeletions, opId)
+              : state.undoableDeletions;
+          return {
+            deletedCardHistory: state.deletedCardHistory.filter((entry) =>
+              opId !== null ? entry.opId !== opId : entry !== legacySnapshot,
+            ),
+            undoableDeletions,
+            deletionOrder:
+              opId !== null
+                ? undoableDeletions.map((entry) => entry.kind)
+                : withoutLastDeletion(state.deletionOrder, 'card'),
+          };
+        });
 
         let restored: RestoredCard | null = null;
-        await guarded(
-          async () => {
-            const result = await backend.restoreCard(cardId);
-            restored = result;
-            const reparented = new Map(result.reparentedChildren.map((child) => [child.id, child]));
-            set((state) => ({
-              cards: [...state.cards.filter((c) => c.id !== result.card.id), result.card],
-              nodes: [
-                ...state.nodes
-                  .filter((n) => !result.nodes.some((restoredNode) => restoredNode.id === n.id))
-                  .map((n) => reparented.get(n.id) ?? n),
-                ...result.nodes,
-              ],
-              edges: [
-                ...state.edges.filter(
-                  (e) => !result.edges.some((restoredEdge) => restoredEdge.id === e.id),
-                ),
-                ...result.edges,
-              ],
-            }));
-            const restoredNode = result.nodes[0];
-            if (restoredNode) {
-              get().revealNode(restoredNode.id);
+        const run = async () => {
+          if (trackedOp) {
+            if (trackedOp.status !== 'deleted') {
+              // The paired delete failed and rolled back (or was a no-op): nothing to restore.
+              cardDeleteOps.delete(trackedOp.opId);
+              return;
             }
-          },
-          () =>
-            set((state) => ({
-              deletedCardHistory: [...state.deletedCardHistory, last],
-              deletionOrder: [...state.deletionOrder, 'card'],
-            })),
-        );
+          } else if (get().cards.some((card) => card.id === cardId)) {
+            return;
+          }
+
+          const rollbackSnapshot = trackedOp?.snapshot ?? legacySnapshot;
+          await guarded(
+            async () => {
+              const result = await backend.restoreCard(cardId);
+              restored = result;
+              if (trackedOp) cardDeleteOps.delete(trackedOp.opId);
+              const reparented = new Map(
+                result.reparentedChildren.map((child) => [child.id, child]),
+              );
+              set((state) => ({
+                cards: [...state.cards.filter((c) => c.id !== result.card.id), result.card],
+                nodes: [
+                  ...state.nodes
+                    .filter((n) => !result.nodes.some((restoredNode) => restoredNode.id === n.id))
+                    .map((n) => reparented.get(n.id) ?? n),
+                  ...result.nodes,
+                ],
+                edges: [
+                  ...state.edges.filter(
+                    (e) => !result.edges.some((restoredEdge) => restoredEdge.id === e.id),
+                  ),
+                  ...result.edges,
+                ],
+              }));
+              const restoredNode = result.nodes[0];
+              if (restoredNode) {
+                get().revealNode(restoredNode.id);
+              }
+            },
+            () => {
+              if (trackedOp) trackedOp.claimedByUndo = false;
+              set((state) => {
+                const undoableDeletions: UndoableDeletion[] =
+                  opId !== null
+                    ? insertUndoableDeletionByOpId(state.undoableDeletions, {
+                        opId,
+                        kind: 'card',
+                        targetId: cardId,
+                      })
+                    : state.undoableDeletions;
+                const rollbackEntry =
+                  rollbackSnapshot && opId !== null
+                    ? { ...rollbackSnapshot, opId }
+                    : rollbackSnapshot;
+                return {
+                  deletedCardHistory: rollbackEntry
+                    ? insertHistoryByOpId(state.deletedCardHistory, rollbackEntry)
+                    : state.deletedCardHistory,
+                  undoableDeletions,
+                  deletionOrder:
+                    opId !== null
+                      ? undoableDeletions.map((entry) => entry.kind)
+                      : [...state.deletionOrder, 'card'],
+                };
+              });
+            },
+          );
+        };
+
+        await enqueueCardGraphOp(run);
         return restored;
       },
 

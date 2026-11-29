@@ -60,6 +60,7 @@ export function useReaderCommands<TMatch extends DocumentSearchResultItem>({
   navigator,
   bookmarks,
   annotations,
+  canUndoAnnotationCommand,
   selectionText,
   markup,
   popover,
@@ -78,6 +79,11 @@ export function useReaderCommands<TMatch extends DocumentSearchResultItem>({
   navigator: NavigatorController;
   bookmarks: BookmarksController;
   annotations: AnnotationsController;
+  /**
+   * Whether global `edit.undoDelete` should route to annotations from this reader.
+   * Defaults to `annotations.canUndoDelete` when omitted (#186).
+   */
+  canUndoAnnotationCommand?: boolean | undefined;
   /** The current selection's text, or null with nothing selected. */
   selectionText: string | null;
   markup: MarkupToolbar;
@@ -103,13 +109,14 @@ export function useReaderCommands<TMatch extends DocumentSearchResultItem>({
     enabled: sidebarReady && navigator.hasTab(tab),
   });
 
-  const canUndoDelete = bookmarks.canUndoRemove || annotations.canUndoDelete;
+  const canUndoAnnotation = canUndoAnnotationCommand ?? annotations.canUndoDelete;
+  const canUndoDelete = bookmarks.canUndoRemove || canUndoAnnotation;
   const undoDelete = () => {
     // The most recent deletion made in the sidebar first, then whatever remains.
     const kind = navigator.takeDeletion();
     if (kind === 'bookmark' && bookmarks.canUndoRemove) bookmarks.undoRemove();
-    else if (kind === 'annotation' && annotations.canUndoDelete) annotations.undoDelete();
-    else if (annotations.canUndoDelete) annotations.undoDelete();
+    else if (kind === 'annotation' && canUndoAnnotation) annotations.undoDelete();
+    else if (canUndoAnnotation) annotations.undoDelete();
     else if (bookmarks.canUndoRemove) bookmarks.undoRemove();
   };
 

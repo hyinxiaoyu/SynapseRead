@@ -32,7 +32,10 @@ import { useDismissOnOutside } from '@/features/reader/useDismissOnOutside';
 import {
   selectBookmarks,
   selectDocumentAnnotations,
+  selectHasUndoableAnnotationDeletion,
   selectHighlights,
+  selectLatestUndoableAnnotationDeletion,
+  selectLatestUndoableDeletionKind,
   selectNestingTargetTitle,
   selectRecentDocuments,
   selectReopenableDocumentId,
@@ -727,7 +730,8 @@ function DocumentTab({
   );
   const relinkDocument = useStudySyncStore((state) => state.relinkDocument);
   const annotations = useStudySyncStore((state) => state.annotations);
-  const deletedAnnotationHistory = useStudySyncStore((state) => state.deletedAnnotationHistory);
+  const hasUndoableAnnotation = useStudySyncStore(selectHasUndoableAnnotationDeletion);
+  const latestUndoableKind = useStudySyncStore(selectLatestUndoableDeletionKind);
   const cards = useStudySyncStore((state) => state.cards);
   const allBookmarks = useStudySyncStore((state) => state.bookmarks);
   const readingPreferences = useStudySyncStore((state) => state.readingPreferences);
@@ -829,7 +833,10 @@ function DocumentTab({
     [removeAnnotation],
   );
   const onUndoAnnotationDelete = useCallback(() => {
-    void undoRemoveAnnotation();
+    const latestAnnotation = selectLatestUndoableAnnotationDeletion(useStudySyncStore.getState());
+    void undoRemoveAnnotation(
+      latestAnnotation && latestAnnotation.opId > 0 ? latestAnnotation.opId : undefined,
+    );
   }, [undoRemoveAnnotation]);
   const onExcerptSelection = useCallback(() => {
     void excerptSelection();
@@ -906,7 +913,8 @@ function DocumentTab({
         onCreateAnnotation={onCreateAnnotation}
         onUpdateAnnotation={onUpdateAnnotation}
         onDeleteAnnotation={onDeleteAnnotation}
-        canUndoAnnotationDelete={deletedAnnotationHistory.length > 0}
+        canUndoAnnotationDelete={hasUndoableAnnotation}
+        canUndoAnnotationCommand={latestUndoableKind === 'annotation'}
         onUndoAnnotationDelete={onUndoAnnotationDelete}
         cardSourceAnnotationIds={cardSourceAnnotationIds}
         excerptingAnnotationIds={excerptingAnnotationIds}

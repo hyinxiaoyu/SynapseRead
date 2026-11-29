@@ -83,6 +83,7 @@ describe('sourceAttribution (#125)', () => {
       markdownNotes: '',
       tags: [],
       annotationIds: ['ann-1'],
+      origin: 'excerpt',
       createdAt: '2026-01-01T00:00:00Z',
     };
     expect(formatCardSource(singleCard, [ann1, ann2], [doc1, doc2])).toBe(
