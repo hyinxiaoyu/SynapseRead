@@ -13,8 +13,9 @@ use tauri::webview::InvokeRequest;
 use tauri::{App, Manager, WebviewWindow, WebviewWindowBuilder};
 
 use crate::access::{
-    grant_all, register_and_grant, register_and_grant_with_hasher, register_dropped_paths,
-    relink_and_grant, relink_and_grant_with_hasher,
+    grant_all, next_drop_batch_seq, register_and_grant, register_and_grant_with_hasher,
+    register_dropped_paths, register_dropped_paths_with_seq, relink_and_grant,
+    relink_and_grant_with_hasher,
 };
 use crate::close_flush::{CloseDecision, CloseFlushCoordinator};
 use crate::commands::db::verify_document_source_with_hasher;
@@ -330,14 +331,24 @@ fn dropped_paths_register_supported_files_and_report_errors() {
     let h = Harness::new();
     let pdf = h.dir.path().join("dropped.pdf");
     let txt = h.dir.path().join("notes.txt");
-    let bad = h.dir.path().join("archive.zip");
+    let docx = h.dir.path().join("Thesis draft.docx");
+    let jpg = h.dir.path().join("Scan.jpg");
+    let folder = h.dir.path().join("Course readings");
     std::fs::write(&pdf, "pdf bytes").unwrap();
     std::fs::write(&txt, "plain text").unwrap();
-    std::fs::write(&bad, "zip bytes").unwrap();
+    std::fs::write(&docx, "docx bytes").unwrap();
+    std::fs::write(&jpg, "jpg bytes").unwrap();
+    std::fs::create_dir(&folder).unwrap();
 
     let payload = serde_json::to_value(register_dropped_paths(
         h.app.handle(),
-        &[pdf.clone(), bad.clone(), txt.clone()],
+        &[
+            pdf.clone(),
+            docx.clone(),
+            folder.clone(),
+            jpg.clone(),
+            txt.clone(),
+        ],
     ))
     .unwrap();
 
@@ -345,11 +356,43 @@ fn dropped_paths_register_supported_files_and_report_errors() {
     assert_eq!(documents.len(), 2);
     assert_eq!(documents[0]["title"], "dropped");
     assert_eq!(documents[1]["title"], "notes");
-    assert_eq!(payload["error"]["code"], "unsupported_format");
+
+    let errors = payload["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 3);
+    assert_eq!(errors[0]["fileName"], "Thesis draft.docx");
+    assert_eq!(errors[0]["code"], "unsupported_format");
+    assert_eq!(errors[1]["fileName"], "Course readings");
+    assert_eq!(errors[1]["code"], "is_directory");
+    assert_eq!(errors[2]["fileName"], "Scan.jpg");
+    assert_eq!(errors[2]["code"], "unsupported_format");
+    let first_seq = payload["batchSeq"].as_u64().unwrap();
+    assert!(first_seq > 0);
+
+    // Pre-allocated sequence numbers increase monotonically and survive out-of-order execution.
+    let earlier_seq = next_drop_batch_seq();
+    let later_seq = next_drop_batch_seq();
+    assert!(later_seq > earlier_seq);
+    assert!(earlier_seq > first_seq);
+    let later_payload = serde_json::to_value(register_dropped_paths_with_seq(
+        h.app.handle(),
+        std::slice::from_ref(&docx),
+        Some(later_seq),
+    ))
+    .unwrap();
+    let earlier_payload = serde_json::to_value(register_dropped_paths_with_seq(
+        h.app.handle(),
+        std::slice::from_ref(&txt),
+        Some(earlier_seq),
+    ))
+    .unwrap();
+    assert_eq!(later_payload["batchSeq"], later_seq);
+    assert_eq!(earlier_payload["batchSeq"], earlier_seq);
 
     assert!(h.asset_allowed(&pdf));
     assert!(h.asset_allowed(&txt));
-    assert!(!h.asset_allowed(&bad));
+    assert!(!h.asset_allowed(&docx));
+    assert!(!h.asset_allowed(&jpg));
+    assert!(!h.asset_allowed(&folder));
     assert_eq!(
         h.ok("list_documents", json!({})).as_array().unwrap().len(),
         2

@@ -1722,4 +1722,420 @@ describe('StudyWorkspace', () => {
     const expectedNode = useStudySyncStore.getState().nodes.find((n) => n.cardId === card.id)!;
     expect(useStudySyncStore.getState().selectedNodeId).toBe(expectedNode.id);
   });
+
+  describe('batch file drop failure messages (#130)', () => {
+    it('opens valid files, shows a dismissible notice naming skipped unsupported files, and announces to AT', async () => {
+      await renderReady();
+      const main = screen.getByRole('main');
+      const liveRegion = screen.getByTestId('drop-status');
+      expect(liveRegion).toHaveAttribute('role', 'status');
+      expect(liveRegion).toHaveTextContent('');
+
+      const docx = new File(['doc'], 'Thesis draft.docx', { type: 'application/octet-stream' });
+      const xlsx = new File(['sheet'], 'Reading log.xlsx', { type: 'application/octet-stream' });
+      const jpg = new File(['img'], 'Scan.jpg', { type: 'image/jpeg' });
+      const txt = new File(['Field notes body'], 'Field notes.txt', { type: 'text/plain' });
+
+      fireEvent.drop(main, {
+        dataTransfer: { files: [docx, xlsx, jpg, txt], types: ['Files'] },
+      });
+
+      expect(await screen.findByRole('tab', { name: 'Field notes' })).toHaveAttribute(
+        'aria-selected',
+        'true',
+      );
+      // Partial drop failure uses a dismissible notice, not the persistent error banner.
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+      const notice = await screen.findByTestId('drop-failure-notice');
+      expect(notice).toHaveAttribute('data-tone', 'warning');
+      expect(notice).toHaveTextContent(
+        "Couldn't open 3 files: Thesis draft.docx, Reading log.xlsx, Scan.jpg. SynapseRead opens PDF, EPUB, TXT, and Markdown.",
+      );
+      expect(liveRegion).toHaveTextContent(
+        "Couldn't open 3 files: Thesis draft.docx, Reading log.xlsx, Scan.jpg. SynapseRead opens PDF, EPUB, TXT, and Markdown.",
+      );
+
+      fireEvent.click(within(notice).getByRole('button', { name: 'Close notice' }));
+      expect(screen.queryByTestId('drop-failure-notice')).not.toBeInTheDocument();
+      // Closing the notice clears the live region so stale text is not left behind.
+      expect(liveRegion).toHaveTextContent('');
+    });
+
+    it('replaces and clears feedback across all-fail -> partial -> all-valid batches, re-announces after dismiss, and preserves global errors', async () => {
+      await renderReady();
+      const main = screen.getByRole('main');
+      const liveRegion = screen.getByTestId('drop-status');
+
+      // Seed an unrelated global error (e.g. from a failed save) that drops must not erase.
+      act(() => useStudySyncStore.setState({ error: 'disk full' }));
+
+      // Batch 1: all-fail drop shows drop error alert (and keeps live region empty).
+      fireEvent.drop(main, {
+        dataTransfer: {
+          files: [new File(['doc'], 'First batch.docx', { type: 'application/octet-stream' })],
+          types: ['Files'],
+        },
+      });
+      const dropAlert = await screen.findByTestId('drop-error-alert');
+      expect(dropAlert).toHaveAttribute('role', 'alert');
+      expect(dropAlert).toHaveTextContent(
+        "Couldn't open First batch.docx. SynapseRead opens PDF, EPUB, TXT, and Markdown.",
+      );
+      expect(screen.queryByTestId('drop-failure-notice')).not.toBeInTheDocument();
+      expect(liveRegion).toHaveTextContent('');
+      expect(screen.getByText('disk full')).toBeInTheDocument();
+
+      // Batch 2: partial success replaces Batch 1's red drop alert with yellow notice and opens valid tab.
+      fireEvent.drop(main, {
+        dataTransfer: {
+          files: [
+            new File(['doc'], 'Second batch.docx', { type: 'application/octet-stream' }),
+            new File(['body 2'], 'Second batch.txt', { type: 'text/plain' }),
+          ],
+          types: ['Files'],
+        },
+      });
+      expect(await screen.findByRole('tab', { name: 'Second batch' })).toHaveAttribute(
+        'aria-selected',
+        'true',
+      );
+      expect(screen.queryByTestId('drop-error-alert')).not.toBeInTheDocument();
+      const partialNotice = await screen.findByTestId('drop-failure-notice');
+      expect(partialNotice).toHaveTextContent(
+        "Couldn't open Second batch.docx. SynapseRead opens PDF, EPUB, TXT, and Markdown.",
+      );
+      expect(liveRegion).toHaveTextContent(
+        "Couldn't open Second batch.docx. SynapseRead opens PDF, EPUB, TXT, and Markdown.",
+      );
+      expect(screen.getByText('disk full')).toBeInTheDocument();
+
+      // Dismissing the partial notice clears the live region; repeating the same partial batch re-announces it.
+      fireEvent.click(within(partialNotice).getByRole('button', { name: 'Close notice' }));
+      expect(screen.queryByTestId('drop-failure-notice')).not.toBeInTheDocument();
+      expect(liveRegion).toHaveTextContent('');
+
+      fireEvent.drop(main, {
+        dataTransfer: {
+          files: [
+            new File(['doc'], 'Second batch.docx', { type: 'application/octet-stream' }),
+            new File(['body 2'], 'Second batch.txt', { type: 'text/plain' }),
+          ],
+          types: ['Files'],
+        },
+      });
+      expect(await screen.findByTestId('drop-failure-notice')).toHaveTextContent(
+        "Couldn't open Second batch.docx. SynapseRead opens PDF, EPUB, TXT, and Markdown.",
+      );
+      expect(liveRegion).toHaveTextContent(
+        "Couldn't open Second batch.docx. SynapseRead opens PDF, EPUB, TXT, and Markdown.",
+      );
+
+      // Replacing partial notice with an all-fail batch clears the live region and shows the drop alert.
+      fireEvent.drop(main, {
+        dataTransfer: {
+          files: [new File(['doc'], 'Another bad.docx', { type: 'application/octet-stream' })],
+          types: ['Files'],
+        },
+      });
+      expect(await screen.findByTestId('drop-error-alert')).toHaveTextContent(
+        "Couldn't open Another bad.docx. SynapseRead opens PDF, EPUB, TXT, and Markdown.",
+      );
+      expect(screen.queryByTestId('drop-failure-notice')).not.toBeInTheDocument();
+      expect(liveRegion).toHaveTextContent('');
+
+      // Batch 3: all-valid drop clears drop alert & live region, opens tab, and keeps global error intact.
+      fireEvent.drop(main, {
+        dataTransfer: {
+          files: [new File(['body 3'], 'Third batch.txt', { type: 'text/plain' })],
+          types: ['Files'],
+        },
+      });
+      expect(await screen.findByRole('tab', { name: 'Third batch' })).toHaveAttribute(
+        'aria-selected',
+        'true',
+      );
+      expect(screen.queryByTestId('drop-error-alert')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('drop-failure-notice')).not.toBeInTheDocument();
+      expect(liveRegion).toHaveTextContent('');
+      expect(screen.getByText('disk full')).toBeInTheDocument();
+    });
+
+    it('summarizes more than three unsupported files with (+k more)', async () => {
+      await renderReady();
+      const main = screen.getByRole('main');
+      const valid = new File(['notes'], 'Notes.txt', { type: 'text/plain' });
+      const badFiles = ['a.docx', 'b.xlsx', 'c.jpg', 'd.pptx', 'e.png'].map(
+        (name) => new File(['x'], name, { type: 'application/octet-stream' }),
+      );
+
+      fireEvent.drop(main, {
+        dataTransfer: { files: [...badFiles, valid], types: ['Files'] },
+      });
+
+      const notice = await screen.findByTestId('drop-failure-notice');
+      expect(notice).toHaveTextContent(
+        "Couldn't open 5 files: a.docx, b.xlsx, c.jpg (+2 more). SynapseRead opens PDF, EPUB, TXT, and Markdown.",
+      );
+    });
+
+    it('shows a dedicated folder message when a directory is dropped, never an empty format name', async () => {
+      await renderReady();
+      const main = screen.getByRole('main');
+      const folderFile = new File([], 'Course readings');
+      const folderItem = {
+        kind: 'file',
+        getAsFile: () => folderFile,
+        webkitGetAsEntry: () => ({ isDirectory: true, name: 'Course readings' }),
+      };
+
+      fireEvent.drop(main, {
+        dataTransfer: {
+          items: [folderItem],
+          files: [folderFile],
+          types: ['Files'],
+        },
+      });
+
+      const alert = await screen.findByRole('alert');
+      expect(alert).toHaveTextContent(
+        "Couldn't open folder Course readings. Folders can't be opened; drop the files inside.",
+      );
+      expect(alert).not.toHaveTextContent(/unsupported document format/i);
+    });
+  });
+
+  describe('pane visibility width protection (#180)', () => {
+    it('gives hidden side pane width back to the reader and preserves saved widths across toggle sequences', async () => {
+      const offsetWidthSpy = vi
+        .spyOn(HTMLElement.prototype, 'offsetWidth', 'get')
+        .mockImplementation(function (this: HTMLElement) {
+          if (this.hasAttribute('data-panel')) return 480;
+          if (this.dataset.slot === 'resizable-panel-group') return 1440;
+          return 0;
+        });
+      const clientWidthSpy = vi
+        .spyOn(HTMLElement.prototype, 'clientWidth', 'get')
+        .mockImplementation(function (this: HTMLElement) {
+          return this.querySelector('[data-slot="resizable-panel-group"]') ? 1440 : 0;
+        });
+      try {
+        useStudySyncStore.getState().setPaneLayout({
+          mindMapOpen: true,
+          inspectorOpen: true,
+          mindMapSize: 42,
+          inspectorSize: 25,
+        });
+        await Promise.resolve();
+
+        const first = render(<StudyWorkspace />);
+        await screen.findByRole('region', { name: 'Document reader' });
+
+        const readWidths = () => ({
+          reader: Number.parseFloat(
+            (document.getElementById('reader') as HTMLElement).style.flexGrow || '0',
+          ),
+          mindmap: Number.parseFloat(
+            (document.getElementById('mindmap') as HTMLElement).style.flexGrow || '0',
+          ),
+          inspector: Number.parseFloat(
+            (document.getElementById('inspector') as HTMLElement).style.flexGrow || '0',
+          ),
+        });
+
+        expect(readWidths()).toEqual({ reader: 33, mindmap: 42, inspector: 25 });
+
+        // Hiding MindMap widens the reader and leaves the Inspector unchanged, without mutating saved sizes.
+        fireEvent.click(screen.getByRole('button', { name: 'Hide MindMap' }));
+        expect(readWidths()).toEqual({ reader: 75, mindmap: 0, inspector: 25 });
+        expect(useStudySyncStore.getState().paneLayout).toEqual({
+          mindMapOpen: false,
+          inspectorOpen: true,
+          mindMapSize: 42,
+          inspectorSize: 25,
+        });
+
+        // Hiding Inspector, then bringing both back restores the exact same widths.
+        fireEvent.click(screen.getByRole('button', { name: 'Hide inspector' }));
+        expect(readWidths()).toEqual({ reader: 100, mindmap: 0, inspector: 0 });
+
+        fireEvent.click(screen.getByRole('button', { name: 'Show MindMap' }));
+        expect(readWidths()).toEqual({ reader: 58, mindmap: 42, inspector: 0 });
+
+        fireEvent.click(screen.getByRole('button', { name: 'Show inspector' }));
+        expect(readWidths()).toEqual({ reader: 33, mindmap: 42, inspector: 25 });
+
+        // Hiding Inspector widens the reader and leaves MindMap unchanged.
+        fireEvent.click(screen.getByRole('button', { name: 'Hide inspector' }));
+        expect(readWidths()).toEqual({ reader: 58, mindmap: 42, inspector: 0 });
+        fireEvent.click(screen.getByRole('button', { name: 'Show inspector' }));
+        expect(readWidths()).toEqual({ reader: 33, mindmap: 42, inspector: 25 });
+
+        // Relaunch restores the exact same widths.
+        first.unmount();
+        useStudySyncStore.setState(initialState, true);
+        render(<StudyWorkspace />);
+        await screen.findByRole('region', { name: 'Document reader' });
+        expect(readWidths()).toEqual({ reader: 33, mindmap: 42, inspector: 25 });
+      } finally {
+        offsetWidthSpy.mockRestore();
+        clientWidthSpy.mockRestore();
+      }
+    });
+
+    it('relaunches at 960px with constrained dragged widths and keeps sibling width stable on hide', async () => {
+      const offsetWidthSpy = vi
+        .spyOn(HTMLElement.prototype, 'offsetWidth', 'get')
+        .mockImplementation(function (this: HTMLElement) {
+          if (this.hasAttribute('data-panel')) return 320;
+          if (this.dataset.slot === 'resizable-panel-group') return 960;
+          return 0;
+        });
+      const clientWidthSpy = vi
+        .spyOn(HTMLElement.prototype, 'clientWidth', 'get')
+        .mockImplementation(function (this: HTMLElement) {
+          return this.parentElement?.tagName === 'MAIN' && this.classList.contains('flex-1')
+            ? 960
+            : 0;
+        });
+      try {
+        useStudySyncStore.getState().setPaneLayout({
+          mindMapOpen: true,
+          inspectorOpen: true,
+          mindMapSize: 42,
+          inspectorSize: 20,
+        });
+        await Promise.resolve();
+
+        const first = render(<StudyWorkspace />);
+        await screen.findByRole('region', { name: 'Document reader' });
+
+        const readWidths = () => ({
+          reader: Number.parseFloat(
+            (document.getElementById('reader') as HTMLElement).style.flexGrow || '0',
+          ),
+          mindmap: Number.parseFloat(
+            (document.getElementById('mindmap') as HTMLElement).style.flexGrow || '0',
+          ),
+          inspector: Number.parseFloat(
+            (document.getElementById('inspector') as HTMLElement).style.flexGrow || '0',
+          ),
+        });
+
+        expect(readWidths()).toEqual({ reader: 43.9, mindmap: 36.1, inspector: 20 });
+
+        // Hiding Inspector at 960px keeps MindMap at 36.1% and returns 20% to Reader.
+        fireEvent.click(screen.getByRole('button', { name: 'Hide inspector' }));
+        expect(readWidths()).toEqual({ reader: 63.9, mindmap: 36.1, inspector: 0 });
+        expect(useStudySyncStore.getState().paneLayout).toEqual({
+          mindMapOpen: true,
+          inspectorOpen: false,
+          mindMapSize: 42,
+          inspectorSize: 20,
+        });
+
+        // Re-showing Inspector and relaunching at 960px produces the identical 960px layout.
+        fireEvent.click(screen.getByRole('button', { name: 'Show inspector' }));
+        expect(readWidths()).toEqual({ reader: 43.9, mindmap: 36.1, inspector: 20 });
+
+        first.unmount();
+        useStudySyncStore.setState(initialState, true);
+        render(<StudyWorkspace />);
+        await screen.findByRole('region', { name: 'Document reader' });
+        expect(readWidths()).toEqual({ reader: 43.9, mindmap: 36.1, inspector: 20 });
+      } finally {
+        offsetWidthSpy.mockRestore();
+        clientWidthSpy.mockRestore();
+      }
+    });
+
+    it('keeps single-pane boundary widths identical across hide/show, focus mode, and 960px relaunch', async () => {
+      const offsetWidthSpy = vi
+        .spyOn(HTMLElement.prototype, 'offsetWidth', 'get')
+        .mockImplementation(function (this: HTMLElement) {
+          if (this.hasAttribute('data-panel')) return 320;
+          if (this.dataset.slot === 'resizable-panel-group') return 960;
+          return 0;
+        });
+      const clientWidthSpy = vi
+        .spyOn(HTMLElement.prototype, 'clientWidth', 'get')
+        .mockImplementation(function (this: HTMLElement) {
+          return this.parentElement?.tagName === 'MAIN' && this.classList.contains('flex-1')
+            ? 960
+            : 0;
+        });
+      try {
+        const readWidths = () => ({
+          reader: Number.parseFloat(
+            (document.getElementById('reader') as HTMLElement).style.flexGrow || '0',
+          ),
+          mindmap: Number.parseFloat(
+            (document.getElementById('mindmap') as HTMLElement).style.flexGrow || '0',
+          ),
+          inspector: Number.parseFloat(
+            (document.getElementById('inspector') as HTMLElement).style.flexGrow || '0',
+          ),
+        });
+
+        // 1) MindMap alone at its 960px boundary (36.1%): hide/show, focus mode, and relaunch match.
+        useStudySyncStore.getState().setPaneLayout({
+          mindMapOpen: true,
+          inspectorOpen: false,
+          mindMapSize: 36.1,
+          inspectorSize: null,
+        });
+        await Promise.resolve();
+
+        const mindMapSession = render(<StudyWorkspace />);
+        await screen.findByRole('region', { name: 'Document reader' });
+        expect(readWidths()).toEqual({ reader: 63.9, mindmap: 36.1, inspector: 0 });
+
+        fireEvent.click(screen.getByRole('button', { name: 'Hide MindMap' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Show MindMap' }));
+        expect(readWidths()).toEqual({ reader: 63.9, mindmap: 36.1, inspector: 0 });
+
+        fireEvent.click(screen.getByRole('button', { name: 'Enter focus mode' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Exit focus mode' }));
+        expect(readWidths()).toEqual({ reader: 63.9, mindmap: 36.1, inspector: 0 });
+
+        mindMapSession.unmount();
+        useStudySyncStore.setState(initialState, true);
+        const mindMapRelaunch = render(<StudyWorkspace />);
+        await screen.findByRole('region', { name: 'Document reader' });
+        expect(readWidths()).toEqual({ reader: 63.9, mindmap: 36.1, inspector: 0 });
+        mindMapRelaunch.unmount();
+
+        // 2) Inspector alone at its 960px boundary (21.1%): hide/show, focus mode, and relaunch match.
+        useStudySyncStore.getState().setPaneLayout({
+          mindMapOpen: false,
+          inspectorOpen: true,
+          mindMapSize: null,
+          inspectorSize: 21.1,
+        });
+        await Promise.resolve();
+        useStudySyncStore.setState(initialState, true);
+
+        const inspectorSession = render(<StudyWorkspace />);
+        await screen.findByRole('region', { name: 'Document reader' });
+        expect(readWidths()).toEqual({ reader: 78.9, mindmap: 0, inspector: 21.1 });
+
+        fireEvent.click(screen.getByRole('button', { name: 'Hide inspector' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Show inspector' }));
+        expect(readWidths()).toEqual({ reader: 78.9, mindmap: 0, inspector: 21.1 });
+
+        fireEvent.click(screen.getByRole('button', { name: 'Enter focus mode' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Exit focus mode' }));
+        expect(readWidths()).toEqual({ reader: 78.9, mindmap: 0, inspector: 21.1 });
+
+        inspectorSession.unmount();
+        useStudySyncStore.setState(initialState, true);
+        render(<StudyWorkspace />);
+        await screen.findByRole('region', { name: 'Document reader' });
+        expect(readWidths()).toEqual({ reader: 78.9, mindmap: 0, inspector: 21.1 });
+      } finally {
+        offsetWidthSpy.mockRestore();
+        clientWidthSpy.mockRestore();
+      }
+    });
+  });
 });

@@ -1,8 +1,9 @@
 import { create } from 'zustand';
 
 import { estimateCardSize, nextNodePosition, type NodeSize } from '@/features/mindmap/placement';
+import { formatDropErrors } from '@/features/workspace/dropErrors';
 import { createDefaultBackend, type StudyBackend } from '@/lib/backend';
-import type { MenuItemState, WindowChromeStyle } from '@/lib/backend/types';
+import type { DropFilesOptions, MenuItemState, WindowChromeStyle } from '@/lib/backend/types';
 import { flushBeforeClose, hasPendingBeforeCloseFlush } from '@/lib/flushBeforeClose';
 import { describeError } from '@/lib/utils';
 import {
@@ -20,6 +21,7 @@ import {
   DEFAULT_WORKSPACE_PANE_LAYOUT,
   type DocumentContentReader,
   type DocumentSourceStatus,
+  type DroppedDocumentError,
   INITIAL_LAN_SHARE_SNAPSHOT,
   type IpcError,
   type JumpRequest,
@@ -138,10 +140,19 @@ export { estimateCardSize, nextNodePosition, type NodeSize };
 
 type LoadStatus = 'idle' | 'loading' | 'ready' | 'error';
 
+export interface DropFeedback {
+  /** `'error'` when nothing in the drop could open; `'partial'` when some files opened and others failed. */
+  kind: 'error' | 'partial';
+  message: string;
+  nonce: number;
+}
+
 export interface StudySyncState {
   status: LoadStatus;
-  /** Latest failure, shown to the user until dismissed. */
+  /** Latest non-drop failure, shown to the user until dismissed. */
   error: string | null;
+  /** Latest batch drag-and-drop outcome (all-fail alert or partial-success notice, #130). */
+  dropFeedback: DropFeedback | null;
   backendKind: StudyBackend['kind'];
   /** What readers load documents through; they get nothing else from the backend. */
   content: DocumentContentReader;
@@ -228,6 +239,7 @@ export interface StudySyncState {
 
   initialize(): Promise<void>;
   dismissError(): void;
+  dismissDropFeedback(): void;
 
   openDocument(): Promise<void>;
   reopenRecentDocument(documentId: string): Promise<void>;
@@ -240,7 +252,7 @@ export interface StudySyncState {
     documentId: string,
     confirmInPlace?: boolean,
   ): Promise<RelinkDocumentResult | null>;
-  dropFiles(files: readonly File[]): Promise<void>;
+  dropFiles(files: readonly File[], options?: DropFilesOptions): Promise<void>;
   activateDocument(documentId: string): void;
   closeDocument(documentId: string): void;
   /**
@@ -931,9 +943,45 @@ export function createStudySyncStore(backend: StudyBackend) {
       return status;
     };
 
+    let dropFeedbackNonce = 0;
+    let nextHtmlDropBatchSeq = 0;
+    let latestAppliedHtmlDropSeq = 0;
+    let nextFallbackNativeDropSeq = 0;
+    let latestAppliedNativeDropSeq = 0;
+
+    type DropBatchMeta = { source: 'html' | 'native'; seq: number };
+
+    // Updates or clears drop feedback directly from the raw backend batch before
+    // document reconciliation, so discarding a superseded document snapshot
+    // never drops sequence advancement or misclassifies a partial drop (#130).
+    const commitDropFeedback = (
+      openedCount: number,
+      dropErrors: readonly DroppedDocumentError[],
+      dropBatch: DropBatchMeta,
+    ): void => {
+      const latestSeq =
+        dropBatch.source === 'native' ? latestAppliedNativeDropSeq : latestAppliedHtmlDropSeq;
+      if (dropBatch.seq <= latestSeq) return;
+      if (dropBatch.source === 'native') {
+        latestAppliedNativeDropSeq = dropBatch.seq;
+      } else {
+        latestAppliedHtmlDropSeq = dropBatch.seq;
+      }
+      const message = dropErrors.length > 0 ? formatDropErrors(dropErrors) : null;
+      set({
+        dropFeedback:
+          message !== null
+            ? {
+                kind: openedCount > 0 ? 'partial' : 'error',
+                message,
+                nonce: ++dropFeedbackNonce,
+              }
+            : null,
+      });
+    };
+
     const applyOpenedDocuments = (
       opened: readonly StudyDocument[],
-      error?: unknown,
       epochsAtStart?: ReadonlyMap<string, number>,
       seqsAtStart?: ReadonlyMap<string, number>,
       recentOverlappedIds?: ReadonlySet<string>,
@@ -1014,7 +1062,6 @@ export function createStudySyncStore(backend: StudyBackend) {
           ),
           activeDocumentId: lastOpened ? lastOpened.id : state.activeDocumentId,
           selection: unlockedOpened.length > 0 ? null : state.selection,
-          ...(error !== undefined && error !== null ? { error: describeError(error) } : {}),
         };
       });
       for (const id of committedIds) {
@@ -1046,12 +1093,12 @@ export function createStudySyncStore(backend: StudyBackend) {
 
     const reconcileAndApplyOpenedDocuments = async (
       opened: readonly StudyDocument[],
-      error: unknown,
       epochsAtStart: ReadonlyMap<string, number>,
       seqsAtStart: ReadonlyMap<string, number>,
       recentSeqsAtStart?: ReadonlyMap<string, number>,
       recentActiveAtStart?: ReadonlyMap<string, number>,
     ) => {
+      if (opened.length === 0) return;
       const hasSeqConflict = opened.some(
         (doc) =>
           !isDocumentLocked(doc.id) &&
@@ -1066,7 +1113,6 @@ export function createStudySyncStore(backend: StudyBackend) {
         );
         const committedIds = applyOpenedDocuments(
           opened,
-          error,
           epochsAtStart,
           seqsAtStart,
           overlappedIds,
@@ -1103,7 +1149,7 @@ export function createStudySyncStore(backend: StudyBackend) {
             getDocumentRefreshSeq(doc.id) === reconcileSeqs.get(doc.id),
         )
         .map((doc) => byId.get(doc.id) ?? doc);
-      if (resolved.length === 0 && (error === undefined || error === null)) return;
+      if (resolved.length === 0) return;
       const overlappedIds = collectRecentOverlappedIds(
         resolved,
         recentSeqsAtStart,
@@ -1111,7 +1157,6 @@ export function createStudySyncStore(backend: StudyBackend) {
       );
       const committedIds = applyOpenedDocuments(
         resolved,
-        error,
         epochsAtStart,
         reconcileSeqs,
         overlappedIds,
@@ -1124,7 +1169,17 @@ export function createStudySyncStore(backend: StudyBackend) {
       }
     };
 
-    const openNativeDroppedDocuments = (dropped: readonly StudyDocument[], error?: unknown) => {
+    const openNativeDroppedDocuments = (
+      dropped: readonly StudyDocument[],
+      dropErrors: readonly DroppedDocumentError[],
+      batchSeq?: number,
+    ) => {
+      const resolvedSeq =
+        batchSeq !== undefined
+          ? ((nextFallbackNativeDropSeq = Math.max(nextFallbackNativeDropSeq, batchSeq)), batchSeq)
+          : ++nextFallbackNativeDropSeq;
+      commitDropFeedback(dropped.length, dropErrors, { source: 'native', seq: resolvedSeq });
+      if (dropped.length === 0) return;
       const knownIds = new Set(get().documents.map((doc) => doc.id));
       const hasUnlockedKnownDocument = dropped.some(
         (doc) => knownIds.has(doc.id) && !isDocumentLocked(doc.id),
@@ -1133,7 +1188,7 @@ export function createStudySyncStore(backend: StudyBackend) {
         // Either all dropped docs are brand new, or every known doc is currently
         // locked (so applyOpenedDocuments skips locked known docs without bumping
         // any refresh sequence and without interfering with in-lock refreshes).
-        applyOpenedDocuments(dropped, error);
+        applyOpenedDocuments(dropped);
         return;
       }
       // Native drop push events carry no request id and may race with sync or
@@ -1162,7 +1217,7 @@ export function createStudySyncStore(backend: StudyBackend) {
               getDocumentRefreshSeq(doc.id) === seqsAtStart.get(doc.id),
           )
           .map((doc) => byId.get(doc.id) ?? doc);
-        if (resolved.length === 0 && (error === undefined || error === null)) return;
+        if (resolved.length === 0) return;
         const overlappedIds = collectRecentOverlappedIds(
           resolved,
           recentSeqsAtStart,
@@ -1170,7 +1225,6 @@ export function createStudySyncStore(backend: StudyBackend) {
         );
         const committedIds = applyOpenedDocuments(
           resolved,
-          error,
           epochsAtStart,
           seqsAtStart,
           overlappedIds,
@@ -1238,7 +1292,7 @@ export function createStudySyncStore(backend: StudyBackend) {
         set({ isDraggingFile: false });
       } else {
         set({ isDraggingFile: false });
-        openNativeDroppedDocuments(event.documents, event.error);
+        openNativeDroppedDocuments(event.documents, event.errors, event.batchSeq);
       }
     });
 
@@ -1261,6 +1315,7 @@ export function createStudySyncStore(backend: StudyBackend) {
     return {
       status: 'idle',
       error: null,
+      dropFeedback: null,
       backendKind: backend.kind,
       content: {
         loadDocumentSource: (document) => backend.loadDocumentSource(document),
@@ -1358,6 +1413,7 @@ export function createStudySyncStore(backend: StudyBackend) {
       },
 
       dismissError: () => set({ error: null }),
+      dismissDropFeedback: () => set({ dropFeedback: null }),
 
       async openDocument() {
         const epochsAtStart = new Map(documentLockEpochs);
@@ -1369,7 +1425,6 @@ export function createStudySyncStore(backend: StudyBackend) {
           if (document === null) return;
           await reconcileAndApplyOpenedDocuments(
             [document],
-            undefined,
             epochsAtStart,
             seqsAtStart,
             recentSeqsAtStart,
@@ -1577,17 +1632,18 @@ export function createStudySyncStore(backend: StudyBackend) {
         return relinked;
       },
 
-      async dropFiles(files) {
+      async dropFiles(files, options) {
         if (files.length === 0) return;
+        const batchSeq = ++nextHtmlDropBatchSeq;
         const epochsAtStart = new Map(documentLockEpochs);
         const seqsAtStart = new Map(documentRefreshSeqs);
         const recentSeqsAtStart = new Map(recentDocSeq);
         const recentActiveAtStart = new Map(recentActiveOps);
         await guarded(async () => {
-          const { documents, error } = await backend.dropFiles(files);
+          const { documents, errors } = await backend.dropFiles(files, options);
+          commitDropFeedback(documents.length, errors, { source: 'html', seq: batchSeq });
           await reconcileAndApplyOpenedDocuments(
             documents,
-            error,
             epochsAtStart,
             seqsAtStart,
             recentSeqsAtStart,
