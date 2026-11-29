@@ -9,9 +9,10 @@ use synapse_core::fs_reader::hash_file;
 use synapse_core::domain::{
     AnchorLocation, Annotation, AnnotationPatch, Bookmark, CardPatch, CreateAnnotationInput,
     CreateBookmarkInput, CreateCardForAnnotationInput, CreateCardInput, CreateExcerptInput,
-    CreatedCard, CreatedExcerpt, DeletedCard, Document, DocumentSourceStatus, MindMapEdge,
-    NodeLayoutPatch, NoteCard, NotebookGraph, PdfLayout, ReadingPreferences, RelinkDocumentResult,
-    RestoredAnnotation, RestoredCard, StudyNotebook, Viewport, WorkspaceSession,
+    CreatedCard, CreatedExcerpt, DeletedCard, DeletedEdge, Document, DocumentSourceStatus,
+    MindMapEdge, NodeLayoutPatch, NoteCard, NotebookGraph, PdfLayout, ReadingPreferences,
+    RelinkDocumentResult, RestoredAnnotation, RestoredCard, RestoredEdge, StudyNotebook, Viewport,
+    WorkspaceSession,
 };
 use tauri::{AppHandle, Manager, Runtime, State};
 use tauri_plugin_dialog::DialogExt;
@@ -198,8 +199,13 @@ pub fn create_edge(
 }
 
 #[tauri::command]
-pub fn delete_edge(edge_id: String, state: State<'_, AppState>) -> IpcResult<()> {
+pub fn delete_edge(edge_id: String, state: State<'_, AppState>) -> IpcResult<DeletedEdge> {
     Ok(state.database()?.delete_edge(&edge_id)?)
+}
+
+#[tauri::command]
+pub fn restore_edge(edge_id: String, state: State<'_, AppState>) -> IpcResult<RestoredEdge> {
+    Ok(state.database()?.restore_edge(&edge_id)?)
 }
 
 #[tauri::command]

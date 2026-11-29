@@ -12,7 +12,7 @@ import {
   useReactFlow,
   useStore,
 } from '@xyflow/react';
-import { Link2, Pencil, Plus, Trash2 } from 'lucide-react';
+import { Link2, Pencil, Plus, Trash2, Waypoints } from 'lucide-react';
 import {
   type FocusEvent as ReactFocusEvent,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -20,6 +20,7 @@ import {
   type RefObject,
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -30,7 +31,9 @@ import { commandDefinition, commandTooltip, formatShortcut } from '@/features/co
 import { ESCAPE_LAYER, useEscapeLayer } from '@/features/commands/escape';
 import { isEditableShortcutTarget, runCommand, useCommands } from '@/features/commands/registry';
 import { cardAriaLabel, edgeAriaLabel, mindMapAriaLabelConfig } from '@/features/mindmap/a11y';
-import { CardNode, type CardFlowNode } from '@/features/mindmap/CardNode';
+import { type CardFlowNode, type CardLinkRole, CardNode } from '@/features/mindmap/CardNode';
+import { type LinkCandidate, LinkCardPicker } from '@/features/mindmap/LinkCardPicker';
+import { MindMapEdge } from '@/features/mindmap/MindMapEdge';
 import type { NodeSize } from '@/features/mindmap/placement';
 import {
   MIN_REVEAL_ZOOM,
@@ -47,6 +50,7 @@ import {
 } from '@/stores/useStudySyncStore';
 
 const NODE_TYPES = { card: CardNode };
+const EDGE_TYPES = { mindmap: MindMapEdge };
 type Measured = NonNullable<CardFlowNode['measured']>;
 /** A card's size until React Flow has measured it: `w-60`, about three lines tall. */
 const UNMEASURED_CARD = { width: 240, height: 96 };
@@ -55,6 +59,7 @@ export const KEYBOARD_MOVE_COMMIT_DEBOUNCE_MS = 300;
 
 type CanvasMenuState =
   | { kind: 'card'; nodeId: string; x: number; y: number }
+  | { kind: 'edge'; edgeId: string; x: number; y: number }
   | { kind: 'pane'; x: number; y: number; flowX: number; flowY: number };
 
 interface ActiveDrag {
@@ -134,8 +139,14 @@ export function MindMapPane({
   const commitNodeLayout = useStudySyncStore((state) => state.commitNodeLayout);
   const connectNodes = useStudySyncStore((state) => state.connectNodes);
   const removeEdge = useStudySyncStore((state) => state.removeEdge);
+  const undoRemoveEdge = useStudySyncStore((state) => state.undoRemoveEdge);
   const saveViewport = useStudySyncStore((state) => state.saveViewport);
 
+  const rawId = useId();
+  const markerPrefix = useMemo(
+    () => `mindmap-arrow-${rawId.replace(/[^a-zA-Z0-9_-]/g, '')}`,
+    [rawId],
+  );
   const sectionRef = useRef<HTMLElement>(null);
   const screenToFlowRef = useRef<
     ((position: { x: number; y: number }) => { x: number; y: number }) | null
@@ -149,6 +160,7 @@ export function MindMapPane({
   const [selectedEdgeIds, setSelectedEdgeIds] = useState<ReadonlySet<string>>(new Set());
   const [focusedNodeId, setFocusedNodeId] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<CanvasMenuState | null>(null);
+  const [linkingSourceNodeId, setLinkingSourceNodeId] = useState<string | null>(null);
 
   const pendingLayoutsRef = useRef<Map<string, { posX: number; posY: number }>>(new Map());
   const activeDragsRef = useRef<Map<string, ActiveDrag>>(new Map());
@@ -387,6 +399,72 @@ export function MindMapPane({
   const cardById = useMemo(() => new Map(cards.map((card) => [card.id, card])), [cards]);
   const nodeById = useMemo(() => new Map(nodes.map((node) => [node.id, node])), [nodes]);
 
+  const activeLinkingSourceNode = useMemo(
+    () => (open && linkingSourceNodeId ? (nodeById.get(linkingSourceNodeId) ?? null) : null),
+    [open, linkingSourceNodeId, nodeById],
+  );
+  const linkingLinkedIds = useMemo(() => {
+    if (!activeLinkingSourceNode) return new Set<string>();
+    return new Set(
+      edges
+        .filter((edge) => edge.sourceNodeId === activeLinkingSourceNode.id)
+        .map((edge) => edge.targetNodeId),
+    );
+  }, [activeLinkingSourceNode, edges]);
+  const linkCandidates = useMemo<LinkCandidate[]>(() => {
+    if (!activeLinkingSourceNode) return [];
+    const candidates: LinkCandidate[] = [];
+    for (const candidate of nodes) {
+      if (candidate.id === activeLinkingSourceNode.id) continue;
+      const candidateCard = cardById.get(candidate.cardId);
+      candidates.push({
+        nodeId: candidate.id,
+        title: candidateCard?.title?.trim() || 'Untitled card',
+        sourceLabel: candidateCard ? formatCardSource(candidateCard, annotations, documents) : null,
+        alreadyLinked: linkingLinkedIds.has(candidate.id),
+      });
+    }
+    return candidates.sort((a, b) => Number(a.alreadyLinked) - Number(b.alreadyLinked));
+  }, [activeLinkingSourceNode, nodes, cardById, annotations, documents, linkingLinkedIds]);
+
+  const focusNodeElement = useCallback((nodeId: string) => {
+    const nodeElements = sectionRef.current?.querySelectorAll<HTMLElement>(
+      '.react-flow__node[data-id]',
+    );
+    if (!nodeElements) return;
+    for (const element of nodeElements) {
+      if (element.dataset.id === nodeId) {
+        element.focus();
+        break;
+      }
+    }
+  }, []);
+
+  const cancelLinking = useCallback(
+    (restoreFocus = false) => {
+      const sourceId = linkingSourceNodeId;
+      setLinkingSourceNodeId(null);
+      if (restoreFocus && sourceId) {
+        focusNodeElement(sourceId);
+      }
+    },
+    [linkingSourceNodeId, focusNodeElement],
+  );
+
+  const completeLinking = useCallback(
+    (targetNodeId: string, restoreFocus = false) => {
+      const source = activeLinkingSourceNode;
+      if (!source) return;
+      if (targetNodeId === source.id || linkingLinkedIds.has(targetNodeId)) return;
+      setLinkingSourceNodeId(null);
+      void connectNodes(source.id, targetNodeId);
+      if (restoreFocus) {
+        focusNodeElement(source.id);
+      }
+    },
+    [activeLinkingSourceNode, linkingLinkedIds, connectNodes, focusNodeElement],
+  );
+
   const flowNodes = useMemo<CardFlowNode[]>(
     () =>
       nodes.map((node) => {
@@ -395,11 +473,20 @@ export function MindMapPane({
         const parentNode = node.parentNodeId ? nodeById.get(node.parentNodeId) : undefined;
         const parentTitle = parentNode ? (cardById.get(parentNode.cardId)?.title ?? null) : null;
         const sourceLabel = card ? formatCardSource(card, annotations, documents) : null;
+        let linkRole: CardLinkRole | undefined;
+        if (activeLinkingSourceNode) {
+          if (node.id === activeLinkingSourceNode.id) linkRole = 'source';
+          else if (linkingLinkedIds.has(node.id)) linkRole = 'linked';
+          else linkRole = 'candidate';
+        }
         return {
           id: node.id,
           type: 'card',
           position: { x: node.posX, y: node.posY },
-          data: { cardId: node.cardId },
+          data: {
+            cardId: node.cardId,
+            ...(linkRole !== undefined ? { linkRole } : {}),
+          },
           selected: node.id === selectedNodeId,
           ariaLabel: cardAriaLabel({ card, parentTitle, sourceLabel }),
           // Card deletion routes through the command registry (`edit.deleteCard`) so
@@ -408,7 +495,17 @@ export function MindMapPane({
           ...(size ? { measured: size } : {}),
         };
       }),
-    [nodes, measured, selectedNodeId, cardById, nodeById, annotations, documents],
+    [
+      nodes,
+      measured,
+      selectedNodeId,
+      cardById,
+      nodeById,
+      annotations,
+      documents,
+      activeLinkingSourceNode,
+      linkingLinkedIds,
+    ],
   );
 
   const flowEdges = useMemo<Edge[]>(
@@ -418,21 +515,30 @@ export function MindMapPane({
         const targetNode = nodeById.get(edge.targetNodeId);
         const sourceTitle = sourceNode ? (cardById.get(sourceNode.cardId)?.title ?? null) : null;
         const targetTitle = targetNode ? (cardById.get(targetNode.cardId)?.title ?? null) : null;
+        const isNesting = targetNode?.parentNodeId === edge.sourceNodeId;
+        const isSelected = selectedEdgeIds.has(edge.id);
         return {
           id: edge.id,
+          type: 'mindmap',
           source: edge.sourceNodeId,
           target: edge.targetNodeId,
-          selected: selectedEdgeIds.has(edge.id),
+          selected: isSelected,
+          className: isNesting ? 'mindmap-edge--nesting' : 'mindmap-edge--cross',
+          markerEnd: isSelected
+            ? `${markerPrefix}-selected`
+            : isNesting
+              ? `${markerPrefix}-nesting`
+              : `${markerPrefix}-cross`,
           ariaLabel: edgeAriaLabel({
             sourceTitle,
             targetTitle,
-            isNesting: targetNode?.parentNodeId === edge.sourceNodeId,
+            isNesting,
             label: edge.label,
           }),
           ...(edge.label === null ? {} : { label: edge.label }),
         };
       }),
-    [edges, selectedEdgeIds, nodeById, cardById],
+    [edges, selectedEdgeIds, nodeById, cardById, markerPrefix],
   );
 
   const handleSectionKeyDownCapture = useCallback(
@@ -532,6 +638,12 @@ export function MindMapPane({
             return next;
           });
         } else if (change.type === 'remove') {
+          setSelectedEdgeIds((current) => {
+            if (!current.has(change.id)) return current;
+            const next = new Set(current);
+            next.delete(change.id);
+            return next;
+          });
           void removeEdge(change.id);
         }
       }
@@ -553,7 +665,12 @@ export function MindMapPane({
       open && focusedNodeId ? nodes.find((candidate) => candidate.id === focusedNodeId) : undefined,
     [open, focusedNodeId, nodes],
   );
+  const hasSelectedEdge = useMemo(
+    () => edges.some((edge) => selectedEdgeIds.has(edge.id)),
+    [edges, selectedEdgeIds],
+  );
   const canUndoCard = latestUndoableKind === 'card';
+  const canUndoEdge = latestUndoableKind === 'edge';
 
   // When keyboard focus rests on a canvas card, keyboard actions target that card
   // rather than a stale selection elsewhere; explicit Inspector and context-menu
@@ -582,6 +699,7 @@ export function MindMapPane({
     'edit.newCard': {
       run: () => {
         closeContextMenu();
+        cancelLinking();
         void createOwnCard();
       },
       enabled: notebook !== null,
@@ -593,6 +711,19 @@ export function MindMapPane({
       },
       enabled: open && (activeFocusedNode !== undefined || selectedNode !== undefined),
       keyboardScope: canvasKeyboardScope,
+    },
+    'edit.linkCard': {
+      run: () => {
+        const target = resolveTargetNode();
+        if (target && useStudySyncStore.getState().nodes.length >= 2) {
+          closeContextMenu();
+          setLinkingSourceNodeId(target.id);
+        }
+      },
+      enabled:
+        open &&
+        nodes.length >= 2 &&
+        (activeFocusedNode !== undefined || selectedNode !== undefined),
     },
     'edit.deleteCard': {
       run: () => {
@@ -608,9 +739,8 @@ export function MindMapPane({
       keyboardScope: canvasKeyboardScope,
     },
   });
-  // Register Undo Delete Card as its own active-gated layer so deleting a card
-  // always lands above an already-open reader tab's handler, and unregisters as
-  // soon as a newer highlight deletion takes precedence (#116, #186).
+  // Register Undo Delete Card / Undo Delete Link as active-gated layers so deleting
+  // on the canvas always lands above an already-open reader tab's handler (#116, #183, #186).
   useCommands(
     {
       'edit.undoDelete': {
@@ -626,6 +756,21 @@ export function MindMapPane({
     },
     canUndoCard,
   );
+  useCommands(
+    {
+      'edit.undoDelete': {
+        run: () => {
+          const latest = selectLatestUndoableDeletion(useStudySyncStore.getState());
+          if (latest?.kind === 'edge') {
+            void undoRemoveEdge(latest.opId > 0 ? latest.opId : undefined);
+          }
+        },
+        enabled: true,
+        title: 'Undo Delete Link',
+      },
+    },
+    canUndoEdge,
+  );
 
   const activeCardMenu = useMemo(() => {
     if (!open || !contextMenu || contextMenu.kind !== 'card') return null;
@@ -636,16 +781,30 @@ export function MindMapPane({
     return { ...contextMenu, card };
   }, [open, contextMenu, nodes, cards]);
 
+  const activeEdgeMenu = useMemo(() => {
+    if (!open || !contextMenu || contextMenu.kind !== 'edge') return null;
+    const edge = edges.find((candidate) => candidate.id === contextMenu.edgeId);
+    if (!edge) return null;
+    return contextMenu;
+  }, [open, contextMenu, edges]);
+
   const activePaneMenu =
     open && contextMenu?.kind === 'pane' && notebook !== null ? contextMenu : null;
 
-  // Esc closes any open canvas context menu before it clears selection on the canvas.
+  // Esc closes any open canvas context menu or linking picker before clearing canvas selection.
   useEscapeLayer(
     ESCAPE_LAYER.mindMapMenu,
-    activeCardMenu || activePaneMenu
+    activeCardMenu || activeEdgeMenu || activePaneMenu || activeLinkingSourceNode
       ? () => {
-          closeContextMenu();
-          return true;
+          if (activeCardMenu || activeEdgeMenu || activePaneMenu) {
+            closeContextMenu();
+            return true;
+          }
+          if (activeLinkingSourceNode) {
+            cancelLinking(true);
+            return true;
+          }
+          return false;
         }
       : null,
   );
@@ -659,9 +818,10 @@ export function MindMapPane({
           if (!(target instanceof Node) || !sectionRef.current?.contains(target)) return false;
           if (isEditableShortcutTarget(target)) return false;
           const { selectedNodeId: selected, nestingTargetNodeId } = useStudySyncStore.getState();
-          if (selected === null && nestingTargetNodeId === null) return false;
+          if (selected === null && nestingTargetNodeId === null && !hasSelectedEdge) return false;
           clickSequenceRef.current = null;
-          selectNode(null);
+          if (hasSelectedEdge) setSelectedEdgeIds(new Set());
+          if (selected !== null || nestingTargetNodeId !== null) selectNode(null);
           return true;
         }
       : null,
@@ -673,13 +833,17 @@ export function MindMapPane({
       if (!(event.target instanceof Element)) return;
       if (!event.target.classList.contains('react-flow__pane')) return;
       closeContextMenu();
+      if (activeLinkingSourceNode) {
+        cancelLinking();
+        return;
+      }
       const flowPos = screenToFlowRef.current?.({
         x: event.clientX,
         y: event.clientY,
       });
       void createOwnCard(flowPos ? { position: { x: flowPos.x, y: flowPos.y } } : undefined);
     },
-    [notebook, closeContextMenu, createOwnCard],
+    [notebook, closeContextMenu, activeLinkingSourceNode, cancelLinking, createOwnCard],
   );
 
   const isEmpty = nodes.length === 0;
@@ -700,6 +864,7 @@ export function MindMapPane({
         nodes={flowNodes}
         edges={flowEdges}
         nodeTypes={NODE_TYPES}
+        edgeTypes={EDGE_TYPES}
         onNodesChange={onNodesChange}
         onEdgesChange={onEdgesChange}
         onConnect={onConnect}
@@ -708,6 +873,11 @@ export function MindMapPane({
         // selected, as one an excerpt selected is; a plain click still chooses it.
         onNodeClick={(event, node) => {
           closeContextMenu();
+          if (activeLinkingSourceNode) {
+            completeLinking(node.id);
+            return;
+          }
+          if (hasSelectedEdge) setSelectedEdgeIds(new Set());
           // Only the start of a browser click sequence (`detail === 1`, or synthetic `0`)
           // sets the nesting target. Capture the prior target and mutation nonce so the
           // paired `dblclick` rolls back only this sequence, with no fixed timeout (#127).
@@ -727,6 +897,7 @@ export function MindMapPane({
         // (Esc, Space, reader clear, etc.) happened in between.
         onNodeDoubleClick={(_event, node) => {
           closeContextMenu();
+          if (activeLinkingSourceNode) return;
           const sequence = clickSequenceRef.current;
           clickSequenceRef.current = null;
           if (
@@ -738,21 +909,35 @@ export function MindMapPane({
           }
           inspectNode(node.id);
         }}
-        // Right-clicking highlights the card for Edit/Jump/Delete without changing
+        // Right-clicking highlights the card for Edit/Link/Jump/Delete without changing
         // the nesting target (#127).
         onNodeContextMenu={(event, node) => {
           event.preventDefault();
+          cancelLinking();
           setSelectedNode(node.id);
           setContextMenu({ kind: 'card', nodeId: node.id, x: event.clientX, y: event.clientY });
+        }}
+        onEdgeContextMenu={(event, edge) => {
+          event.preventDefault();
+          cancelLinking();
+          setSelectedNode(null);
+          setSelectedEdgeIds(new Set([edge.id]));
+          setContextMenu({ kind: 'edge', edgeId: edge.id, x: event.clientX, y: event.clientY });
         }}
         onPaneClick={() => {
           clickSequenceRef.current = null;
           closeContextMenu();
+          if (activeLinkingSourceNode) {
+            cancelLinking();
+            return;
+          }
+          if (hasSelectedEdge) setSelectedEdgeIds(new Set());
           selectNode(null);
         }}
         onPaneContextMenu={(event) => {
           event.preventDefault();
           if (!notebook) return;
+          cancelLinking();
           const flowPos = screenToFlowRef.current?.({
             x: event.clientX,
             y: event.clientY,
@@ -803,14 +988,65 @@ export function MindMapPane({
         multiSelectionKeyCode={null}
         // Only let React Flow claim Backspace/Delete while an edge is selected;
         // card deletion routes through the command registry (`edit.deleteCard`).
-        deleteKeyCode={selectedEdgeIds.size > 0 ? ['Backspace', 'Delete'] : null}
+        deleteKeyCode={hasSelectedEdge ? ['Backspace', 'Delete'] : null}
       >
+        <svg aria-hidden="true" className="pointer-events-none absolute size-0 overflow-hidden">
+          <defs>
+            <marker
+              id={`${markerPrefix}-nesting`}
+              className="mindmap-arrowhead mindmap-arrowhead--nesting"
+              markerWidth="12"
+              markerHeight="12"
+              viewBox="-10 -6 11 12"
+              markerUnits="userSpaceOnUse"
+              orient="auto-start-reverse"
+              refX="0"
+              refY="0"
+            >
+              <path d="M -9 -4.5 L 0 0 L -9 4.5 Z" />
+            </marker>
+            <marker
+              id={`${markerPrefix}-cross`}
+              className="mindmap-arrowhead mindmap-arrowhead--cross"
+              markerWidth="12"
+              markerHeight="12"
+              viewBox="-10 -6 11 12"
+              markerUnits="userSpaceOnUse"
+              orient="auto-start-reverse"
+              refX="0"
+              refY="0"
+            >
+              <path d="M -9 -4.5 L 0 0 L -9 4.5 Z" />
+            </marker>
+            <marker
+              id={`${markerPrefix}-selected`}
+              className="mindmap-arrowhead mindmap-arrowhead--selected"
+              markerWidth="12"
+              markerHeight="12"
+              viewBox="-10 -6 11 12"
+              markerUnits="userSpaceOnUse"
+              orient="auto-start-reverse"
+              refX="0"
+              refY="0"
+            >
+              <path d="M -9 -4.5 L 0 0 L -9 4.5 Z" />
+            </marker>
+          </defs>
+        </svg>
         <Background />
         <Controls />
         {!isEmpty && <MiniMap pannable zoomable />}
         <RevealOnRequest open={open} />
         <FlowBridge screenToFlowRef={screenToFlowRef} />
       </ReactFlow>
+      {activeLinkingSourceNode && (
+        <LinkCardPicker
+          sourceTitle={cardById.get(activeLinkingSourceNode.cardId)?.title ?? ''}
+          candidates={linkCandidates}
+          onSelect={(targetNodeId) => completeLinking(targetNodeId, true)}
+          onCancel={() => cancelLinking(true)}
+        />
+      )}
       {isEmpty && (
         <EmptyCanvasHint
           canCreate={notebook !== null}
@@ -824,9 +1060,14 @@ export function MindMapPane({
           x={activeCardMenu.x}
           y={activeCardMenu.y}
           hasSource={activeCardMenu.card.annotationIds.length > 0}
+          canLink={nodes.length >= 2}
           onEdit={() => {
             closeContextMenu();
             runCommand('edit.editCard', 'toolbar');
+          }}
+          onLink={() => {
+            closeContextMenu();
+            runCommand('edit.linkCard', 'toolbar');
           }}
           onJump={() => {
             closeContextMenu();
@@ -835,6 +1076,24 @@ export function MindMapPane({
           onDelete={() => {
             closeContextMenu();
             runCommand('edit.deleteCard', 'toolbar');
+          }}
+          onClose={closeContextMenu}
+        />
+      )}
+      {activeEdgeMenu && (
+        <EdgeContextMenu
+          x={activeEdgeMenu.x}
+          y={activeEdgeMenu.y}
+          onDelete={() => {
+            const edgeId = activeEdgeMenu.edgeId;
+            closeContextMenu();
+            setSelectedEdgeIds((current) => {
+              if (!current.has(edgeId)) return current;
+              const next = new Set(current);
+              next.delete(edgeId);
+              return next;
+            });
+            void removeEdge(edgeId);
           }}
           onClose={closeContextMenu}
         />
@@ -949,7 +1208,9 @@ function CardContextMenu({
   x,
   y,
   hasSource,
+  canLink,
   onEdit,
+  onLink,
   onJump,
   onDelete,
   onClose,
@@ -957,15 +1218,19 @@ function CardContextMenu({
   x: number;
   y: number;
   hasSource: boolean;
+  canLink: boolean;
   onEdit: () => void;
+  onLink: () => void;
   onJump: () => void;
   onDelete: () => void;
   onClose: () => void;
 }) {
   const menuRef = useRef<HTMLDivElement>(null);
   const editDef = commandDefinition('edit.editCard');
+  const linkDef = commandDefinition('edit.linkCard');
   const deleteDef = commandDefinition('edit.deleteCard');
   const editShortcut = editDef.shortcut ? formatShortcut(editDef.shortcut) : null;
+  const linkShortcut = linkDef.shortcut ? formatShortcut(linkDef.shortcut) : null;
   const deleteShortcut = deleteDef.shortcut ? formatShortcut(deleteDef.shortcut) : null;
 
   useEffect(() => {
@@ -983,7 +1248,8 @@ function CardContextMenu({
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
     const items = Array.from(
-      menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? [],
+      menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ??
+        [],
     );
     if (items.length === 0) return;
     event.preventDefault();
@@ -997,7 +1263,7 @@ function CardContextMenu({
   const left =
     typeof window === 'undefined' ? x : Math.max(8, Math.min(x, window.innerWidth - 208));
   const top =
-    typeof window === 'undefined' ? y : Math.max(8, Math.min(y, window.innerHeight - 140));
+    typeof window === 'undefined' ? y : Math.max(8, Math.min(y, window.innerHeight - 180));
 
   return (
     <div
@@ -1019,6 +1285,18 @@ function CardContextMenu({
         <span className="flex-1">{editDef.title}</span>
         {editShortcut && <kbd className="font-sans text-muted-foreground">{editShortcut}</kbd>}
       </button>
+      <button
+        type="button"
+        role="menuitem"
+        disabled={!canLink}
+        aria-disabled={!canLink || undefined}
+        className="flex w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-xs hover:bg-accent hover:text-accent-foreground focus:bg-accent focus:text-accent-foreground focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent"
+        onClick={onLink}
+      >
+        <Waypoints className="size-3.5 shrink-0" />
+        <span className="flex-1">{linkDef.title}</span>
+        {linkShortcut && <kbd className="font-sans text-muted-foreground">{linkShortcut}</kbd>}
+      </button>
       {hasSource && (
         <button
           type="button"
@@ -1039,6 +1317,60 @@ function CardContextMenu({
       >
         <Trash2 className="size-3.5 shrink-0" />
         <span className="flex-1">{deleteDef.title}</span>
+        {deleteShortcut && <kbd className="font-sans text-muted-foreground">{deleteShortcut}</kbd>}
+      </button>
+    </div>
+  );
+}
+
+function EdgeContextMenu({
+  x,
+  y,
+  onDelete,
+  onClose,
+}: {
+  x: number;
+  y: number;
+  onDelete: () => void;
+  onClose: () => void;
+}) {
+  const menuRef = useRef<HTMLDivElement>(null);
+  const deleteDef = commandDefinition('edit.deleteCard');
+  const deleteShortcut = deleteDef.shortcut ? formatShortcut(deleteDef.shortcut) : null;
+
+  useEffect(() => {
+    const first = menuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]');
+    first?.focus();
+
+    const onPointerDown = (event: PointerEvent) => {
+      if (event.target instanceof Node && menuRef.current?.contains(event.target)) return;
+      onClose();
+    };
+    window.addEventListener('pointerdown', onPointerDown, true);
+    return () => window.removeEventListener('pointerdown', onPointerDown, true);
+  }, [onClose]);
+
+  const left =
+    typeof window === 'undefined' ? x : Math.max(8, Math.min(x, window.innerWidth - 208));
+  const top = typeof window === 'undefined' ? y : Math.max(8, Math.min(y, window.innerHeight - 64));
+
+  return (
+    <div
+      ref={menuRef}
+      role="menu"
+      aria-label="Link actions"
+      data-testid="edge-context-menu"
+      style={{ left, top }}
+      className="fixed z-50 min-w-48 rounded-md border bg-background p-1 text-foreground shadow-md"
+    >
+      <button
+        type="button"
+        role="menuitem"
+        className="flex w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-xs text-destructive hover:bg-accent focus:bg-accent focus:outline-none"
+        onClick={onDelete}
+      >
+        <Trash2 className="size-3.5 shrink-0" />
+        <span className="flex-1">Delete Link</span>
         {deleteShortcut && <kbd className="font-sans text-muted-foreground">{deleteShortcut}</kbd>}
       </button>
     </div>

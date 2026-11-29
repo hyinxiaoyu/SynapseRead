@@ -4,13 +4,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { commandDefinition, formatShortcut } from '@/features/commands/commands';
 import { ESCAPE_LAYER, registerEscapeLayer } from '@/features/commands/escape';
 import {
+  commandState,
   dispatchCommandKeydown,
   forgetRecentCommandRuns,
   onCommandRun,
   runCommand,
 } from '@/features/commands/registry';
 import { flushBeforeClose } from '@/lib/flushBeforeClose';
-import { useStudySyncStore } from '@/stores/useStudySyncStore';
+import { type DeletedEdgeSnapshot, useStudySyncStore } from '@/stores/useStudySyncStore';
 import type {
   Annotation,
   MindMapEdge,
@@ -1638,6 +1639,376 @@ describe('MindMapPane', () => {
       expect(ok).toBe(true);
       expect(createOwnCard).toHaveBeenCalledTimes(1);
       expect(createOwnCard).toHaveBeenCalledWith();
+    });
+  });
+
+  describe('card links, quick linking, edge menu, and undo (#183)', () => {
+    function withMeasuredCanvas(run: () => void) {
+      const OriginalResizeObserver = globalThis.ResizeObserver;
+      const originalDOMMatrixReadOnly = globalThis.DOMMatrixReadOnly;
+      const originalOffsetWidth = Object.getOwnPropertyDescriptor(
+        HTMLElement.prototype,
+        'offsetWidth',
+      );
+      const originalOffsetHeight = Object.getOwnPropertyDescriptor(
+        HTMLElement.prototype,
+        'offsetHeight',
+      );
+      const observers: Array<{
+        callback: ResizeObserverCallback;
+        targets: Element[];
+        instance: ResizeObserver;
+      }> = [];
+      class MeasuringResizeObserver implements ResizeObserver {
+        private entry: {
+          callback: ResizeObserverCallback;
+          targets: Element[];
+          instance: ResizeObserver;
+        };
+        constructor(callback: ResizeObserverCallback) {
+          this.entry = { callback, targets: [], instance: this };
+          observers.push(this.entry);
+        }
+        observe(target: Element) {
+          this.entry.targets.push(target);
+        }
+        unobserve() {}
+        disconnect() {}
+      }
+      globalThis.ResizeObserver = MeasuringResizeObserver;
+      if (typeof globalThis.DOMMatrixReadOnly === 'undefined') {
+        globalThis.DOMMatrixReadOnly = class {
+          m22 = 1;
+        } as unknown as typeof DOMMatrixReadOnly;
+      }
+      Object.defineProperty(HTMLElement.prototype, 'offsetWidth', {
+        configurable: true,
+        get() {
+          if (this.classList.contains('react-flow')) return PANE.width;
+          if (this.classList.contains('react-flow__node')) return 240;
+          if (this.classList.contains('react-flow__handle')) return 24;
+          return 0;
+        },
+      });
+      Object.defineProperty(HTMLElement.prototype, 'offsetHeight', {
+        configurable: true,
+        get() {
+          if (this.classList.contains('react-flow')) return PANE.height;
+          if (this.classList.contains('react-flow__node')) return 96;
+          if (this.classList.contains('react-flow__handle')) return 24;
+          return 0;
+        },
+      });
+      vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (
+        this: HTMLElement,
+      ) {
+        if (this.classList.contains('react-flow')) {
+          return DOMRect.fromRect({ x: 0, y: 0, ...PANE });
+        }
+        if (this.classList.contains('react-flow__node')) {
+          return DOMRect.fromRect({ x: 0, y: 0, width: 240, height: 96 });
+        }
+        if (this.classList.contains('react-flow__handle')) {
+          const isRight = this.classList.contains('react-flow__handle-right');
+          return DOMRect.fromRect({ x: isRight ? 228 : -12, y: 36, width: 24, height: 24 });
+        }
+        return DOMRect.fromRect({ x: 0, y: 0, width: 0, height: 0 });
+      });
+
+      const flushMeasure = () => {
+        act(() => {
+          for (const { callback, targets, instance } of observers) {
+            const entries = targets
+              .filter(
+                (target) =>
+                  target.classList.contains('react-flow__node') ||
+                  target.classList.contains('react-flow'),
+              )
+              .map((target) => {
+                const isFlow = target.classList.contains('react-flow');
+                const width = isFlow ? PANE.width : 240;
+                const height = isFlow ? PANE.height : 96;
+                return {
+                  target,
+                  contentRect: DOMRect.fromRect({ x: 0, y: 0, width, height }),
+                  borderBoxSize: [{ inlineSize: width, blockSize: height }],
+                  contentBoxSize: [{ inlineSize: width, blockSize: height }],
+                  devicePixelContentBoxSize: [{ inlineSize: width, blockSize: height }],
+                } as ResizeObserverEntry;
+              });
+            if (entries.length > 0) callback(entries, instance);
+          }
+        });
+      };
+
+      try {
+        render(<MindMapPane open />);
+        flushMeasure();
+        run();
+      } finally {
+        globalThis.ResizeObserver = OriginalResizeObserver;
+        globalThis.DOMMatrixReadOnly = originalDOMMatrixReadOnly;
+        if (originalOffsetWidth) {
+          Object.defineProperty(HTMLElement.prototype, 'offsetWidth', originalOffsetWidth);
+        }
+        if (originalOffsetHeight) {
+          Object.defineProperty(HTMLElement.prototype, 'offsetHeight', originalOffsetHeight);
+        }
+      }
+    }
+
+    it('renders distinct nesting vs cross-link classes and arrowhead markers (unselected & selected)', () => {
+      const parent = node('a', 40, 40);
+      const child: MindMapNode = { ...node('b', 360, 40), parentNodeId: 'a' };
+      const peer = node('c', 360, 220);
+      const nestingEdge: MindMapEdge = {
+        id: 'edge-nesting',
+        notebookId: notebook.id,
+        sourceNodeId: 'a',
+        targetNodeId: 'b',
+        label: null,
+      };
+      const crossEdge: MindMapEdge = {
+        id: 'edge-cross',
+        notebookId: notebook.id,
+        sourceNodeId: 'b',
+        targetNodeId: 'c',
+        label: null,
+      };
+      seed([parent, child, peer], { edges: [nestingEdge, crossEdge] });
+
+      withMeasuredCanvas(() => {
+        const nestingGroup = document.querySelector(
+          `.react-flow__edge[data-id="${nestingEdge.id}"]`,
+        ) as SVGGElement;
+        const crossGroup = document.querySelector(
+          `.react-flow__edge[data-id="${crossEdge.id}"]`,
+        ) as SVGGElement;
+        expect(nestingGroup.classList.contains('mindmap-edge--nesting')).toBe(true);
+        expect(crossGroup.classList.contains('mindmap-edge--cross')).toBe(true);
+
+        const nestingPath = nestingGroup.querySelector('.react-flow__edge-path')!;
+        const crossPath = crossGroup.querySelector('.react-flow__edge-path')!;
+        const nestingMarker = nestingPath.getAttribute('marker-end') ?? '';
+        const crossMarker = crossPath.getAttribute('marker-end') ?? '';
+        expect(nestingMarker).toMatch(/^url\('#.+-nesting'\)$/);
+        expect(crossMarker).toMatch(/^url\('#.+-cross'\)$/);
+
+        const nestingMarkerId = nestingMarker.slice(6, -2);
+        const crossMarkerId = crossMarker.slice(6, -2);
+        expect(document.getElementById(nestingMarkerId)).not.toBeNull();
+        expect(document.getElementById(crossMarkerId)).not.toBeNull();
+
+        // Selecting an edge swaps its arrowhead marker to the selected marker.
+        fireEvent.click(crossGroup);
+        const selectedMarker = crossPath.getAttribute('marker-end') ?? '';
+        expect(selectedMarker).toMatch(/^url\('#.+-selected'\)$/);
+        expect(document.getElementById(selectedMarker.slice(6, -2))).not.toBeNull();
+      });
+    });
+
+    it('starts Link to Card… from the card context menu (disabled with 1 card) and links by clicking a card without changing nestingTargetNodeId', () => {
+      // Single card -> Link to Card… is disabled.
+      seed([node('a', 40, 40)], {});
+      const { rerender } = render(<MindMapPane open />);
+      fireEvent.contextMenu(cardElement('a'));
+      const singleMenu = screen.getByTestId('card-context-menu');
+      const disabledLinkItem = within(singleMenu).getByRole('menuitem', {
+        name: /Link to Card/i,
+      });
+      expect(disabledLinkItem).toBeDisabled();
+      fireEvent.keyDown(disabledLinkItem, { key: 'Escape', code: 'Escape' });
+
+      // Two cards -> Link to Card… enters linking mode; clicking Card B creates link and preserves nesting target.
+      const connectNodes = vi.fn(async () => {});
+      seed([node('a', 40, 40), node('b', 360, 40)], {
+        nestingTargetNodeId: 'a',
+        connectNodes,
+      });
+      rerender(<MindMapPane open />);
+
+      fireEvent.contextMenu(cardElement('a'));
+      const menu = screen.getByTestId('card-context-menu');
+      fireEvent.click(within(menu).getByRole('menuitem', { name: /Link to Card/i }));
+      expect(screen.getByTestId('link-card-picker')).toBeVisible();
+
+      fireEvent.click(cardElement('b'));
+      expect(connectNodes).toHaveBeenCalledWith('a', 'b');
+      expect(screen.queryByTestId('link-card-picker')).toBeNull();
+      expect(useStudySyncStore.getState().nestingTargetNodeId).toBe('a');
+    });
+
+    it('links via edit.linkCard command and keyboard filter/Enter, disables already-linked cards, and cancels on Esc restoring focus', () => {
+      const connectNodes = vi.fn(async () => {});
+      const existingEdge: MindMapEdge = {
+        id: 'edge-ab',
+        notebookId: notebook.id,
+        sourceNodeId: 'a',
+        targetNodeId: 'b',
+        label: null,
+      };
+      seed([node('a', 40, 40), node('b', 360, 40), node('c', 360, 220)], {
+        edges: [existingEdge],
+        selectedNodeId: 'a',
+        connectNodes,
+      });
+      render(<MindMapPane open />);
+
+      const cardA = cardElement('a');
+      cardA.focus();
+      act(() => {
+        expect(runCommand('edit.linkCard', 'menu')).toBe(true);
+      });
+
+      const picker = screen.getByTestId('link-card-picker');
+      const input = within(picker).getByRole('combobox', { name: 'Choose a card to link to' });
+      expect(document.activeElement).toBe(input);
+
+      // Card B is already linked -> disabled; Card C is linkable.
+      const optionB = within(picker).getByRole('option', { name: /Card b/i });
+      expect(optionB).toBeDisabled();
+      expect(optionB).toHaveAttribute('aria-disabled', 'true');
+
+      // Filter by title and confirm with Enter -> connects A -> C and returns focus to Card A.
+      fireEvent.change(input, { target: { value: 'Card c' } });
+      fireEvent.keyDown(input, { key: 'Enter', code: 'Enter' });
+      expect(connectNodes).toHaveBeenCalledWith('a', 'c');
+      expect(screen.queryByTestId('link-card-picker')).toBeNull();
+      expect(document.activeElement).toBe(cardElement('a'));
+
+      // Re-open via Shift+CmdOrCtrl+L shortcut and cancel with Esc -> restores focus without connecting.
+      forgetRecentCommandRuns();
+      fireEvent.keyDown(cardElement('a'), {
+        key: 'l',
+        code: 'KeyL',
+        metaKey: true,
+        shiftKey: true,
+      });
+      const picker2 = screen.getByTestId('link-card-picker');
+      const input2 = within(picker2).getByRole('combobox', { name: 'Choose a card to link to' });
+      fireEvent.keyDown(input2, { key: 'Escape', code: 'Escape' });
+      expect(screen.queryByTestId('link-card-picker')).toBeNull();
+      expect(connectNodes).toHaveBeenCalledTimes(1);
+      expect(document.activeElement).toBe(cardElement('a'));
+    });
+
+    it('leaves IME composition Enter, Arrow, and Escape keys to the input method and submits on normal Enter afterward', () => {
+      const connectNodes = vi.fn(async () => {});
+      seed([node('a', 40, 40), node('b', 360, 40), node('c', 360, 220)], {
+        selectedNodeId: 'a',
+        connectNodes,
+      });
+      render(<MindMapPane open />);
+
+      const cardA = cardElement('a');
+      cardA.focus();
+      act(() => {
+        expect(runCommand('edit.linkCard', 'menu')).toBe(true);
+      });
+
+      const picker = screen.getByTestId('link-card-picker');
+      const input = within(picker).getByRole('combobox', { name: 'Choose a card to link to' });
+      const optionB = within(picker).getByRole('option', { name: /Card b/i });
+      const optionC = within(picker).getByRole('option', { name: /Card c/i });
+      expect(input).toHaveAttribute('aria-activedescendant', optionB.id);
+
+      // 1. Switching IME candidates with ArrowDown / ArrowUp during composition must not move list selection.
+      fireEvent.compositionStart(input);
+      fireEvent.keyDown(input, { key: 'ArrowDown', code: 'ArrowDown', isComposing: true });
+      fireEvent.keyDown(input, { key: 'ArrowUp', code: 'ArrowUp', isComposing: true });
+      expect(input).toHaveAttribute('aria-activedescendant', optionB.id);
+
+      // 2. Confirming IME candidate with Enter (standard `isComposing: true` and WebKit post-compositionend `keyCode: 229`) must not submit.
+      fireEvent.keyDown(input, { key: 'Enter', code: 'Enter', isComposing: true });
+      expect(connectNodes).not.toHaveBeenCalled();
+      expect(screen.getByTestId('link-card-picker')).toBeVisible();
+
+      fireEvent.compositionEnd(input);
+      fireEvent.keyDown(input, { key: 'Enter', code: 'Enter', isComposing: false, keyCode: 229 });
+      expect(connectNodes).not.toHaveBeenCalled();
+      expect(screen.getByTestId('link-card-picker')).toBeVisible();
+
+      // 3. Cancelling IME composition with Escape must not close the picker (even with window Escape layer active).
+      fireEvent.compositionStart(input);
+      fireEvent.keyDown(input, { key: 'Escape', code: 'Escape', isComposing: true });
+      expect(screen.getByTestId('link-card-picker')).toBeVisible();
+      fireEvent.keyDown(input, { key: 'Escape', code: 'Escape', isComposing: false, keyCode: 229 });
+      expect(screen.getByTestId('link-card-picker')).toBeVisible();
+      fireEvent.compositionEnd(input);
+
+      // 4. After composition ends, normal ArrowDown and Enter navigate and submit the chosen target.
+      fireEvent.keyDown(input, { key: 'ArrowDown', code: 'ArrowDown' });
+      expect(input).toHaveAttribute('aria-activedescendant', optionC.id);
+      fireEvent.keyDown(input, { key: 'Enter', code: 'Enter' });
+      expect(connectNodes).toHaveBeenCalledTimes(1);
+      expect(connectNodes).toHaveBeenCalledWith('a', 'c');
+      expect(screen.queryByTestId('link-card-picker')).toBeNull();
+      expect(document.activeElement).toBe(cardElement('a'));
+    });
+
+    it('deletes a link via edge context menu, keeps card keys isolated from focused edges, and routes Cmd+Z to Undo Delete Link', () => {
+      const edge: MindMapEdge = {
+        id: 'edge-1',
+        notebookId: notebook.id,
+        sourceNodeId: 'a',
+        targetNodeId: 'b',
+        label: null,
+      };
+      const snapshot: DeletedEdgeSnapshot = { edge, unnestedNodeId: null, opId: 1 };
+      const removeEdge = vi.fn(async (edgeId: string) => {
+        useStudySyncStore.setState((state) => ({
+          edges: state.edges.filter((e) => e.id !== edgeId),
+          deletedEdgeHistory: [...state.deletedEdgeHistory, snapshot],
+          undoableDeletions: [{ opId: 1, kind: 'edge', targetId: edgeId }],
+          deletionOrder: [...state.deletionOrder, 'edge'],
+        }));
+      });
+      const undoRemoveEdge = vi.fn(async () => null);
+      const removeCard = vi.fn(async () => {});
+      const inspectNode = vi.fn();
+      seed([node('a', 40, 40), node('b', 360, 40)], {
+        edges: [edge],
+        selectedNodeId: 'a',
+        removeEdge,
+        undoRemoveEdge,
+        removeCard,
+        inspectNode,
+      });
+
+      withMeasuredCanvas(() => {
+        const edgeGroup = document.querySelector(
+          `.react-flow__edge[data-id="${edge.id}"]`,
+        ) as SVGGElement;
+
+        // Focused edge keeps Enter / Backspace / Delete from triggering card edit/delete.
+        edgeGroup.focus();
+        fireEvent.keyDown(edgeGroup, { key: 'Enter', code: 'Enter' });
+        fireEvent.keyDown(edgeGroup, { key: 'Backspace', code: 'Backspace' });
+        expect(inspectNode).not.toHaveBeenCalled();
+        expect(removeCard).not.toHaveBeenCalled();
+
+        // Esc clears edge selection.
+        fireEvent.click(edgeGroup);
+        expect(edgeGroup.classList.contains('selected')).toBe(true);
+        fireEvent.keyDown(edgeGroup, { key: 'Escape', code: 'Escape' });
+        expect(edgeGroup.classList.contains('selected')).toBe(false);
+
+        // Right-clicking the edge opens Link actions -> Delete Link.
+        fireEvent.contextMenu(edgeGroup, { clientX: 200, clientY: 120 });
+        const menu = screen.getByTestId('edge-context-menu');
+        fireEvent.click(within(menu).getByRole('menuitem', { name: /Delete Link/i }));
+        expect(removeEdge).toHaveBeenCalledWith(edge.id);
+        expect(screen.queryByTestId('edge-context-menu')).toBeNull();
+
+        expect(commandState('edit.undoDelete')).toEqual({
+          id: 'edit.undoDelete',
+          enabled: true,
+          title: 'Undo Delete Link',
+        });
+
+        fireEvent.keyDown(window, { key: 'z', code: 'KeyZ', metaKey: true });
+        expect(undoRemoveEdge).toHaveBeenCalledWith(1);
+      });
     });
   });
 });

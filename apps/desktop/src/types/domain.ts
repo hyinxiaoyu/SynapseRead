@@ -316,6 +316,18 @@ export interface RestoredCard {
   reparentedChildren: MindMapNode[];
 }
 
+/** Summary of a deleted edge, including the child node unnested if it was a parent link (#183). */
+export interface DeletedEdge {
+  edgeId: string;
+  unnestedNodeId: string | null;
+}
+
+/** An edge brought back by Undo Delete, with any re-attached child node (#183). */
+export interface RestoredEdge {
+  edge: MindMapEdge;
+  reparentedNode: MindMapNode | null;
+}
+
 export interface CardPatch {
   title: string | null;
   markdownNotes: string | null;

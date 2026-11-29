@@ -202,8 +202,9 @@ const ARROW_KEY_WIDGETS =
 /** Interactive controls that own bare Space and Enter: pressing activates them. */
 const SPACE_KEY_WIDGETS =
   'button, a[href], summary, [role="button"], [role="checkbox"], [role="switch"], [role="radio"], [role="tab"], [role="menuitem"], [role="menuitemcheckbox"], [role="option"], [role="treeitem"]';
-/** Widgets that own bare Enter/Backspace/Delete (sidebar lists, trees, menus, modal dialogs). */
-const CARD_ACTION_BLOCKERS = '[role="menu"], [role="tree"], [data-arrow-keys], [role="dialog"]';
+/** Widgets that own bare Enter/Backspace/Delete (sidebar lists, trees, menus, modal dialogs, MindMap edges). */
+const CARD_ACTION_BLOCKERS =
+  '[role="menu"], [role="tree"], [data-arrow-keys], [role="dialog"], .react-flow__edge';
 
 function isSearchField(target: EventTarget | null): boolean {
   const element = target as { dataset?: DOMStringMap } | null;

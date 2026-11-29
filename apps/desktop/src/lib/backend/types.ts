@@ -13,6 +13,7 @@ import type {
   CreatedExcerpt,
   CreateExcerptInput,
   DeletedCard,
+  DeletedEdge,
   DocumentContentReader,
   DocumentSourceStatus,
   DroppedDocumentError,
@@ -38,6 +39,7 @@ import type {
   RelinkDocumentResult,
   RestoredAnnotation,
   RestoredCard,
+  RestoredEdge,
   StudyDocument,
   StudyNotebook,
   Viewport,
@@ -153,7 +155,13 @@ export interface StudyBackend extends DocumentContentReader {
     targetNodeId: string,
     label: string | null,
   ): Promise<MindMapEdge>;
-  deleteEdge(edgeId: string): Promise<void>;
+  /**
+   * Deletes an edge (and clears `parentNodeId` if it was a nesting link),
+   * saving an ephemeral snapshot for session `restoreEdge` (#183).
+   */
+  deleteEdge(edgeId: string): Promise<DeletedEdge>;
+  /** Undoes `deleteEdge` in this session; `not_found` once snapshots are purged (#183). */
+  restoreEdge(edgeId: string): Promise<RestoredEdge>;
 
   /** A loadable URL for an annotation's capture, or `null` if it has no image. */
   captureUrl(annotationId: string): Promise<string | null>;

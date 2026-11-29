@@ -50,6 +50,7 @@ import {
   type ReadingPreferences,
   type RelinkDocumentResult,
   type RestoredCard,
+  type RestoredEdge,
   type StudyDocument,
   type StudyNotebook,
   type Viewport,
@@ -85,7 +86,15 @@ export interface DeletedCardSnapshot {
   opId?: number;
 }
 
-export type DeletionKind = 'annotation' | 'card';
+export interface DeletedEdgeSnapshot {
+  edge: MindMapEdge;
+  unnestedNodeId: string | null;
+  opId?: number;
+  /** True while `backend.deleteEdge` is still in flight; cleared once persisted. */
+  pending?: boolean;
+}
+
+export type DeletionKind = 'annotation' | 'card' | 'edge';
 
 /** Subscribable undoable deletion record, registered synchronously when a delete is queued (#186). */
 export interface UndoableDeletion {
@@ -221,14 +230,17 @@ export interface StudySyncState {
   annotations: Annotation[];
   deletedAnnotationHistory: DeletedAnnotationSnapshot[];
   deletedCardHistory: DeletedCardSnapshot[];
+  deletedEdgeHistory: DeletedEdgeSnapshot[];
   /**
-   * Ordered stack of currently undoable deletions (including card deletions still
-   * queued on `cardGraphQueue`), newest last. Drives `edit.undoDelete` availability,
-   * menu title, and routing so queued deletes are immediately visible to Undo (#186).
+   * Ordered stack of currently undoable deletions (including card and edge deletions
+   * still queued on `cardGraphQueue`), newest last. Drives `edit.undoDelete` availability,
+   * menu title, and routing so queued deletes are immediately visible to Undo (#186, #183).
    */
   undoableDeletions: UndoableDeletion[];
-  /** Order of undoable deletions across highlights and cards, newest last. */
+  /** Order of undoable deletions across highlights, cards, and links, newest last. */
   deletionOrder: DeletionKind[];
+  /** Highest `opId` whose deletion has persisted on the backend; failed deletes never advance it. */
+  lastConfirmedDeletionOpId: number;
   cards: NoteCard[];
   nodes: MindMapNode[];
   edges: MindMapEdge[];
@@ -370,6 +382,7 @@ export interface StudySyncState {
   commitNodeLayout(nodeId: string, position?: { posX: number; posY: number }): Promise<void>;
   connectNodes(sourceNodeId: string, targetNodeId: string): Promise<void>;
   removeEdge(edgeId: string): Promise<void>;
+  undoRemoveEdge(opId?: number): Promise<RestoredEdge | null>;
   /** Persists a card edit; resolves to `false` when the backend write fails. */
   updateCard(cardId: string, patch: CardPatch): Promise<boolean>;
   removeCard(cardId: string): Promise<void>;
@@ -509,7 +522,11 @@ export function selectReopenableDocumentId(
 export function selectLatestUndoableDeletion(
   state: Pick<
     StudySyncState,
-    'undoableDeletions' | 'deletedCardHistory' | 'deletedAnnotationHistory' | 'deletionOrder'
+    | 'undoableDeletions'
+    | 'deletedCardHistory'
+    | 'deletedEdgeHistory'
+    | 'deletedAnnotationHistory'
+    | 'deletionOrder'
   >,
 ): UndoableDeletion | null {
   const latest = state.undoableDeletions.at(-1);
@@ -519,6 +536,10 @@ export function selectLatestUndoableDeletion(
     const card = state.deletedCardHistory.at(-1)?.card;
     return card ? { opId: -1, kind: 'card', targetId: card.id } : null;
   }
+  if (lastKind === 'edge') {
+    const edge = state.deletedEdgeHistory.at(-1)?.edge;
+    return edge ? { opId: -1, kind: 'edge', targetId: edge.id } : null;
+  }
   if (lastKind === 'annotation') {
     const ann = state.deletedAnnotationHistory.at(-1)?.annotation;
     return ann ? { opId: -1, kind: 'annotation', targetId: ann.id } : null;
@@ -527,6 +548,8 @@ export function selectLatestUndoableDeletion(
   if (fallbackAnn) return { opId: -1, kind: 'annotation', targetId: fallbackAnn.id };
   const fallbackCard = state.deletedCardHistory.at(-1)?.card;
   if (fallbackCard) return { opId: -1, kind: 'card', targetId: fallbackCard.id };
+  const fallbackEdge = state.deletedEdgeHistory.at(-1)?.edge;
+  if (fallbackEdge) return { opId: -1, kind: 'edge', targetId: fallbackEdge.id };
   return null;
 }
 
@@ -534,7 +557,11 @@ export function selectLatestUndoableDeletion(
 export function selectLatestUndoableDeletionKind(
   state: Pick<
     StudySyncState,
-    'undoableDeletions' | 'deletedCardHistory' | 'deletedAnnotationHistory' | 'deletionOrder'
+    | 'undoableDeletions'
+    | 'deletedCardHistory'
+    | 'deletedEdgeHistory'
+    | 'deletedAnnotationHistory'
+    | 'deletionOrder'
   >,
 ): DeletionKind | null {
   return selectLatestUndoableDeletion(state)?.kind ?? null;
@@ -711,6 +738,15 @@ export function createStudySyncStore(backend: StudyBackend) {
     }
     /** Active or queued card-delete operations keyed by `opId` (#186). */
     const cardDeleteOps = new Map<number, CardDeleteOp>();
+    interface EdgeDeleteOp {
+      opId: number;
+      edgeId: string;
+      status: 'pending' | 'deleted' | 'failed' | 'noop';
+      snapshot: DeletedEdgeSnapshot | null;
+      claimedByUndo: boolean;
+    }
+    /** Active or queued edge-delete operations keyed by `opId` (#183). */
+    const edgeDeleteOps = new Map<number, EdgeDeleteOp>();
     /** In-flight `updateDocumentCursor` writes, by document id. */
     const pendingCursorWrites = new Map<string, Set<Promise<void>>>();
     /** Active mounted `<Viewer>` counts, registered by sibling `<UnmountSentinel>`. */
@@ -1524,8 +1560,10 @@ export function createStudySyncStore(backend: StudyBackend) {
       annotations: [],
       deletedAnnotationHistory: [],
       deletedCardHistory: [],
+      deletedEdgeHistory: [],
       undoableDeletions: [],
       deletionOrder: [],
+      lastConfirmedDeletionOpId: 0,
       cards: [],
       nodes: [],
       edges: [],
@@ -2695,6 +2733,9 @@ export function createStudySyncStore(backend: StudyBackend) {
             // edits persist and survive a subsequent Undo (#125).
             if (priorUpdates) await priorUpdates.settled;
             await backend.deleteAnnotation(annotationId);
+            set((state) => ({
+              lastConfirmedDeletionOpId: Math.max(state.lastConfirmedDeletionOpId, opId),
+            }));
           },
           () => {
             set((state) => {
@@ -3049,22 +3090,261 @@ export function createStudySyncStore(backend: StudyBackend) {
       },
 
       async connectNodes(sourceNodeId, targetNodeId) {
-        const { notebook } = get();
-        if (!notebook) return;
-        await guarded(async () => {
-          const edge = await backend.createEdge(notebook.id, sourceNodeId, targetNodeId, null);
-          set((state) => ({ edges: [...state.edges, edge] }));
+        await enqueueCardGraphOp(async () => {
+          const { notebook } = get();
+          if (!notebook) return;
+          await guarded(async () => {
+            const edge = await backend.createEdge(notebook.id, sourceNodeId, targetNodeId, null);
+            set((state) => ({
+              edges: state.edges.some((candidate) => candidate.id === edge.id)
+                ? state.edges
+                : [...state.edges, edge],
+            }));
+          });
         });
       },
 
       async removeEdge(edgeId) {
-        const removed = get().edges.find((edge) => edge.id === edgeId);
-        if (!removed) return;
-        set((state) => ({ edges: state.edges.filter((edge) => edge.id !== edgeId) }));
-        await guarded(
-          () => backend.deleteEdge(edgeId),
-          () => set((state) => ({ edges: [...state.edges, removed] })),
-        );
+        if (!get().edges.some((candidate) => candidate.id === edgeId)) return;
+        for (const existing of edgeDeleteOps.values()) {
+          if (
+            existing.edgeId === edgeId &&
+            existing.status === 'pending' &&
+            !existing.claimedByUndo
+          )
+            return;
+        }
+
+        // Register synchronously on enqueue so Edit ▸ Undo Delete Link, Cmd/Ctrl+Z,
+        // and command routing see this queued deletion before `cardGraphQueue` reaches it (#183).
+        const opId = ++deletionOpSeq;
+        const op: EdgeDeleteOp = {
+          opId,
+          edgeId,
+          status: 'pending',
+          snapshot: null,
+          claimedByUndo: false,
+        };
+        edgeDeleteOps.set(opId, op);
+        set((state) => {
+          const undoableDeletions: UndoableDeletion[] = [
+            ...state.undoableDeletions,
+            { opId, kind: 'edge', targetId: edgeId },
+          ];
+          return {
+            undoableDeletions,
+            deletionOrder: undoableDeletions.map((entry) => entry.kind),
+          };
+        });
+
+        const run = async () => {
+          const current = get();
+          const removedEdge = current.edges.find((candidate) => candidate.id === edgeId);
+          if (!removedEdge) {
+            op.status = 'noop';
+            set((state) => {
+              const undoableDeletions = removeUndoableDeletion(state.undoableDeletions, opId);
+              return {
+                undoableDeletions,
+                deletionOrder: undoableDeletions.map((entry) => entry.kind),
+              };
+            });
+            if (!op.claimedByUndo) edgeDeleteOps.delete(opId);
+            return;
+          }
+
+          const targetNode = current.nodes.find(
+            (candidate) => candidate.id === removedEdge.targetNodeId,
+          );
+          const unnestedNodeId =
+            targetNode?.parentNodeId === removedEdge.sourceNodeId ? targetNode.id : null;
+          const snapshot: DeletedEdgeSnapshot = {
+            edge: removedEdge,
+            unnestedNodeId,
+            opId,
+            pending: true,
+          };
+          op.snapshot = snapshot;
+
+          set((state) => ({
+            edges: state.edges.filter((edge) => edge.id !== edgeId),
+            nodes:
+              unnestedNodeId !== null
+                ? state.nodes.map((node) =>
+                    node.id === unnestedNodeId ? { ...node, parentNodeId: null } : node,
+                  )
+                : state.nodes,
+            deletedEdgeHistory: op.claimedByUndo
+              ? state.deletedEdgeHistory
+              : insertHistoryByOpId(state.deletedEdgeHistory, snapshot),
+          }));
+
+          let deletedOk = false;
+          await guarded(
+            async () => {
+              await backend.deleteEdge(edgeId);
+              deletedOk = true;
+            },
+            () => {
+              op.status = 'failed';
+              set((state) => {
+                const undoableDeletions = removeUndoableDeletion(state.undoableDeletions, opId);
+                return {
+                  edges: state.edges.some((e) => e.id === removedEdge.id)
+                    ? state.edges
+                    : [...state.edges, removedEdge],
+                  nodes:
+                    unnestedNodeId !== null
+                      ? state.nodes.map((node) =>
+                          node.id === unnestedNodeId && node.parentNodeId === null
+                            ? { ...node, parentNodeId: removedEdge.sourceNodeId }
+                            : node,
+                        )
+                      : state.nodes,
+                  deletedEdgeHistory: state.deletedEdgeHistory.filter(
+                    (entry) => entry.opId !== opId && entry.edge.id !== removedEdge.id,
+                  ),
+                  undoableDeletions,
+                  deletionOrder: undoableDeletions.map((entry) => entry.kind),
+                };
+              });
+              if (!op.claimedByUndo) edgeDeleteOps.delete(opId);
+            },
+          );
+          if (deletedOk) {
+            op.status = 'deleted';
+            const confirmedSnapshot: DeletedEdgeSnapshot = {
+              edge: removedEdge,
+              unnestedNodeId,
+              opId,
+            };
+            op.snapshot = confirmedSnapshot;
+            set((state) => ({
+              lastConfirmedDeletionOpId: Math.max(state.lastConfirmedDeletionOpId, opId),
+              deletedEdgeHistory: state.deletedEdgeHistory.some((entry) => entry.opId === opId)
+                ? state.deletedEdgeHistory.map((entry) =>
+                    entry.opId === opId ? confirmedSnapshot : entry,
+                  )
+                : state.deletedEdgeHistory,
+            }));
+          }
+        };
+
+        await enqueueCardGraphOp(run);
+      },
+
+      async undoRemoveEdge(requestedOpId) {
+        const initial = get();
+        let targetEntry: UndoableDeletion | null = null;
+        if (requestedOpId !== undefined) {
+          targetEntry =
+            initial.undoableDeletions.find(
+              (entry) => entry.opId === requestedOpId && entry.kind === 'edge',
+            ) ?? null;
+          if (!targetEntry) return null;
+        } else {
+          for (let index = initial.undoableDeletions.length - 1; index >= 0; index -= 1) {
+            const candidate = initial.undoableDeletions[index];
+            if (candidate?.kind === 'edge') {
+              targetEntry = candidate;
+              break;
+            }
+          }
+        }
+
+        const legacySnapshot =
+          targetEntry === null ? (initial.deletedEdgeHistory.at(-1) ?? null) : null;
+        if (targetEntry === null && legacySnapshot === null) return null;
+
+        const edgeId = targetEntry ? targetEntry.targetId : legacySnapshot!.edge.id;
+        const opId = targetEntry ? targetEntry.opId : (legacySnapshot?.opId ?? null);
+        const trackedOp = opId !== null ? (edgeDeleteOps.get(opId) ?? null) : null;
+        if (trackedOp) {
+          trackedOp.claimedByUndo = true;
+        }
+
+        set((state) => {
+          const undoableDeletions =
+            opId !== null
+              ? removeUndoableDeletion(state.undoableDeletions, opId)
+              : state.undoableDeletions;
+          return {
+            deletedEdgeHistory: state.deletedEdgeHistory.filter((entry) =>
+              opId !== null ? entry.opId !== opId : entry !== legacySnapshot,
+            ),
+            undoableDeletions,
+            deletionOrder:
+              opId !== null
+                ? undoableDeletions.map((entry) => entry.kind)
+                : withoutLastDeletion(state.deletionOrder, 'edge'),
+          };
+        });
+
+        let restored: RestoredEdge | null = null;
+        const run = async () => {
+          if (trackedOp) {
+            if (trackedOp.status !== 'deleted') {
+              edgeDeleteOps.delete(trackedOp.opId);
+              return;
+            }
+          } else if (get().edges.some((edge) => edge.id === edgeId)) {
+            return;
+          }
+
+          const rollbackSnapshot = trackedOp?.snapshot ?? legacySnapshot;
+          await guarded(
+            async () => {
+              const result = await backend.restoreEdge(edgeId);
+              restored = result;
+              if (trackedOp) edgeDeleteOps.delete(trackedOp.opId);
+              const reparentedNode = result.reparentedNode;
+              // Merge only `parentNodeId` from the restore response so concurrent
+              // card drags or collapse toggles made while Undo was in flight are preserved.
+              set((state) => ({
+                edges: state.edges.some((edge) => edge.id === result.edge.id)
+                  ? state.edges.map((edge) => (edge.id === result.edge.id ? result.edge : edge))
+                  : [...state.edges, result.edge],
+                nodes: reparentedNode
+                  ? state.nodes.map((node) =>
+                      node.id === reparentedNode.id
+                        ? { ...node, parentNodeId: reparentedNode.parentNodeId }
+                        : node,
+                    )
+                  : state.nodes,
+              }));
+            },
+            () => {
+              if (trackedOp) trackedOp.claimedByUndo = false;
+              set((state) => {
+                const undoableDeletions: UndoableDeletion[] =
+                  opId !== null
+                    ? insertUndoableDeletionByOpId(state.undoableDeletions, {
+                        opId,
+                        kind: 'edge',
+                        targetId: edgeId,
+                      })
+                    : state.undoableDeletions;
+                const rollbackEntry =
+                  rollbackSnapshot && opId !== null && rollbackSnapshot.opId !== opId
+                    ? { ...rollbackSnapshot, opId }
+                    : rollbackSnapshot;
+                return {
+                  deletedEdgeHistory: rollbackEntry
+                    ? insertHistoryByOpId(state.deletedEdgeHistory, rollbackEntry)
+                    : state.deletedEdgeHistory,
+                  undoableDeletions,
+                  deletionOrder:
+                    opId !== null
+                      ? undoableDeletions.map((entry) => entry.kind)
+                      : [...state.deletionOrder, 'edge'],
+                };
+              });
+            },
+          );
+        };
+
+        await enqueueCardGraphOp(run);
+        return restored;
       },
 
       async updateCard(cardId, patch) {
@@ -3246,6 +3526,9 @@ export function createStudySyncStore(backend: StudyBackend) {
           );
           if (deletedOk) {
             op.status = 'deleted';
+            set((state) => ({
+              lastConfirmedDeletionOpId: Math.max(state.lastConfirmedDeletionOpId, opId),
+            }));
           }
         };
 
@@ -3354,7 +3637,7 @@ export function createStudySyncStore(backend: StudyBackend) {
                       })
                     : state.undoableDeletions;
                 const rollbackEntry =
-                  rollbackSnapshot && opId !== null
+                  rollbackSnapshot && opId !== null && rollbackSnapshot.opId !== opId
                     ? { ...rollbackSnapshot, opId }
                     : rollbackSnapshot;
                 return {

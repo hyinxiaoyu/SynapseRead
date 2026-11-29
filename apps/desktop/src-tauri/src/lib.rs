@@ -43,6 +43,7 @@ fn with_commands<R: Runtime>(builder: Builder<R>) -> Builder<R> {
         commands::db::update_node_layout,
         commands::db::create_edge,
         commands::db::delete_edge,
+        commands::db::restore_edge,
         commands::db::get_reading_preferences,
         commands::db::save_reading_preferences,
         commands::db::get_pdf_layout,

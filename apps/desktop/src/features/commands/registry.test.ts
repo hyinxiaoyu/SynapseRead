@@ -553,6 +553,17 @@ describe('MindMap card action keys (#116, #119)', () => {
       row.dispatchEvent(key({ key: 'Backspace', code: 'Backspace', bubbles: true }));
       expect(editCard).toHaveBeenCalledTimes(1);
       expect(deleteCard).toHaveBeenCalledTimes(2);
+
+      // On a MindMap edge inside .react-flow: bare Enter, Backspace, and Delete stay the edge's.
+      const edge = document.createElement('g');
+      edge.className = 'react-flow__edge';
+      edge.tabIndex = 0;
+      flow.append(edge);
+      edge.dispatchEvent(key({ key: 'Enter', code: 'Enter', bubbles: true }));
+      edge.dispatchEvent(key({ key: 'Backspace', code: 'Backspace', bubbles: true }));
+      edge.dispatchEvent(key({ key: 'Delete', code: 'Delete', bubbles: true }));
+      expect(editCard).toHaveBeenCalledTimes(1);
+      expect(deleteCard).toHaveBeenCalledTimes(2);
     } finally {
       flow.remove();
       input.remove();

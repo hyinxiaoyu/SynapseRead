@@ -152,7 +152,7 @@ export function mindMapAriaLabelConfig(
   );
 
   const nodeDescription = `Press ${editKeys} to edit card. Press Space to select this card and make it the target for the next excerpt. Once selected, use the arrow keys to move it, or hold Shift for larger steps. Press ${deleteKeys} to delete it (${undoKeys} to undo), or Escape to clear selection.`;
-  const edgeDescription = `Press ${editKeys} or Space to select this link. Press ${deleteKeys} to remove it, or Escape to deselect.`;
+  const edgeDescription = `Press ${editKeys} or Space to select this link. Press ${deleteKeys} to remove it (${undoKeys} to undo), or Escape to deselect.`;
 
   return {
     // `@xyflow/react` 12.12 renders `keyboardDisabled` while keyboard a11y is enabled

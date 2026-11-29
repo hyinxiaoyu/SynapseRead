@@ -658,6 +658,24 @@ pub struct RestoredCard {
     pub reparented_children: Vec<MindMapNode>,
 }
 
+/// Summary of a deleted edge, including the child node whose `parent_node_id`
+/// was cleared when a nesting link was removed (#183).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeletedEdge {
+    pub edge_id: String,
+    pub unnested_node_id: Option<String>,
+}
+
+/// An edge brought back by Undo Delete, along with the child node whose
+/// `parent_node_id` was re-attached when undoing a deleted nesting link (#183).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoredEdge {
+    pub edge: MindMapEdge,
+    pub reparented_node: Option<MindMapNode>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CardPatch {

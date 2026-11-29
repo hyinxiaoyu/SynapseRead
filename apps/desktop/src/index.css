@@ -262,9 +262,14 @@ g.anchor-pulse {
  */
 .react-flow {
   --xy-background-color: transparent;
-  --xy-edge-stroke: oklch(0.556 0 0);
+  --xy-edge-stroke: oklch(0.48 0 0);
+  --xy-edge-stroke-width: 2;
   --xy-edge-stroke-selected: var(--foreground);
-  --xy-connectionline-stroke: oklch(0.556 0 0);
+  --mindmap-edge-cross-stroke: oklch(0.556 0 0);
+  --xy-connectionline-stroke: var(--mindmap-edge-cross-stroke);
+  --xy-connectionline-stroke-width: 2;
+  --xy-handle-background-color: oklch(0.45 0 0);
+  --xy-handle-border-color: var(--card);
   --xy-attribution-background-color: color-mix(in oklab, var(--background) 85%, transparent);
   --xy-controls-button-background-color: var(--card);
   --xy-controls-button-background-color-hover: var(--accent);
@@ -281,9 +286,12 @@ g.anchor-pulse {
 .react-flow.dark {
   --xy-background-color: var(--background);
   --xy-background-pattern-color: oklch(0.38 0 0);
-  --xy-edge-stroke: oklch(0.6 0 0);
+  --xy-edge-stroke: oklch(0.68 0 0);
   --xy-edge-stroke-selected: var(--foreground);
-  --xy-connectionline-stroke: oklch(0.6 0 0);
+  --mindmap-edge-cross-stroke: oklch(0.6 0 0);
+  --xy-connectionline-stroke: var(--mindmap-edge-cross-stroke);
+  --xy-handle-background-color: oklch(0.72 0 0);
+  --xy-handle-border-color: var(--card);
   --xy-attribution-background-color: color-mix(in oklab, var(--background) 85%, transparent);
   --xy-controls-button-background-color: var(--secondary);
   --xy-controls-button-background-color-hover: oklch(0.33 0 0);
@@ -311,4 +319,98 @@ g.anchor-pulse {
 
 .react-flow .react-flow__attribution a {
   color: var(--muted-foreground);
+}
+
+/*
+ * MindMap links and connection handles (#183):
+ * - Nesting (parent -> child) links are solid; reader-drawn cross-links are dashed.
+ * - Both meet >= 3:1 contrast against the canvas in Light and system Dark Mode.
+ * - Handles provide a 24x24px hit area around a 10px visible dot, revealed on card
+ *   hover, focus, selection, or active connection dragging.
+ */
+.react-flow .react-flow__edge.mindmap-edge--nesting .react-flow__edge-path {
+  stroke: var(--xy-edge-stroke);
+  stroke-dasharray: none;
+}
+
+.react-flow .react-flow__edge.mindmap-edge--cross .react-flow__edge-path {
+  stroke: var(--mindmap-edge-cross-stroke);
+  stroke-dasharray: 6 4;
+  stroke-linecap: round;
+}
+
+.react-flow .react-flow__edge:hover .react-flow__edge-path {
+  stroke: var(--xy-edge-stroke-selected);
+}
+
+.react-flow .react-flow__edge.selected .react-flow__edge-path,
+.react-flow .react-flow__edge.selectable:focus .react-flow__edge-path,
+.react-flow .react-flow__edge.selectable:focus-visible .react-flow__edge-path {
+  stroke: var(--xy-edge-stroke-selected);
+  stroke-width: 2.5;
+}
+
+.react-flow .react-flow__connection-path {
+  stroke-dasharray: 6 4;
+  stroke-linecap: round;
+}
+
+.react-flow .mindmap-arrowhead--nesting path {
+  fill: var(--xy-edge-stroke);
+}
+
+.react-flow .mindmap-arrowhead--cross path {
+  fill: var(--mindmap-edge-cross-stroke);
+}
+
+.react-flow .mindmap-arrowhead--selected path {
+  fill: var(--xy-edge-stroke-selected);
+}
+
+.react-flow .react-flow__handle.mindmap-handle {
+  width: 24px;
+  height: 24px;
+  background: transparent;
+  border: 0;
+  border-radius: 9999px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.react-flow .react-flow__handle.mindmap-handle::after {
+  content: '';
+  width: 10px;
+  height: 10px;
+  border-radius: 9999px;
+  background-color: var(--xy-handle-background-color);
+  border: 2px solid var(--xy-handle-border-color);
+  box-sizing: border-box;
+  opacity: 0;
+  transition:
+    opacity 120ms ease,
+    transform 120ms ease;
+}
+
+.react-flow__node:hover .react-flow__handle.mindmap-handle::after,
+.react-flow__node:focus .react-flow__handle.mindmap-handle::after,
+.react-flow__node:focus-visible .react-flow__handle.mindmap-handle::after,
+.react-flow__node:focus-within .react-flow__handle.mindmap-handle::after,
+.react-flow__node.selected .react-flow__handle.mindmap-handle::after,
+.react-flow__handle.mindmap-handle:hover::after,
+.react-flow__handle.mindmap-handle.connectingfrom::after,
+.react-flow__handle.mindmap-handle.connectingto::after,
+.react-flow__handle.mindmap-handle.valid::after,
+.react-flow__handle.mindmap-handle[data-visible='true']::after {
+  opacity: 1;
+}
+
+.react-flow__handle.mindmap-handle:hover::after {
+  transform: scale(1.2);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .react-flow .react-flow__handle.mindmap-handle::after {
+    transition: none;
+  }
 }

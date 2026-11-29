@@ -11,6 +11,7 @@ import {
   type CreatedCard,
   type CreatedExcerpt,
   type DeletedCard,
+  type DeletedEdge,
   type DocumentSourceStatus,
   type LanImportExecutionReport,
   type LanImportPlanResult,
@@ -25,6 +26,7 @@ import {
   type RelinkDocumentResult,
   type RestoredAnnotation,
   type RestoredCard,
+  type RestoredEdge,
   type StudyDocument,
   type StudyNotebook,
   type TextChunk,
@@ -160,7 +162,8 @@ export function createTauriBackend(): StudyBackend {
     updateNodeLayout: (nodeId, patch) => invoke('update_node_layout', { nodeId, patch }),
     createEdge: (notebookId, sourceNodeId, targetNodeId, label) =>
       invoke<MindMapEdge>('create_edge', { notebookId, sourceNodeId, targetNodeId, label }),
-    deleteEdge: (edgeId) => invoke('delete_edge', { edgeId }),
+    deleteEdge: (edgeId) => invoke<DeletedEdge>('delete_edge', { edgeId }),
+    restoreEdge: (edgeId) => invoke<RestoredEdge>('restore_edge', { edgeId }),
 
     async captureUrl(annotationId) {
       const path = await invoke<string | null>('capture_path', { annotationId });

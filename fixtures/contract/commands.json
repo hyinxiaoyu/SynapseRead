@@ -34,6 +34,7 @@
         "separator",
         "edit.newCard",
         "edit.editCard",
+        "edit.linkCard",
         "edit.deleteCard"
       ]
     },
@@ -145,6 +146,7 @@
     "edit.excerpt": { "title": "Excerpt to MindMap", "shortcut": "Shift+CmdOrCtrl+E" },
     "edit.newCard": { "title": "New Card", "shortcut": "Shift+CmdOrCtrl+N" },
     "edit.editCard": { "title": "Edit Card", "shortcut": "Enter", "accelerator": false },
+    "edit.linkCard": { "title": "Link to Card…", "shortcut": "Shift+CmdOrCtrl+L" },
     "edit.deleteCard": {
       "title": "Delete Card",
       "shortcut": "Backspace",

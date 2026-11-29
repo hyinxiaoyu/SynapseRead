@@ -11,6 +11,7 @@ import { launchPage, serveDist, warmUp } from './harness.mjs';
 import { keyboardFlow } from './keyboard.mjs';
 import { lanSyncFlow } from './lanSync.mjs';
 import { linkPeekFlow } from './linkPeek.mjs';
+import { linksFlow } from './links.mjs';
 import { markdownFlow } from './markdown.mjs';
 import { mindmapFlow } from './mindmap.mjs';
 import { ownCardsFlow } from './ownCards.mjs';
@@ -44,6 +45,7 @@ const FLOWS = {
   'txt-chapters': txtChaptersFlow,
   'go-to': goToFlow,
   'link-peek': linkPeekFlow,
+  links: linksFlow,
   markdown: markdownFlow,
   mindmap: mindmapFlow,
   'own-cards': ownCardsFlow,

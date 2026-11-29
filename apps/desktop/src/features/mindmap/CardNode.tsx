@@ -1,4 +1,4 @@
-import { Handle, type Node, type NodeProps, Position } from '@xyflow/react';
+import { Handle, type Node, type NodeProps, Position, useStore } from '@xyflow/react';
 import { Link2 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 
@@ -8,7 +8,9 @@ import { cn } from '@/lib/utils';
 import { useStudySyncStore } from '@/stores/useStudySyncStore';
 import { isSourceRemovedCard } from '@/types/domain';
 
-export type CardFlowNode = Node<{ cardId: string }, 'card'>;
+export type CardLinkRole = 'source' | 'candidate' | 'linked';
+
+export type CardFlowNode = Node<{ cardId: string; linkRole?: CardLinkRole }, 'card'>;
 
 const MAX_VISIBLE_TAGS = 3;
 
@@ -106,19 +108,32 @@ export function CardNode({ id, data, selected }: NodeProps<CardFlowNode>) {
     return target ? formatCardSource(target, state.annotations, state.documents) : null;
   });
   const jumpToNode = useStudySyncStore((state) => state.jumpToNode);
+  const isConnecting = useStore((state) => state.connection.inProgress);
   const hasSource = (card?.annotationIds.length ?? 0) > 0;
   const notesPreview = card ? summarizeMarkdownNotes(card.markdownNotes) : '';
   const visibleTags = card ? card.tags.slice(0, MAX_VISIBLE_TAGS) : [];
   const hiddenTagCount = card ? Math.max(0, card.tags.length - MAX_VISIBLE_TAGS) : 0;
+  const handleVisible = selected || isConnecting ? 'true' : undefined;
 
   return (
     <div
       className={cn(
         'flex w-60 items-start gap-1 rounded-lg border bg-card p-3 text-card-foreground shadow-sm',
-        selected && 'ring-2 ring-ring',
+        selected && !data.linkRole && 'ring-2 ring-ring',
+        data.linkRole === 'source' && 'ring-2 ring-primary',
+        data.linkRole === 'candidate' &&
+          'cursor-pointer ring-1 ring-ring/60 hover:ring-2 hover:ring-ring',
+        data.linkRole === 'linked' && 'opacity-60',
       )}
     >
-      <Handle type="target" position={Position.Left} />
+      <Handle
+        type="target"
+        position={Position.Left}
+        className="mindmap-handle"
+        title="Drop a link here"
+        data-testid="card-handle-target"
+        data-visible={handleVisible}
+      />
       <div className="min-w-0 flex-1">
         <p className="line-clamp-3 text-sm font-medium break-words">{card?.title}</p>
         {hasSource && sourceLabel && (
@@ -181,7 +196,7 @@ export function CardNode({ id, data, selected }: NodeProps<CardFlowNode>) {
               ? `Jump to source of ${card?.title} (${sourceLabel})`
               : `Jump to source of ${card?.title}`
           }
-          className="nodrag -mt-1 -mr-1 size-7 shrink-0"
+          className="nodrag relative z-10 -mt-1 -mr-1 size-7 shrink-0"
           // Stop propagation so jumping back to source does not select the card as
           // the parent for later excerpts (#127).
           onMouseDown={(event) => event.stopPropagation()}
@@ -199,7 +214,14 @@ export function CardNode({ id, data, selected }: NodeProps<CardFlowNode>) {
           <Link2 />
         </Button>
       )}
-      <Handle type="source" position={Position.Right} />
+      <Handle
+        type="source"
+        position={Position.Right}
+        className="mindmap-handle"
+        title="Drag or click to link to another card"
+        data-testid="card-handle-source"
+        data-visible={handleVisible}
+      />
     </div>
   );
 }

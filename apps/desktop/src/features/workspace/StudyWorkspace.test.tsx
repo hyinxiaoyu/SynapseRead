@@ -3000,4 +3000,433 @@ describe('StudyWorkspace', () => {
       }
     });
   });
+
+  describe('card links and link Undo (#183)', () => {
+    it('shows Link deleted · Undo notice, announces in live region, routes Cmd/Ctrl+Z to Undo Delete Link, and interleaves with card deletions', async () => {
+      await renderReady();
+      fireEvent.click(screen.getByRole('button', { name: 'Open' }));
+      await screen.findByRole('button', { name: 'Simulate selection' });
+
+      const linkStatus = screen.getByTestId('link-deleted-status');
+      expect(linkStatus).toHaveTextContent('');
+
+      const a = (await act(async () =>
+        useStudySyncStore.getState().createOwnCard({ title: 'First', position: { x: 40, y: 40 } }),
+      ))!;
+      const b = (await act(async () =>
+        useStudySyncStore
+          .getState()
+          .createOwnCard({ title: 'Second', position: { x: 360, y: 40 } }),
+      ))!;
+      const c = (await act(async () =>
+        useStudySyncStore
+          .getState()
+          .createOwnCard({ title: 'Third', position: { x: 360, y: 220 } }),
+      ))!;
+      await act(async () => {
+        await useStudySyncStore.getState().connectNodes(a.node.id, b.node.id);
+      });
+      const edge = useStudySyncStore
+        .getState()
+        .edges.find((e) => e.sourceNodeId === a.node.id && e.targetNodeId === b.node.id)!;
+
+      // Delete the link -> shows notice, populates status, sets menu command title to Undo Delete Link.
+      await act(async () => {
+        await useStudySyncStore.getState().removeEdge(edge.id);
+      });
+      const linkNotice = await screen.findByTestId('link-deleted-notice');
+      expect(linkNotice).toHaveTextContent('Link deleted');
+      expect(linkStatus).toHaveTextContent('Link deleted');
+      expect(commandState('edit.undoDelete')).toEqual({
+        id: 'edit.undoDelete',
+        enabled: true,
+        title: 'Undo Delete Link',
+      });
+
+      // Click Undo on the notice -> restores the exact link and dismisses the notice.
+      fireEvent.click(within(linkNotice).getByRole('button', { name: 'Undo' }));
+      await waitFor(() => {
+        expect(useStudySyncStore.getState().edges).toContainEqual(edge);
+      });
+      expect(screen.queryByTestId('link-deleted-notice')).not.toBeInTheDocument();
+
+      // Interleaving: delete Card C, then delete Link A->B -> Link takes precedence over Card notice & Undo.
+      await act(async () => {
+        await useStudySyncStore.getState().removeCard(c.card.id);
+      });
+      expect(await screen.findByTestId('card-deleted-notice')).toBeInTheDocument();
+      expect(commandState('edit.undoDelete').title).toBe('Undo Delete Card');
+
+      await act(async () => {
+        await useStudySyncStore.getState().removeEdge(edge.id);
+      });
+      expect(await screen.findByTestId('link-deleted-notice')).toBeInTheDocument();
+      expect(screen.queryByTestId('card-deleted-notice')).not.toBeInTheDocument();
+      expect(commandState('edit.undoDelete').title).toBe('Undo Delete Link');
+
+      // First Cmd+Z restores Link A->B, yielding Undo back to Card C.
+      if (document.activeElement instanceof HTMLElement) {
+        document.activeElement.blur();
+      }
+      forgetRecentCommandRuns();
+      fireEvent.keyDown(window, { key: 'z', code: 'KeyZ', metaKey: true });
+      await waitFor(() => {
+        expect(useStudySyncStore.getState().edges).toContainEqual(edge);
+      });
+      expect(commandState('edit.undoDelete').title).toBe('Undo Delete Card');
+
+      // Second Cmd+Z restores Card C.
+      forgetRecentCommandRuns();
+      fireEvent.keyDown(window, { key: 'z', code: 'KeyZ', metaKey: true });
+      await waitFor(() => {
+        expect(useStudySyncStore.getState().cards.some((card) => card.id === c.card.id)).toBe(true);
+      });
+      expect(commandState('edit.undoDelete').enabled).toBe(false);
+    });
+
+    it('withdraws stale link notice when another edge delete queues ahead and keeps notice Undo and global Cmd+Z targeting the right edge across delayed queues', async () => {
+      const unbindRef: { current: (() => void) | null } = { current: null };
+      const { backend } = createMemoryBackendWithPreview({
+        library: {
+          '/books/links.txt': new TextEncoder().encode('Alpha beta gamma delta.'),
+        },
+      });
+      const temp = createStudySyncStore(backend);
+      useStudySyncStore.setState(temp.getState(), true);
+      unbindRef.current = temp.subscribe((next) => {
+        useStudySyncStore.setState(next);
+      });
+      const rendered = render(<StudyWorkspace />);
+
+      try {
+        await screen.findByRole('region', { name: 'Document reader' });
+        await act(async () => {
+          await temp.getState().openDocument();
+        });
+        fireEvent.click(screen.getByRole('button', { name: 'Show MindMap' }));
+        const notebookId = temp.getState().notebook!.id;
+
+        const a = (await act(async () =>
+          temp.getState().createOwnCard({ title: 'A', position: { x: 40, y: 40 } }),
+        ))!;
+        const b = (await act(async () =>
+          temp.getState().createOwnCard({ title: 'B', position: { x: 360, y: 40 } }),
+        ))!;
+        const c = (await act(async () =>
+          temp.getState().createOwnCard({ title: 'C', position: { x: 360, y: 220 } }),
+        ))!;
+        await act(async () => {
+          await temp.getState().connectNodes(a.node.id, b.node.id);
+          await temp.getState().connectNodes(b.node.id, c.node.id);
+        });
+        const edgeA = temp
+          .getState()
+          .edges.find((e) => e.sourceNodeId === a.node.id && e.targetNodeId === b.node.id)!;
+        const edgeB = temp
+          .getState()
+          .edges.find((e) => e.sourceNodeId === b.node.id && e.targetNodeId === c.node.id)!;
+
+        // --- Timing 1: Delete edgeA (notice shown), then queue delete edgeB while cardGraphQueue is held ---
+        await act(async () => {
+          await temp.getState().removeEdge(edgeA.id);
+        });
+        expect(await screen.findByTestId('link-deleted-notice')).toBeInTheDocument();
+
+        // Hold cardGraphQueue with a slow createCard so removeEdge(edgeB) enqueues in
+        // undoableDeletions BEFORE its snapshot enters deletedEdgeHistory.
+        const origCreateCard = backend.createCard.bind(backend);
+        let releaseBlocker1!: () => void;
+        let markBlocker1Started!: () => void;
+        const blocker1Started = new Promise<void>((resolve) => {
+          markBlocker1Started = resolve;
+        });
+        const blocker1Gate = new Promise<void>((resolve) => {
+          releaseBlocker1 = resolve;
+        });
+        vi.spyOn(backend, 'createCard').mockImplementationOnce(async (input) => {
+          markBlocker1Started();
+          await blocker1Gate;
+          return origCreateCard(input);
+        });
+
+        let blocker1Promise!: Promise<unknown>;
+        act(() => {
+          blocker1Promise = temp.getState().createOwnCard({ title: 'Blocker 1' });
+        });
+        await blocker1Started;
+
+        let removeBPromise!: Promise<void>;
+        act(() => {
+          removeBPromise = temp.getState().removeEdge(edgeB.id);
+        });
+
+        // edgeB is now on top of undoableDeletions while its snapshot is not written yet:
+        // edgeA's stale notice MUST be withdrawn immediately so Undo cannot claim edgeB.
+        expect(temp.getState().deletedEdgeHistory.map((s) => s.edge.id)).toEqual([edgeA.id]);
+        expect(temp.getState().undoableDeletions.at(-1)?.targetId).toBe(edgeB.id);
+        expect(screen.queryByTestId('link-deleted-notice')).not.toBeInTheDocument();
+
+        // Global Cmd+Z while edgeB is still queued targets edgeB (not edgeA).
+        if (document.activeElement instanceof HTMLElement) {
+          document.activeElement.blur();
+        }
+        forgetRecentCommandRuns();
+        fireEvent.keyDown(window, { key: 'z', code: 'KeyZ', metaKey: true });
+
+        releaseBlocker1();
+        await act(async () => {
+          await Promise.all([blocker1Promise, removeBPromise]);
+        });
+        await waitFor(async () => {
+          const graph = await backend.loadNotebookGraph(notebookId);
+          expect(graph.edges.some((e) => e.id === edgeB.id)).toBe(true);
+          expect(graph.edges.some((e) => e.id === edgeA.id)).toBe(false);
+        });
+
+        // Second global Cmd+Z restores edgeA.
+        forgetRecentCommandRuns();
+        fireEvent.keyDown(window, { key: 'z', code: 'KeyZ', metaKey: true });
+        await waitFor(async () => {
+          const graph = await backend.loadNotebookGraph(notebookId);
+          expect(graph.edges.some((e) => e.id === edgeA.id)).toBe(true);
+          expect(graph.edges.some((e) => e.id === edgeB.id)).toBe(true);
+        });
+
+        // --- Timing 2: Older delete (edgeA) updates deletedEdgeHistory AFTER newer delete (edgeB) is queued ---
+        let releaseBlocker2!: () => void;
+        let markBlocker2Started!: () => void;
+        const blocker2Started = new Promise<void>((resolve) => {
+          markBlocker2Started = resolve;
+        });
+        const blocker2Gate = new Promise<void>((resolve) => {
+          releaseBlocker2 = resolve;
+        });
+        vi.spyOn(backend, 'createCard').mockImplementationOnce(async (input) => {
+          markBlocker2Started();
+          await blocker2Gate;
+          return origCreateCard(input);
+        });
+
+        const origDeleteEdge = backend.deleteEdge.bind(backend);
+        let releaseDeleteA!: () => void;
+        let markDeleteAEntered!: () => void;
+        const deleteAEntered = new Promise<void>((resolve) => {
+          markDeleteAEntered = resolve;
+        });
+        const deleteAGate = new Promise<void>((resolve) => {
+          releaseDeleteA = resolve;
+        });
+        vi.spyOn(backend, 'deleteEdge').mockImplementationOnce(async (edgeId) => {
+          markDeleteAEntered();
+          await deleteAGate;
+          return origDeleteEdge(edgeId);
+        });
+
+        let blocker2Promise!: Promise<unknown>;
+        act(() => {
+          blocker2Promise = temp.getState().createOwnCard({ title: 'Blocker 2' });
+        });
+        await blocker2Started;
+
+        // Enqueue edgeA first, then edgeB before edgeA's queue callback runs.
+        let removeA2Promise!: Promise<void>;
+        let removeB2Promise!: Promise<void>;
+        act(() => {
+          removeA2Promise = temp.getState().removeEdge(edgeA.id);
+          removeB2Promise = temp.getState().removeEdge(edgeB.id);
+        });
+        expect(temp.getState().undoableDeletions.map((u) => u.targetId)).toEqual([
+          edgeA.id,
+          edgeB.id,
+        ]);
+
+        // Release blocker2 -> edgeA writes its snapshot to deletedEdgeHistory while paused in
+        // backend.deleteEdge, with edgeB already ahead of it in undoableDeletions.
+        releaseBlocker2();
+        await deleteAEntered;
+        expect(temp.getState().deletedEdgeHistory.map((s) => s.edge.id)).toEqual([edgeA.id]);
+        // Notice must NOT pop up for overtaken edgeA!
+        expect(screen.queryByTestId('link-deleted-notice')).not.toBeInTheDocument();
+
+        // Release deleteA -> edgeB runs, writes its snapshot, and shows the notice bound to edgeB.
+        releaseDeleteA();
+        await act(async () => {
+          await Promise.all([blocker2Promise, removeA2Promise, removeB2Promise]);
+        });
+        const noticeForB = await screen.findByTestId('link-deleted-notice');
+
+        // Clicking Undo on the notice restores edgeB (leaving edgeA deleted).
+        const statusEl = screen.getByTestId('link-deleted-status');
+        const seenAfterB: string[] = [];
+        const observerAfterB = new MutationObserver(() =>
+          seenAfterB.push(statusEl.textContent ?? ''),
+        );
+        observerAfterB.observe(statusEl, { childList: true, characterData: true, subtree: true });
+        try {
+          fireEvent.click(within(noticeForB).getByRole('button', { name: 'Undo' }));
+          await waitFor(async () => {
+            const graph = await backend.loadNotebookGraph(notebookId);
+            expect(graph.edges.some((e) => e.id === edgeB.id)).toBe(true);
+            expect(graph.edges.some((e) => e.id === edgeA.id)).toBe(false);
+          });
+          // Undoing B must NOT re-announce A as a new link deletion.
+          expect(screen.queryByTestId('link-deleted-notice')).not.toBeInTheDocument();
+          expect(seenAfterB).toEqual([]);
+        } finally {
+          observerAfterB.disconnect();
+        }
+
+        // Global Cmd+Z next restores edgeA.
+        forgetRecentCommandRuns();
+        fireEvent.keyDown(window, { key: 'z', code: 'KeyZ', metaKey: true });
+        await waitFor(async () => {
+          const graph = await backend.loadNotebookGraph(notebookId);
+          expect(graph.edges.some((e) => e.id === edgeA.id)).toBe(true);
+        });
+      } finally {
+        rendered.unmount();
+        unbindRef.current?.();
+      }
+    });
+
+    it('surfaces the notice and announces once for edgeA when a queued newer edgeB delete fails and rolls back', async () => {
+      const unbindRef: { current: (() => void) | null } = { current: null };
+      const { backend } = createMemoryBackendWithPreview({
+        library: {
+          '/books/links-rollback.txt': new TextEncoder().encode('Alpha beta gamma delta.'),
+        },
+      });
+      const temp = createStudySyncStore(backend);
+      useStudySyncStore.setState(temp.getState(), true);
+      unbindRef.current = temp.subscribe((next) => {
+        useStudySyncStore.setState(next);
+      });
+      const rendered = render(<StudyWorkspace />);
+
+      try {
+        await screen.findByRole('region', { name: 'Document reader' });
+        await act(async () => {
+          await temp.getState().openDocument();
+        });
+        fireEvent.click(screen.getByRole('button', { name: 'Show MindMap' }));
+        const notebookId = temp.getState().notebook!.id;
+
+        const a = (await act(async () =>
+          temp.getState().createOwnCard({ title: 'A', position: { x: 40, y: 40 } }),
+        ))!;
+        const b = (await act(async () =>
+          temp.getState().createOwnCard({ title: 'B', position: { x: 360, y: 40 } }),
+        ))!;
+        const c = (await act(async () =>
+          temp.getState().createOwnCard({ title: 'C', position: { x: 360, y: 220 } }),
+        ))!;
+        await act(async () => {
+          await temp.getState().connectNodes(a.node.id, b.node.id);
+          await temp.getState().connectNodes(b.node.id, c.node.id);
+        });
+        const edgeA = temp
+          .getState()
+          .edges.find((e) => e.sourceNodeId === a.node.id && e.targetNodeId === b.node.id)!;
+        const edgeB = temp
+          .getState()
+          .edges.find((e) => e.sourceNodeId === b.node.id && e.targetNodeId === c.node.id)!;
+
+        const linkStatus = screen.getByTestId('link-deleted-status');
+        const seenAnnouncements: string[] = [];
+        const observer = new MutationObserver(() => {
+          seenAnnouncements.push(linkStatus.textContent ?? '');
+        });
+        observer.observe(linkStatus, { childList: true, characterData: true, subtree: true });
+
+        try {
+          // Hold deleteEdge(edgeA) so edgeB is enqueued BEFORE edgeA finishes; then let
+          // edgeA succeed and make edgeB fail on the backend.
+          const origDeleteEdge = backend.deleteEdge.bind(backend);
+          let markDeleteAEntered!: () => void;
+          const deleteAEntered = new Promise<void>((resolve) => {
+            markDeleteAEntered = resolve;
+          });
+          let releaseDeleteA!: () => void;
+          const deleteAGate = new Promise<void>((resolve) => {
+            releaseDeleteA = resolve;
+          });
+          let markDeleteBEntered!: () => void;
+          const deleteBEntered = new Promise<void>((resolve) => {
+            markDeleteBEntered = resolve;
+          });
+          let rejectDeleteB!: (err: Error) => void;
+          const deleteBGate = new Promise<never>((_resolve, reject) => {
+            rejectDeleteB = reject;
+          });
+
+          vi.spyOn(backend, 'deleteEdge')
+            .mockImplementationOnce(async (edgeId) => {
+              markDeleteAEntered();
+              await deleteAGate;
+              return origDeleteEdge(edgeId);
+            })
+            .mockImplementationOnce(async () => {
+              markDeleteBEntered();
+              return deleteBGate;
+            });
+
+          // 1. Enqueue edgeA, wait until it enters backend.deleteEdge, then enqueue edgeB.
+          let removeAPromise!: Promise<void>;
+          let removeBPromise!: Promise<void>;
+          act(() => {
+            removeAPromise = temp.getState().removeEdge(edgeA.id);
+          });
+          await deleteAEntered;
+          act(() => {
+            removeBPromise = temp.getState().removeEdge(edgeB.id);
+          });
+          expect(temp.getState().undoableDeletions.map((u) => u.targetId)).toEqual([
+            edgeA.id,
+            edgeB.id,
+          ]);
+
+          // 2. Let edgeA succeed while edgeB enters backend.deleteEdge (still pending on top).
+          releaseDeleteA();
+          await deleteBEntered;
+          expect(screen.queryByTestId('link-deleted-notice')).not.toBeInTheDocument();
+          expect(seenAnnouncements).toEqual([]);
+
+          // 3. Fail edgeB -> rollback leaves only edgeB on canvas/backend and puts edgeA back on top.
+          rejectDeleteB(new Error('edge B write failed'));
+          await act(async () => {
+            await Promise.all([removeAPromise, removeBPromise]);
+          });
+
+          expect(temp.getState().edges.map((e) => e.id)).toEqual([edgeB.id]);
+          const graphAfterRollback = await backend.loadNotebookGraph(notebookId);
+          expect(graphAfterRollback.edges.map((e) => e.id)).toEqual([edgeB.id]);
+          expect(temp.getState().undoableDeletions.map((u) => u.targetId)).toEqual([edgeA.id]);
+
+          // Notice surfaces for edgeA and live region announces exactly once.
+          const noticeForA = await screen.findByTestId('link-deleted-notice');
+          expect(noticeForA).toHaveTextContent('Link deleted');
+          await waitFor(() => expect(seenAnnouncements).toEqual(['Link deleted']));
+
+          // Clicking Undo on the notice restores edgeA (keeping edgeB intact).
+          fireEvent.click(within(noticeForA).getByRole('button', { name: 'Undo' }));
+          await waitFor(async () => {
+            const graph = await backend.loadNotebookGraph(notebookId);
+            expect(graph.edges.map((e) => e.id).sort()).toEqual([edgeA.id, edgeB.id].sort());
+          });
+          expect(
+            temp
+              .getState()
+              .edges.map((e) => e.id)
+              .sort(),
+          ).toEqual([edgeA.id, edgeB.id].sort());
+          expect(screen.queryByTestId('link-deleted-notice')).not.toBeInTheDocument();
+        } finally {
+          observer.disconnect();
+        }
+      } finally {
+        rendered.unmount();
+        unbindRef.current?.();
+      }
+    });
+  });
 });
