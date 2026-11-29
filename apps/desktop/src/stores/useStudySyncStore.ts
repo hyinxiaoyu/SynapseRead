@@ -540,11 +540,65 @@ export function selectLatestUndoableDeletionKind(
   return selectLatestUndoableDeletion(state)?.kind ?? null;
 }
 
+/**
+ * Latest undoable highlight/annotation deletion, even when a newer card deletion
+ * sits above it in `undoableDeletions`. Powers the reader's dedicated Highlights &
+ * Notes Undo button so readers can restore a highlight without undoing a newer
+ * card deletion (#186).
+ */
+export function selectLatestUndoableAnnotationDeletion(
+  state: Pick<StudySyncState, 'undoableDeletions' | 'deletedAnnotationHistory'>,
+): UndoableDeletion | null {
+  for (let index = state.undoableDeletions.length - 1; index >= 0; index -= 1) {
+    const entry = state.undoableDeletions[index];
+    if (entry?.kind === 'annotation') return entry;
+  }
+  const fallback = state.deletedAnnotationHistory.at(-1)?.annotation;
+  return fallback ? { opId: -1, kind: 'annotation', targetId: fallback.id } : null;
+}
+
+/** Referentially stable boolean selector for the reader's highlight Undo button (#186). */
+export function selectHasUndoableAnnotationDeletion(
+  state: Pick<StudySyncState, 'undoableDeletions' | 'deletedAnnotationHistory'>,
+): boolean {
+  return selectLatestUndoableAnnotationDeletion(state) !== null;
+}
+
 function removeUndoableDeletion(
   entries: readonly UndoableDeletion[],
   opId: number,
 ): UndoableDeletion[] {
   return entries.filter((entry) => entry.opId !== opId);
+}
+
+/**
+ * Re-inserts a rolled-back deletion at its original chronological position by
+ * `opId`, so a failed restore of an older deletion never jumps ahead of newer
+ * deletions made while the restore was in flight (#186).
+ */
+function insertUndoableDeletionByOpId(
+  entries: readonly UndoableDeletion[],
+  entry: UndoableDeletion,
+): UndoableDeletion[] {
+  if (entries.some((candidate) => candidate.opId === entry.opId)) {
+    return [...entries];
+  }
+  const index = entries.findIndex((candidate) => candidate.opId > entry.opId);
+  if (index === -1) return [...entries, entry];
+  return [...entries.slice(0, index), entry, ...entries.slice(index)];
+}
+
+function insertHistoryByOpId<T extends { opId?: number }>(entries: readonly T[], entry: T): T[] {
+  const opId = entry.opId;
+  if (opId === undefined) return [...entries, entry];
+  if (entries.some((candidate) => candidate.opId === opId)) {
+    return [...entries];
+  }
+  const index = entries.findIndex(
+    (candidate) => candidate.opId !== undefined && candidate.opId > opId,
+  );
+  if (index === -1) return [...entries, entry];
+  return [...entries.slice(0, index), entry, ...entries.slice(index)];
 }
 
 function withoutLastDeletion(order: readonly DeletionKind[], kind: DeletionKind): DeletionKind[] {
@@ -2795,22 +2849,30 @@ export function createStudySyncStore(backend: StudyBackend) {
           () => {
             set((state) => {
               const baseAnnotation = pendingDelete?.snapshot ?? last.annotation;
-              const rolledBack: DeletedAnnotationSnapshot = hasStateDocumentContentChanged(
+              const rolledBackBase: DeletedAnnotationSnapshot = hasStateDocumentContentChanged(
                 state,
                 documentId,
                 versionAtStart,
               )
                 ? { ...last, annotation: { ...baseAnnotation, locationLabel: null } }
                 : { ...last, annotation: baseAnnotation };
+              const rolledBack: DeletedAnnotationSnapshot =
+                effectiveOpId !== null
+                  ? { ...rolledBackBase, opId: effectiveOpId }
+                  : rolledBackBase;
               const undoableDeletions: UndoableDeletion[] =
                 effectiveOpId !== null
-                  ? [
-                      ...state.undoableDeletions,
-                      { opId: effectiveOpId, kind: 'annotation', targetId: annotationId },
-                    ]
+                  ? insertUndoableDeletionByOpId(state.undoableDeletions, {
+                      opId: effectiveOpId,
+                      kind: 'annotation',
+                      targetId: annotationId,
+                    })
                   : state.undoableDeletions;
               return {
-                deletedAnnotationHistory: [...state.deletedAnnotationHistory, rolledBack],
+                deletedAnnotationHistory: insertHistoryByOpId(
+                  state.deletedAnnotationHistory,
+                  rolledBack,
+                ),
                 undoableDeletions,
                 deletionOrder:
                   effectiveOpId !== null
@@ -3285,11 +3347,19 @@ export function createStudySyncStore(backend: StudyBackend) {
               set((state) => {
                 const undoableDeletions: UndoableDeletion[] =
                   opId !== null
-                    ? [...state.undoableDeletions, { opId, kind: 'card', targetId: cardId }]
+                    ? insertUndoableDeletionByOpId(state.undoableDeletions, {
+                        opId,
+                        kind: 'card',
+                        targetId: cardId,
+                      })
                     : state.undoableDeletions;
+                const rollbackEntry =
+                  rollbackSnapshot && opId !== null
+                    ? { ...rollbackSnapshot, opId }
+                    : rollbackSnapshot;
                 return {
-                  deletedCardHistory: rollbackSnapshot
-                    ? [...state.deletedCardHistory, rollbackSnapshot]
+                  deletedCardHistory: rollbackEntry
+                    ? insertHistoryByOpId(state.deletedCardHistory, rollbackEntry)
                     : state.deletedCardHistory,
                   undoableDeletions,
                   deletionOrder:

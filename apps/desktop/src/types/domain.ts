@@ -614,6 +614,14 @@ export interface DocumentViewerProps<F extends DocumentFormat = DocumentFormat> 
   onDeleteAnnotation?: (annotationId: string) => void;
   /** Undoes the most recent annotation deletion in this session, if available. */
   canUndoAnnotationDelete?: boolean;
+  /**
+   * Whether the reader should claim the global `edit.undoDelete` command for
+   * annotations. Defaults to `canUndoAnnotationDelete` for standalone viewers;
+   * `ReaderPane` keeps it false while a newer MindMap card deletion owns global
+   * Undo so the panel's dedicated Undo button stays usable without hijacking
+   * Edit ▸ Undo / Cmd+Z (#186).
+   */
+  canUndoAnnotationCommand?: boolean;
   onUndoAnnotationDelete?: () => void;
   /**
    * Annotations a MindMap card cites as its source. Deleting one of them asks

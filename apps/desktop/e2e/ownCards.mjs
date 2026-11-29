@@ -336,4 +336,93 @@ export async function ownCardsFlow(page) {
     !restoredChecks.hasSourceRemoved && !restoredChecks.hasJumpButton,
     `restored own card must keep own-card presentation: ${JSON.stringify(restoredChecks)}`,
   );
+
+  // 9. Deleting an own card must NOT hide the Highlights & Notes panel's dedicated
+  //    "Undo annotation deletion" button: clicking it restores only the deleted highlight
+  //    while the card remains deleted and still undoable via Ctrl+Z (#186).
+  await page.selectText(SEGMENT, 'lazy dog');
+  await page.waitFor(
+    `Boolean(document.querySelector('[data-testid="selection-popover"]'))`,
+    'selection popover for independent highlight',
+  );
+  await page.press('2', 'Digit2');
+  await page.waitFor(
+    `!document.querySelector('[data-testid="selection-popover"]')`,
+    'selection popover to close after creating independent highlight',
+  );
+  await page.showSidebarTab('Highlights & Notes');
+  await page.waitFor(
+    `[...document.querySelectorAll('[data-testid="annotation-item"]')].some((row) => row.textContent?.includes('lazy dog'))`,
+    'independent highlight in Highlights & Notes panel',
+  );
+  await page.evaluate(`(() => {
+    const row = [...document.querySelectorAll('[data-testid="annotation-item"]')].find((el) =>
+      el.textContent?.includes('lazy dog'),
+    );
+    row?.querySelector('[data-testid="annotation-delete-button"]')?.click();
+  })()`);
+  await page.waitFor(
+    `Boolean(document.querySelector('[data-testid="undo-delete-annotation-button"]')) &&
+     ![...document.querySelectorAll('[data-testid="annotation-item"]')].some((row) => row.textContent?.includes('lazy dog'))`,
+    'Undo annotation deletion button to appear after deleting highlight',
+  );
+
+  // Now delete an own card while the Highlights & Notes panel stays open.
+  const cardToKeepDeleted = await page.evaluate(cardByText('Context-menu topic'));
+  assert(cardToKeepDeleted, 'Context-menu topic card must exist before deletion');
+  await page.evaluate(`(() => {
+    const el = document.querySelector('.react-flow__node[data-id="${cardToKeepDeleted.id}"]');
+    el?.dispatchEvent(new MouseEvent('contextmenu', {
+      bubbles: true,
+      cancelable: true,
+      clientX: ${cardToKeepDeleted.center.x},
+      clientY: ${cardToKeepDeleted.center.y},
+    }));
+  })()`);
+  await page.waitFor(
+    `document.querySelector('[data-testid="card-context-menu"]')?.textContent?.includes('Delete Card')`,
+    'card context menu with Delete Card',
+  );
+  await page.evaluate(`(() => {
+    const item = [...document.querySelectorAll('[data-testid="card-context-menu"] [role="menuitem"]')].find((el) =>
+      el.textContent?.includes('Delete Card'),
+    );
+    item?.click();
+  })()`);
+  await page.waitFor(
+    `document.querySelectorAll(${JSON.stringify(CARD_NODE)}).length === 4 &&
+     !${cardByText('Context-menu topic')}`,
+    'own card to be deleted while highlight Undo remains available',
+  );
+  assert(
+    await page.evaluate(
+      `Boolean(document.querySelector('[data-testid="undo-delete-annotation-button"]'))`,
+    ),
+    'Highlights & Notes panel must keep Undo annotation deletion visible after deleting a card',
+  );
+
+  // Clicking the panel button restores only the highlight; the card stays deleted.
+  await page.evaluate(
+    `document.querySelector('[data-testid="undo-delete-annotation-button"]')?.click()`,
+  );
+  await page.waitFor(
+    `[...document.querySelectorAll('[data-testid="annotation-item"]')].some((row) => row.textContent?.includes('lazy dog')) &&
+     !document.querySelector('[data-testid="undo-delete-annotation-button"]')`,
+    'panel Undo button to restore the highlight and hide once highlight history is empty',
+  );
+  assert(
+    await page.evaluate(
+      `document.querySelectorAll(${JSON.stringify(CARD_NODE)}).length === 4 && !${cardByText('Context-menu topic')}`,
+    ),
+    'card must stay deleted after clicking panel Undo annotation deletion',
+  );
+
+  // Global Ctrl+Z still restores the deleted card afterward.
+  await page.press('z', 'KeyZ', CTRL);
+  await page.waitFor(
+    `document.querySelectorAll(${JSON.stringify(CARD_NODE)}).length === 5 &&
+     Boolean(${cardByText('Context-menu topic')})`,
+    'global Ctrl+Z to restore the deleted own card after panel highlight Undo',
+  );
+  await page.hideSidebar();
 }
