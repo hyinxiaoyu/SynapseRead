@@ -74,6 +74,7 @@ export interface CreateOwnCardOptions {
 
 export interface DeletedAnnotationSnapshot {
   annotation: Annotation;
+  opId?: number;
 }
 
 export interface DeletedCardSnapshot {
@@ -81,9 +82,17 @@ export interface DeletedCardSnapshot {
   nodes: MindMapNode[];
   edges: MindMapEdge[];
   childParentLinks: Array<[string, string]>;
+  opId?: number;
 }
 
 export type DeletionKind = 'annotation' | 'card';
+
+/** Subscribable undoable deletion record, registered synchronously when a delete is queued (#186). */
+export interface UndoableDeletion {
+  opId: number;
+  kind: DeletionKind;
+  targetId: string;
+}
 
 export interface LanShareSliceState {
   interfaces: LanInterface[];
@@ -212,6 +221,12 @@ export interface StudySyncState {
   annotations: Annotation[];
   deletedAnnotationHistory: DeletedAnnotationSnapshot[];
   deletedCardHistory: DeletedCardSnapshot[];
+  /**
+   * Ordered stack of currently undoable deletions (including card deletions still
+   * queued on `cardGraphQueue`), newest last. Drives `edit.undoDelete` availability,
+   * menu title, and routing so queued deletes are immediately visible to Undo (#186).
+   */
+  undoableDeletions: UndoableDeletion[];
   /** Order of undoable deletions across highlights and cards, newest last. */
   deletionOrder: DeletionKind[];
   cards: NoteCard[];
@@ -330,7 +345,7 @@ export interface StudySyncState {
   /** Persists an annotation edit; resolves to `false` when the backend write fails (#124). */
   updateAnnotation(annotationId: string, patch: AnnotationPatch): Promise<boolean>;
   removeAnnotation(annotationId: string): Promise<void>;
-  undoRemoveAnnotation(): Promise<Annotation | null>;
+  undoRemoveAnnotation(opId?: number): Promise<Annotation | null>;
   jumpToAnnotation(annotationId: string): void;
   jumpToNode(nodeId: string, annotationId?: string): void;
   completeJump(nonce: number): void;
@@ -358,7 +373,7 @@ export interface StudySyncState {
   /** Persists a card edit; resolves to `false` when the backend write fails. */
   updateCard(cardId: string, patch: CardPatch): Promise<boolean>;
   removeCard(cardId: string): Promise<void>;
-  undoRemoveCard(): Promise<RestoredCard | null>;
+  undoRemoveCard(opId?: number): Promise<RestoredCard | null>;
   saveViewport(viewport: Viewport): Promise<void>;
   updateReadingPreferences(patch: Partial<ReadingPreferences>): Promise<void>;
   /** Loads a PDF's layout into `pdfLayouts`, falling back to the default on failure. */
@@ -485,6 +500,53 @@ export function selectReopenableDocumentId(
   return null;
 }
 
+/**
+ * Returns the latest undoable deletion (including card deletions still queued on
+ * `cardGraphQueue`), so Undo availability, menu title, and routing all read one
+ * source of truth (#186). Falls back to legacy history arrays if a unit test
+ * seeds them directly via `setState`.
+ */
+export function selectLatestUndoableDeletion(
+  state: Pick<
+    StudySyncState,
+    'undoableDeletions' | 'deletedCardHistory' | 'deletedAnnotationHistory' | 'deletionOrder'
+  >,
+): UndoableDeletion | null {
+  const latest = state.undoableDeletions.at(-1);
+  if (latest) return latest;
+  const lastKind = state.deletionOrder.at(-1);
+  if (lastKind === 'card') {
+    const card = state.deletedCardHistory.at(-1)?.card;
+    return card ? { opId: -1, kind: 'card', targetId: card.id } : null;
+  }
+  if (lastKind === 'annotation') {
+    const ann = state.deletedAnnotationHistory.at(-1)?.annotation;
+    return ann ? { opId: -1, kind: 'annotation', targetId: ann.id } : null;
+  }
+  const fallbackAnn = state.deletedAnnotationHistory.at(-1)?.annotation;
+  if (fallbackAnn) return { opId: -1, kind: 'annotation', targetId: fallbackAnn.id };
+  const fallbackCard = state.deletedCardHistory.at(-1)?.card;
+  if (fallbackCard) return { opId: -1, kind: 'card', targetId: fallbackCard.id };
+  return null;
+}
+
+/** Referentially stable primitive selector for the latest undoable deletion kind (#186). */
+export function selectLatestUndoableDeletionKind(
+  state: Pick<
+    StudySyncState,
+    'undoableDeletions' | 'deletedCardHistory' | 'deletedAnnotationHistory' | 'deletionOrder'
+  >,
+): DeletionKind | null {
+  return selectLatestUndoableDeletion(state)?.kind ?? null;
+}
+
+function removeUndoableDeletion(
+  entries: readonly UndoableDeletion[],
+  opId: number,
+): UndoableDeletion[] {
+  return entries.filter((entry) => entry.opId !== opId);
+}
+
 function withoutLastDeletion(order: readonly DeletionKind[], kind: DeletionKind): DeletionKind[] {
   const index = order.lastIndexOf(kind);
   if (index === -1) return [...order];
@@ -584,10 +646,17 @@ export function createStudySyncStore(backend: StudyBackend) {
      * one, so a quick ⌘Z cannot reach the backend before the delete it undoes.
      */
     const pendingDeletes = new Map<string, PendingAnnotationDelete>();
-    /** Card ids with a `removeCard` queued or in flight on `cardGraphQueue`. */
-    const queuedCardDeletes: string[] = [];
-    /** Card ids already claimed by a queued `undoRemoveCard` on `cardGraphQueue`. */
-    const pendingCardUndos = new Set<string>();
+    /** Monotonic operation IDs for `undoableDeletions` across annotations and cards (#186). */
+    let deletionOpSeq = 0;
+    interface CardDeleteOp {
+      opId: number;
+      cardId: string;
+      status: 'pending' | 'deleted' | 'failed' | 'noop';
+      snapshot: DeletedCardSnapshot | null;
+      claimedByUndo: boolean;
+    }
+    /** Active or queued card-delete operations keyed by `opId` (#186). */
+    const cardDeleteOps = new Map<number, CardDeleteOp>();
     /** In-flight `updateDocumentCursor` writes, by document id. */
     const pendingCursorWrites = new Map<string, Set<Promise<void>>>();
     /** Active mounted `<Viewer>` counts, registered by sibling `<UnmountSentinel>`. */
@@ -1401,6 +1470,7 @@ export function createStudySyncStore(backend: StudyBackend) {
       annotations: [],
       deletedAnnotationHistory: [],
       deletedCardHistory: [],
+      undoableDeletions: [],
       deletionOrder: [],
       cards: [],
       nodes: [],
@@ -2537,19 +2607,30 @@ export function createStudySyncStore(backend: StudyBackend) {
             .cards.filter((card) => card.annotationIds.includes(annotationId))
             .map((card) => [card.id, card.annotationIds.indexOf(annotationId)]),
         );
-        set((state) => ({
-          annotations: state.annotations.filter((annotation) => annotation.id !== annotationId),
-          deletedAnnotationHistory: [...state.deletedAnnotationHistory, { annotation: removed }],
-          deletionOrder: [...state.deletionOrder, 'annotation'],
-          cards: state.cards.map((card) =>
-            removedFromCards.has(card.id)
-              ? {
-                  ...card,
-                  annotationIds: card.annotationIds.filter((id) => id !== annotationId),
-                }
-              : card,
-          ),
-        }));
+        const opId = ++deletionOpSeq;
+        set((state) => {
+          const undoableDeletions: UndoableDeletion[] = [
+            ...state.undoableDeletions,
+            { opId, kind: 'annotation', targetId: annotationId },
+          ];
+          return {
+            annotations: state.annotations.filter((annotation) => annotation.id !== annotationId),
+            deletedAnnotationHistory: [
+              ...state.deletedAnnotationHistory,
+              { annotation: removed, opId },
+            ],
+            undoableDeletions,
+            deletionOrder: undoableDeletions.map((entry) => entry.kind),
+            cards: state.cards.map((card) =>
+              removedFromCards.has(card.id)
+                ? {
+                    ...card,
+                    annotationIds: card.annotationIds.filter((id) => id !== annotationId),
+                  }
+                : card,
+            ),
+          };
+        });
         const pendingDelete: PendingAnnotationDelete = {
           promise: Promise.resolve(),
           snapshot: removed,
@@ -2571,19 +2652,21 @@ export function createStudySyncStore(backend: StudyBackend) {
               )
                 ? { ...latestRemoved, locationLabel: null }
                 : latestRemoved;
+              const undoableDeletions = removeUndoableDeletion(state.undoableDeletions, opId);
               const wasInHistory = state.deletedAnnotationHistory.some(
-                (entry) => entry.annotation.id === removed.id,
+                (entry) => entry.opId === opId || entry.annotation.id === removed.id,
               );
               return {
-                annotations: [...state.annotations, restoredAnnotation],
+                annotations: state.annotations.some((a) => a.id === restoredAnnotation.id)
+                  ? state.annotations
+                  : [...state.annotations, restoredAnnotation],
                 deletedAnnotationHistory: wasInHistory
                   ? state.deletedAnnotationHistory.filter(
-                      (entry) => entry.annotation.id !== removed.id,
+                      (entry) => entry.opId !== opId && entry.annotation.id !== removed.id,
                     )
                   : state.deletedAnnotationHistory,
-                deletionOrder: wasInHistory
-                  ? withoutLastDeletion(state.deletionOrder, 'annotation')
-                  : state.deletionOrder,
+                undoableDeletions,
+                deletionOrder: undoableDeletions.map((entry) => entry.kind),
                 cards: state.cards.map((card) => {
                   const index = removedFromCards.get(card.id);
                   if (index === undefined || card.annotationIds.includes(annotationId)) return card;
@@ -2603,17 +2686,68 @@ export function createStudySyncStore(backend: StudyBackend) {
         }
       },
 
-      async undoRemoveAnnotation() {
-        const last = get().deletedAnnotationHistory.at(-1);
-        if (!last) return null;
+      async undoRemoveAnnotation(requestedOpId) {
+        const initial = get();
+        let entryOpId: number | null = null;
+        let historyIndex = -1;
+        if (requestedOpId !== undefined) {
+          const matching = initial.undoableDeletions.find(
+            (entry) => entry.opId === requestedOpId && entry.kind === 'annotation',
+          );
+          if (!matching) return null;
+          entryOpId = matching.opId;
+          for (let index = initial.deletedAnnotationHistory.length - 1; index >= 0; index -= 1) {
+            const candidate = initial.deletedAnnotationHistory[index];
+            if (
+              candidate?.opId === matching.opId ||
+              candidate?.annotation.id === matching.targetId
+            ) {
+              historyIndex = index;
+              break;
+            }
+          }
+        } else {
+          for (let index = initial.undoableDeletions.length - 1; index >= 0; index -= 1) {
+            const candidate = initial.undoableDeletions[index];
+            if (candidate?.kind === 'annotation') {
+              entryOpId = candidate.opId;
+              for (let h = initial.deletedAnnotationHistory.length - 1; h >= 0; h -= 1) {
+                const snap = initial.deletedAnnotationHistory[h];
+                if (snap?.opId === candidate.opId || snap?.annotation.id === candidate.targetId) {
+                  historyIndex = h;
+                  break;
+                }
+              }
+              break;
+            }
+          }
+          if (historyIndex === -1 && initial.deletedAnnotationHistory.length > 0) {
+            historyIndex = initial.deletedAnnotationHistory.length - 1;
+          }
+        }
+        if (historyIndex === -1) return null;
+        const last = initial.deletedAnnotationHistory[historyIndex]!;
         const annotationId = last.annotation.id;
         const documentId = last.annotation.documentId;
         const versionAtStart = getDocumentVersion(documentId);
         const pendingDelete = pendingDeletes.get(annotationId);
-        set((state) => ({
-          deletedAnnotationHistory: state.deletedAnnotationHistory.slice(0, -1),
-          deletionOrder: withoutLastDeletion(state.deletionOrder, 'annotation'),
-        }));
+        const effectiveOpId = entryOpId ?? last.opId ?? null;
+        set((state) => {
+          const undoableDeletions =
+            effectiveOpId !== null
+              ? removeUndoableDeletion(state.undoableDeletions, effectiveOpId)
+              : state.undoableDeletions;
+          return {
+            deletedAnnotationHistory: state.deletedAnnotationHistory.filter(
+              (_entry, index) => index !== historyIndex,
+            ),
+            undoableDeletions,
+            deletionOrder:
+              effectiveOpId !== null
+                ? undoableDeletions.map((entry) => entry.kind)
+                : withoutLastDeletion(state.deletionOrder, 'annotation'),
+          };
+        });
         await pendingDelete?.promise;
         // The delete failed and was rolled back: the highlight is already back.
         if (get().annotations.some((annotation) => annotation.id === annotationId)) return null;
@@ -2638,7 +2772,9 @@ export function createStudySyncStore(backend: StudyBackend) {
               restored = final.annotation;
               needsBackendRefresh = final.stale;
               return {
-                annotations: [...state.annotations, final.annotation],
+                annotations: state.annotations.some((a) => a.id === final.annotation.id)
+                  ? state.annotations
+                  : [...state.annotations, final.annotation],
                 cards: state.cards.map((card) => {
                   const restoredCard = restoredCards.get(card.id);
                   return restoredCard
@@ -2659,12 +2795,27 @@ export function createStudySyncStore(backend: StudyBackend) {
           () => {
             set((state) => {
               const baseAnnotation = pendingDelete?.snapshot ?? last.annotation;
-              const rolledBack = hasStateDocumentContentChanged(state, documentId, versionAtStart)
+              const rolledBack: DeletedAnnotationSnapshot = hasStateDocumentContentChanged(
+                state,
+                documentId,
+                versionAtStart,
+              )
                 ? { ...last, annotation: { ...baseAnnotation, locationLabel: null } }
                 : { ...last, annotation: baseAnnotation };
+              const undoableDeletions: UndoableDeletion[] =
+                effectiveOpId !== null
+                  ? [
+                      ...state.undoableDeletions,
+                      { opId: effectiveOpId, kind: 'annotation', targetId: annotationId },
+                    ]
+                  : state.undoableDeletions;
               return {
                 deletedAnnotationHistory: [...state.deletedAnnotationHistory, rolledBack],
-                deletionOrder: [...state.deletionOrder, 'annotation'],
+                undoableDeletions,
+                deletionOrder:
+                  effectiveOpId !== null
+                    ? undoableDeletions.map((entry) => entry.kind)
+                    : [...state.deletionOrder, 'annotation'],
               };
             });
           },
@@ -2873,84 +3024,134 @@ export function createStudySyncStore(backend: StudyBackend) {
       },
 
       async removeCard(cardId) {
-        queuedCardDeletes.push(cardId);
+        if (!get().cards.some((candidate) => candidate.id === cardId)) return;
+        for (const existing of cardDeleteOps.values()) {
+          if (
+            existing.cardId === cardId &&
+            existing.status === 'pending' &&
+            !existing.claimedByUndo
+          )
+            return;
+        }
+
+        // Register a subscribable undoable record immediately on enqueue so Edit ▸ Undo,
+        // Cmd/Ctrl+Z, and command routing see this queued deletion before `cardGraphQueue`
+        // reaches it (#186).
+        const opId = ++deletionOpSeq;
+        const op: CardDeleteOp = {
+          opId,
+          cardId,
+          status: 'pending',
+          snapshot: null,
+          claimedByUndo: false,
+        };
+        cardDeleteOps.set(opId, op);
+        set((state) => {
+          const undoableDeletions: UndoableDeletion[] = [
+            ...state.undoableDeletions,
+            { opId, kind: 'card', targetId: cardId },
+          ];
+          return {
+            undoableDeletions,
+            deletionOrder: undoableDeletions.map((entry) => entry.kind),
+          };
+        });
+
         const run = async () => {
-          try {
-            // Flush any pending Inspector edits first so Undo preserves them and no stale
-            // `updateCard` races with the deletion (#116, #117).
-            if (hasPendingBeforeCloseFlush()) {
-              await flushBeforeClose();
+          // Flush any pending Inspector edits first so Undo preserves them and no stale
+          // `updateCard` races with the deletion (#116, #117).
+          if (hasPendingBeforeCloseFlush()) {
+            await flushBeforeClose();
+          }
+          const current = get();
+          const removedCard = current.cards.find((candidate) => candidate.id === cardId);
+          if (!removedCard) {
+            op.status = 'noop';
+            set((state) => {
+              const undoableDeletions = removeUndoableDeletion(state.undoableDeletions, opId);
+              return {
+                undoableDeletions,
+                deletionOrder: undoableDeletions.map((entry) => entry.kind),
+              };
+            });
+            if (!op.claimedByUndo) cardDeleteOps.delete(opId);
+            return;
+          }
+
+          const removedNodes = current.nodes.filter((node) => node.cardId === cardId);
+          const removedNodeIds = new Set(removedNodes.map((node) => node.id));
+          const removedEdges = current.edges.filter(
+            (edge) =>
+              removedNodeIds.has(edge.sourceNodeId) || removedNodeIds.has(edge.targetNodeId),
+          );
+          const removedEdgeIds = new Set(removedEdges.map((edge) => edge.id));
+          const childParentLinks: Array<[string, string]> = [];
+          for (const node of current.nodes) {
+            if (
+              !removedNodeIds.has(node.id) &&
+              node.parentNodeId !== null &&
+              removedNodeIds.has(node.parentNodeId)
+            ) {
+              childParentLinks.push([node.id, node.parentNodeId]);
             }
-            const current = get();
-            const removedCard = current.cards.find((candidate) => candidate.id === cardId);
-            if (!removedCard) return;
+          }
+          const rerootedIds = new Set(childParentLinks.map(([childId]) => childId));
 
-            const removedNodes = current.nodes.filter((node) => node.cardId === cardId);
-            const removedNodeIds = new Set(removedNodes.map((node) => node.id));
-            const removedEdges = current.edges.filter(
-              (edge) =>
-                removedNodeIds.has(edge.sourceNodeId) || removedNodeIds.has(edge.targetNodeId),
-            );
-            const removedEdgeIds = new Set(removedEdges.map((edge) => edge.id));
-            const childParentLinks: Array<[string, string]> = [];
-            for (const node of current.nodes) {
-              if (
-                !removedNodeIds.has(node.id) &&
-                node.parentNodeId !== null &&
-                removedNodeIds.has(node.parentNodeId)
-              ) {
-                childParentLinks.push([node.id, node.parentNodeId]);
-              }
-            }
-            const rerootedIds = new Set(childParentLinks.map(([childId]) => childId));
+          const snapshot: DeletedCardSnapshot = {
+            card: removedCard,
+            nodes: removedNodes,
+            edges: removedEdges,
+            childParentLinks,
+            opId,
+          };
+          op.snapshot = snapshot;
 
-            const snapshot: DeletedCardSnapshot = {
-              card: removedCard,
-              nodes: removedNodes,
-              edges: removedEdges,
-              childParentLinks,
-            };
+          set((state) => ({
+            cards: state.cards.filter((candidate) => candidate.id !== cardId),
+            nodes: state.nodes
+              .filter((node) => !removedNodeIds.has(node.id))
+              .map((node) => (rerootedIds.has(node.id) ? { ...node, parentNodeId: null } : node)),
+            edges: state.edges.filter((edge) => !removedEdgeIds.has(edge.id)),
+            selectedNodeId:
+              state.selectedNodeId !== null && removedNodeIds.has(state.selectedNodeId)
+                ? null
+                : state.selectedNodeId,
+            nestingTargetNodeId:
+              state.nestingTargetNodeId !== null && removedNodeIds.has(state.nestingTargetNodeId)
+                ? null
+                : state.nestingTargetNodeId,
+            nestingTargetNonce:
+              state.nestingTargetNodeId !== null && removedNodeIds.has(state.nestingTargetNodeId)
+                ? state.nestingTargetNonce + 1
+                : state.nestingTargetNonce,
+            revealRequest:
+              state.revealRequest && removedNodeIds.has(state.revealRequest.nodeId)
+                ? null
+                : state.revealRequest,
+            inspectRequest:
+              state.inspectRequest && removedNodeIds.has(state.inspectRequest.nodeId)
+                ? null
+                : state.inspectRequest,
+            nodeSizes: Object.fromEntries(
+              Object.entries(state.nodeSizes).filter(([nodeId]) => !removedNodeIds.has(nodeId)),
+            ),
+            deletedCardHistory: op.claimedByUndo
+              ? state.deletedCardHistory
+              : [...state.deletedCardHistory, snapshot],
+          }));
 
-            set((state) => ({
-              cards: state.cards.filter((candidate) => candidate.id !== cardId),
-              nodes: state.nodes
-                .filter((node) => !removedNodeIds.has(node.id))
-                .map((node) => (rerootedIds.has(node.id) ? { ...node, parentNodeId: null } : node)),
-              edges: state.edges.filter((edge) => !removedEdgeIds.has(edge.id)),
-              selectedNodeId:
-                state.selectedNodeId !== null && removedNodeIds.has(state.selectedNodeId)
-                  ? null
-                  : state.selectedNodeId,
-              nestingTargetNodeId:
-                state.nestingTargetNodeId !== null && removedNodeIds.has(state.nestingTargetNodeId)
-                  ? null
-                  : state.nestingTargetNodeId,
-              nestingTargetNonce:
-                state.nestingTargetNodeId !== null && removedNodeIds.has(state.nestingTargetNodeId)
-                  ? state.nestingTargetNonce + 1
-                  : state.nestingTargetNonce,
-              revealRequest:
-                state.revealRequest && removedNodeIds.has(state.revealRequest.nodeId)
-                  ? null
-                  : state.revealRequest,
-              inspectRequest:
-                state.inspectRequest && removedNodeIds.has(state.inspectRequest.nodeId)
-                  ? null
-                  : state.inspectRequest,
-              nodeSizes: Object.fromEntries(
-                Object.entries(state.nodeSizes).filter(([nodeId]) => !removedNodeIds.has(nodeId)),
-              ),
-              deletedCardHistory: [...state.deletedCardHistory, snapshot],
-              deletionOrder: [...state.deletionOrder, 'card'],
-            }));
-
-            await guarded(
-              async () => {
-                await backend.deleteCard(cardId);
-              },
-              () => {
-                const parentByChild = new Map(childParentLinks);
-                set((state) => ({
+          let deletedOk = false;
+          await guarded(
+            async () => {
+              await backend.deleteCard(cardId);
+              deletedOk = true;
+            },
+            () => {
+              op.status = 'failed';
+              const parentByChild = new Map(childParentLinks);
+              set((state) => {
+                const undoableDeletions = removeUndoableDeletion(state.undoableDeletions, opId);
+                return {
                   cards: state.cards.some((c) => c.id === removedCard.id)
                     ? state.cards
                     : [...state.cards, removedCard],
@@ -2972,96 +3173,133 @@ export function createStudySyncStore(backend: StudyBackend) {
                     ),
                   ],
                   deletedCardHistory: state.deletedCardHistory.filter(
-                    (entry) => entry.card.id !== removedCard.id,
+                    (entry) => entry.opId !== opId && entry.card.id !== removedCard.id,
                   ),
-                  deletionOrder: withoutLastDeletion(state.deletionOrder, 'card'),
-                }));
-              },
-            );
-          } finally {
-            const idx = queuedCardDeletes.indexOf(cardId);
-            if (idx !== -1) queuedCardDeletes.splice(idx, 1);
+                  undoableDeletions,
+                  deletionOrder: undoableDeletions.map((entry) => entry.kind),
+                };
+              });
+              if (!op.claimedByUndo) cardDeleteOps.delete(opId);
+            },
+          );
+          if (deletedOk) {
+            op.status = 'deleted';
           }
         };
 
         await enqueueCardGraphOp(run);
       },
 
-      async undoRemoveCard() {
-        const undoCandidates = [
-          ...get().deletedCardHistory.map((entry) => entry.card.id),
-          ...queuedCardDeletes,
-        ];
-        let targetCardId: string | null = null;
-        for (let index = undoCandidates.length - 1; index >= 0; index -= 1) {
-          const candidate = undoCandidates[index];
-          if (candidate !== undefined && !pendingCardUndos.has(candidate)) {
-            targetCardId = candidate;
-            break;
+      async undoRemoveCard(requestedOpId) {
+        const initial = get();
+        let targetEntry: UndoableDeletion | null = null;
+        if (requestedOpId !== undefined) {
+          targetEntry =
+            initial.undoableDeletions.find(
+              (entry) => entry.opId === requestedOpId && entry.kind === 'card',
+            ) ?? null;
+          if (!targetEntry) return null;
+        } else {
+          for (let index = initial.undoableDeletions.length - 1; index >= 0; index -= 1) {
+            const candidate = initial.undoableDeletions[index];
+            if (candidate?.kind === 'card') {
+              targetEntry = candidate;
+              break;
+            }
           }
         }
-        if (targetCardId === null) return null;
 
-        pendingCardUndos.add(targetCardId);
+        const legacySnapshot =
+          targetEntry === null ? (initial.deletedCardHistory.at(-1) ?? null) : null;
+        if (targetEntry === null && legacySnapshot === null) return null;
+
+        const cardId = targetEntry ? targetEntry.targetId : legacySnapshot!.card.id;
+        const opId = targetEntry ? targetEntry.opId : (legacySnapshot?.opId ?? null);
+        const trackedOp = opId !== null ? (cardDeleteOps.get(opId) ?? null) : null;
+        if (trackedOp) {
+          trackedOp.claimedByUndo = true;
+        }
+
+        // Lock this exact deletion synchronously so no second Undo or highlight Undo can
+        // claim or overtake it while waiting in `cardGraphQueue` (#186).
+        set((state) => {
+          const undoableDeletions =
+            opId !== null
+              ? removeUndoableDeletion(state.undoableDeletions, opId)
+              : state.undoableDeletions;
+          return {
+            deletedCardHistory: state.deletedCardHistory.filter((entry) =>
+              opId !== null ? entry.opId !== opId : entry !== legacySnapshot,
+            ),
+            undoableDeletions,
+            deletionOrder:
+              opId !== null
+                ? undoableDeletions.map((entry) => entry.kind)
+                : withoutLastDeletion(state.deletionOrder, 'card'),
+          };
+        });
+
         let restored: RestoredCard | null = null;
-        const cardId = targetCardId;
         const run = async () => {
-          try {
-            const history = get().deletedCardHistory;
-            let historyIndex = -1;
-            for (let index = history.length - 1; index >= 0; index -= 1) {
-              if (history[index]?.card.id === cardId) {
-                historyIndex = index;
-                break;
-              }
+          if (trackedOp) {
+            if (trackedOp.status !== 'deleted') {
+              // The paired delete failed and rolled back (or was a no-op): nothing to restore.
+              cardDeleteOps.delete(trackedOp.opId);
+              return;
             }
-            // The delete failed and rolled back, or the card was already restored.
-            if (historyIndex === -1 || get().cards.some((card) => card.id === cardId)) return;
-
-            const last = history[historyIndex]!;
-            set((state) => ({
-              deletedCardHistory: state.deletedCardHistory.filter(
-                (_entry, idx) => idx !== historyIndex,
-              ),
-              deletionOrder: withoutLastDeletion(state.deletionOrder, 'card'),
-            }));
-
-            await guarded(
-              async () => {
-                const result = await backend.restoreCard(cardId);
-                restored = result;
-                const reparented = new Map(
-                  result.reparentedChildren.map((child) => [child.id, child]),
-                );
-                set((state) => ({
-                  cards: [...state.cards.filter((c) => c.id !== result.card.id), result.card],
-                  nodes: [
-                    ...state.nodes
-                      .filter((n) => !result.nodes.some((restoredNode) => restoredNode.id === n.id))
-                      .map((n) => reparented.get(n.id) ?? n),
-                    ...result.nodes,
-                  ],
-                  edges: [
-                    ...state.edges.filter(
-                      (e) => !result.edges.some((restoredEdge) => restoredEdge.id === e.id),
-                    ),
-                    ...result.edges,
-                  ],
-                }));
-                const restoredNode = result.nodes[0];
-                if (restoredNode) {
-                  get().revealNode(restoredNode.id);
-                }
-              },
-              () =>
-                set((state) => ({
-                  deletedCardHistory: [...state.deletedCardHistory, last],
-                  deletionOrder: [...state.deletionOrder, 'card'],
-                })),
-            );
-          } finally {
-            pendingCardUndos.delete(cardId);
+          } else if (get().cards.some((card) => card.id === cardId)) {
+            return;
           }
+
+          const rollbackSnapshot = trackedOp?.snapshot ?? legacySnapshot;
+          await guarded(
+            async () => {
+              const result = await backend.restoreCard(cardId);
+              restored = result;
+              if (trackedOp) cardDeleteOps.delete(trackedOp.opId);
+              const reparented = new Map(
+                result.reparentedChildren.map((child) => [child.id, child]),
+              );
+              set((state) => ({
+                cards: [...state.cards.filter((c) => c.id !== result.card.id), result.card],
+                nodes: [
+                  ...state.nodes
+                    .filter((n) => !result.nodes.some((restoredNode) => restoredNode.id === n.id))
+                    .map((n) => reparented.get(n.id) ?? n),
+                  ...result.nodes,
+                ],
+                edges: [
+                  ...state.edges.filter(
+                    (e) => !result.edges.some((restoredEdge) => restoredEdge.id === e.id),
+                  ),
+                  ...result.edges,
+                ],
+              }));
+              const restoredNode = result.nodes[0];
+              if (restoredNode) {
+                get().revealNode(restoredNode.id);
+              }
+            },
+            () => {
+              if (trackedOp) trackedOp.claimedByUndo = false;
+              set((state) => {
+                const undoableDeletions: UndoableDeletion[] =
+                  opId !== null
+                    ? [...state.undoableDeletions, { opId, kind: 'card', targetId: cardId }]
+                    : state.undoableDeletions;
+                return {
+                  deletedCardHistory: rollbackSnapshot
+                    ? [...state.deletedCardHistory, rollbackSnapshot]
+                    : state.deletedCardHistory,
+                  undoableDeletions,
+                  deletionOrder:
+                    opId !== null
+                      ? undoableDeletions.map((entry) => entry.kind)
+                      : [...state.deletionOrder, 'card'],
+                };
+              });
+            },
+          );
         };
 
         await enqueueCardGraphOp(run);

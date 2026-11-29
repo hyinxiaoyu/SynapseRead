@@ -52,7 +52,11 @@ import {
 import { SUPPORTED_FORMAT_LIST } from '@/lib/documentFormats';
 import { flushBeforeClose } from '@/lib/flushBeforeClose';
 import { announceInLiveRegion } from '@/lib/liveRegion';
-import { useStudySyncStore } from '@/stores/useStudySyncStore';
+import {
+  selectLatestUndoableDeletion,
+  selectLatestUndoableDeletionKind,
+  useStudySyncStore,
+} from '@/stores/useStudySyncStore';
 
 const EMPTY_SLOTS: ToolbarSlots = { leading: null, center: null, trailing: null };
 
@@ -92,9 +96,7 @@ export function StudyWorkspace() {
   const lastExcerptParentTitle = useStudySyncStore((state) => state.lastExcerptParentTitle);
   const revealNode = useStudySyncStore((state) => state.revealNode);
   const completeReveal = useStudySyncStore((state) => state.completeReveal);
-  const deletedAnnotationCount = useStudySyncStore(
-    (state) => state.deletedAnnotationHistory.length,
-  );
+  const latestUndoableKind = useStudySyncStore(selectLatestUndoableDeletionKind);
   const undoRemoveAnnotation = useStudySyncStore((state) => state.undoRemoveAnnotation);
   const onMenuCommand = useStudySyncStore((state) => state.onMenuCommand);
   const setMenuItemStates = useStudySyncStore((state) => state.setMenuItemStates);
@@ -561,9 +563,14 @@ export function StudyWorkspace() {
     },
     'help.shortcuts': { run: () => setShortcutsOpen((open) => !open) },
   };
-  if (deletedAnnotationCount > 0) {
+  if (latestUndoableKind === 'annotation') {
     workspaceCommands['edit.undoDelete'] = {
-      run: () => void undoRemoveAnnotation(),
+      run: () => {
+        const latest = selectLatestUndoableDeletion(useStudySyncStore.getState());
+        if (latest?.kind === 'annotation') {
+          void undoRemoveAnnotation(latest.opId > 0 ? latest.opId : undefined);
+        }
+      },
       enabled: ready,
     };
   }

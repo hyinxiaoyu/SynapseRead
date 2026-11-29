@@ -33,6 +33,8 @@ import {
   selectBookmarks,
   selectDocumentAnnotations,
   selectHighlights,
+  selectLatestUndoableDeletion,
+  selectLatestUndoableDeletionKind,
   selectNestingTargetTitle,
   selectRecentDocuments,
   selectReopenableDocumentId,
@@ -727,7 +729,7 @@ function DocumentTab({
   );
   const relinkDocument = useStudySyncStore((state) => state.relinkDocument);
   const annotations = useStudySyncStore((state) => state.annotations);
-  const deletedAnnotationHistory = useStudySyncStore((state) => state.deletedAnnotationHistory);
+  const latestUndoableKind = useStudySyncStore(selectLatestUndoableDeletionKind);
   const cards = useStudySyncStore((state) => state.cards);
   const allBookmarks = useStudySyncStore((state) => state.bookmarks);
   const readingPreferences = useStudySyncStore((state) => state.readingPreferences);
@@ -829,7 +831,10 @@ function DocumentTab({
     [removeAnnotation],
   );
   const onUndoAnnotationDelete = useCallback(() => {
-    void undoRemoveAnnotation();
+    const latest = selectLatestUndoableDeletion(useStudySyncStore.getState());
+    void undoRemoveAnnotation(
+      latest?.kind === 'annotation' && latest.opId > 0 ? latest.opId : undefined,
+    );
   }, [undoRemoveAnnotation]);
   const onExcerptSelection = useCallback(() => {
     void excerptSelection();
@@ -906,7 +911,7 @@ function DocumentTab({
         onCreateAnnotation={onCreateAnnotation}
         onUpdateAnnotation={onUpdateAnnotation}
         onDeleteAnnotation={onDeleteAnnotation}
-        canUndoAnnotationDelete={deletedAnnotationHistory.length > 0}
+        canUndoAnnotationDelete={latestUndoableKind === 'annotation'}
         onUndoAnnotationDelete={onUndoAnnotationDelete}
         cardSourceAnnotationIds={cardSourceAnnotationIds}
         excerptingAnnotationIds={excerptingAnnotationIds}

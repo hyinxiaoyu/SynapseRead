@@ -40,7 +40,11 @@ import {
 } from '@/features/mindmap/reveal';
 import { registerBeforeCloseFlush } from '@/lib/flushBeforeClose';
 import { formatCardSource } from '@/lib/sourceAttribution';
-import { useStudySyncStore } from '@/stores/useStudySyncStore';
+import {
+  selectLatestUndoableDeletion,
+  selectLatestUndoableDeletionKind,
+  useStudySyncStore,
+} from '@/stores/useStudySyncStore';
 
 const NODE_TYPES = { card: CardNode };
 type Measured = NonNullable<CardFlowNode['measured']>;
@@ -115,8 +119,7 @@ export function MindMapPane({
   const annotations = useStudySyncStore((state) => state.annotations);
   const documents = useStudySyncStore((state) => state.documents);
   const selectedNodeId = useStudySyncStore((state) => state.selectedNodeId);
-  const deletedCardCount = useStudySyncStore((state) => state.deletedCardHistory.length);
-  const lastDeletionKind = useStudySyncStore((state) => state.deletionOrder.at(-1) ?? null);
+  const latestUndoableKind = useStudySyncStore(selectLatestUndoableDeletionKind);
   const initialViewport = useStudySyncStore((state) => state.notebook?.viewport);
   const createOwnCard = useStudySyncStore((state) => state.createOwnCard);
   const selectNode = useStudySyncStore((state) => state.selectNode);
@@ -550,7 +553,7 @@ export function MindMapPane({
       open && focusedNodeId ? nodes.find((candidate) => candidate.id === focusedNodeId) : undefined,
     [open, focusedNodeId, nodes],
   );
-  const canUndoCard = deletedCardCount > 0 && lastDeletionKind === 'card';
+  const canUndoCard = latestUndoableKind === 'card';
 
   // When keyboard focus rests on a canvas card, keyboard actions target that card
   // rather than a stale selection elsewhere; explicit Inspector and context-menu
@@ -607,12 +610,15 @@ export function MindMapPane({
   });
   // Register Undo Delete Card as its own active-gated layer so deleting a card
   // always lands above an already-open reader tab's handler, and unregisters as
-  // soon as a newer highlight deletion takes precedence (#116).
+  // soon as a newer highlight deletion takes precedence (#116, #186).
   useCommands(
     {
       'edit.undoDelete': {
         run: () => {
-          void undoRemoveCard();
+          const latest = selectLatestUndoableDeletion(useStudySyncStore.getState());
+          if (latest?.kind === 'card') {
+            void undoRemoveCard(latest.opId > 0 ? latest.opId : undefined);
+          }
         },
         enabled: true,
         title: 'Undo Delete Card',
