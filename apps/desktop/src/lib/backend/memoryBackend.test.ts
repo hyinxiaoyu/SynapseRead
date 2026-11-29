@@ -1922,10 +1922,36 @@ describe('memory backend card delete and restore', () => {
     expect(restoredNesting.edge).toEqual(nestingEdge);
     expect(restoredNesting.reparentedNode?.parentNodeId).toBe(parent.node.id);
 
-    // Duplicate endpoint conflict rejects with invalid_graph without consuming the snapshot.
+    // Re-linking the same endpoints before Undo reuses the existing edge, restores
+    // recoverable parentNodeId, and consumes the old snapshot without duplicating edges.
     await backend.deleteEdge(cross.id);
     const replacement = await backend.createEdge(nb.id, child.node.id, peer.node.id, null);
-    await expect(backend.restoreEdge(cross.id)).rejects.toMatchObject({ code: 'invalid_graph' });
+    const restoredReusedCross = await backend.restoreEdge(cross.id);
+    expect(restoredReusedCross).toEqual({ edge: replacement, reparentedNode: null });
+    await expect(backend.restoreEdge(cross.id)).rejects.toMatchObject({ code: 'not_found' });
+
+    await backend.deleteEdge(nestingEdge.id);
+    const replacementNesting = await backend.createEdge(nb.id, parent.node.id, child.node.id, null);
+    const restoredReusedNesting = await backend.restoreEdge(nestingEdge.id);
+    expect(restoredReusedNesting.edge).toEqual(replacementNesting);
+    expect(restoredReusedNesting.reparentedNode?.parentNodeId).toBe(parent.node.id);
+    await expect(backend.restoreEdge(nestingEdge.id)).rejects.toMatchObject({ code: 'not_found' });
+
+    const graphAfterReuse = await backend.loadNotebookGraph(nb.id);
+    expect(
+      graphAfterReuse.edges.filter(
+        (e) => e.sourceNodeId === parent.node.id && e.targetNodeId === child.node.id,
+      ),
+    ).toHaveLength(1);
+    expect(
+      graphAfterReuse.edges.filter(
+        (e) => e.sourceNodeId === child.node.id && e.targetNodeId === peer.node.id,
+      ),
+    ).toHaveLength(1);
+    expect(graphAfterReuse.nodes.find((n) => n.id === child.node.id)?.parentNodeId).toBe(
+      parent.node.id,
+    );
+
     await backend.deleteEdge(replacement.id);
 
     // Missing endpoint rejects with not_found.

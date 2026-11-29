@@ -7,7 +7,7 @@ import { useLinkDeletedNotice } from './useLinkDeletedNotice';
 
 const initialState = useStudySyncStore.getState();
 
-const snapshot = (id: string): DeletedEdgeSnapshot => ({
+const snapshot = (id: string, opId?: number): DeletedEdgeSnapshot => ({
   edge: {
     id: `edge-${id}`,
     notebookId: 'notebook',
@@ -16,6 +16,7 @@ const snapshot = (id: string): DeletedEdgeSnapshot => ({
     label: null,
   },
   unnestedNodeId: null,
+  ...(opId !== undefined ? { opId } : {}),
 });
 
 function Notices() {
@@ -32,6 +33,14 @@ const deleted = (entry: DeletedEdgeSnapshot) =>
   act(() =>
     useStudySyncStore.setState((state) => ({
       deletedEdgeHistory: [...state.deletedEdgeHistory, entry],
+      ...(entry.opId !== undefined
+        ? {
+            undoableDeletions: [
+              ...state.undoableDeletions.filter((item) => item.opId !== entry.opId),
+              { opId: entry.opId, kind: 'edge' as const, targetId: entry.edge.id },
+            ],
+          }
+        : {}),
     })),
   );
 
@@ -40,7 +49,7 @@ describe('useLinkDeletedNotice (#183)', () => {
     useStudySyncStore.setState(initialState, true);
   });
 
-  it('announces a link deletion through a live region that was mounted empty, and offers Undo', () => {
+  it('announces a link deletion through a live region that was mounted empty, and binds Undo to its opId', () => {
     const undoRemoveEdge = vi.fn(async () => null);
     useStudySyncStore.setState({ undoRemoveEdge });
     render(<Notices />);
@@ -50,7 +59,7 @@ describe('useLinkDeletedNotice (#183)', () => {
     expect(status).toHaveAttribute('aria-atomic', 'true');
     expect(status).toHaveTextContent('');
 
-    deleted(snapshot('a'));
+    deleted(snapshot('a', 7));
     const notice = screen.getByTestId('link-deleted-notice');
     expect(notice).toHaveTextContent('Link deleted');
     expect(screen.getByTestId('link-deleted-status')).toBe(status);
@@ -60,31 +69,84 @@ describe('useLinkDeletedNotice (#183)', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
     expect(undoRemoveEdge).toHaveBeenCalledTimes(1);
+    expect(undoRemoveEdge).toHaveBeenCalledWith(7);
     expect(notice).not.toBeInTheDocument();
   });
 
-  it('withdraws Undo when undone, rolled back, or overtaken by a newer deletion, and never re-announces', () => {
+  it('withdraws Undo when undone, rolled back, or overtaken by a newer deletion (card or queued edge), and never re-announces', () => {
     render(<Notices />);
-    const entry = snapshot('a');
-    deleted(entry);
+    const entryA = snapshot('a', 1);
+    deleted(entryA);
     expect(screen.getByTestId('link-deleted-notice')).toBeInTheDocument();
 
-    // Another deletion overtakes this link in undoableDeletions.
+    // Another deletion (card) overtakes this link in undoableDeletions.
     act(() =>
-      useStudySyncStore.setState({
-        undoableDeletions: [{ opId: 99, kind: 'card', targetId: 'card-x' }],
-      }),
+      useStudySyncStore.setState((state) => ({
+        undoableDeletions: [
+          ...state.undoableDeletions,
+          { opId: 99, kind: 'card', targetId: 'card-x' },
+        ],
+      })),
     );
     expect(screen.queryByTestId('link-deleted-notice')).toBeNull();
 
-    // Clearing history and re-inserting the same snapshot (failed Undo rollback) does not re-announce.
-    deleted(snapshot('b'));
+    // A newer link deletion becomes the top entry -> notice appears for it.
+    const entryB = snapshot('b', 100);
+    deleted(entryB);
     expect(screen.getByTestId('link-deleted-notice')).toBeInTheDocument();
-    act(() => useStudySyncStore.setState({ deletedEdgeHistory: [] }));
+
+    // Another edge deletion queues ahead of B before writing its snapshot -> B's notice withdraws immediately.
+    act(() =>
+      useStudySyncStore.setState((state) => ({
+        undoableDeletions: [
+          ...state.undoableDeletions,
+          { opId: 101, kind: 'edge', targetId: 'edge-c' },
+        ],
+      })),
+    );
     expect(screen.queryByTestId('link-deleted-notice')).toBeNull();
 
-    deleted(entry);
+    // Clearing history and re-inserting an already-announced snapshot (failed Undo rollback) does not re-announce.
+    act(() =>
+      useStudySyncStore.setState({
+        deletedEdgeHistory: [],
+        undoableDeletions: [{ opId: 1, kind: 'edge', targetId: 'edge-a' }],
+      }),
+    );
+    act(() => useStudySyncStore.setState({ deletedEdgeHistory: [entryA] }));
     expect(screen.queryByTestId('link-deleted-notice')).toBeNull();
+  });
+
+  it('ignores an older snapshot arriving behind a newer queued edge deletion and keeps Undo bound to the newer opId', () => {
+    const undoRemoveEdge = vi.fn(async () => null);
+    useStudySyncStore.setState({ undoRemoveEdge });
+    render(<Notices />);
+
+    const entryA = snapshot('a', 10);
+    const entryB = snapshot('b', 11);
+
+    // Both A (10) and B (11) are queued; B is on top of undoableDeletions.
+    act(() =>
+      useStudySyncStore.setState({
+        undoableDeletions: [
+          { opId: 10, kind: 'edge', targetId: 'edge-a' },
+          { opId: 11, kind: 'edge', targetId: 'edge-b' },
+        ],
+      }),
+    );
+
+    // Older snapshot A arrives first while B (11) is already on top -> must NOT show A's Undo.
+    act(() => useStudySyncStore.setState({ deletedEdgeHistory: [entryA] }));
+    expect(screen.queryByTestId('link-deleted-notice')).toBeNull();
+
+    // Newer snapshot B arrives -> notice appears bound to opId 11.
+    act(() => useStudySyncStore.setState({ deletedEdgeHistory: [entryA, entryB] }));
+    expect(screen.getByTestId('link-deleted-notice')).toBeInTheDocument();
+
+    // Clicking Undo passes B's opId (11) explicitly.
+    fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+    expect(undoRemoveEdge).toHaveBeenCalledTimes(1);
+    expect(undoRemoveEdge).toHaveBeenCalledWith(11);
   });
 
   it('clears and repopulates the same live region for consecutive identical deletions', async () => {
@@ -95,17 +157,17 @@ describe('useLinkDeletedNotice (#183)', () => {
     const observer = new MutationObserver(() => seen.push(status.textContent ?? ''));
     observer.observe(status, { childList: true, characterData: true, subtree: true });
     try {
-      deleted(snapshot('a'));
+      deleted(snapshot('a', 1));
       await waitFor(() => expect(seen).toEqual(['Link deleted']));
       const first = screen.getByTestId('link-deleted-notice');
 
-      deleted(snapshot('b'));
+      deleted(snapshot('b', 2));
       await waitFor(() => expect(seen).toEqual(['Link deleted', '', 'Link deleted']));
       expect(first).not.toBeInTheDocument();
 
       fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
       expect(screen.queryByTestId('link-deleted-notice')).toBeNull();
-      deleted(snapshot('c'));
+      deleted(snapshot('c', 3));
       await waitFor(() =>
         expect(seen).toEqual(['Link deleted', '', 'Link deleted', '', 'Link deleted']),
       );
@@ -117,7 +179,7 @@ describe('useLinkDeletedNotice (#183)', () => {
 
   it('closes on its close button', () => {
     render(<Notices />);
-    deleted(snapshot('a'));
+    deleted(snapshot('a', 1));
     fireEvent.click(screen.getByRole('button', { name: 'Close notice' }));
     expect(screen.queryByTestId('link-deleted-notice')).toBeNull();
   });

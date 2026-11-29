@@ -3167,7 +3167,7 @@ export function createStudySyncStore(backend: StudyBackend) {
                 : state.nodes,
             deletedEdgeHistory: op.claimedByUndo
               ? state.deletedEdgeHistory
-              : [...state.deletedEdgeHistory, snapshot],
+              : insertHistoryByOpId(state.deletedEdgeHistory, snapshot),
           }));
 
           let deletedOk = false;
@@ -3274,11 +3274,18 @@ export function createStudySyncStore(backend: StudyBackend) {
               const result = await backend.restoreEdge(edgeId);
               restored = result;
               if (trackedOp) edgeDeleteOps.delete(trackedOp.opId);
+              const reparentedNode = result.reparentedNode;
+              // Merge only `parentNodeId` from the restore response so concurrent
+              // card drags or collapse toggles made while Undo was in flight are preserved.
               set((state) => ({
-                edges: [...state.edges.filter((edge) => edge.id !== result.edge.id), result.edge],
-                nodes: result.reparentedNode
+                edges: state.edges.some((edge) => edge.id === result.edge.id)
+                  ? state.edges.map((edge) => (edge.id === result.edge.id ? result.edge : edge))
+                  : [...state.edges, result.edge],
+                nodes: reparentedNode
                   ? state.nodes.map((node) =>
-                      node.id === result.reparentedNode?.id ? result.reparentedNode : node,
+                      node.id === reparentedNode.id
+                        ? { ...node, parentNodeId: reparentedNode.parentNodeId }
+                        : node,
                     )
                   : state.nodes,
               }));

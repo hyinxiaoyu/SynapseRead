@@ -2897,9 +2897,10 @@ fn delete_edge_and_restore_edge_round_trip_over_ipc() {
         parent["node"]["id"]
     );
 
-    // Restoring when another edge with the same endpoints already exists returns invalid_graph.
+    // Re-linking the same endpoints before Undo reuses the existing edge, restores
+    // recoverable nesting hierarchy, and consumes the old snapshot.
     h.ok("delete_edge", json!({ "edgeId": cross["id"] }));
-    h.ok(
+    let replacement_cross = h.ok(
         "create_edge",
         json!({
             "notebookId": notebook["id"],
@@ -2908,8 +2909,47 @@ fn delete_edge_and_restore_edge_round_trip_over_ipc() {
             "label": null,
         }),
     );
-    let conflict = h
-        .call("restore_edge", json!({ "edgeId": cross["id"] }))
-        .unwrap_err();
-    assert_eq!(conflict["code"], "invalid_graph");
+    let reused_cross = h.ok("restore_edge", json!({ "edgeId": cross["id"] }));
+    assert_eq!(reused_cross["edge"], replacement_cross);
+    assert_eq!(reused_cross["reparentedNode"], Value::Null);
+    assert_eq!(
+        h.call("restore_edge", json!({ "edgeId": cross["id"] }))
+            .unwrap_err()["code"],
+        "not_found"
+    );
+
+    h.ok("delete_edge", json!({ "edgeId": nesting_edge["id"] }));
+    let replacement_nesting = h.ok(
+        "create_edge",
+        json!({
+            "notebookId": notebook["id"],
+            "sourceNodeId": parent["node"]["id"],
+            "targetNodeId": child["node"]["id"],
+            "label": null,
+        }),
+    );
+    let reused_nesting = h.ok("restore_edge", json!({ "edgeId": nesting_edge["id"] }));
+    assert_eq!(reused_nesting["edge"], replacement_nesting);
+    assert_eq!(
+        reused_nesting["reparentedNode"]["parentNodeId"],
+        parent["node"]["id"]
+    );
+    assert_eq!(
+        h.call("restore_edge", json!({ "edgeId": nesting_edge["id"] }))
+            .unwrap_err()["code"],
+        "not_found"
+    );
+    let graph_after_reused = h.ok(
+        "load_notebook_graph",
+        json!({ "notebookId": notebook["id"] }),
+    );
+    let same_dir_nesting = graph_after_reused["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| {
+            e["sourceNodeId"] == parent["node"]["id"] && e["targetNodeId"] == child["node"]["id"]
+        })
+        .count();
+    assert_eq!(same_dir_nesting, 1);
 }

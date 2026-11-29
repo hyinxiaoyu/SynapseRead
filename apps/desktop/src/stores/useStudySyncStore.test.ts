@@ -7049,5 +7049,186 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
       expect(graph.edges).toEqual([edge]);
       expect(state().edges).toEqual([edge]);
     });
+
+    it('reuses a re-linked same-direction edge on Undo for both nesting and cross-links without blocking older deletions', async () => {
+      // 1. Nesting edge: older deleted card stays reachable after delete -> re-link -> Undo.
+      const earlierCard = (await state().createOwnCard({
+        title: 'Earlier card',
+        position: { x: 40, y: 300 },
+      }))!;
+      await state().removeCard(earlierCard.card.id);
+      expect(selectLatestUndoableDeletionKind(state())).toBe('card');
+
+      const parent = (await state().createOwnCard({
+        title: 'Parent A',
+        position: { x: 40, y: 40 },
+      }))!;
+      state().selectNode(parent.node.id);
+      const child = (await state().createOwnCard({ title: 'Child B' }))!;
+      const oldNestingEdge = child.edge!;
+
+      await state().removeEdge(oldNestingEdge.id);
+      expect(state().nodes.find((n) => n.id === child.node.id)?.parentNodeId).toBeNull();
+
+      // Re-link A -> B via quick link (creates a cross-link with a new id while B has no parent).
+      await state().connectNodes(parent.node.id, child.node.id);
+      const replacementNesting = state().edges.find(
+        (e) => e.sourceNodeId === parent.node.id && e.targetNodeId === child.node.id,
+      )!;
+      expect(replacementNesting.id).not.toBe(oldNestingEdge.id);
+      expect(state().nodes.find((n) => n.id === child.node.id)?.parentNodeId).toBeNull();
+
+      // First Undo reuses replacement edge, restores B's parentNodeId, and consumes the old snapshot.
+      const restoredNesting = await state().undoRemoveEdge();
+      expect(state().error).toBeNull();
+      expect(restoredNesting?.edge).toEqual(replacementNesting);
+      expect(restoredNesting?.reparentedNode?.parentNodeId).toBe(parent.node.id);
+      expect(
+        state().edges.filter(
+          (e) => e.sourceNodeId === parent.node.id && e.targetNodeId === child.node.id,
+        ),
+      ).toEqual([replacementNesting]);
+      expect(state().nodes.find((n) => n.id === child.node.id)?.parentNodeId).toBe(parent.node.id);
+
+      const graphAfterNestingUndo = await backend.loadNotebookGraph(state().notebook!.id);
+      expect(
+        graphAfterNestingUndo.edges.filter(
+          (e) => e.sourceNodeId === parent.node.id && e.targetNodeId === child.node.id,
+        ),
+      ).toEqual([replacementNesting]);
+      expect(graphAfterNestingUndo.nodes.find((n) => n.id === child.node.id)?.parentNodeId).toBe(
+        parent.node.id,
+      );
+
+      // Next Undo reaches the earlier deleted card cleanly (stack is not deadlocked).
+      expect(selectLatestUndoableDeletionKind(state())).toBe('card');
+      await state().undoRemoveCard();
+      expect(state().cards.some((c) => c.id === earlierCard.card.id)).toBe(true);
+      expect(selectLatestUndoableDeletionKind(state())).toBeNull();
+
+      // 2. Cross-link: older deleted highlight stays reachable after delete -> re-link -> Undo.
+      const docId = await openDocument();
+      state().setSelection({
+        documentId: docId,
+        anchor: pdfAnchor as ReaderSelection['anchor'],
+        text: 'highlighted quote',
+        imagePng: null,
+      });
+      const highlight = (await state().createAnnotationFromSelection({ color: '#fde047' }))!;
+      await state().removeAnnotation(highlight.id);
+      expect(selectLatestUndoableDeletionKind(state())).toBe('annotation');
+
+      const peer = (await state().createOwnCard({
+        title: 'Peer C',
+        position: { x: 400, y: 220 },
+      }))!;
+      await state().connectNodes(child.node.id, peer.node.id);
+      const oldCrossEdge = state().edges.find(
+        (e) => e.sourceNodeId === child.node.id && e.targetNodeId === peer.node.id,
+      )!;
+      await state().removeEdge(oldCrossEdge.id);
+      await state().connectNodes(child.node.id, peer.node.id);
+      const replacementCross = state().edges.find(
+        (e) => e.sourceNodeId === child.node.id && e.targetNodeId === peer.node.id,
+      )!;
+      expect(replacementCross.id).not.toBe(oldCrossEdge.id);
+
+      const restoredCross = await state().undoRemoveEdge();
+      expect(state().error).toBeNull();
+      expect(restoredCross?.edge).toEqual(replacementCross);
+      expect(restoredCross?.reparentedNode).toBeNull();
+      expect(
+        state().edges.filter(
+          (e) => e.sourceNodeId === child.node.id && e.targetNodeId === peer.node.id,
+        ),
+      ).toEqual([replacementCross]);
+      expect(state().nodes.find((n) => n.id === peer.node.id)?.parentNodeId).toBeNull();
+
+      const graphAfterCrossUndo = await backend.loadNotebookGraph(state().notebook!.id);
+      expect(
+        graphAfterCrossUndo.edges.filter(
+          (e) => e.sourceNodeId === child.node.id && e.targetNodeId === peer.node.id,
+        ),
+      ).toEqual([replacementCross]);
+      expect(graphAfterCrossUndo.nodes.find((n) => n.id === peer.node.id)?.parentNodeId).toBeNull();
+
+      // Next Undo reaches the earlier deleted highlight cleanly.
+      expect(selectLatestUndoableDeletionKind(state())).toBe('annotation');
+      await state().undoRemoveAnnotation();
+      expect(state().annotations.some((a) => a.id === highlight.id)).toBe(true);
+      expect(selectLatestUndoableDeletionKind(state())).toBeNull();
+    });
+
+    it('preserves concurrent child position and collapsed state when nesting link restore response arrives late', async () => {
+      const parent = (await state().createOwnCard({
+        title: 'Parent',
+        position: { x: 40, y: 40 },
+      }))!;
+      state().selectNode(parent.node.id);
+      const child = (await state().createOwnCard({ title: 'Child' }))!;
+      const nestingEdge = child.edge!;
+      const notebookId = state().notebook!.id;
+
+      await state().removeEdge(nestingEdge.id);
+      expect(state().nodes.find((n) => n.id === child.node.id)?.parentNodeId).toBeNull();
+
+      const origRestoreEdge = backend.restoreEdge.bind(backend);
+      let restoreCommitted!: () => void;
+      const waitRestoreCommitted = new Promise<void>((resolve) => {
+        restoreCommitted = resolve;
+      });
+      let releaseRestoreResponse!: () => void;
+      const restoreResponseGate = new Promise<void>((resolve) => {
+        releaseRestoreResponse = resolve;
+      });
+
+      vi.spyOn(backend, 'restoreEdge').mockImplementationOnce(async (id) => {
+        const result = await origRestoreEdge(id);
+        restoreCommitted();
+        await restoreResponseGate;
+        return result;
+      });
+
+      // 1. Restore commits on the backend while its response is still in flight.
+      const undoPromise = state().undoRemoveEdge();
+      await waitRestoreCommitted;
+
+      // 2. Move and collapse the child node and persist its new layout while restore response is held.
+      store.setState((current) => ({
+        nodes: current.nodes.map((node) =>
+          node.id === child.node.id ? { ...node, isCollapsed: true } : node,
+        ),
+      }));
+      state().dragNode(child.node.id, 620, 280);
+      await state().commitNodeLayout(child.node.id);
+
+      // 3. Release the stale restoreEdge response.
+      releaseRestoreResponse();
+      await undoPromise;
+
+      // Live canvas state keeps the new coordinates and collapsed flag while restoring parentNodeId.
+      const liveChild = state().nodes.find((n) => n.id === child.node.id)!;
+      expect(liveChild.posX).toBe(620);
+      expect(liveChild.posY).toBe(280);
+      expect(liveChild.isCollapsed).toBe(true);
+      expect(liveChild.parentNodeId).toBe(parent.node.id);
+
+      // Backend state agrees.
+      const persisted = await backend.loadNotebookGraph(notebookId);
+      const persistedChild = persisted.nodes.find((n) => n.id === child.node.id)!;
+      expect(persistedChild.posX).toBe(620);
+      expect(persistedChild.posY).toBe(280);
+      expect(persistedChild.isCollapsed).toBe(true);
+      expect(persistedChild.parentNodeId).toBe(parent.node.id);
+
+      // Reloaded workspace agrees.
+      const reopened = createStudySyncStore(backend);
+      await reopened.getState().initialize();
+      const reloadedChild = reopened.getState().nodes.find((n) => n.id === child.node.id)!;
+      expect(reloadedChild.posX).toBe(620);
+      expect(reloadedChild.posY).toBe(280);
+      expect(reloadedChild.isCollapsed).toBe(true);
+      expect(reloadedChild.parentNodeId).toBe(parent.node.id);
+    });
   });
 });

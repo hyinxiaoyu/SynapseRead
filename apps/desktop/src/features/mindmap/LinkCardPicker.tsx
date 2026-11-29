@@ -38,6 +38,7 @@ export function LinkCardPicker({
   const [query, setQuery] = useState('');
   const [activeNodeId, setActiveNodeId] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const isComposingRef = useRef(false);
   const optionRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const baseId = useId();
   const listboxId = `${baseId}-listbox`;
@@ -88,6 +89,25 @@ export function LinkCardPicker({
   };
 
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
+    // Ignore IME composition keys (including WebKit's post-compositionend Enter with
+    // keyCode 229 and `Process`) so candidate selection, confirmation, or cancellation
+    // never navigates, submits, or closes the picker.
+    const isImeKey =
+      event.nativeEvent.isComposing ||
+      isComposingRef.current ||
+      event.key === 'Process' ||
+      event.nativeEvent.keyCode === 229 ||
+      event.keyCode === 229;
+    if (isImeKey) {
+      if (event.key === 'Escape') {
+        // Keep the browser's default IME cancel behavior while preventing the
+        // window-level Escape layer from closing the picker.
+        event.stopPropagation();
+        event.nativeEvent.stopPropagation();
+      }
+      return;
+    }
+
     if (event.key === 'ArrowDown') {
       event.preventDefault();
       moveSelection(1);
@@ -149,6 +169,12 @@ export function LinkCardPicker({
         type="text"
         value={query}
         onChange={(event) => setQuery(event.target.value)}
+        onCompositionStart={() => {
+          isComposingRef.current = true;
+        }}
+        onCompositionEnd={() => {
+          isComposingRef.current = false;
+        }}
         onKeyDown={handleKeyDown}
         placeholder="Filter cards by title…"
         role="combobox"

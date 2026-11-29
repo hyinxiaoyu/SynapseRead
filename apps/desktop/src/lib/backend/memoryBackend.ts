@@ -1277,18 +1277,15 @@ export function createMemoryBackendWithPreview({
       ) {
         throw fail('invalid_graph', 'edge endpoint belongs to another notebook');
       }
-      const duplicate = [...edges.values()].some(
+      const existingEdge = [...edges.values()].find(
         (existing) =>
           existing.sourceNodeId === snapshot.edge.sourceNodeId &&
           existing.targetNodeId === snapshot.edge.targetNodeId,
       );
-      if (duplicate) {
-        throw fail('invalid_graph', 'these nodes are already linked');
+      const retainedEdge: MindMapEdge = existingEdge ? { ...existingEdge } : { ...snapshot.edge };
+      if (!existingEdge) {
+        edges.set(retainedEdge.id, retainedEdge);
       }
-      deletedEdges.delete(edgeId);
-
-      const restoredEdge: MindMapEdge = { ...snapshot.edge };
-      edges.set(restoredEdge.id, restoredEdge);
 
       let reparentedNode: MindMapNode | null = null;
       if (snapshot.clearedParent && target.parentNodeId === null) {
@@ -1297,7 +1294,8 @@ export function createMemoryBackendWithPreview({
         reparentedNode = { ...updated };
       }
 
-      return { edge: restoredEdge, reparentedNode };
+      deletedEdges.delete(edgeId);
+      return { edge: retainedEdge, reparentedNode };
     },
 
     async captureUrl(annotationId) {

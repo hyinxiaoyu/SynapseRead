@@ -1892,6 +1892,60 @@ describe('MindMapPane', () => {
       expect(document.activeElement).toBe(cardElement('a'));
     });
 
+    it('leaves IME composition Enter, Arrow, and Escape keys to the input method and submits on normal Enter afterward', () => {
+      const connectNodes = vi.fn(async () => {});
+      seed([node('a', 40, 40), node('b', 360, 40), node('c', 360, 220)], {
+        selectedNodeId: 'a',
+        connectNodes,
+      });
+      render(<MindMapPane open />);
+
+      const cardA = cardElement('a');
+      cardA.focus();
+      act(() => {
+        expect(runCommand('edit.linkCard', 'menu')).toBe(true);
+      });
+
+      const picker = screen.getByTestId('link-card-picker');
+      const input = within(picker).getByRole('combobox', { name: 'Choose a card to link to' });
+      const optionB = within(picker).getByRole('option', { name: /Card b/i });
+      const optionC = within(picker).getByRole('option', { name: /Card c/i });
+      expect(input).toHaveAttribute('aria-activedescendant', optionB.id);
+
+      // 1. Switching IME candidates with ArrowDown / ArrowUp during composition must not move list selection.
+      fireEvent.compositionStart(input);
+      fireEvent.keyDown(input, { key: 'ArrowDown', code: 'ArrowDown', isComposing: true });
+      fireEvent.keyDown(input, { key: 'ArrowUp', code: 'ArrowUp', isComposing: true });
+      expect(input).toHaveAttribute('aria-activedescendant', optionB.id);
+
+      // 2. Confirming IME candidate with Enter (standard `isComposing: true` and WebKit post-compositionend `keyCode: 229`) must not submit.
+      fireEvent.keyDown(input, { key: 'Enter', code: 'Enter', isComposing: true });
+      expect(connectNodes).not.toHaveBeenCalled();
+      expect(screen.getByTestId('link-card-picker')).toBeVisible();
+
+      fireEvent.compositionEnd(input);
+      fireEvent.keyDown(input, { key: 'Enter', code: 'Enter', isComposing: false, keyCode: 229 });
+      expect(connectNodes).not.toHaveBeenCalled();
+      expect(screen.getByTestId('link-card-picker')).toBeVisible();
+
+      // 3. Cancelling IME composition with Escape must not close the picker (even with window Escape layer active).
+      fireEvent.compositionStart(input);
+      fireEvent.keyDown(input, { key: 'Escape', code: 'Escape', isComposing: true });
+      expect(screen.getByTestId('link-card-picker')).toBeVisible();
+      fireEvent.keyDown(input, { key: 'Escape', code: 'Escape', isComposing: false, keyCode: 229 });
+      expect(screen.getByTestId('link-card-picker')).toBeVisible();
+      fireEvent.compositionEnd(input);
+
+      // 4. After composition ends, normal ArrowDown and Enter navigate and submit the chosen target.
+      fireEvent.keyDown(input, { key: 'ArrowDown', code: 'ArrowDown' });
+      expect(input).toHaveAttribute('aria-activedescendant', optionC.id);
+      fireEvent.keyDown(input, { key: 'Enter', code: 'Enter' });
+      expect(connectNodes).toHaveBeenCalledTimes(1);
+      expect(connectNodes).toHaveBeenCalledWith('a', 'c');
+      expect(screen.queryByTestId('link-card-picker')).toBeNull();
+      expect(document.activeElement).toBe(cardElement('a'));
+    });
+
     it('deletes a link via edge context menu, keeps card keys isolated from focused edges, and routes Cmd+Z to Undo Delete Link', () => {
       const edge: MindMapEdge = {
         id: 'edge-1',
