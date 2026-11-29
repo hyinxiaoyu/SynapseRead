@@ -44,12 +44,16 @@ async function excerptPhrase(page, phrase, expectedCount) {
 }
 
 async function clickableCardPoint(page, text) {
-  const pt = await page.evaluate(`(() => {
+  // Wait past React Flow's initial `visibility: hidden` pre-measure frame and any
+  // pan/fitView settling so `elementFromPoint` hits an uncovered point on the card.
+  const findExpr = `(() => {
+    const pane = document.querySelector('.react-flow')?.getBoundingClientRect();
     const el = [...document.querySelectorAll(${JSON.stringify(CARD_NODE)})].find((node) =>
       node.textContent?.includes(${JSON.stringify(text)}),
     );
-    if (!el) return null;
+    if (!pane || !el) return null;
     const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return null;
     const candidates = [
       { x: r.left + r.width * 0.35, y: r.top + r.height * 0.5 },
       { x: r.left + 28, y: r.top + r.height * 0.5 },
@@ -58,11 +62,16 @@ async function clickableCardPoint(page, text) {
     ];
     return (
       candidates.find((c) => {
+        if (c.x < pane.left || c.x > pane.right || c.y < pane.top || c.y > pane.bottom) {
+          return false;
+        }
         const hit = document.elementFromPoint(c.x, c.y);
         return hit && el.contains(hit) && !hit.closest('.react-flow__handle, button');
       }) ?? null
     );
-  })()`);
+  })()`;
+  await page.waitFor(`Boolean(${findExpr})`, `uncovered clickable point on card "${text}"`);
+  const pt = await page.evaluate(findExpr);
   assert(pt, `expected an uncovered clickable point on card "${text}"`);
   return pt;
 }

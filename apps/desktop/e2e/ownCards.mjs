@@ -294,20 +294,40 @@ export async function ownCardsFlow(page) {
   // 8. Delete the own card and Undo: child excerpt survives re-rooted, then Undo restores
   //    the own card and its edges without turning it into "Source removed".
   await page.evaluate(`document.querySelector('.react-flow__controls-fitview')?.click()`);
+  // Wait for Fit View (and any preceding reveal pan) to settle before measuring click coordinates.
+  await page.evaluate(`new Promise((resolve) => {
+    let last = '';
+    let stable = 0;
+    const step = () => {
+      const vp = document.querySelector('.react-flow__viewport')?.style.transform ?? '';
+      if (vp === last) stable += 1;
+      else { last = vp; stable = 0; }
+      if (stable >= 3) resolve();
+      else requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  })`);
   await page.waitFor(
     `(() => {
       const pane = document.querySelector('.react-flow')?.getBoundingClientRect();
       const card = ${cardByText('Why do habits stick?')};
-      return Boolean(
-        pane && card &&
+      if (!pane || !card) return false;
+      const inView =
         card.center.x > pane.left && card.center.x < pane.right &&
-        card.center.y > pane.top && card.center.y < pane.bottom,
-      );
+        card.center.y > pane.top && card.center.y < pane.bottom;
+      if (!inView) return false;
+      const hit = document.elementFromPoint(card.center.x, card.center.y);
+      const el = document.querySelector('.react-flow__node[data-id="' + card.id + '"]');
+      return Boolean(hit && el?.contains(hit));
     })()`,
     'Fit View to bring Why do habits stick? into view before delete',
   );
   const topicToDelete = await page.evaluate(cardByText('Why do habits stick?'));
   await page.click(topicToDelete.center);
+  await page.waitFor(
+    `Boolean(document.querySelector('.react-flow__node.selected[data-id="${topicToDelete.id}"]'))`,
+    'Why do habits stick? to become selected before Backspace',
+  );
   await page.press('Backspace');
   await page.waitFor(
     `document.querySelectorAll(${JSON.stringify(CARD_NODE)}).length === 4 &&
