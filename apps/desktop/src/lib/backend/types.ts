@@ -36,6 +36,7 @@ import type {
   PdfLayout,
   PlanProgress,
   ReadingPreferences,
+  ReanchorAnnotationInput,
   RelinkDocumentResult,
   RestoredAnnotation,
   RestoredCard,
@@ -133,6 +134,8 @@ export interface StudyBackend extends DocumentContentReader {
   createCardForAnnotation(input: CreateCardForAnnotationInput): Promise<CreatedCard>;
   createAnnotation(input: CreateAnnotationInput): Promise<Annotation>;
   updateAnnotation(annotationId: string, patch: AnnotationPatch): Promise<Annotation>;
+  /** Re-anchors an annotation onto a verified location in an updated file (#181). */
+  reanchorAnnotation(input: ReanchorAnnotationInput): Promise<Annotation>;
   /**
    * Deletes an annotation for the reader. Its id, card links, and capture are kept
    * until the next launch so `restoreAnnotation` can undo it exactly.

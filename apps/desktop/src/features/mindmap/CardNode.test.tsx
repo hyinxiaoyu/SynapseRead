@@ -583,4 +583,76 @@ describe('CardNode face content (#118)', () => {
     );
     expect(screen.getByText('Linkable card').closest('.w-60')?.className).toContain('opacity-60');
   });
+
+  it('shows Needs review on cards and Inspector excerpts when the source file changed and clears after verification or re-anchor (#181)', () => {
+    useStudySyncStore.setState({
+      documents: [
+        {
+          id: 'doc-drift',
+          title: 'notes',
+          filePath: '/books/notes.txt',
+          fileHash: 'hash-v2',
+          format: 'txt',
+          encoding: 'utf-8',
+          lastCursorAnchor: null,
+          createdAt: '2026-01-01T00:00:00Z',
+        },
+      ],
+      annotations: [
+        {
+          id: 'ann-drift',
+          documentId: 'doc-drift',
+          notebookId: 'nb-1',
+          anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 10, lineIndex: 0 },
+          excerptText: 'Original passage',
+          excerptImagePath: null,
+          note: null,
+          color: '#fde047',
+          style: 'highlight',
+          sourceFileHash: 'hash-v1',
+          createdAt: '2026-01-01T00:00:00Z',
+        },
+      ],
+      cards: [
+        {
+          id: 'card-drift',
+          notebookId: 'nb-1',
+          title: 'Original passage',
+          markdownNotes: '',
+          tags: [],
+          annotationIds: ['ann-drift'],
+          origin: 'excerpt',
+          createdAt: '2026-01-01T00:00:00Z',
+        },
+      ],
+      nodes: [
+        {
+          id: 'node-drift',
+          notebookId: 'nb-1',
+          cardId: 'card-drift',
+          parentNodeId: null,
+          posX: 0,
+          posY: 0,
+          isCollapsed: false,
+          style: null,
+        },
+      ],
+      selectedNodeId: 'node-drift',
+      anchorVerificationByDocumentId: {
+        'doc-drift': {
+          documentId: 'doc-drift',
+          fileHash: 'hash-v2',
+          mismatchedAnnotationIds: ['ann-drift'],
+          matchedAnnotationIds: [],
+          mismatchedBookmarkIds: [],
+          matchedBookmarkIds: [],
+        },
+      },
+    });
+
+    renderCard('node-drift', 'card-drift', true);
+    expect(screen.getByTestId('card-source-needs-review')).toHaveTextContent('Needs review');
+    expect(screen.getByTestId('inspector-excerpt-needs-review')).toHaveTextContent('Needs review');
+    expect(screen.getByText(/This passage changed when the file was updated/i)).toBeVisible();
+  });
 });

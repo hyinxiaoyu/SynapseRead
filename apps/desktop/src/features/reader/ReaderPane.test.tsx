@@ -1705,6 +1705,61 @@ describe('ReaderPane tab commands', () => {
     });
     expect(store().openDocumentIds).not.toContain(docId);
   });
+
+  it('explains changed-file recovery in plain words with highlight, bookmark, and card counts (#181)', async () => {
+    const store = useStudySyncStore.getState;
+    await act(() => store().initialize());
+    await openDocuments(['course-notes.txt']);
+    const docId = store().activeDocumentId as string;
+
+    // Create 2 highlights (1 of which backs a MindMap card) and 1 bookmark.
+    store().setSelection({
+      documentId: docId,
+      anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 5, lineIndex: 0 },
+      text: 'Alpha',
+      imagePng: null,
+    });
+    await act(() => store().createAnnotationFromSelection());
+    store().setSelection({
+      documentId: docId,
+      anchor: { format: 'txt', startByteOffset: 6, endByteOffset: 11, lineIndex: 1 },
+      text: 'Bravo',
+      imagePng: null,
+    });
+    await act(() => store().excerptSelection());
+    await act(() =>
+      store().addBookmark(
+        docId,
+        { format: 'txt', startByteOffset: 0, endByteOffset: 5, lineIndex: 0 },
+        'Line 1 · Alpha',
+      ),
+    );
+
+    act(() => {
+      useStudySyncStore.setState((state) => ({
+        documentSourceStatuses: {
+          ...state.documentSourceStatuses,
+          [docId]: {
+            documentId: docId,
+            state: 'changed',
+            currentFileHash: 'different-hash',
+            fileSizeBytes: 120,
+          },
+        },
+      }));
+    });
+
+    render(<ReaderPane />);
+    const dialog = screen.getByTestId('source-recovery-dialog');
+    expect(dialog).toHaveTextContent(/2 highlights, 1 bookmark, and 1 card/i);
+    expect(dialog).toHaveTextContent(
+      /Use updated file keeps everything and checks each highlight/i,
+    );
+    expect(dialog).toHaveTextContent(/marked for review/i);
+    expect(dialog).not.toHaveTextContent(/SHA-256/i);
+    expect(screen.getByTestId('confirm-changed-file-button')).toBeInTheDocument();
+    expect(screen.getByTestId('relink-file-button')).toBeInTheDocument();
+  });
 });
 
 describe('describeResumeLocation', () => {

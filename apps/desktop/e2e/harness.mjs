@@ -40,6 +40,7 @@ const MIME = {
 
 export function serveDist() {
   const { csp } = JSON.parse(readFileSync(TAURI_CONFIG, 'utf8')).app.security;
+  const overrides = [];
   const server = createServer((request, response) => {
     const { pathname } = new URL(request.url, 'http://localhost');
     const relative = normalize(decodeURIComponent(pathname)).replace(/^[/\\]+/, '') || 'index.html';
@@ -52,11 +53,30 @@ export function serveDist() {
     // As in Tauri, only documents carry the policy.
     const headers = { 'Content-Type': type };
     if (type === 'text/html') headers['Content-Security-Policy'] = csp;
-    response.writeHead(200, headers).end(readFileSync(file));
+    let body = readFileSync(file);
+    for (const override of overrides) {
+      const replacement = override(relative, body);
+      if (replacement != null) {
+        body = replacement;
+        break;
+      }
+    }
+    // Text fixtures can be mutated mid-flow (e.g. anchor drift tests), so never cache them.
+    if (extname(file) === '.txt') headers['Cache-Control'] = 'no-store';
+    response.writeHead(200, headers).end(body);
   });
   return new Promise((done) => {
     server.listen(0, '127.0.0.1', () => {
-      done({ url: `http://127.0.0.1:${server.address().port}/`, close: () => server.close() });
+      done({
+        url: `http://127.0.0.1:${server.address().port}/`,
+        addAssetOverride: (override) => {
+          overrides.push(override);
+        },
+        clearAssetOverrides: () => {
+          overrides.length = 0;
+        },
+        close: () => server.close(),
+      });
     });
   });
 }

@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { createMemoryBackend } from '@/lib/backend/memoryBackend';
+import { createMemoryBackend, type MemoryFile } from '@/lib/backend/memoryBackend';
 import type { FileDropEvent, StudyBackend } from '@/lib/backend/types';
 import { documentDisplayName } from '@/lib/documentTitles';
 import {
@@ -20,8 +20,12 @@ import {
 import {
   createStudySyncStore,
   DEFAULT_NOTEBOOK_TITLE,
+  isAnnotationNeedsReview,
+  isBookmarkNeedsReview,
+  isCardNeedsReview,
   nextNodePosition,
   selectBookmarks,
+  selectCardsNeedingReviewCount,
   selectDocumentAnnotations,
   selectHighlights,
   selectLatestUndoableDeletionKind,
@@ -7229,6 +7233,187 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
       expect(reloadedChild.posY).toBe(280);
       expect(reloadedChild.isCollapsed).toBe(true);
       expect(reloadedChild.parentNodeId).toBe(parent.node.id);
+    });
+  });
+
+  describe('contentChanged relink verification and re-anchoring (#181)', () => {
+    it('tracks needs-review status on contentChanged relinks, keeps identical relinks untouched, re-anchors, and restores on relink back', async () => {
+      const originalBytes = new TextEncoder().encode(
+        'Header line\nThe quick brown fox jumps.\nPack my box.\n',
+      );
+      const changedBytes = new TextEncoder().encode(
+        'Header line\nInserted preface line.\nThe quick brown fox jumps.\nPack my box.\n',
+      );
+      let currentBytes = originalBytes;
+      const library: Record<string, MemoryFile> = {
+        '/books/notes.txt': async () => currentBytes,
+        '/books/notes-renamed.txt': async () => originalBytes,
+      };
+      const backend = createMemoryBackend({ library });
+      const customStore = createStudySyncStore(backend);
+      const state = customStore.getState;
+      await state().initialize();
+      await state().openDocument();
+      const docId = state().activeDocumentId!;
+      const originalHash = state().documents.find((d) => d.id === docId)!.fileHash;
+
+      // Create an independent highlight, a MindMap card excerpt, and a bookmark on the original file.
+      state().setSelection({
+        documentId: docId,
+        anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 11, lineIndex: 0 },
+        text: 'Header line',
+        imagePng: null,
+        locationLabel: 'Line 1',
+        sourceFileHash: originalHash,
+      });
+      const unchangedAnn = (await state().createAnnotationFromSelection())!;
+      state().setSelection({
+        documentId: docId,
+        anchor: { format: 'txt', startByteOffset: 12, endByteOffset: 38, lineIndex: 1 },
+        text: 'The quick brown fox jumps.',
+        imagePng: null,
+        locationLabel: 'Line 2',
+        sourceFileHash: originalHash,
+      });
+      await state().excerptSelection();
+      const cardAnn = state().annotations.find((a) => a.id !== unchangedAnn.id)!;
+      const card = state().cards[0]!;
+      const bookmark = (await state().addBookmark(
+        docId,
+        { format: 'txt', startByteOffset: 12, endByteOffset: 38, lineIndex: 1 },
+        'Line 2 · The quick brown fox jumps.',
+      ))!;
+
+      expect(unchangedAnn.sourceFileHash).toBe(originalHash);
+      expect(cardAnn.sourceFileHash).toBe(originalHash);
+      expect(bookmark.sourceFileHash).toBe(originalHash);
+
+      // 1. Relink to identical content (renamed file) -> contentChanged is false, nothing needs review.
+      const identicalRelink = await state().relinkDocument(docId, false);
+      expect(identicalRelink?.contentChanged).toBe(false);
+      expect(
+        isAnnotationNeedsReview(cardAnn, state().documents, state().anchorVerificationByDocumentId),
+      ).toBe(false);
+      expect(
+        isBookmarkNeedsReview(bookmark, state().documents, state().anchorVerificationByDocumentId),
+      ).toBe(false);
+
+      // 2. Mutate file bytes and confirm in place -> contentChanged is true.
+      // Relink back to `/books/notes.txt` first (picker cycles) after mutating bytes.
+      currentBytes = changedBytes;
+      const changedRelink = await state().relinkDocument(docId, false);
+      expect(changedRelink?.contentChanged).toBe(true);
+      const changedHash = changedRelink!.document.fileHash;
+      expect(changedHash).not.toBe(originalHash);
+
+      // Before reader reports verification, cross-hash items default to needing review.
+      expect(
+        isAnnotationNeedsReview(
+          state().annotations.find((a) => a.id === cardAnn.id)!,
+          state().documents,
+          state().anchorVerificationByDocumentId,
+        ),
+      ).toBe(true);
+      expect(
+        isCardNeedsReview(
+          card,
+          state().annotations,
+          state().documents,
+          state().anchorVerificationByDocumentId,
+        ),
+      ).toBe(true);
+      expect(
+        selectCardsNeedingReviewCount(
+          state().cards,
+          state().annotations,
+          state().documents,
+          state().anchorVerificationByDocumentId,
+        ),
+      ).toBe(1);
+
+      // Stale hash report is ignored.
+      state().reportAnchorVerification({
+        documentId: docId,
+        fileHash: 'wrong-hash',
+        mismatchedAnnotationIds: [],
+        matchedAnnotationIds: [unchangedAnn.id, cardAnn.id],
+        mismatchedBookmarkIds: [],
+        matchedBookmarkIds: [bookmark.id],
+      });
+      expect(state().anchorVerificationByDocumentId[docId]).toBeUndefined();
+
+      // Reader reports unchangedAnn matched while cardAnn and bookmark mismatched.
+      state().reportAnchorVerification({
+        documentId: docId,
+        fileHash: changedHash,
+        mismatchedAnnotationIds: [cardAnn.id],
+        matchedAnnotationIds: [unchangedAnn.id],
+        mismatchedBookmarkIds: [bookmark.id],
+        matchedBookmarkIds: [],
+      });
+      expect(
+        isAnnotationNeedsReview(
+          state().annotations.find((a) => a.id === unchangedAnn.id)!,
+          state().documents,
+          state().anchorVerificationByDocumentId,
+        ),
+      ).toBe(false);
+      expect(
+        isAnnotationNeedsReview(
+          state().annotations.find((a) => a.id === cardAnn.id)!,
+          state().documents,
+          state().anchorVerificationByDocumentId,
+        ),
+      ).toBe(true);
+      expect(
+        isBookmarkNeedsReview(
+          state().bookmarks[0]!,
+          state().documents,
+          state().anchorVerificationByDocumentId,
+        ),
+      ).toBe(true);
+
+      // 3. Re-anchoring cardAnn updates its anchor, locationLabel, sourceFileHash, and clears needs-review.
+      const reanchored = await state().reanchorAnnotation(
+        cardAnn.id,
+        { format: 'txt', startByteOffset: 35, endByteOffset: 61, lineIndex: 2 },
+        'Line 3',
+        changedHash,
+      );
+      expect(reanchored).toBe(true);
+      const updatedCardAnn = state().annotations.find((a) => a.id === cardAnn.id)!;
+      expect(updatedCardAnn.sourceFileHash).toBe(changedHash);
+      expect(updatedCardAnn.locationLabel).toBe('Line 3');
+      expect(
+        isCardNeedsReview(
+          card,
+          state().annotations,
+          state().documents,
+          state().anchorVerificationByDocumentId,
+        ),
+      ).toBe(false);
+      expect(
+        selectCardsNeedingReviewCount(
+          state().cards,
+          state().annotations,
+          state().documents,
+          state().anchorVerificationByDocumentId,
+        ),
+      ).toBe(0);
+
+      // 4. Relinking back to original bytes restores untouched bookmark immediately.
+      currentBytes = originalBytes;
+      const restoredRelink = await state().relinkDocument(docId, true);
+      expect(restoredRelink?.contentChanged).toBe(true);
+      expect(restoredRelink?.document.fileHash).toBe(originalHash);
+      expect(state().anchorVerificationByDocumentId[docId]).toBeUndefined();
+      expect(
+        isBookmarkNeedsReview(
+          state().bookmarks[0]!,
+          state().documents,
+          state().anchorVerificationByDocumentId,
+        ),
+      ).toBe(false);
     });
   });
 });

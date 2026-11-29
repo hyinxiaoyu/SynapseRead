@@ -153,6 +153,7 @@ export function createTauriBackend(): StudyBackend {
     createAnnotation: (input) => invoke<Annotation>('create_annotation', { input }),
     updateAnnotation: (annotationId, patch) =>
       invoke<Annotation>('update_annotation', { annotationId, patch }),
+    reanchorAnnotation: (input) => invoke<Annotation>('reanchor_annotation', { input }),
     deleteAnnotation: (annotationId) => invoke('delete_annotation', { annotationId }),
     restoreAnnotation: (annotationId) =>
       invoke<RestoredAnnotation>('restore_annotation', { annotationId }),

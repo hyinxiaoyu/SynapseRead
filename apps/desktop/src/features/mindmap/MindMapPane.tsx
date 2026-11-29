@@ -44,6 +44,7 @@ import {
 import { registerBeforeCloseFlush } from '@/lib/flushBeforeClose';
 import { formatCardSource } from '@/lib/sourceAttribution';
 import {
+  selectCardsNeedingReviewCount,
   selectLatestUndoableDeletion,
   selectLatestUndoableDeletionKind,
   useStudySyncStore,
@@ -399,6 +400,14 @@ export function MindMapPane({
   const cardById = useMemo(() => new Map(cards.map((card) => [card.id, card])), [cards]);
   const nodeById = useMemo(() => new Map(nodes.map((node) => [node.id, node])), [nodes]);
 
+  const cardsNeedingReviewCount = useStudySyncStore((state) =>
+    selectCardsNeedingReviewCount(
+      state.cards,
+      state.annotations,
+      state.documents,
+      state.anchorVerificationByDocumentId,
+    ),
+  );
   const activeLinkingSourceNode = useMemo(
     () => (open && linkingSourceNodeId ? (nodeById.get(linkingSourceNodeId) ?? null) : null),
     [open, linkingSourceNodeId, nodeById],
@@ -1039,6 +1048,16 @@ export function MindMapPane({
         <RevealOnRequest open={open} />
         <FlowBridge screenToFlowRef={screenToFlowRef} />
       </ReactFlow>
+      {cardsNeedingReviewCount > 0 && (
+        <div
+          role="status"
+          data-testid="mindmap-needs-review-count"
+          className="pointer-events-none absolute top-2 right-2 z-20 rounded-md border border-destructive/30 bg-background/95 px-2.5 py-1 text-xs font-medium text-destructive shadow-xs backdrop-blur-xs"
+        >
+          {cardsNeedingReviewCount}{' '}
+          {cardsNeedingReviewCount === 1 ? 'card source needs' : 'card sources need'} review
+        </div>
+      )}
       {activeLinkingSourceNode && (
         <LinkCardPicker
           sourceTitle={cardById.get(activeLinkingSourceNode.cardId)?.title ?? ''}

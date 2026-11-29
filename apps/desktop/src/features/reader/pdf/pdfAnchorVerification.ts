@@ -1,0 +1,257 @@
+import { doesPdfExcerptMatch, needsHashVerification } from '@/features/reader/anchorVerification';
+import {
+  buildSearchSnippet,
+  type DocumentSearchResultItem,
+  findSearchMatches,
+  type SearchOptions,
+} from '@/features/reader/DocumentSearch';
+import type { PdfDocumentHandle, PdfPageText } from '@/features/reader/pdf/pdfEngine';
+import { mergeLineRects } from '@/features/reader/pdf/pdfGeometry';
+import type {
+  AnchorVerificationStatus,
+  Annotation,
+  Bookmark,
+  NormalizedRect,
+  PdfAnchor,
+  ReanchorSuggestion,
+} from '@/types/domain';
+
+export interface PdfSearchMatch extends DocumentSearchResultItem {
+  pageIndex: number;
+  rects: readonly NormalizedRect[];
+}
+
+const asPdfAnchor = (anchor: { format: string } | null | undefined): PdfAnchor | null =>
+  anchor?.format === 'pdf' ? (anchor as PdfAnchor) : null;
+
+/** Searches one PDF page's extracted runs and maps matches back to normalized rects. */
+export function searchPdfPage(
+  pageText: PdfPageText,
+  query: string,
+  options: SearchOptions,
+): PdfSearchMatch[] {
+  let fullText = '';
+  const spans: { start: number; end: number; rect: NormalizedRect }[] = [];
+  let prevHadEOL = false;
+
+  for (const run of pageText.runs) {
+    if (
+      fullText.length > 0 &&
+      prevHadEOL &&
+      !fullText.endsWith(' ') &&
+      !fullText.endsWith('\n') &&
+      !run.text.startsWith(' ')
+    ) {
+      fullText += '\n';
+    }
+    const start = fullText.length;
+    fullText += run.text;
+    const end = fullText.length;
+    spans.push({ start, end, rect: run.rect });
+    prevHadEOL = Boolean(run.hasEOL);
+  }
+
+  const rawMatches = findSearchMatches(fullText, query, options);
+  return rawMatches.map(({ start, end }, matchIndex) => {
+    const rawRects: NormalizedRect[] = [];
+    for (const span of spans) {
+      if (span.end <= start || span.start >= end) continue;
+      const overlapStart = Math.max(start, span.start) - span.start;
+      const overlapEnd = Math.min(end, span.end) - span.start;
+      const spanLen = Math.max(span.end - span.start, 1);
+      const x = Math.min(1, Math.max(0, span.rect.x + span.rect.width * (overlapStart / spanLen)));
+      const width = Math.min(
+        1 - x,
+        Math.max(0.004, span.rect.width * ((overlapEnd - overlapStart) / spanLen)),
+      );
+      rawRects.push({
+        x,
+        y: span.rect.y,
+        width,
+        height: span.rect.height,
+      });
+    }
+    const rects = mergeLineRects(rawRects);
+    const snippet = buildSearchSnippet(fullText, start, end);
+    return {
+      id: `pdf-${pageText.pageIndex}-${matchIndex}`,
+      pageIndex: pageText.pageIndex,
+      rects: rects.length > 0 ? rects : [{ x: 0.1, y: 0.1, width: 0.2, height: 0.02 }],
+      locationLabel: `Page ${pageText.pageIndex + 1}`,
+      ...snippet,
+    };
+  });
+}
+
+function extractRectText(pageText: PdfPageText, rect: NormalizedRect, padX: number): string {
+  const left = Math.max(0, rect.x - padX);
+  const right = Math.min(1, rect.x + rect.width + padX);
+  const rectBottom = rect.y + rect.height;
+
+  const overlapping = pageText.runs
+    .filter((run) => {
+      const box = run.rect;
+      const boxBottom = box.y + box.height;
+      const verticalOverlap = Math.min(rectBottom, boxBottom) - Math.max(rect.y, box.y);
+      const minHeight = Math.min(rect.height, box.height);
+      const centerY = box.y + box.height / 2;
+      const verticallyAligned =
+        (minHeight > 0 && verticalOverlap >= minHeight * 0.4) ||
+        (centerY >= rect.y - rect.height * 0.15 && centerY <= rectBottom + rect.height * 0.15);
+      if (!verticallyAligned) return false;
+      return box.x <= right && box.x + box.width >= left;
+    })
+    .sort((a, b) => a.rect.x - b.rect.x);
+
+  const parts: string[] = [];
+  for (const run of overlapping) {
+    const box = run.rect;
+    const chars = Array.from(run.text);
+    if (chars.length === 0) continue;
+    const step = box.width / chars.length;
+    let taken = '';
+    for (let index = 0; index < chars.length; index += 1) {
+      const center = box.x + step * (index + 0.5);
+      if (center >= left && center <= right) {
+        taken += chars[index] as string;
+      }
+    }
+    if (taken) parts.push(taken);
+  }
+  return parts.join('');
+}
+
+/** Extracts tight and slightly padded text under every rect/span of a PDF anchor. */
+export function extractPdfAnchorText(
+  pageTexts: ReadonlyMap<number, PdfPageText>,
+  anchor: PdfAnchor,
+): { tight: string; padded: string } | null {
+  const spans =
+    anchor.pageSpans && anchor.pageSpans.length > 0
+      ? anchor.pageSpans
+      : [{ pageIndex: anchor.pageIndex, rects: anchor.rects }];
+  const tightParts: string[] = [];
+  const paddedParts: string[] = [];
+  for (const span of spans) {
+    const pageText = pageTexts.get(span.pageIndex);
+    if (!pageText) return null;
+    for (const rect of span.rects) {
+      const tight = extractRectText(pageText, rect, 0);
+      const padded = extractRectText(pageText, rect, 0.015);
+      if (tight) tightParts.push(tight);
+      if (padded) paddedParts.push(padded);
+    }
+  }
+  return {
+    tight: tightParts.join(' '),
+    padded: paddedParts.join(' '),
+  };
+}
+
+/** Verifies a PDF annotation against the loaded `engine` when its `sourceFileHash` changed (#181). */
+export async function verifyPdfAnnotation(
+  engine: PdfDocumentHandle,
+  documentFileHash: string,
+  annotation: Annotation,
+  getPageTextCached: (pageIndex: number) => Promise<PdfPageText | null>,
+): Promise<AnchorVerificationStatus> {
+  if (!needsHashVerification(annotation.sourceFileHash, documentFileHash)) {
+    return 'matched';
+  }
+  const anchor = asPdfAnchor(annotation.anchor);
+  if (!anchor) return 'needs_review';
+  const spans =
+    anchor.pageSpans && anchor.pageSpans.length > 0
+      ? anchor.pageSpans
+      : [{ pageIndex: anchor.pageIndex, rects: anchor.rects }];
+  if (spans.some((span) => span.pageIndex < 0 || span.pageIndex >= engine.pageCount)) {
+    return 'needs_review';
+  }
+  if (!annotation.excerptText || annotation.excerptText.trim() === '') {
+    // Area/image captures cannot be verified by text comparison after file content changes.
+    return 'needs_review';
+  }
+  if (!engine.getPageText) return 'needs_review';
+
+  const pageTexts = new Map<number, PdfPageText>();
+  for (const span of spans) {
+    if (pageTexts.has(span.pageIndex)) continue;
+    const text = await getPageTextCached(span.pageIndex);
+    if (!text) return 'needs_review';
+    pageTexts.set(span.pageIndex, text);
+  }
+  const extracted = extractPdfAnchorText(pageTexts, anchor);
+  if (!extracted) return 'needs_review';
+  return doesPdfExcerptMatch(extracted.tight, extracted.padded, annotation.excerptText)
+    ? 'matched'
+    : 'needs_review';
+}
+
+/** PDF bookmarks hold only a page index and label, so any changed file marks them for review. */
+export function verifyPdfBookmark(
+  documentFileHash: string,
+  bookmark: Bookmark,
+): AnchorVerificationStatus {
+  return needsHashVerification(bookmark.sourceFileHash, documentFileHash)
+    ? 'needs_review'
+    : 'matched';
+}
+
+/** Searches PDF pages (nearest to original page first) for a mismatched annotation's text (#181). */
+export async function findPdfReanchorSuggestion(
+  engine: PdfDocumentHandle,
+  anchor: PdfAnchor,
+  excerptText: string | null,
+  getPageTextCached: (pageIndex: number) => Promise<PdfPageText | null>,
+  formatLocation: (pageIndex: number) => string,
+  isCancelled: () => boolean,
+): Promise<ReanchorSuggestion | null> {
+  if (!engine.getPageText || !excerptText || excerptText.trim() === '') return null;
+  const pageOrder: number[] = [];
+  for (let index = 0; index < engine.pageCount; index += 1) pageOrder.push(index);
+  pageOrder.sort(
+    (a, b) => Math.abs(a - anchor.pageIndex) - Math.abs(b - anchor.pageIndex) || a - b,
+  );
+
+  const originalY = anchor.rects[0]?.y ?? 0;
+  const searchPass = async (options: SearchOptions): Promise<PdfSearchMatch | null> => {
+    let best: PdfSearchMatch | null = null;
+    let bestPageDist = Number.POSITIVE_INFINITY;
+    let bestYDist = Number.POSITIVE_INFINITY;
+    for (const pageIndex of pageOrder) {
+      if (isCancelled()) return null;
+      const pageDist = Math.abs(pageIndex - anchor.pageIndex);
+      if (pageDist > bestPageDist) break;
+      const pageText = await getPageTextCached(pageIndex);
+      if (!pageText || isCancelled()) continue;
+      const matches = searchPdfPage(pageText, excerptText, options);
+      for (const match of matches) {
+        const yDist = Math.abs((match.rects[0]?.y ?? 0) - originalY);
+        if (pageDist < bestPageDist || (pageDist === bestPageDist && yDist < bestYDist)) {
+          best = match;
+          bestPageDist = pageDist;
+          bestYDist = yDist;
+        }
+      }
+    }
+    return best;
+  };
+
+  let exact = true;
+  let match = await searchPass({ caseSensitive: true, matchDiacritics: true });
+  if (!match && !isCancelled()) {
+    exact = false;
+    match = await searchPass({ caseSensitive: false, matchDiacritics: false });
+  }
+  if (!match || isCancelled()) return null;
+
+  return {
+    anchor: {
+      format: 'pdf',
+      pageIndex: match.pageIndex,
+      rects: [...match.rects],
+    },
+    locationLabel: formatLocation(match.pageIndex),
+    exact,
+  };
+}

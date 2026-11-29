@@ -280,6 +280,13 @@ export class TxtTextModel {
     };
   }
 
+  /** Converts a UTF-16 unit range into source-file byte offsets (ADR 0002). */
+  anchorForRange(startUnit: number, endUnit: number): TxtAnchor | null {
+    if (endUnit <= startUnit || startUnit < 0 || endUnit > this.units) return null;
+    const anchor = this.anchor(startUnit, endUnit);
+    return anchor.startByteOffset < anchor.endByteOffset ? anchor : null;
+  }
+
   /**
    * Turns a selected range into an anchor and its excerpt text. Line breaks at
    * the edges are dropped (a triple-click ends on the next row). Returns `null`

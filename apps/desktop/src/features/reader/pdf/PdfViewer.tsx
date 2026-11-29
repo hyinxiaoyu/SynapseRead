@@ -33,6 +33,12 @@ import {
   localHighlights,
   useAnnotationsController,
 } from '@/features/reader/AnnotationsPanel';
+import {
+  BOOKMARK_CHANGED_MESSAGE,
+  formatNeedsReviewSummary,
+  needsHashVerification,
+  PASSAGE_CHANGED_MESSAGE,
+} from '@/features/reader/anchorVerification';
 import { AppearanceMenu, useAppearancePanel } from '@/features/reader/appearance/AppearancePopover';
 import {
   PAPER_CURL_PALETTES,
@@ -59,9 +65,6 @@ import { useFocusPageOnActivate } from '@/features/reader/focusPage';
 import { useGoToField } from '@/features/reader/GoToField';
 import { ReaderNotice, ReaderPopoverLayer } from '@/features/reader/ReaderNotice';
 import {
-  buildSearchSnippet,
-  type DocumentSearchResultItem,
-  findSearchMatches,
   SEARCH_HIGHLIGHT_COLOR,
   SEARCH_HIGHLIGHT_ID,
   SEARCH_MATCH_COLOR,
@@ -115,6 +118,7 @@ import { useMarkupToolbar, useReaderCommands } from '@/features/reader/useReader
 import { cn, describeError } from '@/lib/utils';
 import {
   DEFAULT_READING_PREFERENCES,
+  type AnchorVerificationStatus,
   type Annotation,
   type AnnotationStyle,
   type Bookmark,
@@ -130,6 +134,7 @@ import {
   type ReaderHighlight,
   type ReaderSelection,
   type ReadingPreferences,
+  type ReanchorSuggestion,
 } from '@/types/domain';
 
 import {
@@ -151,6 +156,13 @@ import {
   unrotateNormalizedRect,
   noteMarkerPoint,
 } from './pdfGeometry';
+import {
+  findPdfReanchorSuggestion,
+  type PdfSearchMatch,
+  searchPdfPage,
+  verifyPdfAnnotation,
+  verifyPdfBookmark,
+} from './pdfAnchorVerification';
 import { isNoteMarker, linkLabel, textNearDestination } from './pdfLinkPeek';
 import {
   formatPdfPageRange,
@@ -389,68 +401,7 @@ interface PdfReturnLocation {
   fraction: number;
 }
 
-export interface PdfSearchMatch extends DocumentSearchResultItem {
-  pageIndex: number;
-  rects: readonly NormalizedRect[];
-}
-
-function searchPdfPage(
-  pageText: PdfPageText,
-  query: string,
-  options: SearchOptions,
-): PdfSearchMatch[] {
-  let fullText = '';
-  const spans: { start: number; end: number; rect: NormalizedRect }[] = [];
-  let prevHadEOL = false;
-
-  for (const run of pageText.runs) {
-    if (
-      fullText.length > 0 &&
-      prevHadEOL &&
-      !fullText.endsWith(' ') &&
-      !fullText.endsWith('\n') &&
-      !run.text.startsWith(' ')
-    ) {
-      fullText += '\n';
-    }
-    const start = fullText.length;
-    fullText += run.text;
-    const end = fullText.length;
-    spans.push({ start, end, rect: run.rect });
-    prevHadEOL = Boolean(run.hasEOL);
-  }
-
-  const rawMatches = findSearchMatches(fullText, query, options);
-  return rawMatches.map(({ start, end }, matchIndex) => {
-    const rawRects: NormalizedRect[] = [];
-    for (const span of spans) {
-      if (span.end <= start || span.start >= end) continue;
-      const overlapStart = Math.max(start, span.start) - span.start;
-      const overlapEnd = Math.min(end, span.end) - span.start;
-      const spanLen = Math.max(span.end - span.start, 1);
-      const x = Math.min(1, Math.max(0, span.rect.x + span.rect.width * (overlapStart / spanLen)));
-      const width = Math.min(
-        1 - x,
-        Math.max(0.004, span.rect.width * ((overlapEnd - overlapStart) / spanLen)),
-      );
-      rawRects.push({
-        x,
-        y: span.rect.y,
-        width,
-        height: span.rect.height,
-      });
-    }
-    const rects = mergeLineRects(rawRects);
-    const snippet = buildSearchSnippet(fullText, start, end);
-    return {
-      id: `pdf-${pageText.pageIndex}-${matchIndex}`,
-      pageIndex: pageText.pageIndex,
-      rects: rects.length > 0 ? rects : [{ x: 0.1, y: 0.1, width: 0.2, height: 0.02 }],
-      locationLabel: `Page ${pageText.pageIndex + 1}`,
-      ...snippet,
-    };
-  });
-}
+export type { PdfSearchMatch };
 
 function runCancellable(start: () => Cancellable): () => void {
   const task = start();
@@ -993,6 +944,8 @@ function PdfPages({
   canExcerpt,
   excerptTargetTitle,
   onClearExcerptTarget,
+  onAnchorVerificationChange,
+  onReanchorAnnotation,
 }: { engine: PdfDocumentHandle; sourceFileHash: string } & Omit<
   DocumentViewerProps<'pdf'>,
   'content'
@@ -2005,14 +1958,192 @@ function PdfPages({
       scrollToPageOffset(target.pageIndex, offsetWithin(target.pageIndex, target.fraction));
   };
 
+  // ---- Anchor verification after content-changing relinks (#181) -----------
+
+  const [passageChangedNotice, setPassageChangedNotice] = useState<{
+    message: string;
+    targetTab: 'notes' | 'bookmarks';
+  } | null>(null);
+  const [reviewNoticeDismissedHash, setReviewNoticeDismissedHash] = useState<string | null>(null);
+  const crossHashAnnotations = useMemo(
+    () =>
+      (annotations ?? []).filter((annotation) =>
+        needsHashVerification(annotation.sourceFileHash, sourceFileHash),
+      ),
+    [annotations, sourceFileHash],
+  );
+  const crossHashBookmarks = useMemo(
+    () =>
+      (bookmarks ?? []).filter((bookmark) =>
+        needsHashVerification(bookmark.sourceFileHash, sourceFileHash),
+      ),
+    [bookmarks, sourceFileHash],
+  );
+  const verificationKey = useMemo(
+    () =>
+      `${sourceFileHash}|${crossHashAnnotations.map((a) => `${a.id}:${a.sourceFileHash ?? ''}`).join(',')}|${crossHashBookmarks.map((b) => `${b.id}:${b.sourceFileHash ?? ''}`).join(',')}`,
+    [sourceFileHash, crossHashAnnotations, crossHashBookmarks],
+  );
+  const [pdfVerificationState, setPdfVerificationState] = useState<{
+    key: string;
+    statuses: ReadonlyMap<string, AnchorVerificationStatus>;
+    suggestions: ReadonlyMap<string, ReanchorSuggestion | null>;
+  }>({
+    key: '',
+    statuses: new Map(),
+    suggestions: new Map(),
+  });
+
+  useEffect(() => {
+    if (crossHashAnnotations.length === 0 && crossHashBookmarks.length === 0) return;
+
+    let cancelled = false;
+    const pageTextCache = new Map<number, Promise<PdfPageText | null>>();
+    const getPageTextCached = (pageIndex: number): Promise<PdfPageText | null> => {
+      if (!engine.getPageText || pageIndex < 0 || pageIndex >= engine.pageCount) {
+        return Promise.resolve(null);
+      }
+      let pending = pageTextCache.get(pageIndex);
+      if (!pending) {
+        pending = engine.getPageText(pageIndex).catch(() => null);
+        pageTextCache.set(pageIndex, pending);
+      }
+      return pending;
+    };
+
+    void (async () => {
+      const statuses = new Map<string, AnchorVerificationStatus>();
+      const mismatchedAnnotationIds: string[] = [];
+      const matchedAnnotationIds: string[] = [];
+
+      for (const annotation of crossHashAnnotations) {
+        if (cancelled) return;
+        const status = await verifyPdfAnnotation(
+          engine,
+          sourceFileHash,
+          annotation,
+          getPageTextCached,
+        );
+        if (cancelled) return;
+        statuses.set(annotation.id, status);
+        if (status === 'needs_review') mismatchedAnnotationIds.push(annotation.id);
+        else if (status === 'matched') matchedAnnotationIds.push(annotation.id);
+      }
+
+      const mismatchedBookmarkIds: string[] = [];
+      const matchedBookmarkIds: string[] = [];
+      for (const bookmark of crossHashBookmarks) {
+        const status = verifyPdfBookmark(sourceFileHash, bookmark);
+        if (status === 'needs_review') mismatchedBookmarkIds.push(bookmark.id);
+        else if (status === 'matched') matchedBookmarkIds.push(bookmark.id);
+      }
+
+      if (cancelled) return;
+      setPdfVerificationState({
+        key: verificationKey,
+        statuses: new Map(statuses),
+        suggestions: new Map(),
+      });
+      onAnchorVerificationChange?.({
+        documentId,
+        fileHash: sourceFileHash,
+        mismatchedAnnotationIds,
+        matchedAnnotationIds,
+        mismatchedBookmarkIds,
+        matchedBookmarkIds,
+      });
+
+      // Compute optional re-anchor suggestions for mismatched text annotations without blocking verification.
+      const suggestions = new Map<string, ReanchorSuggestion | null>();
+      for (const annotation of crossHashAnnotations) {
+        if (cancelled) return;
+        if (statuses.get(annotation.id) !== 'needs_review') continue;
+        const pdfAnchor = asPdfAnchor(annotation.anchor);
+        if (!pdfAnchor) continue;
+        const suggestion = await findPdfReanchorSuggestion(
+          engine,
+          pdfAnchor,
+          annotation.excerptText,
+          getPageTextCached,
+          (pageIndex) => formatPdfLocationLabel(pageIndex, pageIndex, pageLabels, outlineNodes),
+          () => cancelled,
+        );
+        if (cancelled) return;
+        suggestions.set(annotation.id, suggestion);
+      }
+      if (!cancelled && suggestions.size > 0) {
+        setPdfVerificationState((current) =>
+          current.key === verificationKey
+            ? { ...current, suggestions: new Map(suggestions) }
+            : current,
+        );
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    engine,
+    documentId,
+    sourceFileHash,
+    verificationKey,
+    crossHashAnnotations,
+    crossHashBookmarks,
+    pageLabels,
+    outlineNodes,
+    onAnchorVerificationChange,
+  ]);
+
+  const pdfVerificationSettled =
+    (crossHashAnnotations.length === 0 && crossHashBookmarks.length === 0) ||
+    pdfVerificationState.key === verificationKey;
+
+  const annotationStatusOf = useCallback(
+    (annotation: Annotation): AnchorVerificationStatus => {
+      if (!needsHashVerification(annotation.sourceFileHash, sourceFileHash)) return 'matched';
+      if (pdfVerificationState.key !== verificationKey) return 'checking';
+      return pdfVerificationState.statuses.get(annotation.id) ?? 'checking';
+    },
+    [pdfVerificationState, verificationKey, sourceFileHash],
+  );
+
+  const annotationStatusById = useMemo(() => {
+    const map = new Map<string, AnchorVerificationStatus>();
+    for (const annotation of annotations ?? []) {
+      map.set(annotation.id, annotationStatusOf(annotation));
+    }
+    return map;
+  }, [annotations, annotationStatusOf]);
+
+  const mismatchedAnnotationCount = useMemo(
+    () =>
+      (annotations ?? []).filter((annotation) => annotationStatusOf(annotation) === 'needs_review')
+        .length,
+    [annotations, annotationStatusOf],
+  );
+
+  const mismatchedBookmarkCount = useMemo(
+    () =>
+      (bookmarks ?? []).filter(
+        (bookmark) => verifyPdfBookmark(sourceFileHash, bookmark) === 'needs_review',
+      ).length,
+    [bookmarks, sourceFileHash],
+  );
+
   const navigateToBookmark = useCallback(
     (bookmark: Bookmark) => {
+      if (verifyPdfBookmark(sourceFileHash, bookmark) === 'needs_review') {
+        setPassageChangedNotice({ message: BOOKMARK_CHANGED_MESSAGE, targetTab: 'bookmarks' });
+        return;
+      }
       const pdfAnchor = asPdfAnchor(bookmark.anchor);
       if (!pdfAnchor || pdfAnchor.pageIndex < 0 || pdfAnchor.pageIndex >= engine.pageCount) {
         setMissedJump(true);
         return;
       }
       setMissedJump(false);
+      setPassageChangedNotice(null);
       const targetFraction = pdfAnchor.rects[0]?.y ?? 0;
       const previous = currentReturnLocation();
       if (
@@ -2023,7 +2154,14 @@ function PdfPages({
       }
       scrollToPageOffset(pdfAnchor.pageIndex, offsetWithin(pdfAnchor.pageIndex, targetFraction));
     },
-    [pushHistory, currentReturnLocation, engine.pageCount, offsetWithin, scrollToPageOffset],
+    [
+      sourceFileHash,
+      pushHistory,
+      currentReturnLocation,
+      engine.pageCount,
+      offsetWithin,
+      scrollToPageOffset,
+    ],
   );
 
   const bookmarksController = useBookmarksController<'pdf'>({
@@ -2048,11 +2186,14 @@ function PdfPages({
       return pdfAnchor !== null && pdfAnchor.pageIndex === currentPageIndex;
     },
     isStaleBookmark: (bookmark) => {
+      if (verifyPdfBookmark(sourceFileHash, bookmark) === 'needs_review') return false;
       const pdfAnchor = asPdfAnchor(bookmark.anchor);
       return (
         pdfAnchor === null || pdfAnchor.pageIndex < 0 || pdfAnchor.pageIndex >= engine.pageCount
       );
     },
+    isNeedsReviewBookmark: (bookmark) =>
+      verifyPdfBookmark(sourceFileHash, bookmark) === 'needs_review',
     onSelectBookmark: navigateToBookmark,
   });
 
@@ -2121,7 +2262,11 @@ function PdfPages({
 
   const jumpAnchor = asPdfAnchor(jumpRequest?.anchor);
   const jumpNonce = jumpRequest?.nonce ?? null;
-  const jumpExists = jumpAnchor !== null && jumpAnchor.pageIndex < engine.pageCount;
+  const jumpStatus = jumpRequest
+    ? (annotationStatusById.get(jumpRequest.annotationId) ?? 'matched')
+    : 'matched';
+  const jumpExists =
+    jumpStatus === 'matched' && jumpAnchor !== null && jumpAnchor.pageIndex < engine.pageCount;
   const jumpReady = jumpExists && sizes.length > jumpAnchor.pageIndex && width > 0;
   const [searchPulsing, setSearchPulsing] = useState(false);
   const searchPulseTimerRef = useRef<number | null>(null);
@@ -2130,12 +2275,17 @@ function PdfPages({
 
   const navigateToAnnotation = useCallback(
     (annotation: Annotation) => {
+      if (annotationStatusOf(annotation) === 'needs_review') {
+        setPassageChangedNotice({ message: PASSAGE_CHANGED_MESSAGE, targetTab: 'notes' });
+        return;
+      }
       const pdfAnchor = asPdfAnchor(annotation.anchor);
       if (!pdfAnchor || pdfAnchor.pageIndex < 0 || pdfAnchor.pageIndex >= engine.pageCount) {
         setMissedJump(true);
         return;
       }
       setMissedJump(false);
+      setPassageChangedNotice(null);
       const targetFraction = pdfAnchor.rects[0]?.y ?? 0;
       const previous = currentReturnLocation();
       if (
@@ -2156,7 +2306,14 @@ function PdfPages({
         setAnnotationPulsingId(null);
       }, PULSE_MS);
     },
-    [pushHistory, currentReturnLocation, engine.pageCount, offsetWithin, scrollToPageOffset],
+    [
+      annotationStatusOf,
+      pushHistory,
+      currentReturnLocation,
+      engine.pageCount,
+      offsetWithin,
+      scrollToPageOffset,
+    ],
   );
 
   const clearSelectionAfterAnnotate = useCallback(() => {
@@ -2195,6 +2352,7 @@ function PdfPages({
     canExcerpt,
     excerptTargetTitle,
     isStaleAnnotation: (annotation) => {
+      if (annotationStatusOf(annotation) === 'needs_review') return false;
       const pdfAnchor = asPdfAnchor(annotation.anchor);
       if (!pdfAnchor) return true;
       if (pdfAnchor.pageSpans && pdfAnchor.pageSpans.length > 0) {
@@ -2204,6 +2362,20 @@ function PdfPages({
       }
       return pdfAnchor.pageIndex < 0 || pdfAnchor.pageIndex >= engine.pageCount;
     },
+    isNeedsReviewAnnotation: (annotation) => annotationStatusOf(annotation) === 'needs_review',
+    getReanchorSuggestion: (annotation) =>
+      pdfVerificationState.key === verificationKey
+        ? (pdfVerificationState.suggestions.get(annotation.id) ?? null)
+        : null,
+    onReanchorAnnotation: onReanchorAnnotation
+      ? (annotationId, suggestion) =>
+          onReanchorAnnotation(
+            annotationId,
+            suggestion.anchor,
+            suggestion.locationLabel,
+            sourceFileHash,
+          )
+      : undefined,
     onSelectAnnotation: navigateToAnnotation,
   });
 
@@ -2339,9 +2511,15 @@ function PdfPages({
 
   const activeSearchMatch = search.activeMatch;
   const effectiveHighlights = useMemo(() => {
-    if (annotations !== undefined) return highlights;
-    return [...highlights, ...localHighlights(annotationsController.annotations)];
-  }, [annotations, annotationsController.annotations, highlights]);
+    const raw =
+      annotations !== undefined
+        ? highlights
+        : [...highlights, ...localHighlights(annotationsController.annotations)];
+    // Never paint a highlight that is still being verified or no longer matches (#181).
+    return raw.filter(
+      (highlight) => (annotationStatusById.get(highlight.annotationId) ?? 'matched') === 'matched',
+    );
+  }, [annotations, annotationsController.annotations, highlights, annotationStatusById]);
 
   // Captures are excerpted from the toolbar; the popover is for selected text.
   const getSelectionRect = useCallback(() => selectionViewportRect(scrollRef.current), []);
@@ -2403,6 +2581,14 @@ function PdfPages({
 
   useEffect(() => {
     if (jumpNonce === null) return;
+    if (jumpStatus === 'checking') return;
+    if (jumpStatus === 'needs_review') {
+      const timer = window.setTimeout(() => {
+        setPassageChangedNotice({ message: PASSAGE_CHANGED_MESSAGE, targetTab: 'notes' });
+        onJumpHandled(jumpNonce);
+      }, 0);
+      return () => window.clearTimeout(timer);
+    }
     if (jumpExists) {
       if (!jumpReady) return;
       const timer = window.setTimeout(() => onJumpHandled(jumpNonce), PULSE_MS);
@@ -2413,7 +2599,7 @@ function PdfPages({
       onJumpHandled(jumpNonce);
     }, 0);
     return () => window.clearTimeout(timer);
-  }, [jumpNonce, jumpExists, jumpReady, onJumpHandled]);
+  }, [jumpNonce, jumpStatus, jumpExists, jumpReady, onJumpHandled]);
 
   // ---- Commands -----------------------------------------------------------
 
@@ -3541,6 +3727,42 @@ function PdfPages({
                 That excerpt is on a page this file does not have. The file may have changed.
               </ReaderNotice>
             )}
+            {passageChangedNotice && (
+              <ReaderNotice
+                tone="warning"
+                testId="passage-changed-notice"
+                onDismiss={() => setPassageChangedNotice(null)}
+                action={{
+                  label:
+                    passageChangedNotice.targetTab === 'notes'
+                      ? 'Review highlights'
+                      : 'Review bookmarks',
+                  onClick: () => {
+                    const target = passageChangedNotice.targetTab;
+                    setPassageChangedNotice(null);
+                    navigator.show(target);
+                  },
+                }}
+              >
+                {passageChangedNotice.message}
+              </ReaderNotice>
+            )}
+            {pdfVerificationSettled &&
+              reviewNoticeDismissedHash !== sourceFileHash &&
+              (mismatchedAnnotationCount > 0 || mismatchedBookmarkCount > 0) && (
+                <ReaderNotice
+                  tone="warning"
+                  testId="anchor-review-notice"
+                  onDismiss={() => setReviewNoticeDismissedHash(sourceFileHash)}
+                  action={{
+                    label: 'Review',
+                    onClick: () =>
+                      navigator.show(mismatchedAnnotationCount > 0 ? 'notes' : 'bookmarks'),
+                  }}
+                >
+                  {formatNeedsReviewSummary(mismatchedAnnotationCount, mismatchedBookmarkCount)}
+                </ReaderNotice>
+              )}
           </ReaderPopoverLayer>
           {/*
             The scrollbar is always present. If it appeared once page sizes loaded, the pane

@@ -46,6 +46,8 @@ const engineState = vi.hoisted(() => ({
   metadataTitle: null as string | null,
   /** Runs added to a page's text, such as a footnote marker. */
   extraRuns: new Map<number, PdfPageText['runs']>(),
+  /** Optional full override for a page's runs, for testing changed PDF content (#181). */
+  overrideRuns: new Map<number, PdfPageText['runs']>(),
 }));
 
 const PNG = 'iVBORw0KGgoAAAA';
@@ -81,6 +83,10 @@ vi.mock('./pdfEngine', () => ({
       getPageText: async (pageIndex: number): Promise<PdfPageText> => {
         if (engineState.pageTextGate) {
           await engineState.pageTextGate();
+        }
+        const overridden = engineState.overrideRuns.get(pageIndex);
+        if (overridden) {
+          return { pageIndex, runs: overridden };
         }
         return {
           pageIndex,
@@ -192,6 +198,10 @@ function Harness({
       onDeleteAnnotation={(id) => void state.removeAnnotation(id)}
       canUndoAnnotationDelete={state.deletedAnnotationHistory.length > 0}
       onUndoAnnotationDelete={() => void state.undoRemoveAnnotation()}
+      onAnchorVerificationChange={state.reportAnchorVerification}
+      onReanchorAnnotation={(annotationId, anchor, locationLabel, expectedFileHash) =>
+        state.reanchorAnnotation(annotationId, anchor, locationLabel, expectedFileHash)
+      }
       {...(onDocumentTitle ? { onDocumentTitle } : {})}
     />
   );
@@ -253,6 +263,7 @@ describe('PdfViewer', () => {
     engineState.pageLabelsGate = null;
     engineState.metadataTitle = null;
     engineState.extraRuns = new Map();
+    engineState.overrideRuns = new Map();
     engineState.outline = [
       {
         id: 'outline-0',
@@ -3460,6 +3471,148 @@ describe('PdfViewer', () => {
         expect(persisted.cards[0]?.title).toBe('Figure · p. 1');
         viewer.unmount();
       }
+    });
+  });
+
+  describe('anchor drift protection and recovery (#181)', () => {
+    it('suppresses mismatched highlights, captures, and bookmarks after a content-changing relink, guards jumps, and re-anchors on request', async () => {
+      let pdfBytes = new Uint8Array([1, 2, 3]);
+      const backend = createMemoryBackend({
+        library: { '/books/paper.pdf': async () => pdfBytes },
+      });
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      await store.getState().openDocument();
+      const documentId = store.getState().activeDocumentId as string;
+      const oldHash = store.getState().documents.find((d) => d.id === documentId)!.fileHash;
+
+      // Seed an unchanged text highlight on page 0, a shifted text card excerpt on page 0,
+      // an area capture on page 0, and a bookmark on page 0 (all stamped with oldHash).
+      store.getState().setSelection({
+        documentId,
+        anchor: {
+          format: 'pdf',
+          pageIndex: 0,
+          rects: [{ x: 0.1, y: 0.2, width: 0.5, height: 0.03 }],
+        },
+        text: 'First line of page 0',
+        imagePng: null,
+        locationLabel: 'p. 1',
+        sourceFileHash: oldHash,
+      });
+      const unchangedAnn = (await store.getState().createAnnotationFromSelection())!;
+
+      store.getState().setSelection({
+        documentId,
+        anchor: {
+          format: 'pdf',
+          pageIndex: 0,
+          rects: [{ x: 0.1, y: 0.4, width: 0.6, height: 0.03 }],
+        },
+        text: 'Second line of page 0',
+        imagePng: null,
+        locationLabel: 'p. 1',
+        sourceFileHash: oldHash,
+      });
+      await store.getState().excerptSelection();
+      const shiftedAnn = store
+        .getState()
+        .annotations.find((a) => a.excerptText === 'Second line of page 0')!;
+      const cardNodeId = store.getState().nodes[0]!.id;
+
+      store.getState().setSelection({
+        documentId,
+        anchor: {
+          format: 'pdf',
+          pageIndex: 0,
+          rects: [{ x: 0.2, y: 0.6, width: 0.3, height: 0.15 }],
+        },
+        text: null,
+        imagePng: PNG,
+        locationLabel: 'p. 1',
+        sourceFileHash: oldHash,
+      });
+      const captureAnn = (await store.getState().createAnnotationFromSelection())!;
+
+      await store.getState().addBookmark(
+        documentId,
+        {
+          format: 'pdf',
+          pageIndex: 0,
+          rects: [{ x: 0, y: 0, width: 1, height: 0.001 }],
+        },
+        'Page 1',
+      );
+
+      // Update the PDF: line 1 on page 0 stays put, line 2 on page 0 changed, and the old
+      // "Second line of page 0" text moved onto page 1.
+      pdfBytes = new Uint8Array([9, 8, 7]);
+      engineState.overrideRuns.set(0, [
+        {
+          text: 'First line of page 0',
+          rect: { x: 0.1, y: 0.2, width: 0.5, height: 0.03 },
+          hasEOL: true,
+        },
+        {
+          text: 'Totally rewritten paragraph',
+          rect: { x: 0.1, y: 0.4, width: 0.6, height: 0.03 },
+        },
+      ]);
+      engineState.overrideRuns.set(1, [
+        {
+          text: 'Second line of page 0',
+          rect: { x: 0.1, y: 0.3, width: 0.6, height: 0.03 },
+        },
+      ]);
+
+      const relinked = await act(() => store.getState().relinkDocument(documentId, true));
+      expect(relinked?.contentChanged).toBe(true);
+
+      const viewer = render(<Harness store={store} documentId={documentId} />);
+      await pageElement(0);
+
+      // Wait for verification to settle: only the unchanged highlight is painted on page 0.
+      await waitFor(() => {
+        const report = store.getState().anchorVerificationByDocumentId[documentId];
+        expect(report?.matchedAnnotationIds).toEqual([unchangedAnn.id]);
+        expect(report?.mismatchedAnnotationIds).toEqual(
+          expect.arrayContaining([shiftedAnn.id, captureAnn.id]),
+        );
+        expect(report?.mismatchedBookmarkIds).toHaveLength(1);
+      });
+
+      const page0 = await pageElement(0);
+      expect(page0.querySelector(`[data-annotation-id="${unchangedAnn.id}"]`)).not.toBeNull();
+      expect(page0.querySelector(`[data-annotation-id="${shiftedAnn.id}"]`)).toBeNull();
+      expect(page0.querySelector(`[data-annotation-id="${captureAnn.id}"]`)).toBeNull();
+
+      // Jumping from the shifted card shows the passage-changed notice instead of pulsing.
+      act(() => store.getState().jumpToNode(cardNodeId));
+      expect(await screen.findByTestId('passage-changed-notice')).toHaveTextContent(
+        /This passage changed/i,
+      );
+
+      // Highlights & Notes counts 2 needing review and offers to re-anchor the moved text to page 2.
+      fireEvent.click(screen.getByTestId('sidebar-toggle'));
+      fireEvent.click(screen.getByTestId('navigator-tab-notes'));
+      expect(await screen.findByTestId('annotations-needs-review-count')).toHaveTextContent(
+        '2 need review',
+      );
+      const reanchorBtn = await screen.findByTestId('annotation-reanchor-button');
+      expect(reanchorBtn).toHaveTextContent(/Update highlight/);
+
+      await act(async () => {
+        fireEvent.click(reanchorBtn);
+      });
+      await waitFor(() => {
+        const updated = store.getState().annotations.find((a) => a.id === shiftedAnn.id)!;
+        expect(updated.anchor.format).toBe('pdf');
+        if (updated.anchor.format === 'pdf') {
+          expect(updated.anchor.pageIndex).toBe(1);
+        }
+        expect(updated.sourceFileHash).toBe(relinked!.document.fileHash);
+      });
+      viewer.unmount();
     });
   });
 });

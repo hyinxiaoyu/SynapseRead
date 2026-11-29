@@ -26,6 +26,7 @@ export interface UseBookmarksOptions<F extends DocumentFormat> {
   getCurrentLocation: () => { anchor: AnchorOf<F>; label: string } | null;
   isActiveBookmark?: (bookmark: Bookmark) => boolean;
   isStaleBookmark?: (bookmark: Bookmark) => boolean;
+  isNeedsReviewBookmark?: (bookmark: Bookmark) => boolean;
   onSelectBookmark: (bookmark: Bookmark) => void;
 }
 
@@ -40,6 +41,7 @@ export interface BookmarksController {
   undoRemove: () => void;
   isBookmarkActive: (bookmark: Bookmark) => boolean;
   isBookmarkStale: (bookmark: Bookmark) => boolean;
+  isBookmarkNeedsReview?: (bookmark: Bookmark) => boolean;
 }
 
 export function useBookmarksController<F extends DocumentFormat>({
@@ -50,6 +52,7 @@ export function useBookmarksController<F extends DocumentFormat>({
   getCurrentLocation,
   isActiveBookmark,
   isStaleBookmark,
+  isNeedsReviewBookmark,
   onSelectBookmark,
 }: UseBookmarksOptions<F>): BookmarksController {
   const [localBookmarks, setLocalBookmarks] = useState<Bookmark[]>([]);
@@ -68,6 +71,12 @@ export function useBookmarksController<F extends DocumentFormat>({
   const isBookmarkStale = useCallback(
     (bookmark: Bookmark): boolean => (isStaleBookmark ? isStaleBookmark(bookmark) : false),
     [isStaleBookmark],
+  );
+
+  const isBookmarkNeedsReview = useCallback(
+    (bookmark: Bookmark): boolean =>
+      isNeedsReviewBookmark ? isNeedsReviewBookmark(bookmark) : false,
+    [isNeedsReviewBookmark],
   );
 
   const currentMatchedBookmark = effectiveBookmarks.find((bookmark) => isBookmarkActive(bookmark));
@@ -149,6 +158,7 @@ export function useBookmarksController<F extends DocumentFormat>({
     undoRemove,
     isBookmarkActive,
     isBookmarkStale,
+    isBookmarkNeedsReview,
   };
 }
 
@@ -213,70 +223,100 @@ export function BookmarksList({
     onRemoved?.();
   };
 
+  const needsReviewCount = controller.bookmarks.filter((bookmark) =>
+    Boolean(controller.isBookmarkNeedsReview?.(bookmark)),
+  ).length;
+
   return (
-    <ol
-      {...roving.listProps}
-      aria-label="Bookmarks"
-      data-testid="bookmarks-list"
-      data-arrow-keys=""
-      className="min-h-0 flex-1 overflow-y-auto px-1.5 py-1"
-    >
-      {shown.map((bookmark, index) => {
-        const active = controller.isBookmarkActive(bookmark);
-        const stale = controller.isBookmarkStale(bookmark);
-        return (
-          <li
-            key={bookmark.id}
-            data-testid="bookmark-item"
-            className="group/row flex items-center gap-0.5"
+    <div className="flex min-h-0 flex-1 flex-col">
+      {needsReviewCount > 0 && (
+        <div className="flex h-7 shrink-0 items-center gap-1.5 border-b px-3 text-[11px] text-muted-foreground">
+          <span data-testid="bookmarks-count">
+            {controller.bookmarks.length}{' '}
+            {controller.bookmarks.length === 1 ? 'bookmark' : 'bookmarks'}
+          </span>
+          <span
+            data-testid="bookmarks-needs-review-count"
+            className="shrink-0 rounded border border-destructive/40 bg-background px-1.5 text-[10px] font-medium text-destructive"
           >
-            <button
-              type="button"
-              data-roving-row=""
-              data-testid="bookmark-jump-button"
-              tabIndex={roving.tabIndexFor(index)}
-              aria-current={active ? 'location' : undefined}
-              aria-keyshortcuts="Backspace"
-              title={bookmark.label}
-              onFocus={() => roving.onRowFocus(index)}
-              onClick={() => controller.selectBookmark(bookmark)}
-              onKeyDown={(event) => {
-                if (roving.onRowKeyDown(event, index)) return;
-                if (isDeleteKey(event)) {
-                  event.preventDefault();
-                  remove(bookmark, index, event.currentTarget);
-                }
-              }}
-              className={rowClassName(active)}
+            {needsReviewCount} {needsReviewCount === 1 ? 'needs' : 'need'} review
+          </span>
+        </div>
+      )}
+      <ol
+        {...roving.listProps}
+        aria-label="Bookmarks"
+        data-testid="bookmarks-list"
+        data-arrow-keys=""
+        className="min-h-0 flex-1 overflow-y-auto px-1.5 py-1"
+      >
+        {shown.map((bookmark, index) => {
+          const active = controller.isBookmarkActive(bookmark);
+          const needsReview = controller.isBookmarkNeedsReview?.(bookmark) ?? false;
+          const stale = controller.isBookmarkStale(bookmark);
+          return (
+            <li
+              key={bookmark.id}
+              data-testid="bookmark-item"
+              className="group/row flex items-center gap-0.5"
             >
-              <span className="flex min-w-0 items-center gap-1.5">
-                <span
-                  data-testid="bookmark-label"
-                  className={`line-clamp-2 min-w-0 break-words ${active ? 'font-semibold' : ''}`}
-                >
-                  {bookmark.label}
-                </span>
-                {stale && (
+              <button
+                type="button"
+                data-roving-row=""
+                data-testid="bookmark-jump-button"
+                tabIndex={roving.tabIndexFor(index)}
+                aria-current={active ? 'location' : undefined}
+                aria-keyshortcuts="Backspace"
+                title={bookmark.label}
+                onFocus={() => roving.onRowFocus(index)}
+                onClick={() => controller.selectBookmark(bookmark)}
+                onKeyDown={(event) => {
+                  if (roving.onRowKeyDown(event, index)) return;
+                  if (isDeleteKey(event)) {
+                    event.preventDefault();
+                    remove(bookmark, index, event.currentTarget);
+                  }
+                }}
+                className={rowClassName(active)}
+              >
+                <span className="flex min-w-0 items-center gap-1.5">
                   <span
-                    data-testid="bookmark-stale"
-                    className="shrink-0 rounded bg-destructive/15 px-1.5 py-0.5 text-[10px] font-medium text-destructive"
+                    data-testid="bookmark-label"
+                    className={`line-clamp-2 min-w-0 break-words ${active ? 'font-semibold' : ''}`}
                   >
-                    Stale
+                    {bookmark.label}
                   </span>
-                )}
-              </span>
-              <span className="text-[11px] text-muted-foreground">
-                {formatShortDate(bookmark.createdAt)}
-              </span>
-            </button>
-            <RowDeleteButton
-              label={`Remove bookmark ${bookmark.label}`}
-              testId="bookmark-remove-button"
-              onDelete={(from) => remove(bookmark, index, from)}
-            />
-          </li>
-        );
-      })}
-    </ol>
+                  {needsReview ? (
+                    <span
+                      data-testid="bookmark-needs-review"
+                      className="shrink-0 rounded border border-destructive/40 bg-background px-1.5 py-0.5 text-[10px] font-medium text-destructive"
+                    >
+                      Needs review
+                    </span>
+                  ) : (
+                    stale && (
+                      <span
+                        data-testid="bookmark-stale"
+                        className="shrink-0 rounded border border-destructive/40 bg-background px-1.5 py-0.5 text-[10px] font-medium text-destructive"
+                      >
+                        Stale
+                      </span>
+                    )
+                  )}
+                </span>
+                <span className="text-[11px] text-muted-foreground">
+                  {formatShortDate(bookmark.createdAt)}
+                </span>
+              </button>
+              <RowDeleteButton
+                label={`Remove bookmark ${bookmark.label}`}
+                testId="bookmark-remove-button"
+                onDelete={(from) => remove(bookmark, index, from)}
+              />
+            </li>
+          );
+        })}
+      </ol>
+    </div>
   );
 }

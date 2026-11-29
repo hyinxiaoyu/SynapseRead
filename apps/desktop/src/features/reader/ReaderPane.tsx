@@ -598,11 +598,33 @@ function ExcerptButton({
   );
 }
 
+function formatRecoveryRecordCounts(
+  highlightsCount: number,
+  bookmarksCount: number,
+  cardsCount: number,
+): string | null {
+  const parts: string[] = [];
+  if (highlightsCount > 0) {
+    parts.push(`${highlightsCount} ${highlightsCount === 1 ? 'highlight' : 'highlights'}`);
+  }
+  if (bookmarksCount > 0) {
+    parts.push(`${bookmarksCount} ${bookmarksCount === 1 ? 'bookmark' : 'bookmarks'}`);
+  }
+  if (cardsCount > 0) {
+    parts.push(`${cardsCount} ${cardsCount === 1 ? 'card' : 'cards'}`);
+  }
+  if (parts.length === 0) return null;
+  if (parts.length === 1) return parts[0] ?? null;
+  if (parts.length === 2) return `${parts[0]} and ${parts[1]}`;
+  return `${parts.slice(0, -1).join(', ')}, and ${parts.at(-1)}`;
+}
+
 function SourceRecoveryDialog({
   document,
   status,
   annotations,
   bookmarksCount,
+  linkedCardsCount,
   onRelinkFile,
   onConfirmChangedInPlace,
   onCloseTab,
@@ -611,12 +633,18 @@ function SourceRecoveryDialog({
   status: DocumentSourceStatus;
   annotations: readonly Annotation[];
   bookmarksCount: number;
+  linkedCardsCount: number;
   onRelinkFile: () => void;
   onConfirmChangedInPlace: () => void;
   onCloseTab: () => void;
 }) {
   const isMissing = status.state === 'missing';
   const displayTitle = documentDisplayName(document);
+  const recordCounts = formatRecoveryRecordCounts(
+    annotations.length,
+    bookmarksCount,
+    linkedCardsCount,
+  );
   return (
     <div
       role="alert"
@@ -633,8 +661,12 @@ function SourceRecoveryDialog({
         </h3>
         <p className="text-xs text-muted-foreground">
           {isMissing
-            ? 'The source file was moved, renamed, or deleted. Relink it to continue reading. Your saved notes, highlights, and MindMap cards are preserved.'
-            : 'The file content no longer matches the SHA-256 fingerprint recorded when your notes were created. Stale anchors are never silently applied to a changed file.'}
+            ? recordCounts
+              ? `The file was moved, renamed, or deleted. Relink file… lets you locate it again — your ${recordCounts} are kept safely.`
+              : 'The file was moved, renamed, or deleted. Relink file… lets you locate it again.'
+            : recordCounts
+              ? `This file changed after you made ${recordCounts} here. Use updated file keeps everything and checks each highlight and bookmark against the new text — any that no longer match are marked for review instead of painted on different text. Relink file… lets you choose the original file or another copy.`
+              : 'This file changed since you last opened it. Use updated file opens the new version, or choose Relink file… to pick another copy.'}
         </p>
         <p className="font-mono text-[11px] break-all text-muted-foreground">
           Path: {document.filePath}
@@ -666,7 +698,8 @@ function SourceRecoveryDialog({
           className="w-full max-w-lg rounded-md border bg-muted/20 p-3 text-left text-xs"
         >
           <p className="mb-1.5 font-medium text-foreground">
-            Preserved study records ({annotations.length} annotations, {bookmarksCount} bookmarks)
+            Saved records kept (
+            {recordCounts ?? `${annotations.length} highlights, ${bookmarksCount} bookmarks`})
           </p>
           {annotations.length > 0 && (
             <ul className="max-h-40 divide-y overflow-y-auto">
@@ -748,6 +781,7 @@ function DocumentTab({
     (state) => state.createAnnotationFromSelection,
   );
   const updateAnnotation = useStudySyncStore((state) => state.updateAnnotation);
+  const reanchorAnnotation = useStudySyncStore((state) => state.reanchorAnnotation);
   const removeAnnotation = useStudySyncStore((state) => state.removeAnnotation);
   const undoRemoveAnnotation = useStudySyncStore((state) => state.undoRemoveAnnotation);
   const jumpRequest = useStudySyncStore((state) =>
@@ -757,6 +791,7 @@ function DocumentTab({
   const completeJump = useStudySyncStore((state) => state.completeJump);
   const reportCursor = useStudySyncStore((state) => state.reportCursor);
   const reportDocumentTitle = useStudySyncStore((state) => state.reportDocumentTitle);
+  const reportAnchorVerification = useStudySyncStore((state) => state.reportAnchorVerification);
   const immersive = useStudySyncStore((state) => state.immersive);
   const isExcerpting = useStudySyncStore((state) => state.isExcerpting);
   const excerptingAnnotationIdsList = useStudySyncStore((state) => state.excerptingAnnotationIds);
@@ -776,6 +811,11 @@ function DocumentTab({
     () => new Set(cards.flatMap((card) => card.annotationIds)),
     [cards],
   );
+  const documentLinkedCardsCount = useMemo(() => {
+    const docAnnotationIds = new Set(documentAnnotations.map((annotation) => annotation.id));
+    if (docAnnotationIds.size === 0) return 0;
+    return cards.filter((card) => card.annotationIds.some((id) => docAnnotationIds.has(id))).length;
+  }, [cards, documentAnnotations]);
   const excerptingAnnotationIds = useMemo(
     () => new Set(excerptingAnnotationIdsList),
     [excerptingAnnotationIdsList],
@@ -871,6 +911,7 @@ function DocumentTab({
         status={sourceStatus}
         annotations={documentAnnotations}
         bookmarksCount={bookmarks.length}
+        linkedCardsCount={documentLinkedCardsCount}
         onRelinkFile={() => void relinkDocument(document.id, false)}
         onConfirmChangedInPlace={() => void relinkDocument(document.id, true)}
         onCloseTab={onCloseTab}
@@ -925,6 +966,8 @@ function DocumentTab({
         excerptTargetTitle={nestingTargetTitle}
         onClearExcerptTarget={onClearNestingTarget}
         onDocumentTitle={onDocumentTitle}
+        onAnchorVerificationChange={reportAnchorVerification}
+        onReanchorAnnotation={reanchorAnnotation}
       />
       <UnmountSentinel key={`sentinel:${document.id}:${relinkedNonce}`} documentId={document.id} />
     </ReaderPopoverSlotProvider>

@@ -9,7 +9,7 @@ import { ESCAPE_LAYER, useEscapeLayer } from '@/features/commands/escape';
 import { runCommand } from '@/features/commands/registry';
 import { registerBeforeCloseFlush } from '@/lib/flushBeforeClose';
 import { formatAnnotationSource } from '@/lib/sourceAttribution';
-import { useStudySyncStore } from '@/stores/useStudySyncStore';
+import { isAnnotationNeedsReview, useStudySyncStore } from '@/stores/useStudySyncStore';
 import {
   isSourceRemovedCard,
   type Annotation,
@@ -146,6 +146,9 @@ function CardEditor({
 }) {
   const annotations = useStudySyncStore((state) => state.annotations);
   const documents = useStudySyncStore((state) => state.documents);
+  const anchorVerificationByDocumentId = useStudySyncStore(
+    (state) => state.anchorVerificationByDocumentId,
+  );
   const updateCard = useStudySyncStore((state) => state.updateCard);
   const jumpToNode = useStudySyncStore((state) => state.jumpToNode);
   const inspectRequest = useStudySyncStore((state) => state.inspectRequest);
@@ -355,6 +358,11 @@ function CardEditor({
           )}
           {excerpts.map((annotation) => {
             const sourceLabel = formatAnnotationSource(annotation, documents);
+            const excerptNeedsReview = isAnnotationNeedsReview(
+              annotation,
+              documents,
+              anchorVerificationByDocumentId,
+            );
             return (
               <div
                 key={annotation.id}
@@ -362,18 +370,35 @@ function CardEditor({
                 className="flex items-start gap-1.5 rounded-md bg-muted p-2"
               >
                 <div className="flex min-w-0 flex-1 flex-col gap-1">
-                  {sourceLabel && (
-                    <p
-                      data-testid="inspector-excerpt-source"
-                      className="text-[11px] leading-snug break-words text-muted-foreground"
-                    >
-                      {sourceLabel}
-                    </p>
+                  {(sourceLabel || excerptNeedsReview) && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {sourceLabel && (
+                        <p
+                          data-testid="inspector-excerpt-source"
+                          className="text-[11px] leading-snug break-words text-muted-foreground"
+                        >
+                          {sourceLabel}
+                        </p>
+                      )}
+                      {excerptNeedsReview && (
+                        <span
+                          data-testid="inspector-excerpt-needs-review"
+                          className="rounded border border-destructive/40 bg-background px-1.5 py-0.5 text-[10px] font-medium text-destructive"
+                        >
+                          Needs review
+                        </span>
+                      )}
+                    </div>
                   )}
                   {annotation.excerptImagePath ? (
                     <ExcerptImage annotation={annotation} />
                   ) : (
                     <p className="text-xs break-words">{annotation.excerptText}</p>
+                  )}
+                  {excerptNeedsReview && (
+                    <p className="text-[11px] text-muted-foreground">
+                      This passage changed when the file was updated.
+                    </p>
                   )}
                 </div>
                 <Button

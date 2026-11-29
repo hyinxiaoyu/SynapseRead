@@ -96,6 +96,10 @@ function Harness({
       onUndoAnnotationDelete={() => void state.undoRemoveAnnotation()}
       onExcerptSelection={() => void state.excerptSelection()}
       canExcerpt={!state.isExcerpting}
+      onAnchorVerificationChange={state.reportAnchorVerification}
+      onReanchorAnnotation={(annotationId, anchor, locationLabel, expectedFileHash) =>
+        state.reanchorAnnotation(annotationId, anchor, locationLabel, expectedFileHash)
+      }
     />
   );
 }
@@ -2026,6 +2030,149 @@ describe('TxtViewer', () => {
       expect(second.store.getState().annotations[0]?.locationLabel).toBe(
         'Chapter 1: Arrival · Line 3',
       );
+    });
+  });
+
+  describe('anchor drift protection and recovery (#181)', () => {
+    it('never paints shifted highlights after a content-changing relink, lists them for review, guards jumps, re-anchors to new byte offsets, and restores on relink back', async () => {
+      const originalText = [
+        'Header stays fixed.',
+        '',
+        'The quick brown fox jumps over the lazy dog.',
+        'Pack my box with five dozen liquor jugs.',
+        '',
+      ].join('\n');
+      const updatedText = [
+        'Header stays fixed.',
+        '',
+        'Preface: this line was added after the highlights were made.',
+        'The quick brown fox jumps over the lazy dog.',
+        'Pack my box with five dozen liquor jugs.',
+        '',
+      ].join('\n');
+      const originalBytes = new TextEncoder().encode(originalText);
+      const updatedBytes = new TextEncoder().encode(updatedText);
+      let activeBytes = originalBytes;
+
+      const backend = createMemoryBackend({
+        library: { '/books/notes.txt': async () => activeBytes },
+      });
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      await store.getState().openDocument();
+      const documentId = store.getState().activeDocumentId as string;
+
+      const view = render(<Harness store={store} documentId={documentId} />);
+      await segmentWith('Header stays fixed.');
+
+      // 1. Highlight line 1 (will stay in place) and excerpt line 3 (will shift), plus bookmark line 3.
+      await selectText('Header stays fixed.');
+      await act(() => store.getState().createAnnotationFromSelection());
+      await selectText('The quick brown fox jumps over the lazy dog.');
+      await act(() => store.getState().excerptSelection());
+      const shiftedAnn = store
+        .getState()
+        .annotations.find((a) => a.excerptText === 'The quick brown fox jumps over the lazy dog.')!;
+      const cardNodeId = store.getState().nodes[0]!.id;
+
+      await act(() =>
+        store
+          .getState()
+          .addBookmark(
+            documentId,
+            shiftedAnn.anchor,
+            'Line 3 · The quick brown fox jumps over the lazy dog.',
+          ),
+      );
+
+      // Both highlights paint cleanly on the original file.
+      await waitFor(() => {
+        const paintedTexts = [...scroller().querySelectorAll('[data-annotation-id]')].map(
+          (el) => el.textContent,
+        );
+        expect(paintedTexts).toContain('Header stays fixed.');
+        expect(paintedTexts).toContain('The quick brown fox jumps over the lazy dog.');
+      });
+
+      // 2. Mutate the file bytes and relink in place (`Use updated file`).
+      activeBytes = updatedBytes;
+      const relinked = await act(() => store.getState().relinkDocument(documentId, true));
+      expect(relinked?.contentChanged).toBe(true);
+
+      // Remount the viewer as ReaderPane does when `relinkedNonce` increments.
+      view.rerender(<Harness key="relinked-1" store={store} documentId={documentId} />);
+      await segmentWith('Preface: this line was added after the highlights were made.');
+
+      // Unchanged highlight still paints; shifted highlight does NOT paint wrong text.
+      await waitFor(() => {
+        const paintedTexts = [...scroller().querySelectorAll('[data-annotation-id]')].map(
+          (el) => el.textContent,
+        );
+        expect(paintedTexts).toEqual(['Header stays fixed.']);
+      });
+
+      // Store received the verification report.
+      await waitFor(() => {
+        const report = store.getState().anchorVerificationByDocumentId[documentId];
+        expect(report?.mismatchedAnnotationIds).toEqual([shiftedAnn.id]);
+        expect(report?.mismatchedBookmarkIds).toHaveLength(1);
+      });
+
+      // Jump from the affected card explains why instead of landing on wrong text or pulsing.
+      act(() => store.getState().jumpToNode(cardNodeId));
+      expect(await screen.findByTestId('passage-changed-notice')).toHaveTextContent(
+        /This passage changed/i,
+      );
+      expect(scroller().querySelector('.anchor-pulse')).toBeNull();
+
+      // Open Highlights & Notes: shifted highlight is listed as Needs review with a re-anchor button.
+      fireEvent.click(screen.getByTestId('sidebar-toggle'));
+      fireEvent.click(screen.getByTestId('navigator-tab-notes'));
+      expect(await screen.findByTestId('annotations-needs-review-count')).toHaveTextContent(
+        '1 needs review',
+      );
+      expect(screen.getByTestId('annotation-needs-review')).toHaveTextContent('Needs review');
+      const reanchorBtn = await screen.findByTestId('annotation-reanchor-button');
+      expect(reanchorBtn).toHaveTextContent('Found at Line 4 · Update highlight');
+
+      // Bookmarks tab also lists and counts the shifted bookmark as Needs review.
+      fireEvent.click(screen.getByTestId('navigator-tab-bookmarks'));
+      expect(await screen.findByTestId('bookmarks-needs-review-count')).toHaveTextContent(
+        '1 needs review',
+      );
+      expect(screen.getByTestId('bookmark-needs-review')).toHaveTextContent('Needs review');
+
+      // 3. Click Update highlight -> re-anchors to exact new byte offsets and paints the exact passage.
+      fireEvent.click(screen.getByTestId('navigator-tab-notes'));
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('annotation-reanchor-button'));
+      });
+      await waitFor(() => {
+        expect(screen.queryByTestId('annotation-needs-review')).not.toBeInTheDocument();
+        const paintedTexts = [...scroller().querySelectorAll('[data-annotation-id]')].map(
+          (el) => el.textContent,
+        );
+        expect(paintedTexts).toContain('The quick brown fox jumps over the lazy dog.');
+      });
+      const updatedAnn = store.getState().annotations.find((a) => a.id === shiftedAnn.id)!;
+      expect(updatedAnn.anchor.format).toBe('txt');
+      if (updatedAnn.anchor.format === 'txt') {
+        expect(new TextDecoder().decode(sourceSlice(updatedBytes, updatedAnn.anchor))).toBe(
+          'The quick brown fox jumps over the lazy dog.',
+        );
+      }
+
+      // 4. Relinking back to the original file restores the untouched bookmark cleanly.
+      activeBytes = originalBytes;
+      await act(() => store.getState().relinkDocument(documentId, true));
+      view.rerender(<Harness key="relinked-2" store={store} documentId={documentId} />);
+      await segmentWith('Header stays fixed.');
+      fireEvent.click(screen.getByTestId('sidebar-toggle'));
+      fireEvent.click(screen.getByTestId('navigator-tab-bookmarks'));
+      await waitFor(() => {
+        expect(screen.getByTestId('bookmark-item')).toBeInTheDocument();
+        expect(screen.queryByTestId('bookmark-needs-review')).not.toBeInTheDocument();
+      });
     });
   });
 });

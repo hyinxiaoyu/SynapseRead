@@ -1536,6 +1536,74 @@ fn verify_and_relink_document_source_grants_asset_scope_and_preserves_annotation
 }
 
 #[test]
+fn reanchor_annotation_validates_hash_and_updates_anchor_over_ipc() {
+    let h = Harness::new();
+    let doc = h.register("notes.txt", "first\nsecond\n");
+    let doc_id = doc["id"].as_str().unwrap();
+    let old_hash = doc["fileHash"].as_str().unwrap();
+    let notebook = h.ok("create_notebook", json!({ "title": "Study" }));
+
+    let created = h.ok(
+        "create_annotation",
+        json!({
+            "input": {
+                "documentId": doc_id,
+                "notebookId": notebook["id"],
+                "anchor": { "format": "txt", "startByteOffset": 6, "endByteOffset": 12, "lineIndex": 1 },
+                "excerptText": "second",
+                "excerptImagePng": null,
+                "note": null,
+                "color": "#fde047",
+                "style": "highlight",
+                "locationLabel": "Line 2",
+                "expectedFileHash": old_hash,
+            }
+        }),
+    );
+    assert_eq!(created["sourceFileHash"], old_hash);
+
+    let source_path = h.dir.path().join("notes.txt");
+    std::fs::write(&source_path, "preface\nfirst\nsecond\n").unwrap();
+    let relinked = h.ok(
+        "relink_document",
+        json!({ "documentId": doc_id, "confirmInPlace": true }),
+    );
+    let new_hash = relinked["document"]["fileHash"].as_str().unwrap();
+    assert_ne!(new_hash, old_hash);
+
+    let rejected = h
+        .call(
+            "reanchor_annotation",
+            json!({
+                "input": {
+                    "annotationId": created["id"],
+                    "anchor": { "format": "txt", "startByteOffset": 14, "endByteOffset": 20, "lineIndex": 2 },
+                    "locationLabel": "Line 3",
+                    "expectedFileHash": old_hash,
+                }
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(rejected["code"], "invalid_anchor");
+
+    let updated = h.ok(
+        "reanchor_annotation",
+        json!({
+            "input": {
+                "annotationId": created["id"],
+                "anchor": { "format": "txt", "startByteOffset": 14, "endByteOffset": 20, "lineIndex": 2 },
+                "locationLabel": "Line 3",
+                "expectedFileHash": new_hash,
+            }
+        }),
+    );
+    assert_eq!(updated["anchor"]["startByteOffset"], 14);
+    assert_eq!(updated["anchor"]["lineIndex"], 2);
+    assert_eq!(updated["locationLabel"], "Line 3");
+    assert_eq!(updated["sourceFileHash"], new_hash);
+}
+
+#[test]
 fn delete_card_and_restore_card_round_trip_over_ipc() {
     let h = Harness::new();
     let doc = h.register("notes.txt", "parent child");

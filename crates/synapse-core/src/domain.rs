@@ -452,6 +452,9 @@ pub struct Annotation {
     /// (for example `"Ch. 3 · p. 41"` or `"Line 6"`), keeping anchors opaque (#125).
     #[serde(default)]
     pub location_label: Option<String>,
+    /// File hash of the document version this anchor was created or last re-anchored on (#181).
+    #[serde(default)]
+    pub source_file_hash: Option<String>,
     pub created_at: String,
 }
 
@@ -486,6 +489,19 @@ pub struct AnnotationPatch {
     /// `None` keeps the current style.
     #[serde(default)]
     pub style: Option<AnnotationStyle>,
+}
+
+/// Updates an annotation's anchor to a new location in the updated source file (#181).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReanchorAnnotationInput {
+    pub annotation_id: String,
+    pub anchor: AnchorLocation,
+    /// Optional human-readable location reported by the reader for the new anchor.
+    #[serde(default)]
+    pub location_label: Option<String>,
+    /// File hash the new anchor was derived from; rejected if the document changed again.
+    pub expected_file_hash: String,
 }
 
 /// How a card was created: from a document excerpt or directly by the reader (#186).
@@ -700,6 +716,9 @@ pub struct Bookmark {
     pub document_id: String,
     pub anchor: AnchorLocation,
     pub label: String,
+    /// File hash of the document version this bookmark was anchored on (#181).
+    #[serde(default)]
+    pub source_file_hash: Option<String>,
     pub created_at: String,
 }
 

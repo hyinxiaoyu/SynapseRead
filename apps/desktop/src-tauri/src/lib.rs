@@ -34,6 +34,7 @@ fn with_commands<R: Runtime>(builder: Builder<R>) -> Builder<R> {
         commands::db::create_card_for_annotation,
         commands::db::create_annotation,
         commands::db::update_annotation,
+        commands::db::reanchor_annotation,
         commands::db::delete_annotation,
         commands::db::restore_annotation,
         commands::db::capture_path,

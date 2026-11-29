@@ -1278,6 +1278,7 @@ function createMemoryLanAdapterInner(
                 documentId: targetDoc.id,
                 anchor: entry.anchor,
                 label: entry.label ?? defaultBookmarkLabel(entry.anchor),
+                sourceFileHash: targetDoc.fileHash,
                 createdAt: entry.createdAt ?? host.monotonicNow(),
               };
               host.bookmarks.set(created.id, created);

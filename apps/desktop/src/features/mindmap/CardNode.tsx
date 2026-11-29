@@ -5,7 +5,7 @@ import { useEffect, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { formatCardSource } from '@/lib/sourceAttribution';
 import { cn } from '@/lib/utils';
-import { useStudySyncStore } from '@/stores/useStudySyncStore';
+import { isCardNeedsReview, useStudySyncStore } from '@/stores/useStudySyncStore';
 import { isSourceRemovedCard } from '@/types/domain';
 
 export type CardLinkRole = 'source' | 'candidate' | 'linked';
@@ -107,6 +107,17 @@ export function CardNode({ id, data, selected }: NodeProps<CardFlowNode>) {
     const target = state.cards.find((c) => c.id === data.cardId);
     return target ? formatCardSource(target, state.annotations, state.documents) : null;
   });
+  const sourceNeedsReview = useStudySyncStore((state) => {
+    const target = state.cards.find((c) => c.id === data.cardId);
+    return target
+      ? isCardNeedsReview(
+          target,
+          state.annotations,
+          state.documents,
+          state.anchorVerificationByDocumentId,
+        )
+      : false;
+  });
   const jumpToNode = useStudySyncStore((state) => state.jumpToNode);
   const isConnecting = useStore((state) => state.connection.inProgress);
   const hasSource = (card?.annotationIds.length ?? 0) > 0;
@@ -184,6 +195,14 @@ export function CardNode({ id, data, selected }: NodeProps<CardFlowNode>) {
           // A card whose highlight was deleted stays on the canvas until deleted or undone (#97).
           <p data-testid="card-source-removed" className="mt-1 text-xs text-muted-foreground">
             Source removed
+          </p>
+        )}
+        {hasSource && sourceNeedsReview && (
+          <p
+            data-testid="card-source-needs-review"
+            className="mt-1 inline-flex items-center rounded border border-destructive/40 bg-background px-1.5 py-0.5 text-[11px] font-medium text-destructive"
+          >
+            Needs review
           </p>
         )}
       </div>

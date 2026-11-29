@@ -163,6 +163,11 @@ export interface EpubHandle {
     query: string,
     options?: SearchOptions,
   ): Promise<readonly EpubSearchMatch[]>;
+  /**
+   * Resolves a CFI range inside its spine chapter and returns the plain text at
+   * that range, or `null` if the chapter or CFI no longer resolves (#181).
+   */
+  resolveCfiText?(cfiRange: string, chapterHref?: string): Promise<string | null>;
   /** Shows a CFI or chapter, or the first chapter with no target. Rejects if it cannot. */
   display(target?: string): Promise<void>;
   /**
@@ -2933,6 +2938,33 @@ export async function openEpubDocument(
           return matches;
         },
         [],
+      );
+    },
+    async resolveCfiText(cfiRange) {
+      let cfi: EpubCFI;
+      try {
+        cfi = new EpubCFI(cfiRange);
+      } catch {
+        return null;
+      }
+      if (
+        !Number.isInteger(cfi.spinePos) ||
+        cfi.spinePos < 0 ||
+        cfi.spinePos >= spineItems.length
+      ) {
+        return null;
+      }
+      return withSection(
+        cfi.spinePos,
+        (_section, chapterDoc) => {
+          try {
+            const range = cfi.toRange(chapterDoc);
+            return range ? range.toString() : null;
+          } catch {
+            return null;
+          }
+        },
+        null,
       );
     },
     display,

@@ -813,6 +813,7 @@ export function createMemoryBackendWithPreview({
         color: input.color,
         style: 'highlight',
         locationLabel,
+        sourceFileHash: document.fileHash,
         createdAt: now(),
       };
       const card: NoteCard = {
@@ -1002,6 +1003,7 @@ export function createMemoryBackendWithPreview({
         color: input.color.trim(),
         style: input.style,
         locationLabel: sanitizeLocationLabel(input.locationLabel),
+        sourceFileHash: document.fileHash,
         createdAt: now(),
       };
       annotations.set(annotation.id, annotation);
@@ -1021,6 +1023,29 @@ export function createMemoryBackendWithPreview({
         style: patch.style ?? existing.style,
       };
       annotations.set(annotationId, updated);
+      return updated;
+    },
+
+    async reanchorAnnotation(input) {
+      validateAnchor(input.anchor);
+      const existing = require(annotations, input.annotationId, 'annotation');
+      const document = require(documents, existing.documentId, 'document');
+      if (document.format !== input.anchor.format) {
+        throw fail(
+          'invalid_anchor',
+          `${input.anchor.format} anchor on a ${document.format} document`,
+        );
+      }
+      if (input.expectedFileHash !== document.fileHash) {
+        throw fail('invalid_anchor', 'the document changed since this selection was made');
+      }
+      const updated: Annotation = {
+        ...existing,
+        anchor: input.anchor,
+        locationLabel: sanitizeLocationLabel(input.locationLabel),
+        sourceFileHash: document.fileHash,
+      };
+      annotations.set(input.annotationId, updated);
       return updated;
     },
 
@@ -1434,6 +1459,7 @@ export function createMemoryBackendWithPreview({
           ...existing,
           anchor: input.anchor,
           label,
+          sourceFileHash: document.fileHash,
         };
         bookmarks.set(updated.id, updated);
         return updated;
@@ -1443,6 +1469,7 @@ export function createMemoryBackendWithPreview({
         documentId: input.documentId,
         anchor: input.anchor,
         label,
+        sourceFileHash: document.fileHash,
         createdAt: now(),
       };
       bookmarks.set(bookmark.id, bookmark);

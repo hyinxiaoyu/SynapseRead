@@ -100,6 +100,8 @@ const engine = vi.hoisted(() => ({
   setPreferences: vi.fn(),
   setColumns: vi.fn<(columns: 1 | 2) => void>(),
   metadataTitle: null as string | null,
+  /** Optional text resolved at a CFI for changed-file anchor verification tests (#181). */
+  cfiTexts: new Map<string, string | null>(),
 }));
 
 vi.mock('./epubEngine', () => ({
@@ -133,6 +135,12 @@ vi.mock('./epubEngine', () => ({
         locationLabel: chapter.label,
         ...buildSearchSnippet(chapter.text, match.start, match.end),
       }));
+    },
+    async resolveCfiText(cfiRange: string): Promise<string | null> {
+      if (engine.cfiTexts.has(cfiRange)) {
+        return engine.cfiTexts.get(cfiRange) ?? null;
+      }
+      return null;
     },
     async display(target?: string) {
       if (target && target === engine.failCfi) throw new Error('no such location');
@@ -303,6 +311,10 @@ function Harness({
       onDeleteAnnotation={(id) => void state.removeAnnotation(id)}
       canUndoAnnotationDelete={state.deletedAnnotationHistory.length > 0}
       onUndoAnnotationDelete={() => void state.undoRemoveAnnotation()}
+      onAnchorVerificationChange={state.reportAnchorVerification}
+      onReanchorAnnotation={(annotationId, anchor, locationLabel, expectedFileHash) =>
+        state.reanchorAnnotation(annotationId, anchor, locationLabel, expectedFileHash)
+      }
       {...(onDocumentTitle ? { onDocumentTitle } : {})}
     />
   );
@@ -373,6 +385,7 @@ describe('EpubViewer', () => {
     engine.cursor = '';
     engine.measure = null;
     engine.peek = null;
+    engine.cfiTexts = new Map();
     engine.inPlace = true;
     engine.turnResult = true;
     engine.hasSelection = false;
@@ -3079,6 +3092,110 @@ describe('EpubViewer', () => {
 
       await act(() => store.getState().excerptSelection());
       expect(store.getState().annotations[0]?.locationLabel).toBe('Chapter One: Arrival');
+    });
+  });
+
+  describe('anchor drift protection and recovery (#181)', () => {
+    it('suppresses mismatched EPUB highlights after a content-changing relink, guards jumps, and re-anchors via searchChapter', async () => {
+      let epubBytes = new Uint8Array([1, 2, 3]);
+      const backend = createMemoryBackend({
+        library: { '/books/book.epub': async () => epubBytes },
+      });
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      await store.getState().openDocument();
+      const documentId = store.getState().activeDocumentId as string;
+      const oldHash = store.getState().documents.find((d) => d.id === documentId)!.fileHash;
+
+      // Two annotations created on the original EPUB: one whose CFI text stays identical,
+      // one whose CFI now resolves to different text (the passage moved to Chapter Two).
+      store.getState().setSelection({
+        documentId,
+        anchor: { format: 'epub', cfiRange: CFI, chapterHref: 'OEBPS/chapter1.xhtml' },
+        text: 'unchanged passage',
+        imagePng: null,
+        locationLabel: 'One',
+        sourceFileHash: oldHash,
+      });
+      const unchangedAnn = (await store.getState().createAnnotationFromSelection())!;
+
+      const shiftedCfi = 'epubcfi(/6/2!/4/8,/1:0,/1:21)';
+      store.getState().setSelection({
+        documentId,
+        anchor: { format: 'epub', cfiRange: shiftedCfi, chapterHref: 'OEBPS/chapter1.xhtml' },
+        text: 'final target sentence',
+        imagePng: null,
+        locationLabel: 'One',
+        sourceFileHash: oldHash,
+      });
+      await store.getState().excerptSelection();
+      const shiftedAnn = store
+        .getState()
+        .annotations.find((a) => a.excerptText === 'final target sentence')!;
+      const cardNodeId = store.getState().nodes[0]!.id;
+
+      await store
+        .getState()
+        .addBookmark(
+          documentId,
+          { format: 'epub', cfiRange: shiftedCfi, chapterHref: 'OEBPS/chapter1.xhtml' },
+          'One · Page 1',
+        );
+
+      // Update EPUB bytes: CFI still has "unchanged passage", shiftedCfi now holds unrelated text,
+      // and "final target sentence" lives in Chapter Two (`engine.chapters[1]`).
+      epubBytes = new Uint8Array([4, 5, 6]);
+      engine.cfiTexts.set(CFI, 'unchanged   passage');
+      engine.cfiTexts.set(shiftedCfi, 'completely different edited words');
+
+      const relinked = await act(() => store.getState().relinkDocument(documentId, true));
+      expect(relinked?.contentChanged).toBe(true);
+
+      render(<Harness store={store} documentId={documentId} />);
+      await opened();
+
+      await waitFor(() => {
+        const report = store.getState().anchorVerificationByDocumentId[documentId];
+        expect(report?.matchedAnnotationIds).toEqual([unchangedAnn.id]);
+        expect(report?.mismatchedAnnotationIds).toEqual([shiftedAnn.id]);
+        expect(report?.mismatchedBookmarkIds).toHaveLength(1);
+      });
+
+      // Only the unchanged highlight is painted on the EPUB; the mismatched one is never painted.
+      expect(engine.highlighted.has(unchangedAnn.id)).toBe(true);
+      expect(engine.highlighted.has(shiftedAnn.id)).toBe(false);
+
+      // Jumping from the mismatched card explains why and does NOT navigate epub.js to shiftedCfi.
+      const displayedBefore = engine.displayed.length;
+      act(() => store.getState().jumpToNode(cardNodeId));
+      expect(await screen.findByTestId('passage-changed-notice')).toHaveTextContent(
+        /This passage changed/i,
+      );
+      expect(engine.displayed.slice(displayedBefore)).not.toContain(shiftedCfi);
+      expect(engine.highlighted.has(shiftedAnn.id)).toBe(false);
+
+      // Highlights & Notes marks it Needs review and offers re-anchoring to Chapter Two.
+      fireEvent.click(screen.getByTestId('sidebar-toggle'));
+      fireEvent.click(screen.getByTestId('navigator-tab-notes'));
+      expect(await screen.findByTestId('annotations-needs-review-count')).toHaveTextContent(
+        '1 needs review',
+      );
+      const reanchorBtn = await screen.findByTestId('annotation-reanchor-button');
+      expect(reanchorBtn).toHaveTextContent('Found at Two · Update highlight');
+
+      await act(async () => {
+        fireEvent.click(reanchorBtn);
+      });
+      await waitFor(() => {
+        const updated = store.getState().annotations.find((a) => a.id === shiftedAnn.id)!;
+        expect(updated.anchor).toEqual({
+          format: 'epub',
+          cfiRange: FAR_CFI,
+          chapterHref: 'OEBPS/chapter2.xhtml',
+        });
+        expect(updated.sourceFileHash).toBe(relinked!.document.fileHash);
+        expect(engine.highlighted.get(shiftedAnn.id)).toBe(FAR_CFI);
+      });
     });
   });
 });
