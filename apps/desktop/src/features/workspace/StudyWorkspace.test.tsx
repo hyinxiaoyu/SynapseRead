@@ -3256,13 +3256,25 @@ describe('StudyWorkspace', () => {
         const noticeForB = await screen.findByTestId('link-deleted-notice');
 
         // Clicking Undo on the notice restores edgeB (leaving edgeA deleted).
-        fireEvent.click(within(noticeForB).getByRole('button', { name: 'Undo' }));
-        await waitFor(async () => {
-          const graph = await backend.loadNotebookGraph(notebookId);
-          expect(graph.edges.some((e) => e.id === edgeB.id)).toBe(true);
-          expect(graph.edges.some((e) => e.id === edgeA.id)).toBe(false);
-        });
-        expect(screen.queryByTestId('link-deleted-notice')).not.toBeInTheDocument();
+        const statusEl = screen.getByTestId('link-deleted-status');
+        const seenAfterB: string[] = [];
+        const observerAfterB = new MutationObserver(() =>
+          seenAfterB.push(statusEl.textContent ?? ''),
+        );
+        observerAfterB.observe(statusEl, { childList: true, characterData: true, subtree: true });
+        try {
+          fireEvent.click(within(noticeForB).getByRole('button', { name: 'Undo' }));
+          await waitFor(async () => {
+            const graph = await backend.loadNotebookGraph(notebookId);
+            expect(graph.edges.some((e) => e.id === edgeB.id)).toBe(true);
+            expect(graph.edges.some((e) => e.id === edgeA.id)).toBe(false);
+          });
+          // Undoing B must NOT re-announce A as a new link deletion.
+          expect(screen.queryByTestId('link-deleted-notice')).not.toBeInTheDocument();
+          expect(seenAfterB).toEqual([]);
+        } finally {
+          observerAfterB.disconnect();
+        }
 
         // Global Cmd+Z next restores edgeA.
         forgetRecentCommandRuns();
@@ -3271,6 +3283,146 @@ describe('StudyWorkspace', () => {
           const graph = await backend.loadNotebookGraph(notebookId);
           expect(graph.edges.some((e) => e.id === edgeA.id)).toBe(true);
         });
+      } finally {
+        rendered.unmount();
+        unbindRef.current?.();
+      }
+    });
+
+    it('surfaces the notice and announces once for edgeA when a queued newer edgeB delete fails and rolls back', async () => {
+      const unbindRef: { current: (() => void) | null } = { current: null };
+      const { backend } = createMemoryBackendWithPreview({
+        library: {
+          '/books/links-rollback.txt': new TextEncoder().encode('Alpha beta gamma delta.'),
+        },
+      });
+      const temp = createStudySyncStore(backend);
+      useStudySyncStore.setState(temp.getState(), true);
+      unbindRef.current = temp.subscribe((next) => {
+        useStudySyncStore.setState(next);
+      });
+      const rendered = render(<StudyWorkspace />);
+
+      try {
+        await screen.findByRole('region', { name: 'Document reader' });
+        await act(async () => {
+          await temp.getState().openDocument();
+        });
+        fireEvent.click(screen.getByRole('button', { name: 'Show MindMap' }));
+        const notebookId = temp.getState().notebook!.id;
+
+        const a = (await act(async () =>
+          temp.getState().createOwnCard({ title: 'A', position: { x: 40, y: 40 } }),
+        ))!;
+        const b = (await act(async () =>
+          temp.getState().createOwnCard({ title: 'B', position: { x: 360, y: 40 } }),
+        ))!;
+        const c = (await act(async () =>
+          temp.getState().createOwnCard({ title: 'C', position: { x: 360, y: 220 } }),
+        ))!;
+        await act(async () => {
+          await temp.getState().connectNodes(a.node.id, b.node.id);
+          await temp.getState().connectNodes(b.node.id, c.node.id);
+        });
+        const edgeA = temp
+          .getState()
+          .edges.find((e) => e.sourceNodeId === a.node.id && e.targetNodeId === b.node.id)!;
+        const edgeB = temp
+          .getState()
+          .edges.find((e) => e.sourceNodeId === b.node.id && e.targetNodeId === c.node.id)!;
+
+        const linkStatus = screen.getByTestId('link-deleted-status');
+        const seenAnnouncements: string[] = [];
+        const observer = new MutationObserver(() => {
+          seenAnnouncements.push(linkStatus.textContent ?? '');
+        });
+        observer.observe(linkStatus, { childList: true, characterData: true, subtree: true });
+
+        try {
+          // Hold deleteEdge(edgeA) so edgeB is enqueued BEFORE edgeA finishes; then let
+          // edgeA succeed and make edgeB fail on the backend.
+          const origDeleteEdge = backend.deleteEdge.bind(backend);
+          let markDeleteAEntered!: () => void;
+          const deleteAEntered = new Promise<void>((resolve) => {
+            markDeleteAEntered = resolve;
+          });
+          let releaseDeleteA!: () => void;
+          const deleteAGate = new Promise<void>((resolve) => {
+            releaseDeleteA = resolve;
+          });
+          let markDeleteBEntered!: () => void;
+          const deleteBEntered = new Promise<void>((resolve) => {
+            markDeleteBEntered = resolve;
+          });
+          let rejectDeleteB!: (err: Error) => void;
+          const deleteBGate = new Promise<never>((_resolve, reject) => {
+            rejectDeleteB = reject;
+          });
+
+          vi.spyOn(backend, 'deleteEdge')
+            .mockImplementationOnce(async (edgeId) => {
+              markDeleteAEntered();
+              await deleteAGate;
+              return origDeleteEdge(edgeId);
+            })
+            .mockImplementationOnce(async () => {
+              markDeleteBEntered();
+              return deleteBGate;
+            });
+
+          // 1. Enqueue edgeA, wait until it enters backend.deleteEdge, then enqueue edgeB.
+          let removeAPromise!: Promise<void>;
+          let removeBPromise!: Promise<void>;
+          act(() => {
+            removeAPromise = temp.getState().removeEdge(edgeA.id);
+          });
+          await deleteAEntered;
+          act(() => {
+            removeBPromise = temp.getState().removeEdge(edgeB.id);
+          });
+          expect(temp.getState().undoableDeletions.map((u) => u.targetId)).toEqual([
+            edgeA.id,
+            edgeB.id,
+          ]);
+
+          // 2. Let edgeA succeed while edgeB enters backend.deleteEdge (still pending on top).
+          releaseDeleteA();
+          await deleteBEntered;
+          expect(screen.queryByTestId('link-deleted-notice')).not.toBeInTheDocument();
+          expect(seenAnnouncements).toEqual([]);
+
+          // 3. Fail edgeB -> rollback leaves only edgeB on canvas/backend and puts edgeA back on top.
+          rejectDeleteB(new Error('edge B write failed'));
+          await act(async () => {
+            await Promise.all([removeAPromise, removeBPromise]);
+          });
+
+          expect(temp.getState().edges.map((e) => e.id)).toEqual([edgeB.id]);
+          const graphAfterRollback = await backend.loadNotebookGraph(notebookId);
+          expect(graphAfterRollback.edges.map((e) => e.id)).toEqual([edgeB.id]);
+          expect(temp.getState().undoableDeletions.map((u) => u.targetId)).toEqual([edgeA.id]);
+
+          // Notice surfaces for edgeA and live region announces exactly once.
+          const noticeForA = await screen.findByTestId('link-deleted-notice');
+          expect(noticeForA).toHaveTextContent('Link deleted');
+          await waitFor(() => expect(seenAnnouncements).toEqual(['Link deleted']));
+
+          // Clicking Undo on the notice restores edgeA (keeping edgeB intact).
+          fireEvent.click(within(noticeForA).getByRole('button', { name: 'Undo' }));
+          await waitFor(async () => {
+            const graph = await backend.loadNotebookGraph(notebookId);
+            expect(graph.edges.map((e) => e.id).sort()).toEqual([edgeA.id, edgeB.id].sort());
+          });
+          expect(
+            temp
+              .getState()
+              .edges.map((e) => e.id)
+              .sort(),
+          ).toEqual([edgeA.id, edgeB.id].sort());
+          expect(screen.queryByTestId('link-deleted-notice')).not.toBeInTheDocument();
+        } finally {
+          observer.disconnect();
+        }
       } finally {
         rendered.unmount();
         unbindRef.current?.();

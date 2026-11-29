@@ -11,23 +11,25 @@ import {
 export const LINK_DELETED_MESSAGE = 'Link deleted';
 
 /**
- * Returns whether `snapshot` is still the exact deletion sitting at the top of
- * the global undo stack. Binding the notice to `snapshot.opId` prevents an older
- * notice's Undo button from claiming a newer edge deletion that is already queued.
+ * Returns the confirmed deleted-edge snapshot sitting at the top of the global
+ * undo stack, or `null` if the top entry is another kind, still pending backend
+ * confirmation, or missing. Binding the notice to `snapshot.opId` prevents an
+ * older notice's Undo button from claiming a newer edge deletion.
  */
-function isSnapshotTopUndoable(
+function findTopConfirmedEdgeSnapshot(
   state: Pick<StudySyncState, 'undoableDeletions' | 'deletedEdgeHistory'>,
-  snapshot: DeletedEdgeSnapshot,
-): boolean {
+): DeletedEdgeSnapshot | null {
   const top = state.undoableDeletions.at(-1);
   if (top) {
-    return (
-      top.kind === 'edge' &&
-      (snapshot.opId !== undefined ? top.opId === snapshot.opId : top.targetId === snapshot.edge.id)
+    if (top.kind !== 'edge') return null;
+    const match = state.deletedEdgeHistory.find((entry) =>
+      entry.opId !== undefined ? entry.opId === top.opId : entry.edge.id === top.targetId,
     );
+    return match && !match.pending ? match : null;
   }
-  if (snapshot.opId !== undefined) return false;
-  return state.deletedEdgeHistory.at(-1) === snapshot;
+  const latest = state.deletedEdgeHistory.at(-1);
+  if (!latest || latest.opId !== undefined || latest.pending) return null;
+  return latest;
 }
 
 /**
@@ -49,33 +51,30 @@ export function useLinkDeletedNotice(): { notice: ReactNode; liveRegion: ReactNo
         const stackChanged = state.undoableDeletions !== previous.undoableDeletions;
         if (!historyChanged && !stackChanged) return;
 
-        if (historyChanged) {
-          const latestSnapshot = state.deletedEdgeHistory.at(-1);
-          // Mark any older snapshots inserted behind a newer deletion as already seen
-          // so undoing the newer deletion later does not announce the older one as new.
+        const topConfirmed = findTopConfirmedEdgeSnapshot(state);
+        const supersededByNewerSuccess =
+          topConfirmed?.opId !== undefined && state.lastConfirmedDeletionOpId > topConfirmed.opId;
+
+        if (topConfirmed && !supersededByNewerSuccess && !announced.current.has(topConfirmed)) {
+          announced.current.add(topConfirmed);
+          // Mark older confirmed snapshots beneath this newly confirmed deletion as
+          // superseded so undoing the newer deletion later does not announce an older
+          // link as freshly deleted. Pending operations that fail never reach here.
           for (const entry of state.deletedEdgeHistory) {
-            if (entry !== latestSnapshot) {
+            if (entry !== topConfirmed && !entry.pending) {
               announced.current.add(entry);
             }
           }
-          if (latestSnapshot && !announced.current.has(latestSnapshot)) {
-            announced.current.add(latestSnapshot);
-            if (isSnapshotTopUndoable(state, latestSnapshot)) {
-              sequence.current += 1;
-              setShown({ snapshot: latestSnapshot, key: sequence.current });
-              return;
-            }
-          }
+          sequence.current += 1;
+          setShown({ snapshot: topConfirmed, key: sequence.current });
+          return;
         }
 
         // Undone, rolled back, or overtaken (including by a newer queued edge deletion):
         // withdraw the stale notice immediately so Undo cannot target a different link.
         setShown((current) => {
           if (!current) return null;
-          if (!isSnapshotTopUndoable(state, current.snapshot)) return null;
-          if (historyChanged && state.deletedEdgeHistory.at(-1) !== current.snapshot) {
-            return null;
-          }
+          if (topConfirmed !== current.snapshot) return null;
           return current;
         });
       }),
@@ -101,7 +100,7 @@ export function useLinkDeletedNotice(): { notice: ReactNode; liveRegion: ReactNo
           const target = shown.snapshot;
           setShown(null);
           const latestState = useStudySyncStore.getState();
-          if (!isSnapshotTopUndoable(latestState, target)) return;
+          if (findTopConfirmedEdgeSnapshot(latestState) !== target) return;
           if (target.opId !== undefined) {
             void undoRemoveEdge(target.opId);
           } else {

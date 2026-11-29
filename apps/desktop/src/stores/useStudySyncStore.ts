@@ -90,6 +90,8 @@ export interface DeletedEdgeSnapshot {
   edge: MindMapEdge;
   unnestedNodeId: string | null;
   opId?: number;
+  /** True while `backend.deleteEdge` is still in flight; cleared once persisted. */
+  pending?: boolean;
 }
 
 export type DeletionKind = 'annotation' | 'card' | 'edge';
@@ -237,6 +239,8 @@ export interface StudySyncState {
   undoableDeletions: UndoableDeletion[];
   /** Order of undoable deletions across highlights, cards, and links, newest last. */
   deletionOrder: DeletionKind[];
+  /** Highest `opId` whose deletion has persisted on the backend; failed deletes never advance it. */
+  lastConfirmedDeletionOpId: number;
   cards: NoteCard[];
   nodes: MindMapNode[];
   edges: MindMapEdge[];
@@ -1559,6 +1563,7 @@ export function createStudySyncStore(backend: StudyBackend) {
       deletedEdgeHistory: [],
       undoableDeletions: [],
       deletionOrder: [],
+      lastConfirmedDeletionOpId: 0,
       cards: [],
       nodes: [],
       edges: [],
@@ -2728,6 +2733,9 @@ export function createStudySyncStore(backend: StudyBackend) {
             // edits persist and survive a subsequent Undo (#125).
             if (priorUpdates) await priorUpdates.settled;
             await backend.deleteAnnotation(annotationId);
+            set((state) => ({
+              lastConfirmedDeletionOpId: Math.max(state.lastConfirmedDeletionOpId, opId),
+            }));
           },
           () => {
             set((state) => {
@@ -3154,6 +3162,7 @@ export function createStudySyncStore(backend: StudyBackend) {
             edge: removedEdge,
             unnestedNodeId,
             opId,
+            pending: true,
           };
           op.snapshot = snapshot;
 
@@ -3204,6 +3213,20 @@ export function createStudySyncStore(backend: StudyBackend) {
           );
           if (deletedOk) {
             op.status = 'deleted';
+            const confirmedSnapshot: DeletedEdgeSnapshot = {
+              edge: removedEdge,
+              unnestedNodeId,
+              opId,
+            };
+            op.snapshot = confirmedSnapshot;
+            set((state) => ({
+              lastConfirmedDeletionOpId: Math.max(state.lastConfirmedDeletionOpId, opId),
+              deletedEdgeHistory: state.deletedEdgeHistory.some((entry) => entry.opId === opId)
+                ? state.deletedEdgeHistory.map((entry) =>
+                    entry.opId === opId ? confirmedSnapshot : entry,
+                  )
+                : state.deletedEdgeHistory,
+            }));
           }
         };
 
@@ -3503,6 +3526,9 @@ export function createStudySyncStore(backend: StudyBackend) {
           );
           if (deletedOk) {
             op.status = 'deleted';
+            set((state) => ({
+              lastConfirmedDeletionOpId: Math.max(state.lastConfirmedDeletionOpId, opId),
+            }));
           }
         };
 

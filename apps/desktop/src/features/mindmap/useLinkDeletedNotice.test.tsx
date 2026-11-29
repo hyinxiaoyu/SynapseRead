@@ -147,6 +147,70 @@ describe('useLinkDeletedNotice (#183)', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
     expect(undoRemoveEdge).toHaveBeenCalledTimes(1);
     expect(undoRemoveEdge).toHaveBeenCalledWith(11);
+
+    // After B is undone and A returns to the top, A must NOT be re-announced as a new deletion.
+    act(() =>
+      useStudySyncStore.setState({
+        undoableDeletions: [{ opId: 10, kind: 'edge', targetId: 'edge-a' }],
+        deletedEdgeHistory: [entryA],
+      }),
+    );
+    expect(screen.queryByTestId('link-deleted-notice')).toBeNull();
+  });
+
+  it('surfaces and announces A once if a newer queued edge delete B fails and rolls back before succeeding', async () => {
+    const undoRemoveEdge = vi.fn(async () => null);
+    useStudySyncStore.setState({ undoRemoveEdge });
+    render(<Notices />);
+
+    const status = screen.getByTestId('link-deleted-status');
+    const seen: string[] = [];
+    const observer = new MutationObserver(() => seen.push(status.textContent ?? ''));
+    observer.observe(status, { childList: true, characterData: true, subtree: true });
+
+    try {
+      const entryA = snapshot('a', 20);
+      const pendingB: DeletedEdgeSnapshot = { ...snapshot('b', 21), pending: true };
+
+      // A (20) and B (21) are both queued; A succeeds while B is still pending on top.
+      act(() =>
+        useStudySyncStore.setState({
+          undoableDeletions: [
+            { opId: 20, kind: 'edge', targetId: 'edge-a' },
+            { opId: 21, kind: 'edge', targetId: 'edge-b' },
+          ],
+          deletedEdgeHistory: [entryA],
+          lastConfirmedDeletionOpId: 20,
+        }),
+      );
+      expect(screen.queryByTestId('link-deleted-notice')).toBeNull();
+      expect(seen).toEqual([]);
+
+      // B enters optimistic pending state -> still must not announce or supersede A.
+      act(() =>
+        useStudySyncStore.setState({
+          deletedEdgeHistory: [entryA, pendingB],
+        }),
+      );
+      expect(screen.queryByTestId('link-deleted-notice')).toBeNull();
+      expect(seen).toEqual([]);
+
+      // B fails and rolls back -> A returns to the top and surfaces its notice + single announcement.
+      act(() =>
+        useStudySyncStore.setState({
+          undoableDeletions: [{ opId: 20, kind: 'edge', targetId: 'edge-a' }],
+          deletedEdgeHistory: [entryA],
+        }),
+      );
+      expect(screen.getByTestId('link-deleted-notice')).toBeInTheDocument();
+      await waitFor(() => expect(seen).toEqual(['Link deleted']));
+
+      fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+      expect(undoRemoveEdge).toHaveBeenCalledTimes(1);
+      expect(undoRemoveEdge).toHaveBeenCalledWith(20);
+    } finally {
+      observer.disconnect();
+    }
   });
 
   it('clears and repopulates the same live region for consecutive identical deletions', async () => {
