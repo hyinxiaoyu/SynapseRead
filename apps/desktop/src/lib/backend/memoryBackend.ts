@@ -1492,20 +1492,23 @@ export function createMemoryBackendWithPreview({
     async restoreBookmark(bookmarkId) {
       const snapshot = deletedBookmarks.get(bookmarkId);
       if (!snapshot) throw fail('not_found', `deleted bookmark not found: ${bookmarkId}`);
-      bookmarkMutationCount += 1;
-      deletedBookmarks.delete(bookmarkId);
       const key = bookmarkLocationKey(snapshot.anchor);
       const hashKey = snapshot.sourceFileHash ?? '';
-      for (const [id, candidate] of bookmarks) {
-        if (
+      const hasConflict = [...bookmarks.values()].some(
+        (candidate) =>
           candidate.documentId === snapshot.documentId &&
           bookmarkLocationKey(candidate.anchor) === key &&
           (candidate.sourceFileHash ?? '') === hashKey &&
-          id !== snapshot.id
-        ) {
-          bookmarks.delete(id);
-        }
+          candidate.id !== snapshot.id,
+      );
+      if (hasConflict) {
+        throw fail(
+          'invalid_graph',
+          'a bookmark already exists at this location for the same document version',
+        );
       }
+      bookmarkMutationCount += 1;
+      deletedBookmarks.delete(bookmarkId);
       const restored = { ...snapshot };
       bookmarks.set(restored.id, restored);
       return restored;

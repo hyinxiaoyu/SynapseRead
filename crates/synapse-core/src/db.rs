@@ -2182,6 +2182,10 @@ impl Database {
     /// Undoes `delete_bookmark`: restores the original row with its id, anchor,
     /// label, timestamp, and original `source_file_hash` (including `None` for
     /// unknown pre-v21 provenance, #181).
+    ///
+    /// If another live bookmark already occupies the same `(document_id, location_key)`
+    /// for the same `source_file_hash`, preserves that live bookmark and returns
+    /// [`CoreError::InvalidGraph`] so Undo never silently destroys a newer bookmark.
     pub fn restore_bookmark(&mut self, bookmark_id: &str) -> CoreResult<Bookmark> {
         let tx = self.conn.transaction()?;
         let row: Option<(String, String, Option<String>)> = tx
@@ -2196,18 +2200,25 @@ impl Database {
         let Some((document_id, location_key, source_file_hash)) = row else {
             return Err(not_found("deleted bookmark", bookmark_id));
         };
-        // If another live bookmark was created at the exact same (document, location,
-        // source_file_hash) after deletion, replace it so Undo cleanly restores the
-        // original row without violating the partial unique index.
-        tx.execute(
-            "DELETE FROM bookmarks
-             WHERE document_id = ?1
-               AND location_key = ?2
-               AND COALESCE(source_file_hash, '') = COALESCE(?3, '')
-               AND deleted_at IS NULL
-               AND id != ?4",
-            params![document_id, location_key, source_file_hash, bookmark_id],
-        )?;
+        let conflict_exists = tx
+            .query_row(
+                "SELECT 1 FROM bookmarks
+                 WHERE document_id = ?1
+                   AND location_key = ?2
+                   AND COALESCE(source_file_hash, '') = COALESCE(?3, '')
+                   AND deleted_at IS NULL
+                   AND id != ?4
+                 LIMIT 1",
+                params![document_id, location_key, source_file_hash, bookmark_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if conflict_exists {
+            return Err(CoreError::InvalidGraph(
+                "a bookmark already exists at this location for the same document version".into(),
+            ));
+        }
         let changed = tx.execute(
             "UPDATE bookmarks SET deleted_at = NULL WHERE id = ?1 AND deleted_at IS NOT NULL",
             [bookmark_id],
@@ -8043,6 +8054,43 @@ mod tests {
         let restored_legacy = db.restore_bookmark("bm-1").unwrap();
         assert_eq!(restored_legacy.id, "bm-1");
         assert_eq!(restored_legacy.source_file_hash, None);
+
+        // Same-version same-location conflict on Undo preserves the newly created live
+        // bookmark instead of hard-deleting it, and keeps the deleted bookmark recoverable
+        // once the conflicting bookmark is removed (#181).
+        db.delete_bookmark(&bm_on_b.id).unwrap();
+        let replacement_on_b = db
+            .create_bookmark(&CreateBookmarkInput {
+                document_id: doc_id.clone(),
+                anchor: AnchorLocation::Txt {
+                    start_byte_offset: 0,
+                    end_byte_offset: 6,
+                    line_index: 0,
+                },
+                label: Some("Line 1 · Replacement on B".to_owned()),
+            })
+            .unwrap();
+        assert_ne!(replacement_on_b.id, bm_on_b.id);
+        assert_eq!(
+            db.restore_bookmark(&bm_on_b.id).unwrap_err().code(),
+            "invalid_graph"
+        );
+        // The newly created live bookmark on B is still intact!
+        assert!(
+            db.list_bookmarks()
+                .unwrap()
+                .iter()
+                .any(|b| b.id == replacement_on_b.id && b.label == "Line 1 · Replacement on B")
+        );
+        // Removing the conflicting B bookmark allows retrying Undo to recover bm_on_b.
+        db.delete_bookmark(&replacement_on_b.id).unwrap();
+        let recovered_b = db.restore_bookmark(&bm_on_b.id).unwrap();
+        assert_eq!(recovered_b.id, bm_on_b.id);
+        assert_eq!(recovered_b.label, "Line 1 · Preface added.");
+        assert_eq!(
+            recovered_b.source_file_hash.as_deref(),
+            Some(new_hash.as_str())
+        );
 
         // 6. Relinking back to original bytes restores document.file_hash == original_hash
         //    so A's bookmark is intact and exportable again while B's is excluded.

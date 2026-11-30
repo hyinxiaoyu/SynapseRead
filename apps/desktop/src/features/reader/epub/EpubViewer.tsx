@@ -1242,9 +1242,22 @@ export function EpubViewer({
       }
     }
     // A jump can target an annotation from another notebook, with no highlight here.
-    const jumpAnchor = asEpubAnchor(jumpRequest?.anchor);
+    const jumpAnnotation = jumpRequest
+      ? (annotations ?? []).find((candidate) => candidate.id === jumpRequest.annotationId)
+      : undefined;
+    const jumpBookmark =
+      jumpRequest && !jumpAnnotation
+        ? (bookmarks ?? []).find((candidate) => candidate.id === jumpRequest.annotationId)
+        : undefined;
+    const jumpAnchor = asEpubAnchor(
+      jumpAnnotation?.anchor ?? jumpBookmark?.anchor ?? jumpRequest?.anchor,
+    );
     const jumpStatus = jumpRequest
-      ? (annotationStatusById.get(jumpRequest.annotationId) ?? 'matched')
+      ? jumpAnnotation
+        ? annotationStatusOf(jumpAnnotation)
+        : jumpBookmark
+          ? verifyEpubBookmark(sourceFileHash, jumpBookmark)
+          : 'matched'
       : 'matched';
     if (
       jumpRequest &&
@@ -1302,8 +1315,11 @@ export function EpubViewer({
   }, [
     handle,
     effectiveHighlights,
+    annotations,
+    bookmarks,
     jumpRequest,
-    annotationStatusById,
+    annotationStatusOf,
+    sourceFileHash,
     search.results,
     search.activeIndex,
     activeSearchMatch,
@@ -1315,17 +1331,31 @@ export function EpubViewer({
   useEffect(() => {
     if (!handle || !jumpRequest) return;
     const { nonce, annotationId } = jumpRequest;
-    const jumpStatus = annotationStatusById.get(annotationId) ?? 'matched';
+    const jumpAnnotation = (annotations ?? []).find((candidate) => candidate.id === annotationId);
+    const jumpBookmark = !jumpAnnotation
+      ? (bookmarks ?? []).find((candidate) => candidate.id === annotationId)
+      : undefined;
+    const jumpStatus = jumpAnnotation
+      ? annotationStatusOf(jumpAnnotation)
+      : jumpBookmark
+        ? verifyEpubBookmark(sourceFileHash, jumpBookmark)
+        : 'matched';
     if (jumpStatus === 'checking') return;
     if (jumpStatus === 'needs_review') {
+      const isBookmark = jumpBookmark !== undefined;
       const timer = window.setTimeout(() => {
-        setPassageChangedNotice({ message: PASSAGE_CHANGED_MESSAGE, targetTab: 'notes' });
+        setPassageChangedNotice({
+          message: isBookmark ? BOOKMARK_CHANGED_MESSAGE : PASSAGE_CHANGED_MESSAGE,
+          targetTab: isBookmark ? 'bookmarks' : 'notes',
+        });
         onJumpHandled(nonce);
       }, 0);
       return () => window.clearTimeout(timer);
     }
     cancelTurnAnimation();
-    const anchor = asEpubAnchor(jumpRequest.anchor);
+    const anchor = asEpubAnchor(
+      jumpAnnotation?.anchor ?? jumpBookmark?.anchor ?? jumpRequest.anchor,
+    );
     let cancelled = false;
     let endPulse: number | undefined;
     let pollForMarks: number | undefined;
@@ -1372,12 +1402,15 @@ export function EpubViewer({
       handle.setPulse(annotationId, false);
     };
   }, [
-    annotationStatusById,
+    annotations,
+    annotationStatusOf,
+    bookmarks,
     cancelTurnAnimation,
     handle,
     jumpRequest,
     onJumpHandled,
     pushHistory,
+    sourceFileHash,
     trackNavigation,
   ]);
 

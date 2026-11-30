@@ -7,6 +7,7 @@ import {
 } from '@/features/reader/DocumentSearch';
 import type { PdfDocumentHandle, PdfPageText } from '@/features/reader/pdf/pdfEngine';
 import { mergeLineRects } from '@/features/reader/pdf/pdfGeometry';
+import { foldSearchText } from '@/features/reader/searchText';
 import type {
   AnchorVerificationStatus,
   Annotation,
@@ -33,7 +34,7 @@ export function searchPdfPage(
   options: SearchOptions,
 ): PdfSearchMatch[] {
   let fullText = '';
-  const spans: { start: number; end: number; rect: NormalizedRect }[] = [];
+  const spans: { start: number; end: number; text: string; rect: NormalizedRect }[] = [];
   let prevHadEOL = false;
 
   for (const run of pageText.runs) {
@@ -49,7 +50,7 @@ export function searchPdfPage(
     const start = fullText.length;
     fullText += run.text;
     const end = fullText.length;
-    spans.push({ start, end, rect: run.rect });
+    spans.push({ start, end, text: run.text, rect: run.rect });
     prevHadEOL = Boolean(run.hasEOL);
   }
 
@@ -60,11 +61,18 @@ export function searchPdfPage(
       if (span.end <= start || span.start >= end) continue;
       const overlapStart = Math.max(start, span.start) - span.start;
       const overlapEnd = Math.min(end, span.end) - span.start;
-      const spanLen = Math.max(span.end - span.start, 1);
-      const x = Math.min(1, Math.max(0, span.rect.x + span.rect.width * (overlapStart / spanLen)));
+      // Measure fractions in Unicode code points to stay aligned with `extractRectText`,
+      // which distributes character centers by `Array.from(run.text)` (#181).
+      const totalCodePoints = Math.max(Array.from(span.text).length, 1);
+      const startCodePoint = Array.from(span.text.slice(0, overlapStart)).length;
+      const endCodePoint = Array.from(span.text.slice(0, overlapEnd)).length;
+      const x = Math.min(
+        1,
+        Math.max(0, span.rect.x + span.rect.width * (startCodePoint / totalCodePoints)),
+      );
       const width = Math.min(
         1 - x,
-        Math.max(0.004, span.rect.width * ((overlapEnd - overlapStart) / spanLen)),
+        Math.max(0.004, span.rect.width * ((endCodePoint - startCodePoint) / totalCodePoints)),
       );
       rawRects.push({
         x,
@@ -86,7 +94,23 @@ export function searchPdfPage(
   });
 }
 
+function isValidPdfRect(rect: NormalizedRect): boolean {
+  return (
+    Number.isFinite(rect.x) &&
+    Number.isFinite(rect.y) &&
+    Number.isFinite(rect.width) &&
+    Number.isFinite(rect.height) &&
+    rect.x >= 0 &&
+    rect.y >= 0 &&
+    rect.width > 0 &&
+    rect.height > 0 &&
+    rect.x + rect.width <= 1 &&
+    rect.y + rect.height <= 1
+  );
+}
+
 function extractRectText(pageText: PdfPageText, rect: NormalizedRect): string {
+  if (!isValidPdfRect(rect)) return '';
   const left = Math.max(0, rect.x);
   const right = Math.min(1, rect.x + rect.width);
   const rectBottom = rect.y + rect.height;
@@ -94,6 +118,7 @@ function extractRectText(pageText: PdfPageText, rect: NormalizedRect): string {
   const overlapping = pageText.runs
     .filter((run) => {
       const box = run.rect;
+      if (!isValidPdfRect(box)) return false;
       const boxBottom = box.y + box.height;
       const verticalOverlap = Math.min(rectBottom, boxBottom) - Math.max(rect.y, box.y);
       const minHeight = Math.min(rect.height, box.height);
@@ -208,9 +233,18 @@ export async function findPdfReanchorSuggestion(
     (a, b) => Math.abs(a - anchor.pageIndex) - Math.abs(b - anchor.pageIndex) || a - b,
   );
 
+  const expectedFolded = foldSearchText(excerptText, {
+    caseSensitive: false,
+    matchDiacritics: false,
+  }).text.trim();
+  if (expectedFolded.length === 0) return null;
+
   const originalY = anchor.rects[0]?.y ?? 0;
-  const searchPass = async (options: SearchOptions): Promise<PdfSearchMatch | null> => {
-    let best: PdfSearchMatch | null = null;
+  const searchPass = async (
+    options: SearchOptions,
+    requireExact: boolean,
+  ): Promise<{ anchor: PdfAnchor; matchedText: string; exact: boolean } | null> => {
+    let best: { anchor: PdfAnchor; matchedText: string; exact: boolean } | null = null;
     let bestPageDist = Number.POSITIVE_INFINITY;
     let bestYDist = Number.POSITIVE_INFINITY;
     for (const pageIndex of pageOrder) {
@@ -219,11 +253,32 @@ export async function findPdfReanchorSuggestion(
       if (pageDist > bestPageDist) break;
       const pageText = await getPageTextCached(pageIndex);
       if (!pageText || isCancelled()) continue;
+      const pageMap = new Map([[pageIndex, pageText]]);
       const matches = searchPdfPage(pageText, excerptText, options);
       for (const match of matches) {
+        if (match.rects.length === 0 || !match.rects.every(isValidPdfRect)) continue;
+        const candidateAnchor: PdfAnchor = {
+          format: 'pdf',
+          pageIndex: match.pageIndex,
+          rects: [...match.rects],
+        };
+        // Only trust text actually extracted from the final candidate rects; never fall back
+        // to search text when rect extraction is empty or covers different characters (#181).
+        const coveredText = extractPdfAnchorText(pageMap, candidateAnchor);
+        if (coveredText === null || coveredText.trim().length === 0) continue;
+        const exact = doesPdfExcerptMatch(coveredText, excerptText);
+        if (requireExact) {
+          if (!exact) continue;
+        } else {
+          const coveredFolded = foldSearchText(coveredText, {
+            caseSensitive: false,
+            matchDiacritics: false,
+          }).text.trim();
+          if (coveredFolded !== expectedFolded) continue;
+        }
         const yDist = Math.abs((match.rects[0]?.y ?? 0) - originalY);
         if (pageDist < bestPageDist || (pageDist === bestPageDist && yDist < bestYDist)) {
-          best = match;
+          best = { anchor: candidateAnchor, matchedText: coveredText, exact };
           bestPageDist = pageDist;
           bestYDist = yDist;
         }
@@ -232,30 +287,16 @@ export async function findPdfReanchorSuggestion(
     return best;
   };
 
-  let match = await searchPass({ caseSensitive: true, matchDiacritics: true });
-  if (!match && !isCancelled()) {
-    match = await searchPass({ caseSensitive: false, matchDiacritics: false });
+  let verified = await searchPass({ caseSensitive: true, matchDiacritics: true }, true);
+  if (!verified && !isCancelled()) {
+    verified = await searchPass({ caseSensitive: false, matchDiacritics: false }, false);
   }
-  if (!match || isCancelled()) return null;
-
-  const candidateAnchor: PdfAnchor = {
-    format: 'pdf',
-    pageIndex: match.pageIndex,
-    rects: [...match.rects],
-  };
-  const pageText = await getPageTextCached(match.pageIndex);
-  if (isCancelled()) return null;
-  const coveredText =
-    pageText !== null
-      ? (extractPdfAnchorText(new Map([[match.pageIndex, pageText]]), candidateAnchor) ??
-        match.matchedText)
-      : match.matchedText;
-  const matchedText = coveredText.trim().length > 0 ? coveredText : match.matchedText;
+  if (!verified || isCancelled()) return null;
 
   return {
-    anchor: candidateAnchor,
-    locationLabel: formatLocation(match.pageIndex),
-    matchedText,
-    exact: doesPdfExcerptMatch(matchedText, excerptText),
+    anchor: verified.anchor,
+    locationLabel: formatLocation(verified.anchor.pageIndex),
+    matchedText: verified.matchedText,
+    exact: verified.exact,
   };
 }

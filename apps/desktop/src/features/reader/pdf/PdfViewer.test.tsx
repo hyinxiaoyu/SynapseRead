@@ -192,7 +192,7 @@ function Harness({
       bookmarks={bookmarks}
       onAddBookmark={(anchor, label) => void state.addBookmark(documentId, anchor, label)}
       onRemoveBookmark={(id) => void state.removeBookmark(id)}
-      onRestoreBookmark={(id) => void state.restoreBookmark(id)}
+      onRestoreBookmark={(id) => state.restoreBookmark(id)}
       annotations={annotations}
       onCreateAnnotation={(options) => void state.createAnnotationFromSelection(options)}
       onUpdateAnnotation={(id, patch) => void state.updateAnnotation(id, patch)}

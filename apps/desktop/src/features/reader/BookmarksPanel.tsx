@@ -1,5 +1,5 @@
 import { BookmarkCheck, BookmarkPlus } from 'lucide-react';
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { commandDefinition, formatShortcut } from '@/features/commands/commands';
 import {
@@ -24,7 +24,8 @@ export interface UseBookmarksOptions<F extends DocumentFormat> {
   bookmarks?: readonly Bookmark[] | undefined;
   onAddBookmark?: ((anchor: AnchorOf<F>, label?: string) => void) | undefined;
   onRemoveBookmark?: ((bookmarkId: string) => void) | undefined;
-  onRestoreBookmark?: ((bookmarkId: string) => void) | undefined;
+  onRestoreBookmark?:
+    ((bookmarkId: string) => void | Promise<Bookmark | null | boolean>) | undefined;
   getCurrentLocation: () => { anchor: AnchorOf<F>; label: string } | null;
   isActiveBookmark?: (bookmark: Bookmark) => boolean;
   isStaleBookmark?: (bookmark: Bookmark) => boolean;
@@ -133,11 +134,26 @@ export function useBookmarksController<F extends DocumentFormat>({
   );
 
   const [removed, setRemoved] = useState<readonly Bookmark[]>([]);
+  const mountedRef = useRef(true);
+  const restoringIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // Any bookmark that came back via delete rollback is no longer undoable.
+  const undoableRemoved = removed.filter(
+    (item) => !effectiveBookmarks.some((live) => live.id === item.id),
+  );
 
   const removeBookmark = useCallback(
     (bookmarkId: string) => {
       const target = effectiveBookmarks.find((candidate) => candidate.id === bookmarkId);
-      if (target) setRemoved((prev) => [...prev, target]);
+      if (target) {
+        setRemoved((prev) => [...prev.filter((item) => item.id !== target.id), target]);
+      }
       if (onRemoveBookmark) {
         onRemoveBookmark(bookmarkId);
         return;
@@ -148,36 +164,58 @@ export function useBookmarksController<F extends DocumentFormat>({
   );
 
   // Restores the original bookmark record including its original `sourceFileHash` (#181).
+  // Keeps the entry on the undo stack until backend restore succeeds so failures and
+  // conflicts remain retryable.
   const undoRemove = useCallback(() => {
-    const last = removed.at(-1);
-    if (!last) return;
-    setRemoved((prev) => prev.slice(0, -1));
+    const last = undoableRemoved.at(-1);
+    if (!last || restoringIdRef.current === last.id) return;
     if (onRestoreBookmark) {
-      onRestoreBookmark(last.id);
+      const result = onRestoreBookmark(last.id);
+      if (
+        result !== null &&
+        (typeof result === 'object' || typeof result === 'function') &&
+        'then' in result &&
+        typeof result.then === 'function'
+      ) {
+        restoringIdRef.current = last.id;
+        void result.then(
+          (resolved) => {
+            if (restoringIdRef.current === last.id) restoringIdRef.current = null;
+            if (!mountedRef.current) return;
+            if (resolved) {
+              setRemoved((prev) => prev.filter((item) => item.id !== last.id));
+            }
+          },
+          () => {
+            if (restoringIdRef.current === last.id) restoringIdRef.current = null;
+          },
+        );
+        return;
+      }
+      setRemoved((prev) => prev.filter((item) => item.id !== last.id));
       return;
     }
     if (onAddBookmark) {
       // Fallback for callers that wire `onAddBookmark` without `onRestoreBookmark`:
       // never re-stamp a needs-review bookmark with the current file hash.
       if (!isBookmarkNeedsReview(last)) {
+        setRemoved((prev) => prev.filter((item) => item.id !== last.id));
         onAddBookmark(last.anchor as AnchorOf<F>, last.label);
       }
       return;
     }
     const key = bookmarkLocationKey(last.anchor);
     const hashKey = last.sourceFileHash ?? '';
-    setLocalBookmarks((prev) => [
-      ...prev.filter(
-        (candidate) =>
-          candidate.id !== last.id &&
-          !(
-            bookmarkLocationKey(candidate.anchor) === key &&
-            (candidate.sourceFileHash ?? '') === hashKey
-          ),
-      ),
-      last,
-    ]);
-  }, [isBookmarkNeedsReview, onAddBookmark, onRestoreBookmark, removed]);
+    const hasConflict = localBookmarks.some(
+      (candidate) =>
+        candidate.id !== last.id &&
+        bookmarkLocationKey(candidate.anchor) === key &&
+        (candidate.sourceFileHash ?? '') === hashKey,
+    );
+    if (hasConflict) return;
+    setRemoved((prev) => prev.filter((item) => item.id !== last.id));
+    setLocalBookmarks((prev) => [...prev.filter((candidate) => candidate.id !== last.id), last]);
+  }, [isBookmarkNeedsReview, localBookmarks, onAddBookmark, onRestoreBookmark, undoableRemoved]);
 
   const toggleCurrentBookmark = useCallback(() => {
     const existing = effectiveBookmarks.find((bookmark) => isBookmarkActive(bookmark));
@@ -193,7 +231,7 @@ export function useBookmarksController<F extends DocumentFormat>({
   return {
     bookmarks: effectiveBookmarks,
     isCurrentBookmarked,
-    canUndoRemove: removed.length > 0,
+    canUndoRemove: undoableRemoved.length > 0,
     toggleCurrentBookmark,
     selectBookmark: onSelectBookmark,
     removeBookmark,

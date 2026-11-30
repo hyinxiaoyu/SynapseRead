@@ -305,7 +305,7 @@ function Harness({
       bookmarks={bookmarks}
       onAddBookmark={(anchor, label) => void state.addBookmark(documentId, anchor, label)}
       onRemoveBookmark={(id) => void state.removeBookmark(id)}
-      onRestoreBookmark={(id) => void state.restoreBookmark(id)}
+      onRestoreBookmark={(id) => state.restoreBookmark(id)}
       annotations={annotations}
       onCreateAnnotation={(options) => void state.createAnnotationFromSelection(options)}
       onUpdateAnnotation={(id, patch) => void state.updateAnnotation(id, patch)}
@@ -3148,6 +3148,7 @@ describe('EpubViewer', () => {
       epubBytes = new Uint8Array([4, 5, 6]);
       engine.cfiTexts.set(CFI, 'unchanged   passage');
       engine.cfiTexts.set(shiftedCfi, 'completely different edited words');
+      engine.cfiTexts.set(FAR_CFI, 'final target sentence');
 
       const relinked = await act(() => store.getState().relinkDocument(documentId, true));
       expect(relinked?.contentChanged).toBe(true);
@@ -3197,6 +3198,46 @@ describe('EpubViewer', () => {
         expect(updated.sourceFileHash).toBe(relinked!.document.fileHash);
         expect(engine.highlighted.get(shiftedAnn.id)).toBe(FAR_CFI);
       });
+    });
+
+    it('offers no update button when EPUB candidate CFI cannot be resolved (#181)', async () => {
+      let epubBytes = new Uint8Array([1, 2, 3]);
+      const backend = createMemoryBackend({
+        library: { '/books/unresolvable.epub': async () => epubBytes },
+      });
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      await store.getState().openDocument();
+      const documentId = store.getState().activeDocumentId as string;
+      const oldHash = store.getState().documents[0]!.fileHash;
+
+      const shiftedCfi = 'epubcfi(/6/2!/4/8,/1:0,/1:21)';
+      store.getState().setSelection({
+        documentId,
+        anchor: { format: 'epub', cfiRange: shiftedCfi, chapterHref: 'OEBPS/chapter1.xhtml' },
+        text: 'final target sentence',
+        imagePng: null,
+        locationLabel: 'One',
+        sourceFileHash: oldHash,
+      });
+      await store.getState().createAnnotationFromSelection();
+
+      epubBytes = new Uint8Array([4, 5, 6]);
+      engine.cfiTexts.set(shiftedCfi, 'different text');
+      // Candidate CFI `FAR_CFI` fails resolution -> returns null!
+      engine.cfiTexts.set(FAR_CFI, null);
+
+      await act(() => store.getState().relinkDocument(documentId, true));
+      render(<Harness store={store} documentId={documentId} />);
+      await opened();
+
+      fireEvent.click(screen.getByTestId('sidebar-toggle'));
+      fireEvent.click(screen.getByTestId('navigator-tab-notes'));
+      expect(await screen.findByTestId('annotation-needs-review')).toHaveTextContent(
+        'Needs review',
+      );
+      expect(screen.queryByTestId('annotation-reanchor-button')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('annotation-reanchor-review-button')).not.toBeInTheDocument();
     });
   });
 });

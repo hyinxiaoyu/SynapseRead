@@ -644,14 +644,31 @@ export function TxtViewer({
 
   // ---- Jumping -------------------------------------------------------------
 
-  const jumpAnchor = asTxtAnchor(jumpRequest?.anchor);
+  const jumpAnnotation = jumpRequest
+    ? (annotations ?? []).find((candidate) => candidate.id === jumpRequest.annotationId)
+    : undefined;
+  const jumpBookmark =
+    jumpRequest && !jumpAnnotation
+      ? (bookmarks ?? []).find((candidate) => candidate.id === jumpRequest.annotationId)
+      : undefined;
+  // Derive both verification status and target coordinates from the same current record
+  // snapshot so a concurrent re-anchor can never validate a new anchor while scrolling to
+  // stale coordinates from an earlier `jumpRequest` (#181).
+  const jumpAnchor = asTxtAnchor(
+    jumpAnnotation?.anchor ?? jumpBookmark?.anchor ?? jumpRequest?.anchor,
+  );
   const jumpStatus = jumpRequest
-    ? (annotationVerification.get(jumpRequest.annotationId) ?? 'matched')
+    ? jumpAnnotation
+      ? (annotationVerification.get(jumpAnnotation.id) ?? 'matched')
+      : jumpBookmark
+        ? (bookmarkVerification.get(jumpBookmark.id) ?? 'matched')
+        : 'matched'
     : 'matched';
   const jumpRange = jumpStatus === 'matched' && jumpAnchor ? model.rangeFor(jumpAnchor) : null;
   const jumpNonce = jumpRequest?.nonce ?? null;
   const jumpResolved = jumpStatus === 'matched' && jumpRange !== null;
   const jumpRow = jumpRange ? model.rowAtUnit(jumpRange.startUnit) : null;
+  const jumpIsBookmark = jumpBookmark !== undefined;
   const lastHandledJumpNonce = useRef<number | null>(null);
   const [searchPulsing, setSearchPulsing] = useState(false);
   const searchPulseTimerRef = useRef<number | null>(null);
@@ -1228,7 +1245,10 @@ export function TxtViewer({
     if (jumpStatus === 'checking') return;
     if (jumpStatus === 'needs_review') {
       const timer = window.setTimeout(() => {
-        setPassageChangedNotice({ message: PASSAGE_CHANGED_MESSAGE, targetTab: 'notes' });
+        setPassageChangedNotice({
+          message: jumpIsBookmark ? BOOKMARK_CHANGED_MESSAGE : PASSAGE_CHANGED_MESSAGE,
+          targetTab: jumpIsBookmark ? 'bookmarks' : 'notes',
+        });
         onJumpHandled(jumpNonce);
       }, 0);
       return () => window.clearTimeout(timer);
@@ -1245,7 +1265,7 @@ export function TxtViewer({
       onJumpHandled(jumpNonce);
     }, 0);
     return () => window.clearTimeout(timer);
-  }, [jumpNonce, jumpStatus, jumpResolved, jumpAnchor, complete, onJumpHandled]);
+  }, [jumpNonce, jumpStatus, jumpIsBookmark, jumpResolved, jumpAnchor, complete, onJumpHandled]);
 
   // ---- Rendering -----------------------------------------------------------
 

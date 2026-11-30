@@ -8,6 +8,14 @@ import {
   formatNeedsReviewSummary,
   needsHashVerification,
 } from '@/features/reader/anchorVerification';
+import { findEpubReanchorSuggestion } from '@/features/reader/epub/epubAnchorVerification';
+import type { EpubHandle } from '@/features/reader/epub/epubEngine';
+import {
+  extractPdfAnchorText,
+  findPdfReanchorSuggestion,
+  searchPdfPage,
+} from '@/features/reader/pdf/pdfAnchorVerification';
+import type { PdfDocumentHandle, PdfPageText } from '@/features/reader/pdf/pdfEngine';
 
 describe('anchorVerification', () => {
   it('checks whether sourceFileHash is unknown or differs from the current file hash', () => {
@@ -64,5 +72,151 @@ describe('anchorVerification', () => {
     expect(formatNeedsReviewSummary(0, 2)).toBe(
       '2 bookmarks no longer match the updated file and need review.',
     );
+  });
+
+  it('aligns PDF search rects with Unicode code points (emoji/surrogate pairs) and skips unextractable candidates (#181)', async () => {
+    // 1. Surrogate-pair emoji "😀" takes 2 UTF-16 code units but 1 Unicode code point.
+    //    Searching "z" in "😀zxx" must produce a rect whose strict extraction returns "z".
+    const emojiPage: PdfPageText = {
+      pageIndex: 0,
+      runs: [{ text: '😀zxx', rect: { x: 0.1, y: 0.2, width: 0.4, height: 0.04 } }],
+    };
+    const matches = searchPdfPage(emojiPage, 'z', { caseSensitive: true, matchDiacritics: true });
+    expect(matches).toHaveLength(1);
+    const extracted = extractPdfAnchorText(new Map([[0, emojiPage]]), {
+      format: 'pdf',
+      pageIndex: 0,
+      rects: [...matches[0]!.rects],
+    });
+    expect(extracted).toBe('z');
+
+    const emojiEngine = {
+      pageCount: 1,
+      getPageText: async () => emojiPage,
+    } as unknown as PdfDocumentHandle;
+    const emojiSuggestion = await findPdfReanchorSuggestion(
+      emojiEngine,
+      { format: 'pdf', pageIndex: 0, rects: [{ x: 0.1, y: 0.8, width: 0.1, height: 0.04 }] },
+      'z',
+      async () => emojiPage,
+      (pageIndex) => `Page ${pageIndex + 1}`,
+      () => false,
+    );
+    expect(emojiSuggestion).not.toBeNull();
+    expect(emojiSuggestion?.exact).toBe(true);
+    expect(emojiSuggestion?.matchedText).toBe('z');
+
+    // 2. When page 0 has invalid/unextractable rects (zero-height run) and page 1 has
+    //    overlapping noise inside the painted rect, `findPdfReanchorSuggestion` must skip
+    //    both and select page 2's clean candidate rather than falling back to search text.
+    const degeneratePage: PdfPageText = {
+      pageIndex: 0,
+      runs: [{ text: 'target phrase', rect: { x: 0.1, y: 0.2, width: 0, height: 0 } }],
+    };
+    const pollutedPage: PdfPageText = {
+      pageIndex: 1,
+      runs: [
+        { text: 'target phrase', rect: { x: 0.1, y: 0.2, width: 0.4, height: 0.03 } },
+        { text: 'NOISE', rect: { x: 0.15, y: 0.2, width: 0.1, height: 0.03 } },
+      ],
+    };
+    const goodPage: PdfPageText = {
+      pageIndex: 2,
+      runs: [{ text: 'target phrase', rect: { x: 0.1, y: 0.3, width: 0.4, height: 0.03 } }],
+    };
+    const pages = [degeneratePage, pollutedPage, goodPage];
+    const skipEngine = {
+      pageCount: pages.length,
+      getPageText: async (idx: number) => pages[idx]!,
+    } as unknown as PdfDocumentHandle;
+    const skippedSuggestion = await findPdfReanchorSuggestion(
+      skipEngine,
+      { format: 'pdf', pageIndex: 0, rects: [{ x: 0.1, y: 0.1, width: 0.2, height: 0.03 }] },
+      'target phrase',
+      async (idx) => pages[idx]!,
+      (pageIndex) => `Page ${pageIndex + 1}`,
+      () => false,
+    );
+    expect(skippedSuggestion?.anchor.format).toBe('pdf');
+    if (skippedSuggestion?.anchor.format === 'pdf') {
+      expect(skippedSuggestion.anchor.pageIndex).toBe(2);
+    }
+    expect(skippedSuggestion?.exact).toBe(true);
+    expect(skippedSuggestion?.matchedText).toBe('target phrase');
+
+    // 3. When ONLY unextractable candidates exist, returns null (no unverified update offered).
+    const allBadEngine = {
+      pageCount: 1,
+      getPageText: async () => degeneratePage,
+    } as unknown as PdfDocumentHandle;
+    const noSuggestion = await findPdfReanchorSuggestion(
+      allBadEngine,
+      { format: 'pdf', pageIndex: 0, rects: [{ x: 0.1, y: 0.1, width: 0.2, height: 0.03 }] },
+      'target phrase',
+      async () => degeneratePage,
+      (pageIndex) => `Page ${pageIndex + 1}`,
+      () => false,
+    );
+    expect(noSuggestion).toBeNull();
+  });
+
+  it('skips EPUB candidates whose CFI fails resolution and returns null when none resolve (#181)', async () => {
+    const badCfi = 'epubcfi(/6/2!/4/2,/1:0,/1:13)';
+    const goodCfi = 'epubcfi(/6/4!/4/2,/1:0,/1:13)';
+
+    // First candidate returns null from resolveCfiText; second candidate resolves cleanly.
+    const partialHandle = {
+      chapterCount: 2,
+      spineIndexOf: () => 0,
+      searchChapter: async (chapterIndex: number) =>
+        chapterIndex === 0
+          ? [
+              {
+                cfiRange: badCfi,
+                chapterHref: 'ch1.xhtml',
+                locationLabel: 'Ch 1',
+                matchText: 'target phrase',
+                prefix: '',
+                suffix: '',
+              },
+            ]
+          : [
+              {
+                cfiRange: goodCfi,
+                chapterHref: 'ch2.xhtml',
+                locationLabel: 'Ch 2',
+                matchText: 'target phrase',
+                prefix: '',
+                suffix: '',
+              },
+            ],
+      resolveCfiText: async (cfi: string) => (cfi === goodCfi ? 'target phrase' : null),
+    } as unknown as EpubHandle;
+
+    const suggestion = await findEpubReanchorSuggestion(
+      partialHandle,
+      { format: 'epub', cfiRange: 'epubcfi(/6/2!/4/9,/1:0,/1:5)', chapterHref: 'ch1.xhtml' },
+      'target phrase',
+      () => false,
+    );
+    expect(suggestion).toEqual({
+      anchor: { format: 'epub', cfiRange: goodCfi, chapterHref: 'ch2.xhtml' },
+      locationLabel: 'Ch 2',
+      matchedText: 'target phrase',
+      exact: true,
+    });
+
+    // When every candidate fails CFI resolution, returns null (never falls back to search matchText).
+    const brokenHandle = {
+      ...partialHandle,
+      resolveCfiText: async () => null,
+    } as unknown as EpubHandle;
+    const none = await findEpubReanchorSuggestion(
+      brokenHandle,
+      { format: 'epub', cfiRange: 'epubcfi(/6/2!/4/9,/1:0,/1:5)', chapterHref: 'ch1.xhtml' },
+      'target phrase',
+      () => false,
+    );
+    expect(none).toBeNull();
   });
 });

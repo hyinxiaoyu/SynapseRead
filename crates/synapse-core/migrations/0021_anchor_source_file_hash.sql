@@ -13,8 +13,12 @@
 --   backfilling from `documents.file_hash`, because an older binary may have
 --   already relinked a document to different bytes before upgrade. Readers
 --   verify unknown-provenance rows against the current file on open.
--- - Rollback: there is no automatic down-migration. An older binary ignores the
---   extra columns, or restore a pre-upgrade backup.
+-- - Rollback: there is no automatic down-migration. Because this migration
+--   rebuilds `bookmarks` with a version-scoped partial unique index in place of
+--   the previous `UNIQUE (document_id, location_key)` constraint, older binaries
+--   cannot write bookmarks against a v21 database (their `ON CONFLICT
+--   (document_id, location_key)` clause will fail). Rolling back to a pre-v21
+--   binary requires restoring a pre-upgrade database backup.
 
 ALTER TABLE annotations ADD COLUMN source_file_hash TEXT;
 

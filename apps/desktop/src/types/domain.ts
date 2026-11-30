@@ -660,7 +660,7 @@ export interface DocumentViewerProps<F extends DocumentFormat = DocumentFormat> 
   /** Removes a persisted bookmark by id. */
   onRemoveBookmark?: (bookmarkId: string) => void;
   /** Restores a soft-deleted bookmark by id, keeping its original `sourceFileHash` (#181). */
-  onRestoreBookmark?: (bookmarkId: string) => void;
+  onRestoreBookmark?: (bookmarkId: string) => void | Promise<Bookmark | null | boolean>;
   /** Persisted annotations (both independent highlights/notes and card-linked excerpts) for this document. */
   annotations?: readonly Annotation[];
   /** Creates an independent highlight/note from the current selection without creating a MindMap node. */

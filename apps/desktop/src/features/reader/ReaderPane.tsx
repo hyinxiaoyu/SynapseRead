@@ -858,9 +858,7 @@ function DocumentTab({
     [removeBookmark],
   );
   const onRestoreBookmark = useCallback(
-    (bookmarkId: string) => {
-      void restoreBookmark(bookmarkId);
-    },
+    (bookmarkId: string) => restoreBookmark(bookmarkId),
     [restoreBookmark],
   );
   const onCreateAnnotation = useCallback(

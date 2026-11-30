@@ -3,6 +3,7 @@ import {
   needsHashVerification,
 } from '@/features/reader/anchorVerification';
 import type { EpubHandle, EpubSearchMatch } from '@/features/reader/epub/epubEngine';
+import { foldSearchText } from '@/features/reader/searchText';
 import type {
   AnchorVerificationStatus,
   Annotation,
@@ -57,9 +58,21 @@ export async function findEpubReanchorSuggestion(
   excerptText: string | null,
   isCancelled: () => boolean,
 ): Promise<ReanchorSuggestion | null> {
-  if (!handle.searchChapter || !handle.chapterCount || !excerptText || excerptText.trim() === '') {
+  if (
+    !handle.searchChapter ||
+    !handle.resolveCfiText ||
+    !handle.chapterCount ||
+    !excerptText ||
+    excerptText.trim() === ''
+  ) {
     return null;
   }
+  const expectedFolded = foldSearchText(excerptText, {
+    caseSensitive: false,
+    matchDiacritics: false,
+  }).text.trim();
+  if (expectedFolded.length === 0) return null;
+
   const preferredChapter = handle.spineIndexOf(anchor.chapterHref);
   const chapterOrder: number[] = [];
   if (preferredChapter >= 0 && preferredChapter < handle.chapterCount) {
@@ -69,46 +82,55 @@ export async function findEpubReanchorSuggestion(
     if (index !== preferredChapter) chapterOrder.push(index);
   }
 
-  const searchPass = async (options: {
-    caseSensitive: boolean;
-    matchDiacritics: boolean;
-  }): Promise<EpubSearchMatch | null> => {
+  const searchPass = async (
+    options: { caseSensitive: boolean; matchDiacritics: boolean },
+    requireExact: boolean,
+  ): Promise<{ match: EpubSearchMatch; matchedText: string; exact: boolean } | null> => {
     for (const chapterIndex of chapterOrder) {
       if (isCancelled()) return null;
       const matches = await handle.searchChapter?.(chapterIndex, excerptText, options);
       if (isCancelled()) return null;
-      const first = matches?.[0];
-      if (first) return first;
+      for (const candidate of matches ?? []) {
+        if (isCancelled()) return null;
+        let resolvedText: string | null;
+        try {
+          resolvedText = await handle.resolveCfiText!(candidate.cfiRange, candidate.chapterHref);
+        } catch {
+          resolvedText = null;
+        }
+        if (isCancelled()) return null;
+        // Never fall back to search snippets when the candidate CFI itself cannot resolve (#181).
+        if (resolvedText === null || resolvedText.trim().length === 0) continue;
+        const exact = doesRichTextExcerptMatch(resolvedText, excerptText);
+        if (requireExact) {
+          if (!exact) continue;
+        } else {
+          const resolvedFolded = foldSearchText(resolvedText, {
+            caseSensitive: false,
+            matchDiacritics: false,
+          }).text.trim();
+          if (resolvedFolded !== expectedFolded) continue;
+        }
+        return { match: candidate, matchedText: resolvedText, exact };
+      }
     }
     return null;
   };
 
-  let match = await searchPass({ caseSensitive: true, matchDiacritics: true });
-  if (!match && !isCancelled()) {
-    match = await searchPass({ caseSensitive: false, matchDiacritics: false });
+  let verified = await searchPass({ caseSensitive: true, matchDiacritics: true }, true);
+  if (!verified && !isCancelled()) {
+    verified = await searchPass({ caseSensitive: false, matchDiacritics: false }, false);
   }
-  if (!match || isCancelled()) return null;
-
-  let resolvedText: string | null = null;
-  if (handle.resolveCfiText) {
-    try {
-      resolvedText = await handle.resolveCfiText(match.cfiRange, match.chapterHref);
-    } catch {
-      resolvedText = null;
-    }
-  }
-  if (isCancelled()) return null;
-  const matchedText =
-    resolvedText && resolvedText.trim().length > 0 ? resolvedText : match.matchText;
+  if (!verified || isCancelled()) return null;
 
   return {
     anchor: {
       format: 'epub',
-      cfiRange: match.cfiRange,
-      chapterHref: match.chapterHref,
+      cfiRange: verified.match.cfiRange,
+      chapterHref: verified.match.chapterHref,
     },
-    locationLabel: match.locationLabel,
-    matchedText,
-    exact: doesRichTextExcerptMatch(matchedText, excerptText),
+    locationLabel: verified.match.locationLabel,
+    matchedText: verified.matchedText,
+    exact: verified.exact,
   };
 }

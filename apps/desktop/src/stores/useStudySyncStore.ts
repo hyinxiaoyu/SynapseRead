@@ -831,6 +831,7 @@ export function createStudySyncStore(backend: StudyBackend) {
      * one, so a quick ⌘Z cannot reach the backend before the delete it undoes.
      */
     const pendingDeletes = new Map<string, PendingAnnotationDelete>();
+    const pendingBookmarkDeletes = new Map<string, Promise<void>>();
     /** Monotonic operation IDs for `undoableDeletions` across annotations and cards (#186). */
     let deletionOpSeq = 0;
     interface CardDeleteOp {
@@ -2926,13 +2927,23 @@ export function createStudySyncStore(backend: StudyBackend) {
               }
               const current = state.annotations.find((candidate) => candidate.id === annotationId);
               if (current) {
+                const merged = mergeReanchorFields(current, final.annotation);
+                // Keep any pending jump for this annotation aligned with its newly committed
+                // anchor so a reader never pairs the new verification status with old coordinates (#181).
+                const nextJumpRequest =
+                  state.jumpRequest && state.jumpRequest.annotationId === annotationId
+                    ? {
+                        ...state.jumpRequest,
+                        nonce: ++jumpNonce,
+                        anchor: merged.anchor,
+                      }
+                    : state.jumpRequest;
                 return {
                   annotations: state.annotations.map((candidate) =>
-                    candidate.id === annotationId
-                      ? mergeReanchorFields(candidate, final.annotation)
-                      : candidate,
+                    candidate.id === annotationId ? merged : candidate,
                   ),
                   anchorVerificationByDocumentId: nextVerifications,
+                  jumpRequest: nextJumpRequest,
                 };
               }
               const inHistory = state.deletedAnnotationHistory.some(
@@ -4040,33 +4051,40 @@ export function createStudySyncStore(backend: StudyBackend) {
         set((state) => ({
           bookmarks: state.bookmarks.filter((bookmark) => bookmark.id !== bookmarkId),
         }));
-        await guarded(
+        const deleting = guarded(
           () => backend.deleteBookmark(bookmarkId),
-          () => set((state) => ({ bookmarks: [...state.bookmarks, removed] })),
+          () =>
+            set((state) => ({
+              bookmarks: state.bookmarks.some((candidate) => candidate.id === removed.id)
+                ? state.bookmarks
+                : [...state.bookmarks, removed],
+            })),
         );
+        pendingBookmarkDeletes.set(bookmarkId, deleting);
+        try {
+          await deleting;
+        } finally {
+          if (pendingBookmarkDeletes.get(bookmarkId) === deleting) {
+            pendingBookmarkDeletes.delete(bookmarkId);
+          }
+        }
       },
 
       async restoreBookmark(bookmarkId) {
+        // Wait for an in-flight delete of this bookmark to settle before restoring (#181).
+        await pendingBookmarkDeletes.get(bookmarkId);
+        const alreadyPresent = get().bookmarks.find((candidate) => candidate.id === bookmarkId);
+        if (alreadyPresent) return alreadyPresent;
+
         let restored: Bookmark | null = null;
         await guarded(async () => {
           const saved = await backend.restoreBookmark(bookmarkId);
           restored = saved;
-          const key = bookmarkLocationKey(saved.anchor);
-          const hashKey = saved.sourceFileHash ?? '';
-          set((state) => {
-            const withoutCollision = state.bookmarks.filter(
-              (candidate) =>
-                candidate.id !== saved.id &&
-                !(
-                  candidate.documentId === saved.documentId &&
-                  bookmarkLocationKey(candidate.anchor) === key &&
-                  (candidate.sourceFileHash ?? '') === hashKey
-                ),
-            );
-            return {
-              bookmarks: [...withoutCollision, saved],
-            };
-          });
+          set((state) => ({
+            bookmarks: state.bookmarks.some((candidate) => candidate.id === saved.id)
+              ? state.bookmarks.map((candidate) => (candidate.id === saved.id ? saved : candidate))
+              : [...state.bookmarks, saved],
+          }));
         });
         return restored;
       },

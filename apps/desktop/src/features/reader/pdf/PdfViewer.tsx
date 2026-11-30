@@ -2263,11 +2263,27 @@ function PdfPages({
 
   // ---- Jumping -------------------------------------------------------------
 
-  const jumpAnchor = asPdfAnchor(jumpRequest?.anchor);
+  const jumpAnnotation = jumpRequest
+    ? (annotations ?? []).find((candidate) => candidate.id === jumpRequest.annotationId)
+    : undefined;
+  const jumpBookmark =
+    jumpRequest && !jumpAnnotation
+      ? (bookmarks ?? []).find((candidate) => candidate.id === jumpRequest.annotationId)
+      : undefined;
+  // Derive both verification status and target coordinates from the same current record
+  // snapshot so a concurrent re-anchor never validates new state against stale jump coordinates (#181).
+  const jumpAnchor = asPdfAnchor(
+    jumpAnnotation?.anchor ?? jumpBookmark?.anchor ?? jumpRequest?.anchor,
+  );
   const jumpNonce = jumpRequest?.nonce ?? null;
   const jumpStatus = jumpRequest
-    ? (annotationStatusById.get(jumpRequest.annotationId) ?? 'matched')
+    ? jumpAnnotation
+      ? annotationStatusOf(jumpAnnotation)
+      : jumpBookmark
+        ? verifyPdfBookmark(sourceFileHash, jumpBookmark)
+        : 'matched'
     : 'matched';
+  const jumpIsBookmark = jumpBookmark !== undefined;
   const jumpExists =
     jumpStatus === 'matched' && jumpAnchor !== null && jumpAnchor.pageIndex < engine.pageCount;
   const jumpReady = jumpExists && sizes.length > jumpAnchor.pageIndex && width > 0;
@@ -2589,7 +2605,10 @@ function PdfPages({
     if (jumpStatus === 'checking') return;
     if (jumpStatus === 'needs_review') {
       const timer = window.setTimeout(() => {
-        setPassageChangedNotice({ message: PASSAGE_CHANGED_MESSAGE, targetTab: 'notes' });
+        setPassageChangedNotice({
+          message: jumpIsBookmark ? BOOKMARK_CHANGED_MESSAGE : PASSAGE_CHANGED_MESSAGE,
+          targetTab: jumpIsBookmark ? 'bookmarks' : 'notes',
+        });
         onJumpHandled(jumpNonce);
       }, 0);
       return () => window.clearTimeout(timer);
@@ -2604,7 +2623,7 @@ function PdfPages({
       onJumpHandled(jumpNonce);
     }, 0);
     return () => window.clearTimeout(timer);
-  }, [jumpNonce, jumpStatus, jumpExists, jumpReady, onJumpHandled]);
+  }, [jumpNonce, jumpStatus, jumpIsBookmark, jumpExists, jumpReady, onJumpHandled]);
 
   // ---- Commands -----------------------------------------------------------
 
