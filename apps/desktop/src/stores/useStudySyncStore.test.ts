@@ -7647,5 +7647,72 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
       expect(accepted?.sourceFileHash).toBe(hashB);
       expect(state().bookmarks).toHaveLength(1);
     });
+
+    it('keeps newer bookmark label and anchor when a delayed restoreBookmark response resolves after a same-location create (#181)', async () => {
+      const base = createMemoryBackend({
+        library: {
+          '/books/bm-restore-race.txt': new TextEncoder().encode('alpha line\nbeta line\n'),
+        },
+      });
+      let releaseRestore: (() => void) | null = null;
+      let restoreCommittedResolve: (() => void) | null = null;
+      const restoreCommitted = new Promise<void>((resolve) => {
+        restoreCommittedResolve = resolve;
+      });
+      const backend = {
+        ...base,
+        async restoreBookmark(bookmarkId: string) {
+          const result = await base.restoreBookmark(bookmarkId);
+          restoreCommittedResolve?.();
+          await new Promise<void>((resolve) => {
+            releaseRestore = resolve;
+          });
+          return result;
+        },
+      };
+
+      const store = createStudySyncStore(backend);
+      const state = () => store.getState();
+      await state().initialize();
+      await state().openDocument();
+      const docId = state().activeDocumentId as string;
+      const fileHash = state().documents[0]!.fileHash;
+      const anchor = {
+        format: 'txt' as const,
+        startByteOffset: 0,
+        endByteOffset: 10,
+        lineIndex: 0,
+      };
+
+      const original = (await state().addBookmark(docId, anchor, 'Old Label', fileHash))!;
+      await state().removeBookmark(original.id);
+      expect(state().bookmarks).toHaveLength(0);
+
+      // Start restore: backend commits immediately, then pauses before returning.
+      const restorePromise = state().restoreBookmark(original.id);
+      await restoreCommitted;
+
+      // While restore's response is still in flight, create/update a bookmark at the same
+      // location with a newer label (updating the same backend record).
+      const updated = (await state().addBookmark(docId, anchor, 'New Label', fileHash))!;
+      expect(updated.id).toBe(original.id);
+      expect(updated.label).toBe('New Label');
+      expect(state().bookmarks.find((b) => b.id === original.id)?.label).toBe('New Label');
+
+      // Release the stale restore response; live store MUST keep the newer label & anchor.
+      releaseRestore!();
+      await restorePromise;
+
+      const live = state().bookmarks.find((b) => b.id === original.id);
+      expect(live?.label).toBe('New Label');
+      expect(live?.anchor).toEqual(anchor);
+
+      // Reopening in a fresh store MUST match the live store (newer label & anchor preserved).
+      const reopened = createStudySyncStore(base);
+      await reopened.getState().initialize();
+      const persisted = reopened.getState().bookmarks.find((b) => b.id === original.id);
+      expect(persisted?.label).toBe('New Label');
+      expect(persisted?.anchor).toEqual(anchor);
+    });
   });
 });

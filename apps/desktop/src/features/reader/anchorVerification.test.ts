@@ -14,8 +14,26 @@ import {
   extractPdfAnchorText,
   findPdfReanchorSuggestion,
   searchPdfPage,
+  verifyPdfAnnotation,
 } from '@/features/reader/pdf/pdfAnchorVerification';
-import type { PdfDocumentHandle, PdfPageText } from '@/features/reader/pdf/pdfEngine';
+import type { PdfDocumentHandle, PdfPageText, PdfTextRun } from '@/features/reader/pdf/pdfEngine';
+import type { Annotation, NormalizedRect } from '@/types/domain';
+
+function measuredRun(text: string, rect: NormalizedRect, hasEOL?: boolean): PdfTextRun {
+  const chars = Array.from(text);
+  const step = chars.length > 0 ? rect.width / chars.length : 0;
+  return {
+    text,
+    rect,
+    charRects: chars.map((_, index) => ({
+      x: rect.x + step * index,
+      y: rect.y,
+      width: step,
+      height: rect.height,
+    })),
+    ...(hasEOL ? { hasEOL: true } : {}),
+  };
+}
 
 describe('anchorVerification', () => {
   it('checks whether sourceFileHash is unknown or differs from the current file hash', () => {
@@ -79,7 +97,8 @@ describe('anchorVerification', () => {
     //    Searching "z" in "😀zxx" must produce a rect whose strict extraction returns "z".
     const emojiPage: PdfPageText = {
       pageIndex: 0,
-      runs: [{ text: '😀zxx', rect: { x: 0.1, y: 0.2, width: 0.4, height: 0.04 } }],
+      hasGlyphGeometry: true,
+      runs: [measuredRun('😀zxx', { x: 0.1, y: 0.2, width: 0.4, height: 0.04 })],
     };
     const matches = searchPdfPage(emojiPage, 'z', { caseSensitive: true, matchDiacritics: true });
     expect(matches).toHaveLength(1);
@@ -111,18 +130,21 @@ describe('anchorVerification', () => {
     //    both and select page 2's clean candidate rather than falling back to search text.
     const degeneratePage: PdfPageText = {
       pageIndex: 0,
+      hasGlyphGeometry: true,
       runs: [{ text: 'target phrase', rect: { x: 0.1, y: 0.2, width: 0, height: 0 } }],
     };
     const pollutedPage: PdfPageText = {
       pageIndex: 1,
+      hasGlyphGeometry: true,
       runs: [
-        { text: 'target phrase', rect: { x: 0.1, y: 0.2, width: 0.4, height: 0.03 } },
-        { text: 'NOISE', rect: { x: 0.15, y: 0.2, width: 0.1, height: 0.03 } },
+        measuredRun('target phrase', { x: 0.1, y: 0.2, width: 0.4, height: 0.03 }),
+        measuredRun('NOISE', { x: 0.15, y: 0.2, width: 0.1, height: 0.03 }),
       ],
     };
     const goodPage: PdfPageText = {
       pageIndex: 2,
-      runs: [{ text: 'target phrase', rect: { x: 0.1, y: 0.3, width: 0.4, height: 0.03 } }],
+      hasGlyphGeometry: true,
+      runs: [measuredRun('target phrase', { x: 0.1, y: 0.3, width: 0.4, height: 0.03 })],
     };
     const pages = [degeneratePage, pollutedPage, goodPage];
     const skipEngine = {
@@ -165,6 +187,7 @@ describe('anchorVerification', () => {
     // Uniform-width estimation would place "iiii" at [0.233, 0.50], covering the second 'W'!
     const proportionalPage: PdfPageText = {
       pageIndex: 0,
+      hasGlyphGeometry: true,
       runs: [
         {
           text: 'WWiiii',
@@ -215,6 +238,157 @@ describe('anchorVerification', () => {
       expect(extractPdfAnchorText(new Map([[0, proportionalPage]]), suggestion.anchor)).toBe(
         'iiii',
       );
+    }
+  });
+
+  it('keeps Find working on fallback runs while refusing PDF cross-version verification and re-anchoring when glyph rects are missing or partial (#181)', async () => {
+    const fallbackPage: PdfPageText = {
+      pageIndex: 0,
+      hasGlyphGeometry: false,
+      runs: [{ text: 'WWiiii', rect: { x: 0.1, y: 0.2, width: 0.4, height: 0.04 } }],
+    };
+
+    // Normal Find still locates "iiii" using the fallback estimation path.
+    const findMatches = searchPdfPage(fallbackPage, 'iiii', {
+      caseSensitive: true,
+      matchDiacritics: true,
+    });
+    expect(findMatches).toHaveLength(1);
+    expect(findMatches[0]!.rects.length).toBeGreaterThan(0);
+
+    // Cross-version verification MUST stay `needs_review` when glyph geometry failed.
+    const annotation: Annotation = {
+      id: 'ann-fallback',
+      documentId: 'doc-1',
+      notebookId: 'nb-1',
+      anchor: {
+        format: 'pdf',
+        pageIndex: 0,
+        rects: [{ x: 0.233, y: 0.2, width: 0.267, height: 0.04 }],
+      },
+      excerptText: 'iiii',
+      excerptImagePath: null,
+      note: null,
+      color: '#fde047',
+      style: 'highlight',
+      locationLabel: 'Page 1',
+      sourceFileHash: 'hash-old',
+      createdAt: '2026-01-01T00:00:00Z',
+    };
+    const fallbackEngine = {
+      pageCount: 1,
+      getPageText: async () => fallbackPage,
+    } as unknown as PdfDocumentHandle;
+    expect(
+      await verifyPdfAnnotation(fallbackEngine, 'hash-new', annotation, async () => fallbackPage),
+    ).toBe('needs_review');
+    expect(
+      await findPdfReanchorSuggestion(
+        fallbackEngine,
+        annotation.anchor as Extract<Annotation['anchor'], { format: 'pdf' }>,
+        'iiii',
+        async () => fallbackPage,
+        (pageIndex) => `Page ${pageIndex + 1}`,
+        () => false,
+      ),
+    ).toBeNull();
+
+    // Partial missing `charRects` (missing a matched glyph OR an adjacent glyph) must also
+    // stay `needs_review` and skip that candidate rather than saving unverified rects.
+    const missingTargetGlyphPage: PdfPageText = {
+      pageIndex: 0,
+      hasGlyphGeometry: true,
+      runs: [
+        {
+          text: 'WWiiii',
+          rect: { x: 0.1, y: 0.2, width: 0.4, height: 0.04 },
+          charRects: [
+            { x: 0.1, y: 0.2, width: 0.14, height: 0.04 },
+            { x: 0.24, y: 0.2, width: 0.14, height: 0.04 },
+            null, // missing glyph rect for 'i'
+            { x: 0.41, y: 0.2, width: 0.03, height: 0.04 },
+            { x: 0.44, y: 0.2, width: 0.03, height: 0.04 },
+            { x: 0.47, y: 0.2, width: 0.03, height: 0.04 },
+          ],
+        },
+      ],
+    };
+    const missingAdjacentGlyphPage: PdfPageText = {
+      pageIndex: 0,
+      hasGlyphGeometry: true,
+      runs: [
+        {
+          text: 'WWiiii',
+          rect: { x: 0.1, y: 0.2, width: 0.4, height: 0.04 },
+          charRects: [
+            { x: 0.1, y: 0.2, width: 0.14, height: 0.04 },
+            null, // missing glyph rect for adjacent 'W'
+            { x: 0.38, y: 0.2, width: 0.03, height: 0.04 },
+            { x: 0.41, y: 0.2, width: 0.03, height: 0.04 },
+            { x: 0.44, y: 0.2, width: 0.03, height: 0.04 },
+            { x: 0.47, y: 0.2, width: 0.03, height: 0.04 },
+          ],
+        },
+      ],
+    };
+    for (const partialPage of [missingTargetGlyphPage, missingAdjacentGlyphPage]) {
+      const partialEngine = {
+        pageCount: 1,
+        getPageText: async () => partialPage,
+      } as unknown as PdfDocumentHandle;
+      expect(
+        await verifyPdfAnnotation(partialEngine, 'hash-new', annotation, async () => partialPage),
+      ).toBe('needs_review');
+      expect(
+        await findPdfReanchorSuggestion(
+          partialEngine,
+          annotation.anchor as Extract<Annotation['anchor'], { format: 'pdf' }>,
+          'iiii',
+          async () => partialPage,
+          (pageIndex) => `Page ${pageIndex + 1}`,
+          () => false,
+        ),
+      ).toBeNull();
+    }
+
+    // If page 0 has partial/missing glyph geometry and page 1 has complete glyph rects,
+    // re-anchoring skips page 0 and selects page 1 cleanly.
+    const validPage1: PdfPageText = {
+      pageIndex: 1,
+      hasGlyphGeometry: true,
+      runs: [
+        {
+          text: 'WWiiii',
+          rect: { x: 0.1, y: 0.25, width: 0.4, height: 0.04 },
+          charRects: [
+            { x: 0.1, y: 0.25, width: 0.14, height: 0.04 },
+            { x: 0.24, y: 0.25, width: 0.14, height: 0.04 },
+            { x: 0.38, y: 0.25, width: 0.03, height: 0.04 },
+            { x: 0.41, y: 0.25, width: 0.03, height: 0.04 },
+            { x: 0.44, y: 0.25, width: 0.03, height: 0.04 },
+            { x: 0.47, y: 0.25, width: 0.03, height: 0.04 },
+          ],
+        },
+      ],
+    };
+    const multiPages = [missingTargetGlyphPage, validPage1];
+    const multiEngine = {
+      pageCount: 2,
+      getPageText: async (idx: number) => multiPages[idx]!,
+    } as unknown as PdfDocumentHandle;
+    const recovered = await findPdfReanchorSuggestion(
+      multiEngine,
+      annotation.anchor as Extract<Annotation['anchor'], { format: 'pdf' }>,
+      'iiii',
+      async (idx) => multiPages[idx]!,
+      (pageIndex) => `Page ${pageIndex + 1}`,
+      () => false,
+    );
+    expect(recovered?.anchor.format).toBe('pdf');
+    if (recovered?.anchor.format === 'pdf') {
+      expect(recovered.anchor.pageIndex).toBe(1);
+      expect(recovered.anchor.rects[0]!.x).toBeCloseTo(0.38, 4);
+      expect(recovered.anchor.rects[0]!.width).toBeCloseTo(0.12, 4);
     }
   });
 

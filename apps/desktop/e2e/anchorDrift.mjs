@@ -321,4 +321,70 @@ export async function anchorDriftFlow(page, server) {
       Math.abs(geometry.mark.right - geometry.iiii.right) <= 4,
     `re-anchored PDF highlight must align tightly with "iiii": ${JSON.stringify(geometry)}`,
   );
+
+  // 6. Reproduce offscreen glyph-measurement failure in real Chromium: stub ONLY
+  //    Range.prototype.getClientRects on the offscreen `.pdf-page` (`left === -100000px`)
+  //    while leaving the visible `.textLayer` intact. Relinking to another updated PDF
+  //    must keep the highlight in Needs review, never paint the old highlight, and never
+  //    offer an estimated Update highlight candidate — while Find still works (#181).
+  await page.evaluate(`(() => {
+    const orig = Range.prototype.getClientRects;
+    window.__origRangeGetClientRects = orig;
+    Range.prototype.getClientRects = function (...args) {
+      const container = this.startContainer;
+      const el = container?.nodeType === Node.ELEMENT_NODE ? container : container?.parentElement;
+      const pageHost = el?.closest?.('.pdf-page');
+      if (pageHost && pageHost.style.left === '-100000px') {
+        return { length: 0, item: () => null, [Symbol.iterator]: function* () {} };
+      }
+      return orig.apply(this, args);
+    };
+  })()`);
+  try {
+    pdfBytes = buildHelveticaPdf(['Inserted header line', 'Second inserted line', 'WWiiii']);
+    await page.evaluate(`${tabs}[0].click()`);
+    await page.waitFor(`!${visiblePdfViewer}`, 'switching away from PDF tab before fallback check');
+    await page.evaluate(`${tabs}[1].click()`);
+    await page.waitFor(
+      `document.querySelector('[data-testid="source-recovery-dialog"]')?.checkVisibility({ visibilityProperty: true })`,
+      'PDF source-recovery dialog on second update',
+    );
+    await page.clickButton('Use updated file');
+    await page.waitFor(
+      `[...${visiblePdfViewer}?.querySelectorAll('.textLayer span') ?? []].some((e) => e.textContent === 'Second inserted line')`,
+      'second updated PDF visible text layer to render',
+    );
+    await page.waitFor(
+      `${visiblePdfViewer}?.querySelector('[data-testid="anchor-review-notice"]')?.checkVisibility({ visibilityProperty: true })`,
+      'PDF anchor review notice when glyph measurement fails',
+    );
+    const paintedOnFallback = await page.evaluate(
+      `${visiblePdfViewer}.querySelectorAll('[data-annotation-id]:not([data-annotation-id^="__"])').length`,
+    );
+    assert(
+      paintedOnFallback === 0,
+      `old PDF highlight must not paint when glyph measurement fails, got ${paintedOnFallback}`,
+    );
+    await page.showSidebarTab('Highlights & Notes');
+    await page.waitFor(
+      `${visiblePdfViewer}?.querySelector('[data-testid="annotations-needs-review-count"]')?.textContent?.includes('1 needs review')`,
+      'PDF highlight remains 1 needs review when glyph measurement fails',
+    );
+    // Give async re-anchor search time to settle, then confirm no Update highlight button appears.
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    const hasReanchorBtn = await page.evaluate(
+      `Boolean(${visiblePdfViewer}?.querySelector('[data-testid="annotation-reanchor-button"]'))`,
+    );
+    assert(
+      !hasReanchorBtn,
+      'PDF Update highlight must NOT be offered when offscreen glyph measurement failed',
+    );
+  } finally {
+    await page.evaluate(`(() => {
+      if (window.__origRangeGetClientRects) {
+        Range.prototype.getClientRects = window.__origRangeGetClientRects;
+        delete window.__origRangeGetClientRects;
+      }
+    })()`);
+  }
 }

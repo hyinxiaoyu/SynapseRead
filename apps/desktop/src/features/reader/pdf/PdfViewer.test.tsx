@@ -48,7 +48,26 @@ const engineState = vi.hoisted(() => ({
   extraRuns: new Map<number, PdfPageText['runs']>(),
   /** Optional full override for a page's runs, for testing changed PDF content (#181). */
   overrideRuns: new Map<number, PdfPageText['runs']>(),
+  /** Optional raw PdfPageText override (e.g. failed or partial glyph measurement, #181). */
+  overridePageText: new Map<number, PdfPageText>(),
 }));
+
+function withDefaultCharRects(runs: PdfPageText['runs']): PdfPageText['runs'] {
+  return runs.map((run) => {
+    if (run.charRects !== undefined) return run;
+    const chars = Array.from(run.text);
+    const step = chars.length > 0 ? run.rect.width / chars.length : 0;
+    return {
+      ...run,
+      charRects: chars.map((_, index) => ({
+        x: run.rect.x + step * index,
+        y: run.rect.y,
+        width: step,
+        height: run.rect.height,
+      })),
+    };
+  });
+}
 
 const PNG = 'iVBORw0KGgoAAAA';
 
@@ -84,13 +103,18 @@ vi.mock('./pdfEngine', () => ({
         if (engineState.pageTextGate) {
           await engineState.pageTextGate();
         }
+        const rawOverride = engineState.overridePageText.get(pageIndex);
+        if (rawOverride) {
+          return rawOverride;
+        }
         const overridden = engineState.overrideRuns.get(pageIndex);
         if (overridden) {
-          return { pageIndex, runs: overridden };
+          return { pageIndex, hasGlyphGeometry: true, runs: withDefaultCharRects(overridden) };
         }
         return {
           pageIndex,
-          runs: [
+          hasGlyphGeometry: true,
+          runs: withDefaultCharRects([
             {
               text: `First line of page ${pageIndex}`,
               rect: { x: 0.1, y: 0.2, width: 0.5, height: 0.03 },
@@ -104,7 +128,7 @@ vi.mock('./pdfEngine', () => ({
               rect: { x: 0.1, y: 0.4, width: 0.6, height: 0.03 },
             },
             ...(engineState.extraRuns.get(pageIndex) ?? []),
-          ],
+          ]),
         };
       },
       pageSize: async (index: number) =>
@@ -267,6 +291,7 @@ describe('PdfViewer', () => {
     engineState.metadataTitle = null;
     engineState.extraRuns = new Map();
     engineState.overrideRuns = new Map();
+    engineState.overridePageText = new Map();
     engineState.outline = [
       {
         id: 'outline-0',
@@ -3767,6 +3792,104 @@ describe('PdfViewer', () => {
       expect(page0.querySelector('[data-annotation-id="legacy-pdf-text"]')).not.toBeNull();
       expect(page0.querySelector('[data-annotation-id="legacy-pdf-capture"]')).toBeNull();
       viewer.unmount();
+    });
+
+    it('keeps drifted PDF highlights in Needs review without painting or offering Update highlight when glyph measurement fails or is partial (#181)', async () => {
+      for (const mode of ['whole-page-fallback', 'partial-missing-char-rects'] as const) {
+        engineState.overridePageText = new Map();
+        engineState.overrideRuns = new Map();
+
+        let pdfBytes = new Uint8Array([1, 2, 3]);
+        const backend = createMemoryBackend({
+          library: { [`/books/${mode}.pdf`]: async () => pdfBytes },
+        });
+        const store = createStudySyncStore(backend);
+        await store.getState().initialize();
+        await store.getState().openDocument();
+        const documentId = store.getState().activeDocumentId as string;
+        const oldHash = store.getState().documents[0]!.fileHash;
+
+        store.getState().setSelection({
+          documentId,
+          anchor: {
+            format: 'pdf',
+            pageIndex: 0,
+            rects: [{ x: 0.38, y: 0.2, width: 0.12, height: 0.04 }],
+          },
+          text: 'iiii',
+          imagePng: null,
+          locationLabel: 'p. 1',
+          sourceFileHash: oldHash,
+        });
+        const driftedAnn = (await store.getState().createAnnotationFromSelection())!;
+
+        pdfBytes = new Uint8Array([4, 5, 6]);
+        if (mode === 'whole-page-fallback') {
+          for (let p = 0; p < 5; p += 1) {
+            engineState.overridePageText.set(p, {
+              pageIndex: p,
+              hasGlyphGeometry: false,
+              runs:
+                p === 0
+                  ? [{ text: 'WWiiii', rect: { x: 0.1, y: 0.2, width: 0.4, height: 0.04 } }]
+                  : [],
+            });
+          }
+        } else {
+          for (let p = 0; p < 5; p += 1) {
+            engineState.overridePageText.set(p, {
+              pageIndex: p,
+              hasGlyphGeometry: true,
+              runs:
+                p === 0
+                  ? [
+                      {
+                        text: 'WWiiii',
+                        rect: { x: 0.1, y: 0.2, width: 0.4, height: 0.04 },
+                        charRects: [
+                          { x: 0.1, y: 0.2, width: 0.14, height: 0.04 },
+                          { x: 0.24, y: 0.2, width: 0.14, height: 0.04 },
+                          null, // missing glyph rect
+                          { x: 0.41, y: 0.2, width: 0.03, height: 0.04 },
+                          { x: 0.44, y: 0.2, width: 0.03, height: 0.04 },
+                          { x: 0.47, y: 0.2, width: 0.03, height: 0.04 },
+                        ],
+                      },
+                    ]
+                  : [],
+            });
+          }
+        }
+
+        const relinked = await act(() => store.getState().relinkDocument(documentId, true));
+        expect(relinked?.contentChanged).toBe(true);
+
+        const viewer = render(<Harness store={store} documentId={documentId} />);
+        const page0 = await pageElement(0);
+
+        await waitFor(() => {
+          const report = store.getState().anchorVerificationByDocumentId[documentId];
+          expect(report?.mismatchedAnnotationIds).toEqual([driftedAnn.id]);
+        });
+        // Old highlight must NOT paint on the page.
+        expect(page0.querySelector(`[data-annotation-id="${driftedAnn.id}"]`)).toBeNull();
+
+        // Sidebar shows Needs review and MUST NOT offer an Update highlight candidate.
+        fireEvent.click(screen.getByTestId('sidebar-toggle'));
+        fireEvent.click(screen.getByTestId('navigator-tab-notes'));
+        expect(await screen.findByTestId('annotations-needs-review-count')).toHaveTextContent(
+          '1 needs review',
+        );
+        // Allow async re-anchor search to settle, then verify no re-anchor button exists.
+        await act(async () => {
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(screen.queryByTestId('annotation-reanchor-button')).toBeNull();
+        expect(page0.querySelector(`[data-annotation-id="${driftedAnn.id}"]`)).toBeNull();
+
+        viewer.unmount();
+      }
     });
   });
 });

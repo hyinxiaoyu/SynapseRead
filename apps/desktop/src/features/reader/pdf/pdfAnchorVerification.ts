@@ -24,15 +24,66 @@ export interface PdfSearchMatch extends DocumentSearchResultItem {
   matchedText: string;
 }
 
+export interface PdfSearchOptions extends SearchOptions {
+  /**
+   * When `true` (cross-version anchor re-anchoring), skip any match whose
+   * participating runs lack complete per-glyph `charRects` rather than falling
+   * back to uniform-width estimation (#181). Normal Find leaves this `false`.
+   */
+  requireGlyphRects?: boolean;
+}
+
+const IGNORABLE_GLYPH_RE = /^[\s\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]$/;
+
 const asPdfAnchor = (anchor: { format: string } | null | undefined): PdfAnchor | null =>
   anchor?.format === 'pdf' ? (anchor as PdfAnchor) : null;
+
+function isValidPdfRect(rect: NormalizedRect): boolean {
+  return (
+    Number.isFinite(rect.x) &&
+    Number.isFinite(rect.y) &&
+    Number.isFinite(rect.width) &&
+    Number.isFinite(rect.height) &&
+    rect.x >= 0 &&
+    rect.y >= 0 &&
+    rect.width > 0 &&
+    rect.height > 0 &&
+    rect.x + rect.width <= 1 &&
+    rect.y + rect.height <= 1
+  );
+}
+
+/**
+ * Returns `true` only when a PDF run carries a measured, valid bounding box for
+ * every visible code point. Missing or truncated `charRects` cannot prove exact
+ * glyph boundaries under proportional fonts (#181).
+ */
+function hasReliableRunGlyphRects(run: {
+  text: string;
+  charRects?: readonly (NormalizedRect | null)[];
+}): boolean {
+  const chars = Array.from(run.text);
+  if (!run.charRects || run.charRects.length !== chars.length) return false;
+  for (let index = 0; index < chars.length; index += 1) {
+    const ch = chars[index];
+    if (!ch || IGNORABLE_GLYPH_RE.test(ch)) continue;
+    const charRect = run.charRects[index];
+    if (!charRect || !isValidPdfRect(charRect)) return false;
+  }
+  return true;
+}
 
 /** Searches one PDF page's extracted runs and maps matches back to normalized rects. */
 export function searchPdfPage(
   pageText: PdfPageText,
   query: string,
-  options: SearchOptions,
+  options: PdfSearchOptions,
 ): PdfSearchMatch[] {
+  const requireGlyphRects = options.requireGlyphRects === true;
+  if (requireGlyphRects && pageText.hasGlyphGeometry === false) {
+    return [];
+  }
+
   let fullText = '';
   const spans: {
     start: number;
@@ -67,8 +118,13 @@ export function searchPdfPage(
   }
 
   const rawMatches = findSearchMatches(fullText, query, options);
-  return rawMatches.map(({ start, end }, matchIndex) => {
+  const results: PdfSearchMatch[] = [];
+  for (let matchIndex = 0; matchIndex < rawMatches.length; matchIndex += 1) {
+    const rawMatch = rawMatches[matchIndex];
+    if (!rawMatch) continue;
+    const { start, end } = rawMatch;
     const rawRects: NormalizedRect[] = [];
+    let missingGlyphGeometry = false;
     for (const span of spans) {
       if (span.end <= start || span.start >= end) continue;
       const overlapStart = Math.max(start, span.start) - span.start;
@@ -78,14 +134,19 @@ export function searchPdfPage(
 
       // Prefer real per-code-point glyph rects measured from the `.textLayer` DOM so
       // proportional fonts (e.g. `WWiiii`) never bleed onto adjacent wide glyphs (#181).
-      if (span.charRects && span.charRects.length > 0) {
+      if (hasReliableRunGlyphRects(span)) {
         for (let cp = startCodePoint; cp < endCodePoint; cp += 1) {
-          const charRect = span.charRects[cp];
+          const charRect = span.charRects?.[cp];
           if (charRect && isValidPdfRect(charRect)) {
             rawRects.push(charRect);
           }
         }
         continue;
+      }
+
+      if (requireGlyphRects) {
+        missingGlyphGeometry = true;
+        break;
       }
 
       const totalCodePoints = Math.max(Array.from(span.text).length, 1);
@@ -104,36 +165,27 @@ export function searchPdfPage(
         height: span.rect.height,
       });
     }
+    if (missingGlyphGeometry) continue;
     const rects = mergeLineRects(rawRects);
     const snippet = buildSearchSnippet(fullText, start, end);
-    return {
+    results.push({
       id: `pdf-${pageText.pageIndex}-${matchIndex}`,
       pageIndex: pageText.pageIndex,
       rects,
       matchedText: fullText.slice(start, end),
       locationLabel: `Page ${pageText.pageIndex + 1}`,
       ...snippet,
-    };
-  });
+    });
+  }
+  return results;
 }
 
-function isValidPdfRect(rect: NormalizedRect): boolean {
-  return (
-    Number.isFinite(rect.x) &&
-    Number.isFinite(rect.y) &&
-    Number.isFinite(rect.width) &&
-    Number.isFinite(rect.height) &&
-    rect.x >= 0 &&
-    rect.y >= 0 &&
-    rect.width > 0 &&
-    rect.height > 0 &&
-    rect.x + rect.width <= 1 &&
-    rect.y + rect.height <= 1
-  );
-}
-
-function extractRectText(pageText: PdfPageText, rect: NormalizedRect): string {
-  if (!isValidPdfRect(rect)) return '';
+function extractRectText(pageText: PdfPageText, rect: NormalizedRect): string | null {
+  if (pageText.hasGlyphGeometry === false) return null;
+  if (!isValidPdfRect(rect)) return null;
+  if (pageText.runs.length > 0 && pageText.runs.every((run) => !run.charRects)) {
+    return null;
+  }
   const left = Math.max(0, rect.x);
   const right = Math.min(1, rect.x + rect.width);
   const rectBottom = rect.y + rect.height;
@@ -156,37 +208,31 @@ function extractRectText(pageText: PdfPageText, rect: NormalizedRect): string {
 
   const parts: string[] = [];
   for (const run of overlapping) {
-    const box = run.rect;
     const chars = Array.from(run.text);
     if (chars.length === 0) continue;
+    // Cross-version verification and re-anchoring must never fall back to uniform-width
+    // estimation when per-glyph geometry is missing or incomplete (#181).
+    if (!hasReliableRunGlyphRects(run)) {
+      return null;
+    }
     let taken = '';
-    if (run.charRects && run.charRects.length === chars.length) {
-      for (let index = 0; index < chars.length; index += 1) {
-        const charBox = run.charRects[index];
-        if (!charBox || !isValidPdfRect(charBox)) continue;
-        const charBottom = charBox.y + charBox.height;
-        const verticalOverlap = Math.min(rectBottom, charBottom) - Math.max(rect.y, charBox.y);
-        const minHeight = Math.min(rect.height, charBox.height);
-        const charCenterY = charBox.y + charBox.height / 2;
-        const charVertAligned =
-          (minHeight > 0 && verticalOverlap >= minHeight * 0.4) ||
-          (charCenterY >= rect.y - rect.height * 0.15 &&
-            charCenterY <= rectBottom + rect.height * 0.15);
-        if (!charVertAligned) continue;
-        const overlapX = Math.min(right, charBox.x + charBox.width) - Math.max(left, charBox.x);
-        // Include any glyph substantially covered (>= 30% of its real width) so both
-        // truncated rects and rects bleeding onto adjacent proportional glyphs fail strict matching.
-        if (overlapX >= charBox.width * 0.3) {
-          taken += chars[index] as string;
-        }
-      }
-    } else {
-      const step = box.width / chars.length;
-      for (let index = 0; index < chars.length; index += 1) {
-        const center = box.x + step * (index + 0.5);
-        if (center >= left && center <= right) {
-          taken += chars[index] as string;
-        }
+    for (let index = 0; index < chars.length; index += 1) {
+      const charBox = run.charRects?.[index];
+      if (!charBox || !isValidPdfRect(charBox)) continue;
+      const charBottom = charBox.y + charBox.height;
+      const verticalOverlap = Math.min(rectBottom, charBottom) - Math.max(rect.y, charBox.y);
+      const minHeight = Math.min(rect.height, charBox.height);
+      const charCenterY = charBox.y + charBox.height / 2;
+      const charVertAligned =
+        (minHeight > 0 && verticalOverlap >= minHeight * 0.4) ||
+        (charCenterY >= rect.y - rect.height * 0.15 &&
+          charCenterY <= rectBottom + rect.height * 0.15);
+      if (!charVertAligned) continue;
+      const overlapX = Math.min(right, charBox.x + charBox.width) - Math.max(left, charBox.x);
+      // Include any glyph substantially covered (>= 30% of its real width) so both
+      // truncated rects and rects bleeding onto adjacent proportional glyphs fail strict matching.
+      if (overlapX >= charBox.width * 0.3) {
+        taken += chars[index] as string;
       }
     }
     if (taken) parts.push(taken);
@@ -203,12 +249,15 @@ export function extractPdfAnchorText(
     anchor.pageSpans && anchor.pageSpans.length > 0
       ? anchor.pageSpans
       : [{ pageIndex: anchor.pageIndex, rects: anchor.rects }];
+  if (spans.length === 0) return null;
   const parts: string[] = [];
   for (const span of spans) {
+    if (span.rects.length === 0) return null;
     const pageText = pageTexts.get(span.pageIndex);
-    if (!pageText) return null;
+    if (!pageText || pageText.hasGlyphGeometry === false) return null;
     for (const rect of span.rects) {
       const covered = extractRectText(pageText, rect);
+      if (covered === null) return null;
       if (covered) parts.push(covered);
     }
   }
@@ -297,9 +346,12 @@ export async function findPdfReanchorSuggestion(
       const pageDist = Math.abs(pageIndex - anchor.pageIndex);
       if (pageDist > bestPageDist) break;
       const pageText = await getPageTextCached(pageIndex);
-      if (!pageText || isCancelled()) continue;
+      if (!pageText || pageText.hasGlyphGeometry === false || isCancelled()) continue;
       const pageMap = new Map([[pageIndex, pageText]]);
-      const matches = searchPdfPage(pageText, excerptText, options);
+      const matches = searchPdfPage(pageText, excerptText, {
+        ...options,
+        requireGlyphRects: true,
+      });
       for (const match of matches) {
         if (match.rects.length === 0 || !match.rects.every(isValidPdfRect)) continue;
         const candidateAnchor: PdfAnchor = {

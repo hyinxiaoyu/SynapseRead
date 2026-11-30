@@ -54,6 +54,13 @@ export interface PdfTextRun {
 export interface PdfPageText {
   pageIndex: number;
   runs: readonly PdfTextRun[];
+  /**
+   * `true` when `runs` were measured from pdf.js's real `.textLayer` DOM with
+   * per-glyph `charRects`; `false` when `getPageText` fell back to
+   * `page.getTextContent()` estimation (still usable for Find, never trusted for
+   * cross-version anchor verification or re-anchoring, #181).
+   */
+  hasGlyphGeometry?: boolean;
 }
 
 export interface PdfInternalLink {
@@ -284,7 +291,12 @@ async function measureTextLayerRuns(
       range.selectNodeContents(textNode);
       const runBoxes = mergeLineRects(normalizeBoxes(range.getClientRects(), pageBox));
       const runRect = runBoxes[0];
-      if (!runRect) continue;
+      if (!runRect) {
+        // Do not silently omit a visible text node — fall back to getTextContent() with
+        // `hasGlyphGeometry: false` so Find keeps full text and anchor verification stays safe.
+        if (textNode.data.trim().length > 0) return null;
+        continue;
+      }
 
       const charRects: (NormalizedRect | null)[] = [];
       let utf16Offset = 0;
@@ -417,7 +429,7 @@ export async function openPdfDocument(source: DocumentSource): Promise<PdfDocume
         const page = await pdf.getPage(pageIndex + 1);
         const viewport = page.getViewport({ scale: 1 });
         const domRuns = await measureTextLayerRuns(page, viewport);
-        if (domRuns) return { pageIndex, runs: domRuns };
+        if (domRuns) return { pageIndex, runs: domRuns, hasGlyphGeometry: true };
 
         const content = await page.getTextContent();
         const pageBox = { left: 0, top: 0, width: viewport.width, height: viewport.height };
@@ -451,7 +463,7 @@ export async function openPdfDocument(source: DocumentSource): Promise<PdfDocume
             });
           }
         }
-        return { pageIndex, runs };
+        return { pageIndex, runs, hasGlyphGeometry: false };
       })();
       setBoundedLru(pageTextCache, pageIndex, promise, MAX_CACHED_TEXT_PAGES);
       return promise;
