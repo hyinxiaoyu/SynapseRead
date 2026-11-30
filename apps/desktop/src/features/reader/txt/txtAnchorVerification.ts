@@ -90,15 +90,14 @@ export function findTxtReanchorSuggestion(
   const fullText = model.slice(0, model.rowStart(model.rowCount));
   if (fullText.length === 0) return null;
 
-  let exact = true;
   let candidates = findExactMatches(fullText, excerptText);
   if (candidates.length === 0) {
-    exact = false;
     candidates = findSearchMatches(fullText, excerptText);
   }
   if (candidates.length === 0) return null;
 
   let bestAnchor: TxtAnchor | null = null;
+  let bestMatchedText = '';
   let bestDistance = Number.POSITIVE_INFINITY;
   for (const candidate of candidates) {
     const nextAnchor = model.anchorForRange(candidate.start, candidate.end);
@@ -107,6 +106,7 @@ export function findTxtReanchorSuggestion(
     if (distance < bestDistance) {
       bestDistance = distance;
       bestAnchor = nextAnchor;
+      bestMatchedText = model.slice(candidate.start, candidate.end);
     }
   }
   if (!bestAnchor) return null;
@@ -119,6 +119,7 @@ export function findTxtReanchorSuggestion(
     anchor: bestAnchor,
     locationLabel,
     displayLocation: linePart,
-    exact,
+    matchedText: bestMatchedText,
+    exact: doesTxtExcerptMatch(bestMatchedText, excerptText),
   };
 }

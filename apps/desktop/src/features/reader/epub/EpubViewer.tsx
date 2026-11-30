@@ -275,6 +275,7 @@ export function EpubViewer({
   bookmarks,
   onAddBookmark,
   onRemoveBookmark,
+  onRestoreBookmark,
   annotations,
   onCreateAnnotation,
   onUpdateAnnotation,
@@ -999,9 +1000,11 @@ export function EpubViewer({
 
   const bookmarksController = useBookmarksController<'epub'>({
     documentId,
+    documentFileHash: sourceFileHash,
     bookmarks,
     onAddBookmark,
     onRemoveBookmark,
+    onRestoreBookmark,
     // Only a position the book has reported is bookmarkable: the saved cursor or a
     // guessed first chapter may not be where the reader is, or even in the book.
     getCurrentLocation: () => {
@@ -1103,6 +1106,7 @@ export function EpubViewer({
 
   const annotationsController = useAnnotationsController({
     documentId,
+    documentFileHash: sourceFileHash,
     selection: activeSelection,
     annotations,
     onCreateAnnotation: onCreateAnnotation
@@ -1135,6 +1139,7 @@ export function EpubViewer({
             suggestion.anchor,
             suggestion.locationLabel,
             sourceFileHash,
+            suggestion.exact ? undefined : suggestion.matchedText,
           )
       : undefined,
     onSelectAnnotation: navigateToAnnotation,

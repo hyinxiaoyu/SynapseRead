@@ -83,13 +83,23 @@ export async function findEpubReanchorSuggestion(
     return null;
   };
 
-  let exact = true;
   let match = await searchPass({ caseSensitive: true, matchDiacritics: true });
   if (!match && !isCancelled()) {
-    exact = false;
     match = await searchPass({ caseSensitive: false, matchDiacritics: false });
   }
   if (!match || isCancelled()) return null;
+
+  let resolvedText: string | null = null;
+  if (handle.resolveCfiText) {
+    try {
+      resolvedText = await handle.resolveCfiText(match.cfiRange, match.chapterHref);
+    } catch {
+      resolvedText = null;
+    }
+  }
+  if (isCancelled()) return null;
+  const matchedText =
+    resolvedText && resolvedText.trim().length > 0 ? resolvedText : match.matchText;
 
   return {
     anchor: {
@@ -98,6 +108,7 @@ export async function findEpubReanchorSuggestion(
       chapterHref: match.chapterHref,
     },
     locationLabel: match.locationLabel,
-    exact,
+    matchedText,
+    exact: doesRichTextExcerptMatch(matchedText, excerptText),
   };
 }

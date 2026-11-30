@@ -10,11 +10,11 @@ import {
 } from '@/features/reader/anchorVerification';
 
 describe('anchorVerification', () => {
-  it('checks whether sourceFileHash differs from the current file hash', () => {
+  it('checks whether sourceFileHash is unknown or differs from the current file hash', () => {
     expect(needsHashVerification('hash-a', 'hash-a')).toBe(false);
     expect(needsHashVerification('hash-a', 'hash-b')).toBe(true);
-    expect(needsHashVerification(null, 'hash-b')).toBe(false);
-    expect(needsHashVerification(undefined, 'hash-b')).toBe(false);
+    expect(needsHashVerification(null, 'hash-b')).toBe(true);
+    expect(needsHashVerification(undefined, 'hash-b')).toBe(true);
   });
 
   it('matches TXT excerpts verbatim while allowing CRLF/LF normalization', () => {
@@ -32,20 +32,15 @@ describe('anchorVerification', () => {
     expect(doesRichTextExcerptMatch('cafe', 'café')).toBe(false);
   });
 
-  it('matches PDF excerpts cleanly and rejects shifted passages', () => {
-    expect(
-      doesPdfExcerptMatch('The quick brown fox', 'The quick brown fox', 'The quick brown fox'),
-    ).toBe(true);
-    // Slight proportional-font edge sliver (<= 2 chars) on an unchanged passage still matches.
-    expect(
-      doesPdfExcerptMatch('he quick brown fo', 'The quick brown fox j', 'The quick brown fox'),
-    ).toBe(true);
+  it('matches PDF excerpts strictly under the painted rectangle and rejects truncated or shifted passages', () => {
+    expect(doesPdfExcerptMatch('The quick brown fox', 'The quick brown fox')).toBe(true);
+    // Partial/truncated coverage under the painted rect must NOT pass verification (#181).
+    expect(doesPdfExcerptMatch('he quick brow', 'The quick brown')).toBe(false);
+    expect(doesPdfExcerptMatch('he quick brown fo', 'The quick brown fox')).toBe(false);
     // Short excerpts require an exact match and never match inside unrelated text.
-    expect(doesPdfExcerptMatch('a fox jumped', 'a fox jumped', 'fox')).toBe(false);
+    expect(doesPdfExcerptMatch('a fox jumped', 'fox')).toBe(false);
     // Different text at the same rects fails cleanly.
-    expect(
-      doesPdfExcerptMatch('Preface added here', 'Preface added here.', 'The quick brown fox'),
-    ).toBe(false);
+    expect(doesPdfExcerptMatch('Preface added here', 'The quick brown fox')).toBe(false);
   });
 
   it('finds exact matches in verbatim and CRLF-converted text', () => {

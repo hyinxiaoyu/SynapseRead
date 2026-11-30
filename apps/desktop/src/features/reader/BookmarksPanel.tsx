@@ -20,9 +20,11 @@ import {
 
 export interface UseBookmarksOptions<F extends DocumentFormat> {
   documentId: string;
+  documentFileHash?: string | undefined;
   bookmarks?: readonly Bookmark[] | undefined;
   onAddBookmark?: ((anchor: AnchorOf<F>, label?: string) => void) | undefined;
   onRemoveBookmark?: ((bookmarkId: string) => void) | undefined;
+  onRestoreBookmark?: ((bookmarkId: string) => void) | undefined;
   getCurrentLocation: () => { anchor: AnchorOf<F>; label: string } | null;
   isActiveBookmark?: (bookmark: Bookmark) => boolean;
   isStaleBookmark?: (bookmark: Bookmark) => boolean;
@@ -46,9 +48,11 @@ export interface BookmarksController {
 
 export function useBookmarksController<F extends DocumentFormat>({
   documentId,
+  documentFileHash,
   bookmarks,
   onAddBookmark,
   onRemoveBookmark,
+  onRestoreBookmark,
   getCurrentLocation,
   isActiveBookmark,
   isStaleBookmark,
@@ -57,16 +61,6 @@ export function useBookmarksController<F extends DocumentFormat>({
 }: UseBookmarksOptions<F>): BookmarksController {
   const [localBookmarks, setLocalBookmarks] = useState<Bookmark[]>([]);
   const effectiveBookmarks = bookmarks ?? localBookmarks;
-
-  const isBookmarkActive = useCallback(
-    (bookmark: Bookmark): boolean => {
-      if (isActiveBookmark) return isActiveBookmark(bookmark);
-      const current = getCurrentLocation();
-      if (!current) return false;
-      return bookmarkLocationKey(bookmark.anchor) === bookmarkLocationKey(current.anchor);
-    },
-    [getCurrentLocation, isActiveBookmark],
-  );
 
   const isBookmarkStale = useCallback(
     (bookmark: Bookmark): boolean => (isStaleBookmark ? isStaleBookmark(bookmark) : false),
@@ -79,6 +73,19 @@ export function useBookmarksController<F extends DocumentFormat>({
     [isNeedsReviewBookmark],
   );
 
+  const isBookmarkActive = useCallback(
+    (bookmark: Bookmark): boolean => {
+      // A bookmark needing review belongs to an older/unverified file version and
+      // must never be treated as the active bookmark for the current page (#181).
+      if (isBookmarkNeedsReview(bookmark)) return false;
+      if (isActiveBookmark) return isActiveBookmark(bookmark);
+      const current = getCurrentLocation();
+      if (!current) return false;
+      return bookmarkLocationKey(bookmark.anchor) === bookmarkLocationKey(current.anchor);
+    },
+    [getCurrentLocation, isActiveBookmark, isBookmarkNeedsReview],
+  );
+
   const currentMatchedBookmark = effectiveBookmarks.find((bookmark) => isBookmarkActive(bookmark));
   const isCurrentBookmarked = currentMatchedBookmark !== undefined;
 
@@ -89,13 +96,23 @@ export function useBookmarksController<F extends DocumentFormat>({
         return;
       }
       const key = bookmarkLocationKey(anchor);
+      const hashKey = documentFileHash ?? '';
       const resolvedLabel = label?.trim() || defaultBookmarkLabel(anchor);
       setLocalBookmarks((prev) => {
-        const existing = prev.find((candidate) => bookmarkLocationKey(candidate.anchor) === key);
+        const existing = prev.find(
+          (candidate) =>
+            bookmarkLocationKey(candidate.anchor) === key &&
+            (candidate.sourceFileHash ?? '') === hashKey,
+        );
         if (existing) {
           return prev.map((candidate) =>
             candidate.id === existing.id
-              ? { ...candidate, anchor, label: resolvedLabel }
+              ? {
+                  ...candidate,
+                  anchor,
+                  label: resolvedLabel,
+                  ...(documentFileHash !== undefined ? { sourceFileHash: documentFileHash } : {}),
+                }
               : candidate,
           );
         }
@@ -106,12 +123,13 @@ export function useBookmarksController<F extends DocumentFormat>({
             documentId,
             anchor,
             label: resolvedLabel,
+            sourceFileHash: documentFileHash ?? null,
             createdAt: new Date().toISOString(),
           },
         ];
       });
     },
-    [documentId, onAddBookmark],
+    [documentFileHash, documentId, onAddBookmark],
   );
 
   const [removed, setRemoved] = useState<readonly Bookmark[]>([]);
@@ -129,13 +147,37 @@ export function useBookmarksController<F extends DocumentFormat>({
     [effectiveBookmarks, onRemoveBookmark],
   );
 
-  // Restores the place and label; the store gives the bookmark a new id.
+  // Restores the original bookmark record including its original `sourceFileHash` (#181).
   const undoRemove = useCallback(() => {
     const last = removed.at(-1);
     if (!last) return;
     setRemoved((prev) => prev.slice(0, -1));
-    addBookmark(last.anchor as AnchorOf<F>, last.label);
-  }, [addBookmark, removed]);
+    if (onRestoreBookmark) {
+      onRestoreBookmark(last.id);
+      return;
+    }
+    if (onAddBookmark) {
+      // Fallback for callers that wire `onAddBookmark` without `onRestoreBookmark`:
+      // never re-stamp a needs-review bookmark with the current file hash.
+      if (!isBookmarkNeedsReview(last)) {
+        onAddBookmark(last.anchor as AnchorOf<F>, last.label);
+      }
+      return;
+    }
+    const key = bookmarkLocationKey(last.anchor);
+    const hashKey = last.sourceFileHash ?? '';
+    setLocalBookmarks((prev) => [
+      ...prev.filter(
+        (candidate) =>
+          candidate.id !== last.id &&
+          !(
+            bookmarkLocationKey(candidate.anchor) === key &&
+            (candidate.sourceFileHash ?? '') === hashKey
+          ),
+      ),
+      last,
+    ]);
+  }, [isBookmarkNeedsReview, onAddBookmark, onRestoreBookmark, removed]);
 
   const toggleCurrentBookmark = useCallback(() => {
     const existing = effectiveBookmarks.find((bookmark) => isBookmarkActive(bookmark));

@@ -7415,5 +7415,191 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
         ),
       ).toBe(false);
     });
+
+    it('serializes and field-merges note updates and re-anchors in both response orders and across delete+undo (#181)', async () => {
+      const originalBytes = new TextEncoder().encode('alpha\nbeta\n');
+      const updatedBytes = new TextEncoder().encode('preface\nalpha\nbeta\n');
+      let currentBytes = originalBytes;
+      const baseBackend = createMemoryBackend({
+        library: { '/books/race.txt': async () => currentBytes },
+      });
+
+      let holdNextUpdate: (() => void) | null = null;
+      let holdNextReanchor: (() => void) | null = null;
+      const backend = {
+        ...baseBackend,
+        async updateAnnotation(
+          annotationId: string,
+          patch: Parameters<typeof baseBackend.updateAnnotation>[1],
+        ) {
+          const saved = await baseBackend.updateAnnotation(annotationId, patch);
+          if (holdNextUpdate) {
+            const release = holdNextUpdate;
+            holdNextUpdate = null;
+            await new Promise<void>((resolve) => {
+              // Store resolver on helper callback so test can release deterministically.
+              (release as unknown as { attach: (fn: () => void) => void }).attach(resolve);
+            });
+          }
+          return saved;
+        },
+        async reanchorAnnotation(input: Parameters<typeof baseBackend.reanchorAnnotation>[0]) {
+          const saved = await baseBackend.reanchorAnnotation(input);
+          if (holdNextReanchor) {
+            const release = holdNextReanchor;
+            holdNextReanchor = null;
+            await new Promise<void>((resolve) => {
+              (release as unknown as { attach: (fn: () => void) => void }).attach(resolve);
+            });
+          }
+          return saved;
+        },
+      };
+
+      const makeGate = () => {
+        let releaseFn: (() => void) | null = null;
+        let enteredResolve!: () => void;
+        const entered = new Promise<void>((resolve) => {
+          enteredResolve = resolve;
+        });
+        const gate = Object.assign(() => undefined, {
+          attach(fn: () => void) {
+            releaseFn = fn;
+            enteredResolve();
+          },
+        });
+        return {
+          gate,
+          entered,
+          release() {
+            releaseFn?.();
+          },
+        };
+      };
+
+      const store = createStudySyncStore(backend);
+      const state = () => store.getState();
+      await state().initialize();
+      await state().openDocument();
+      const docId = state().activeDocumentId as string;
+      const notebookId = state().notebook!.id;
+      const oldHash = state().documents[0]!.fileHash;
+
+      state().setSelection({
+        documentId: docId,
+        anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 5, lineIndex: 0 },
+        text: 'alpha',
+        imagePng: null,
+        locationLabel: 'Line 1',
+        sourceFileHash: oldHash,
+      });
+      const ann1 = (await state().createAnnotationFromSelection())!;
+
+      state().setSelection({
+        documentId: docId,
+        anchor: { format: 'txt', startByteOffset: 6, endByteOffset: 10, lineIndex: 1 },
+        text: 'beta',
+        imagePng: null,
+        locationLabel: 'Line 2',
+        sourceFileHash: oldHash,
+      });
+      const ann2 = (await state().createAnnotationFromSelection())!;
+
+      state().setSelection({
+        documentId: docId,
+        anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 5, lineIndex: 0 },
+        text: 'alpha',
+        imagePng: null,
+        locationLabel: 'Line 1',
+        sourceFileHash: oldHash,
+      });
+      const ann3 = (await state().createAnnotationFromSelection())!;
+
+      // Relink to updated bytes.
+      currentBytes = updatedBytes;
+      const relinked = await state().relinkDocument(docId, true);
+      const newHash = relinked!.document.fileHash;
+
+      // Order 1: delayed note/color save followed by re-anchor on ann1.
+      const shiftedAnchor1 = {
+        format: 'txt' as const,
+        startByteOffset: 8,
+        endByteOffset: 13,
+        lineIndex: 1,
+      };
+      const updateGate = makeGate();
+      holdNextUpdate = updateGate.gate;
+      const pUpdate1 = state().updateAnnotation(ann1.id, { note: 'Saved first', color: '#86efac' });
+      await updateGate.entered;
+      const pReanchor1 = state().reanchorAnnotation(ann1.id, shiftedAnchor1, 'Line 2', newHash);
+      updateGate.release();
+      expect(await pUpdate1).toBe(true);
+      expect(await pReanchor1).toBe(true);
+
+      const live1 = state().annotations.find((a) => a.id === ann1.id)!;
+      expect(live1.note).toBe('Saved first');
+      expect(live1.color).toBe('#86efac');
+      expect(live1.anchor).toEqual(shiftedAnchor1);
+      expect(live1.locationLabel).toBe('Line 2');
+      expect(live1.sourceFileHash).toBe(newHash);
+
+      // Order 2: delayed re-anchor followed by note/color save on ann2.
+      const shiftedAnchor2 = {
+        format: 'txt' as const,
+        startByteOffset: 14,
+        endByteOffset: 18,
+        lineIndex: 2,
+      };
+      const reanchorGate = makeGate();
+      holdNextReanchor = reanchorGate.gate;
+      const pReanchor2 = state().reanchorAnnotation(ann2.id, shiftedAnchor2, 'Line 3', newHash);
+      await reanchorGate.entered;
+      const pUpdate2 = state().updateAnnotation(ann2.id, {
+        note: 'Saved second',
+        color: '#93c5fd',
+      });
+      reanchorGate.release();
+      expect(await pReanchor2).toBe(true);
+      expect(await pUpdate2).toBe(true);
+
+      const live2 = state().annotations.find((a) => a.id === ann2.id)!;
+      expect(live2.note).toBe('Saved second');
+      expect(live2.color).toBe('#93c5fd');
+      expect(live2.anchor).toEqual(shiftedAnchor2);
+      expect(live2.locationLabel).toBe('Line 3');
+      expect(live2.sourceFileHash).toBe(newHash);
+
+      // Order 3: delete + undo while re-anchor is in flight on ann3.
+      const deleteGate = makeGate();
+      holdNextReanchor = deleteGate.gate;
+      const pReanchor3 = state().reanchorAnnotation(ann3.id, shiftedAnchor1, 'Line 2', newHash);
+      await deleteGate.entered;
+      const pDelete3 = state().removeAnnotation(ann3.id);
+      deleteGate.release();
+      expect(await pReanchor3).toBe(true);
+      await pDelete3;
+      const restored3 = await state().undoRemoveAnnotation();
+      expect(restored3?.id).toBe(ann3.id);
+      expect(restored3?.anchor).toEqual(shiftedAnchor1);
+      expect(restored3?.locationLabel).toBe('Line 2');
+      expect(restored3?.sourceFileHash).toBe(newHash);
+
+      // Backend graph and a fresh reopened store agree 100% with live UI state.
+      const backendGraph = await baseBackend.loadNotebookGraph(notebookId);
+      const reopened = createStudySyncStore(baseBackend);
+      await reopened.getState().initialize();
+      for (const expected of [live1, live2, restored3!]) {
+        const fromBackend = backendGraph.annotations.find((a) => a.id === expected.id)!;
+        const fromReopen = reopened.getState().annotations.find((a) => a.id === expected.id)!;
+        expect(fromBackend).toMatchObject({
+          anchor: expected.anchor,
+          note: expected.note,
+          color: expected.color,
+          locationLabel: expected.locationLabel,
+          sourceFileHash: expected.sourceFileHash,
+        });
+        expect(fromReopen).toEqual(fromBackend);
+      }
+    });
   });
 });

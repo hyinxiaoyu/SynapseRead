@@ -371,6 +371,7 @@ export interface StudySyncState {
     anchor: AnchorLocation,
     locationLabel: string | null,
     expectedFileHash: string,
+    excerptText?: string | null,
   ): Promise<boolean>;
   removeAnnotation(annotationId: string): Promise<void>;
   undoRemoveAnnotation(opId?: number): Promise<Annotation | null>;
@@ -412,6 +413,7 @@ export interface StudySyncState {
 
   addBookmark(documentId: string, anchor: AnchorLocation, label?: string): Promise<Bookmark | null>;
   removeBookmark(bookmarkId: string): Promise<void>;
+  restoreBookmark(bookmarkId: string): Promise<Bookmark | null>;
   toggleBookmark(documentId: string, anchor: AnchorLocation, label?: string): Promise<void>;
   jumpToBookmark(bookmarkId: string): void;
 
@@ -496,7 +498,7 @@ export function selectBookmarks(bookmarks: readonly Bookmark[], documentId: stri
  * match against the current `fileHash` (#181).
  */
 export function isAnnotationNeedsReview(
-  annotation: Pick<Annotation, 'id' | 'documentId' | 'sourceFileHash'>,
+  annotation: Pick<Annotation, 'id' | 'documentId' | 'sourceFileHash' | 'excerptText'>,
   documents: readonly StudyDocument[],
   verifications: Readonly<Record<string, DocumentAnchorVerificationReport>>,
 ): boolean {
@@ -508,7 +510,17 @@ export function isAnnotationNeedsReview(
     if (validReport.mismatchedAnnotationIds.includes(annotation.id)) return true;
     if (validReport.matchedAnnotationIds.includes(annotation.id)) return false;
   }
-  return Boolean(annotation.sourceFileHash && annotation.sourceFileHash !== document.fileHash);
+  if (annotation.sourceFileHash && annotation.sourceFileHash !== document.fileHash) {
+    return true;
+  }
+  // Pre-v21 image/area captures carry neither a source hash nor excerpt text to verify.
+  if (
+    annotation.sourceFileHash === null &&
+    (!annotation.excerptText || annotation.excerptText.trim() === '')
+  ) {
+    return true;
+  }
+  return false;
 }
 
 /** Format-agnostic check for whether a bookmark needs review after a content-changing relink (#181). */
@@ -525,7 +537,7 @@ export function isBookmarkNeedsReview(
     if (validReport.mismatchedBookmarkIds.includes(bookmark.id)) return true;
     if (validReport.matchedBookmarkIds.includes(bookmark.id)) return false;
   }
-  return Boolean(bookmark.sourceFileHash && bookmark.sourceFileHash !== document.fileHash);
+  return !bookmark.sourceFileHash || bookmark.sourceFileHash !== document.fileHash;
 }
 
 /** True when any source annotation linked to `card` needs review after a file change (#181). */
@@ -1958,7 +1970,6 @@ export function createStudySyncStore(backend: StudyBackend) {
                           ? {
                               ...ann,
                               locationLabel: null,
-                              sourceFileHash: ann.sourceFileHash ?? result.previousFileHash,
                             }
                           : ann,
                       ),
@@ -1969,19 +1980,9 @@ export function createStudySyncStore(backend: StudyBackend) {
                               annotation: {
                                 ...entry.annotation,
                                 locationLabel: null,
-                                sourceFileHash:
-                                  entry.annotation.sourceFileHash ?? result.previousFileHash,
                               },
                             }
                           : entry,
-                      ),
-                      bookmarks: state.bookmarks.map((bookmark) =>
-                        bookmark.documentId === documentId
-                          ? {
-                              ...bookmark,
-                              sourceFileHash: bookmark.sourceFileHash ?? result.previousFileHash,
-                            }
-                          : bookmark,
                       ),
                       anchorVerificationByDocumentId: nextVerifications,
                     }
@@ -2749,6 +2750,12 @@ export function createStudySyncStore(backend: StudyBackend) {
       },
 
       async updateAnnotation(annotationId, patch) {
+        const mergePatchFields = (current: Annotation, updated: Annotation): Annotation => ({
+          ...current,
+          note: patch.note !== null ? (updated.note ?? null) : (current.note ?? null),
+          color: patch.color !== null ? updated.color : current.color,
+          style: patch.style !== undefined && patch.style !== null ? updated.style : current.style,
+        });
         const run = async (): Promise<boolean> => {
           const { notebook, annotations, deletedAnnotationHistory } = get();
           const existing =
@@ -2775,17 +2782,20 @@ export function createStudySyncStore(backend: StudyBackend) {
                 ? resolveAnnotationForState(state, reconciled)
                 : { annotation: updated, stale: false };
               needsBackendRefresh = final.stale;
-              // Always keep an in-flight delete's rollback snapshot up to date, even if
-              // an immediate Undo already popped `deletedAnnotationHistory` (#125).
+              // Always keep an in-flight delete's rollback snapshot up to date, merging only
+              // the fields owned by patch writes (note/color/style) so concurrent re-anchors
+              // cannot be overwritten by a late note response (#125, #181).
               const pendingDelete = pendingDeletes.get(annotationId);
               if (pendingDelete) {
-                pendingDelete.snapshot = final.annotation;
+                pendingDelete.snapshot = mergePatchFields(pendingDelete.snapshot, final.annotation);
               }
               const current = state.annotations.find((candidate) => candidate.id === annotationId);
               if (current) {
                 return {
                   annotations: state.annotations.map((candidate) =>
-                    candidate.id === annotationId ? final.annotation : candidate,
+                    candidate.id === annotationId
+                      ? mergePatchFields(candidate, final.annotation)
+                      : candidate,
                   ),
                 };
               }
@@ -2796,7 +2806,7 @@ export function createStudySyncStore(backend: StudyBackend) {
               return {
                 deletedAnnotationHistory: state.deletedAnnotationHistory.map((entry) =>
                   entry.annotation.id === annotationId
-                    ? { ...entry, annotation: final.annotation }
+                    ? { ...entry, annotation: mergePatchFields(entry.annotation, final.annotation) }
                     : entry,
                 ),
               };
@@ -2842,65 +2852,135 @@ export function createStudySyncStore(backend: StudyBackend) {
         }
       },
 
-      async reanchorAnnotation(annotationId, anchor, locationLabel, expectedFileHash) {
-        const existing = get().annotations.find((candidate) => candidate.id === annotationId);
-        if (!existing) return false;
-        const documentId = existing.documentId;
-        const versionAtStart = getDocumentVersion(documentId);
-        let succeeded = false;
-        await guarded(async () => {
-          const updated = await backend.reanchorAnnotation({
-            annotationId,
-            anchor,
-            locationLabel,
-            expectedFileHash,
-          });
-          const notebook = get().notebook;
-          const reconciled = notebook
-            ? await reconcileAnnotationWithBackend(notebook.id, updated, documentId, versionAtStart)
-            : null;
-          let needsBackendRefresh = false;
-          set((state) => {
-            const final = reconciled
-              ? resolveAnnotationForState(state, reconciled)
-              : { annotation: updated, stale: false };
-            needsBackendRefresh = final.stale;
-            const currentDoc = state.documents.find((doc) => doc.id === documentId);
-            const report = state.anchorVerificationByDocumentId[documentId];
-            let nextVerifications = state.anchorVerificationByDocumentId;
-            if (
-              report &&
-              currentDoc &&
-              report.fileHash === currentDoc.fileHash &&
-              final.annotation.sourceFileHash === currentDoc.fileHash
-            ) {
-              nextVerifications = {
-                ...state.anchorVerificationByDocumentId,
-                [documentId]: {
-                  ...report,
-                  mismatchedAnnotationIds: report.mismatchedAnnotationIds.filter(
-                    (id) => id !== annotationId,
-                  ),
-                  matchedAnnotationIds: report.matchedAnnotationIds.includes(annotationId)
-                    ? report.matchedAnnotationIds
-                    : [...report.matchedAnnotationIds, annotationId],
-                },
-              };
-            }
-            return {
-              annotations: state.annotations.map((candidate) =>
-                candidate.id === annotationId ? final.annotation : candidate,
-              ),
-              anchorVerificationByDocumentId: nextVerifications,
-            };
-          });
-          succeeded = true;
-          if (needsBackendRefresh) {
-            const notebookId = get().notebook?.id ?? updated.notebookId;
-            await refreshAnnotationLocationFromBackend(notebookId, annotationId, documentId);
-          }
+      async reanchorAnnotation(annotationId, anchor, locationLabel, expectedFileHash, excerptText) {
+        const updatedExcerptText = excerptText !== undefined && excerptText !== null;
+        const mergeReanchorFields = (current: Annotation, updated: Annotation): Annotation => ({
+          ...current,
+          anchor: updated.anchor,
+          locationLabel: updated.locationLabel ?? null,
+          sourceFileHash: updated.sourceFileHash ?? null,
+          ...(updatedExcerptText ? { excerptText: updated.excerptText } : {}),
         });
-        return succeeded;
+        const run = async (): Promise<boolean> => {
+          const { annotations, deletedAnnotationHistory } = get();
+          const existing =
+            annotations.find((candidate) => candidate.id === annotationId) ??
+            pendingDeletes.get(annotationId)?.snapshot ??
+            deletedAnnotationHistory.find((entry) => entry.annotation.id === annotationId)
+              ?.annotation;
+          if (!existing) return false;
+          const documentId = existing.documentId;
+          const versionAtStart = getDocumentVersion(documentId);
+          let succeeded = false;
+          await guarded(async () => {
+            const updated = await backend.reanchorAnnotation({
+              annotationId,
+              anchor,
+              locationLabel,
+              expectedFileHash,
+              ...(updatedExcerptText ? { excerptText } : {}),
+            });
+            const notebook = get().notebook;
+            const reconciled = notebook
+              ? await reconcileAnnotationWithBackend(
+                  notebook.id,
+                  updated,
+                  documentId,
+                  versionAtStart,
+                )
+              : null;
+            let needsBackendRefresh = false;
+            set((state) => {
+              const final = reconciled
+                ? resolveAnnotationForState(state, reconciled)
+                : { annotation: updated, stale: false };
+              needsBackendRefresh = final.stale;
+              const pendingDelete = pendingDeletes.get(annotationId);
+              if (pendingDelete) {
+                pendingDelete.snapshot = mergeReanchorFields(
+                  pendingDelete.snapshot,
+                  final.annotation,
+                );
+              }
+              const currentDoc = state.documents.find((doc) => doc.id === documentId);
+              const report = state.anchorVerificationByDocumentId[documentId];
+              let nextVerifications = state.anchorVerificationByDocumentId;
+              if (
+                report &&
+                currentDoc &&
+                report.fileHash === currentDoc.fileHash &&
+                final.annotation.sourceFileHash === currentDoc.fileHash
+              ) {
+                nextVerifications = {
+                  ...state.anchorVerificationByDocumentId,
+                  [documentId]: {
+                    ...report,
+                    mismatchedAnnotationIds: report.mismatchedAnnotationIds.filter(
+                      (id) => id !== annotationId,
+                    ),
+                    matchedAnnotationIds: report.matchedAnnotationIds.includes(annotationId)
+                      ? report.matchedAnnotationIds
+                      : [...report.matchedAnnotationIds, annotationId],
+                  },
+                };
+              }
+              const current = state.annotations.find((candidate) => candidate.id === annotationId);
+              if (current) {
+                return {
+                  annotations: state.annotations.map((candidate) =>
+                    candidate.id === annotationId
+                      ? mergeReanchorFields(candidate, final.annotation)
+                      : candidate,
+                  ),
+                  anchorVerificationByDocumentId: nextVerifications,
+                };
+              }
+              const inHistory = state.deletedAnnotationHistory.some(
+                (entry) => entry.annotation.id === annotationId,
+              );
+              if (!inHistory) {
+                return { anchorVerificationByDocumentId: nextVerifications };
+              }
+              return {
+                deletedAnnotationHistory: state.deletedAnnotationHistory.map((entry) =>
+                  entry.annotation.id === annotationId
+                    ? {
+                        ...entry,
+                        annotation: mergeReanchorFields(entry.annotation, final.annotation),
+                      }
+                    : entry,
+                ),
+                anchorVerificationByDocumentId: nextVerifications,
+              };
+            });
+            succeeded = true;
+            if (needsBackendRefresh) {
+              const notebookId = get().notebook?.id ?? updated.notebookId;
+              await refreshAnnotationLocationFromBackend(notebookId, annotationId, documentId);
+            }
+          });
+          return succeeded;
+        };
+        // Enlist re-anchoring in the same per-annotation write queue as `updateAnnotation`
+        // so note/color saves, re-anchors, and deletes execute cleanly without clobbering (#181).
+        const previous = pendingAnnotationUpdates.get(annotationId);
+        const next: Promise<boolean> = previous ? previous.settled.then(run, run) : run();
+        const settled = next.then(
+          () => undefined,
+          () => undefined,
+        );
+        const entry: PendingAnnotationUpdate = {
+          settled,
+          noteSeq: previous?.noteSeq ?? null,
+        };
+        pendingAnnotationUpdates.set(annotationId, entry);
+        try {
+          return await next;
+        } finally {
+          if (pendingAnnotationUpdates.get(annotationId) === entry) {
+            pendingAnnotationUpdates.delete(annotationId);
+          }
+        }
       },
 
       async removeAnnotation(annotationId) {
@@ -3966,11 +4046,39 @@ export function createStudySyncStore(backend: StudyBackend) {
         );
       },
 
+      async restoreBookmark(bookmarkId) {
+        let restored: Bookmark | null = null;
+        await guarded(async () => {
+          const saved = await backend.restoreBookmark(bookmarkId);
+          restored = saved;
+          const key = bookmarkLocationKey(saved.anchor);
+          const hashKey = saved.sourceFileHash ?? '';
+          set((state) => {
+            const withoutCollision = state.bookmarks.filter(
+              (candidate) =>
+                candidate.id !== saved.id &&
+                !(
+                  candidate.documentId === saved.documentId &&
+                  bookmarkLocationKey(candidate.anchor) === key &&
+                  (candidate.sourceFileHash ?? '') === hashKey
+                ),
+            );
+            return {
+              bookmarks: [...withoutCollision, saved],
+            };
+          });
+        });
+        return restored;
+      },
+
       async toggleBookmark(documentId, anchor, label) {
         const key = bookmarkLocationKey(anchor);
-        const existing = get().bookmarks.find(
+        const { bookmarks, documents, anchorVerificationByDocumentId } = get();
+        const existing = bookmarks.find(
           (bookmark) =>
-            bookmark.documentId === documentId && bookmarkLocationKey(bookmark.anchor) === key,
+            bookmark.documentId === documentId &&
+            bookmarkLocationKey(bookmark.anchor) === key &&
+            !isBookmarkNeedsReview(bookmark, documents, anchorVerificationByDocumentId),
         );
         if (existing) {
           await get().removeBookmark(existing.id);

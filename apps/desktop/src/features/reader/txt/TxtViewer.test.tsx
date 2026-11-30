@@ -88,17 +88,19 @@ function Harness({
       bookmarks={bookmarks}
       onAddBookmark={(anchor, label) => void state.addBookmark(documentId, anchor, label)}
       onRemoveBookmark={(id) => void state.removeBookmark(id)}
+      onRestoreBookmark={(id) => void state.restoreBookmark(id)}
       annotations={annotations}
       onCreateAnnotation={(options) => void state.createAnnotationFromSelection(options)}
       onUpdateAnnotation={(id, patch) => void state.updateAnnotation(id, patch)}
       onDeleteAnnotation={(id) => void state.removeAnnotation(id)}
       canUndoAnnotationDelete={state.deletedAnnotationHistory.length > 0}
       onUndoAnnotationDelete={() => void state.undoRemoveAnnotation()}
+      cardSourceAnnotationIds={new Set(state.cards.flatMap((card) => card.annotationIds))}
       onExcerptSelection={() => void state.excerptSelection()}
       canExcerpt={!state.isExcerpting}
       onAnchorVerificationChange={state.reportAnchorVerification}
-      onReanchorAnnotation={(annotationId, anchor, locationLabel, expectedFileHash) =>
-        state.reanchorAnnotation(annotationId, anchor, locationLabel, expectedFileHash)
+      onReanchorAnnotation={(annotationId, anchor, locationLabel, expectedFileHash, excerptText) =>
+        state.reanchorAnnotation(annotationId, anchor, locationLabel, expectedFileHash, excerptText)
       }
     />
   );
@@ -2172,6 +2174,289 @@ describe('TxtViewer', () => {
       await waitFor(() => {
         expect(screen.getByTestId('bookmark-item')).toBeInTheDocument();
         expect(screen.queryByTestId('bookmark-needs-review')).not.toBeInTheDocument();
+      });
+    });
+
+    it('verifies unknown-provenance (pre-v21) highlights and bookmarks on A->B, unchanged A, and relink back to A', async () => {
+      const bytesA = new TextEncoder().encode('alpha\nsecond line\n');
+      const bytesB = new TextEncoder().encode('other\nsecond line\n');
+      let activeBytes = bytesB;
+      const backend = createMemoryBackend({
+        library: { '/books/legacy.txt': async () => activeBytes },
+      });
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      await store.getState().openDocument();
+      const documentId = store.getState().activeDocumentId as string;
+      const notebookId = store.getState().notebook!.id;
+
+      // Simulate pre-v21 unknown-provenance records (`sourceFileHash: null`) loaded on a
+      // document that was already relinked A -> B before migration 0021.
+      const legacyAnnId = 'legacy-ann-1';
+      const legacySnippetBmId = 'legacy-bm-snippet';
+      const legacyPlainBmId = 'legacy-bm-plain';
+      store.setState({
+        annotations: [
+          {
+            id: legacyAnnId,
+            documentId,
+            notebookId,
+            anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 5, lineIndex: 0 },
+            excerptText: 'alpha',
+            excerptImagePath: null,
+            note: null,
+            color: '#fde047',
+            style: 'highlight',
+            locationLabel: 'Line 1',
+            sourceFileHash: null,
+            createdAt: new Date().toISOString(),
+          },
+        ],
+        bookmarks: [
+          {
+            id: legacySnippetBmId,
+            documentId,
+            anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 5, lineIndex: 0 },
+            label: 'Line 1 · alpha',
+            sourceFileHash: null,
+            createdAt: new Date().toISOString(),
+          },
+          {
+            id: legacyPlainBmId,
+            documentId,
+            anchor: { format: 'txt', startByteOffset: 6, endByteOffset: 17, lineIndex: 1 },
+            label: 'Line 2',
+            sourceFileHash: null,
+            createdAt: new Date().toISOString(),
+          },
+        ],
+      });
+
+      const view = render(<Harness key="on-b" store={store} documentId={documentId} />);
+      await segmentWith('other');
+
+      // On B: legacy highlight (alpha vs other) and both legacy bookmarks are Needs review;
+      // nothing paints over "other".
+      await waitFor(() => {
+        const report = store.getState().anchorVerificationByDocumentId[documentId];
+        expect(report?.mismatchedAnnotationIds).toEqual([legacyAnnId]);
+        expect(report?.mismatchedBookmarkIds).toEqual(
+          expect.arrayContaining([legacySnippetBmId, legacyPlainBmId]),
+        );
+      });
+      expect(scroller().querySelectorAll('[data-annotation-id]')).toHaveLength(0);
+
+      // Relink back to A: legacy `sourceFileHash` stays `null`, text highlight and snippet
+      // bookmark verify as matched on A, while plain "Line 2" bookmark without passage evidence
+      // stays Needs review.
+      activeBytes = bytesA;
+      await act(() => store.getState().relinkDocument(documentId, true));
+      expect(store.getState().annotations[0]?.sourceFileHash).toBeNull();
+      expect(store.getState().bookmarks[0]?.sourceFileHash).toBeNull();
+
+      view.rerender(<Harness key="back-on-a" store={store} documentId={documentId} />);
+      await segmentWith('alpha');
+      await waitFor(() => {
+        const report = store.getState().anchorVerificationByDocumentId[documentId];
+        expect(report?.matchedAnnotationIds).toEqual([legacyAnnId]);
+        expect(report?.matchedBookmarkIds).toEqual([legacySnippetBmId]);
+        expect(report?.mismatchedBookmarkIds).toEqual([legacyPlainBmId]);
+      });
+      await waitFor(() => {
+        const paintedTexts = [...scroller().querySelectorAll('[data-annotation-id]')].map(
+          (el) => el.textContent,
+        );
+        expect(paintedTexts).toEqual(['alpha']);
+      });
+    });
+
+    it('requires explicit confirmation for non-exact folded matches, updates excerptText and card source, and survives reopen and card jump', async () => {
+      const bytesA = new TextEncoder().encode('alpha\nsecond line\n');
+      const bytesB = new TextEncoder().encode('Alpha\nsecond line\n');
+      let activeBytes = bytesA;
+      const backend = createMemoryBackend({
+        library: { '/books/case.txt': async () => activeBytes },
+      });
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      await store.getState().openDocument();
+      const documentId = store.getState().activeDocumentId as string;
+
+      const view = render(<Harness key="v1" store={store} documentId={documentId} />);
+      await segmentWith('alpha');
+
+      await selectText('alpha');
+      await act(() => store.getState().excerptSelection());
+      const ann = store.getState().annotations[0]!;
+      const card = store.getState().cards[0]!;
+      const cardNodeId = store.getState().nodes[0]!.id;
+      await act(() =>
+        store.getState().updateCard(card.id, {
+          title: 'My Custom Card Title',
+          markdownNotes: 'My custom notes',
+          tags: null,
+        }),
+      );
+
+      // Update file from "alpha" to "Alpha" and relink.
+      activeBytes = bytesB;
+      const relinked = await act(() => store.getState().relinkDocument(documentId, true));
+      expect(relinked?.contentChanged).toBe(true);
+
+      view.rerender(<Harness key="v2" store={store} documentId={documentId} />);
+      await segmentWith('Alpha');
+
+      // Does not paint "Alpha" automatically, and offers Review change (NOT direct Update highlight).
+      await waitFor(() => {
+        expect(scroller().querySelectorAll('[data-annotation-id]')).toHaveLength(0);
+      });
+      fireEvent.click(screen.getByTestId('sidebar-toggle'));
+      fireEvent.click(screen.getByTestId('navigator-tab-notes'));
+      expect(screen.queryByTestId('annotation-reanchor-button')).not.toBeInTheDocument();
+      const reviewBtn = await screen.findByTestId('annotation-reanchor-review-button');
+      expect(reviewBtn).toHaveTextContent(/Similar match at Line 1 · Review change/);
+
+      // Clicking Review change shows saved vs updated text; Cancel leaves saved excerpt untouched.
+      fireEvent.click(reviewBtn);
+      expect(screen.getByTestId('reanchor-saved-text')).toHaveTextContent('“alpha”');
+      expect(screen.getByTestId('reanchor-candidate-text')).toHaveTextContent('“Alpha”');
+      fireEvent.click(screen.getByTestId('annotation-reanchor-cancel-button'));
+      expect(store.getState().annotations[0]?.excerptText).toBe('alpha');
+      expect(screen.getByTestId('annotation-needs-review')).toBeInTheDocument();
+
+      // Explicit confirmation updates excerptText to "Alpha", paints "Alpha", and keeps card title/notes.
+      fireEvent.click(screen.getByTestId('annotation-reanchor-review-button'));
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('annotation-reanchor-confirm-button'));
+      });
+      await waitFor(() => {
+        const updated = store.getState().annotations[0]!;
+        expect(updated.excerptText).toBe('Alpha');
+        expect(updated.sourceFileHash).toBe(relinked!.document.fileHash);
+        const paintedTexts = [...scroller().querySelectorAll('[data-annotation-id]')].map(
+          (el) => el.textContent,
+        );
+        expect(paintedTexts).toEqual(['Alpha']);
+      });
+      const updatedCard = store.getState().cards.find((c) => c.id === card.id)!;
+      expect(updatedCard.title).toBe('My Custom Card Title');
+      expect(updatedCard.markdownNotes).toBe('My custom notes');
+      view.unmount();
+
+      // Reopen with a fresh store against the same backend: highlight paints "Alpha" cleanly and
+      // jumping from the MindMap card lands on and pulses "Alpha".
+      const reopenedStore = createStudySyncStore(backend);
+      await reopenedStore.getState().initialize();
+      const reopenedView = render(
+        <Harness key="reopened" store={reopenedStore} documentId={documentId} />,
+      );
+      await segmentWith('Alpha');
+      await waitFor(() => {
+        const paintedTexts = [...scroller().querySelectorAll('[data-annotation-id]')].map(
+          (el) => el.textContent,
+        );
+        expect(paintedTexts).toEqual(['Alpha']);
+      });
+      act(() => reopenedStore.getState().jumpToNode(cardNodeId, ann.id));
+      await waitFor(() => {
+        const pulsed = scroller().querySelector('.anchor-pulse');
+        expect(pulsed?.textContent).toBe('Alpha');
+      });
+      reopenedView.unmount();
+    });
+
+    it('excludes needs-review bookmarks from toggle, avoids same-location overwrite, and restores original sourceFileHash on Undo', async () => {
+      const bytesA = new TextEncoder().encode('alpha line\nsecond line\n');
+      const bytesB = new TextEncoder().encode('beta line\nsecond line\n');
+      let activeBytes = bytesA;
+      const backend = createMemoryBackend({
+        library: { '/books/bm-drift.txt': async () => activeBytes },
+      });
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      await store.getState().openDocument();
+      const documentId = store.getState().activeDocumentId as string;
+      const hashA = store.getState().documents[0]!.fileHash;
+
+      const view = render(<Harness key="bm-a" store={store} documentId={documentId} />);
+      await segmentWith('alpha line');
+
+      // Bookmark line 1 on file A.
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('toggle-bookmark-button'));
+      });
+      await waitFor(() => {
+        expect(store.getState().bookmarks).toHaveLength(1);
+      });
+      const bmA = store.getState().bookmarks[0]!;
+      expect(bmA.sourceFileHash).toBe(hashA);
+
+      // Update file to B and relink.
+      activeBytes = bytesB;
+      const relinked = await act(() => store.getState().relinkDocument(documentId, true));
+      const hashB = relinked!.document.fileHash;
+      view.rerender(<Harness key="bm-b" store={store} documentId={documentId} />);
+      await segmentWith('beta line');
+
+      // On B, line 1 has A's Needs review bookmark at offset 0: toolbar toggle must NOT be pressed!
+      await waitFor(() => {
+        const report = store.getState().anchorVerificationByDocumentId[documentId];
+        expect(report?.mismatchedBookmarkIds).toEqual([bmA.id]);
+      });
+      expect(screen.getByTestId('toggle-bookmark-button')).toHaveAttribute('aria-pressed', 'false');
+
+      // Clicking toggle creates a NEW bookmark for B at line 1 WITHOUT overwriting A's old bookmark!
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('toggle-bookmark-button'));
+      });
+      await waitFor(() => {
+        expect(store.getState().bookmarks).toHaveLength(2);
+      });
+      const bmB = store.getState().bookmarks.find((b) => b.id !== bmA.id)!;
+      expect(bmB.sourceFileHash).toBe(hashB);
+      expect(store.getState().bookmarks.find((b) => b.id === bmA.id)?.sourceFileHash).toBe(hashA);
+      expect(screen.getByTestId('toggle-bookmark-button')).toHaveAttribute('aria-pressed', 'true');
+
+      // Deleting A's Needs review bookmark and pressing Undo restores A's exact bookmark with hashA
+      // (still Needs review on B, NEVER turned into a matched bookmark for B!).
+      fireEvent.click(screen.getByTestId('sidebar-toggle'));
+      fireEvent.click(screen.getByTestId('navigator-tab-bookmarks'));
+      const bmItems = await screen.findAllByTestId('bookmark-item');
+      const itemA = bmItems.find((el) => el.textContent?.includes('alpha line'))!;
+      await act(async () => {
+        fireEvent.click(itemA.querySelector('[data-testid="bookmark-remove-button"]')!);
+      });
+      await waitFor(() => {
+        expect(store.getState().bookmarks.some((b) => b.id === bmA.id)).toBe(false);
+      });
+
+      // Trigger Undo (Cmd+Z) in the reader: restores original bmA with hashA, still Needs review!
+      await act(async () => {
+        fireEvent.keyDown(window, { key: 'z', metaKey: true });
+      });
+      await waitFor(() => {
+        const restored = store.getState().bookmarks.find((b) => b.id === bmA.id);
+        expect(restored).toBeDefined();
+        expect(restored?.sourceFileHash).toBe(hashA);
+      });
+      await waitFor(() => {
+        const report = store.getState().anchorVerificationByDocumentId[documentId];
+        expect(report?.mismatchedBookmarkIds).toEqual([bmA.id]);
+        expect(screen.getAllByTestId('bookmark-needs-review')).toHaveLength(1);
+      });
+
+      // Relinking back to A restores A's bookmark as active/matched while B's becomes Needs review.
+      activeBytes = bytesA;
+      await act(() => store.getState().relinkDocument(documentId, true));
+      view.rerender(<Harness key="bm-back-a" store={store} documentId={documentId} />);
+      await segmentWith('alpha line');
+      await waitFor(() => {
+        const report = store.getState().anchorVerificationByDocumentId[documentId];
+        expect(report?.mismatchedBookmarkIds).toEqual([bmB.id]);
+        expect(screen.getByTestId('toggle-bookmark-button')).toHaveAttribute(
+          'aria-pressed',
+          'true',
+        );
       });
     });
   });

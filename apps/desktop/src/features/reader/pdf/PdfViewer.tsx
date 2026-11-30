@@ -929,6 +929,7 @@ function PdfPages({
   bookmarks,
   onAddBookmark,
   onRemoveBookmark,
+  onRestoreBookmark,
   annotations,
   onCreateAnnotation,
   onUpdateAnnotation,
@@ -2166,9 +2167,11 @@ function PdfPages({
 
   const bookmarksController = useBookmarksController<'pdf'>({
     documentId,
+    documentFileHash: sourceFileHash,
     bookmarks,
     onAddBookmark,
     onRemoveBookmark,
+    onRestoreBookmark,
     getCurrentLocation: () => {
       const loc = currentReturnLocation();
       const y = Math.round(loc.fraction * 1e4) / 1e4;
@@ -2333,6 +2336,7 @@ function PdfPages({
 
   const annotationsController = useAnnotationsController({
     documentId,
+    documentFileHash: sourceFileHash,
     selection: activeSelection,
     annotations,
     onCreateAnnotation: onCreateAnnotation
@@ -2374,6 +2378,7 @@ function PdfPages({
             suggestion.anchor,
             suggestion.locationLabel,
             sourceFileHash,
+            suggestion.exact ? undefined : suggestion.matchedText,
           )
       : undefined,
     onSelectAnnotation: navigateToAnnotation,

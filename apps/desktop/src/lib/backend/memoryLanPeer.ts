@@ -752,7 +752,7 @@ function createMemoryLanAdapterInner(
           const existingKeys = new Set<string>();
           if (localDoc) {
             for (const bm of host.bookmarks.values()) {
-              if (bm.documentId === localDoc.id) {
+              if (bm.documentId === localDoc.id && bm.sourceFileHash === localDoc.fileHash) {
                 existingKeys.add(bookmarkLocationKey(bm.anchor));
               }
             }
@@ -1260,7 +1260,7 @@ function createMemoryLanAdapterInner(
               : null;
             const existingKeys = new Set<string>();
             for (const bm of host.bookmarks.values()) {
-              if (bm.documentId === targetDoc.id) {
+              if (bm.documentId === targetDoc.id && bm.sourceFileHash === targetDoc.fileHash) {
                 existingKeys.add(bookmarkLocationKey(bm.anchor));
               }
             }

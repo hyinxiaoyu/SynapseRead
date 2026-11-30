@@ -502,6 +502,10 @@ pub struct ReanchorAnnotationInput {
     pub location_label: Option<String>,
     /// File hash the new anchor was derived from; rejected if the document changed again.
     pub expected_file_hash: String,
+    /// Optional replacement excerpt text, provided only when the user explicitly
+    /// confirms a non-exact candidate match whose text differs from the saved excerpt.
+    #[serde(default)]
+    pub excerpt_text: Option<String>,
 }
 
 /// How a card was created: from a document excerpt or directly by the reader (#186).

@@ -3021,3 +3021,76 @@ fn delete_edge_and_restore_edge_round_trip_over_ipc() {
         .count();
     assert_eq!(same_dir_nesting, 1);
 }
+
+#[test]
+fn restore_bookmark_and_reanchor_excerpt_text_round_trip_over_ipc() {
+    let h = Harness::new();
+    let doc = h.register("drift-ipc.txt", "alpha\n");
+    let doc_id = doc["id"].as_str().unwrap().to_owned();
+    let doc_hash = doc["fileHash"].as_str().unwrap().to_owned();
+    let txt_path = std::path::PathBuf::from(doc["filePath"].as_str().unwrap());
+    let notebook = h.ok("create_notebook", json!({ "title": "Study" }));
+
+    let ann = h.ok(
+        "create_annotation",
+        json!({
+            "input": {
+                "documentId": doc_id,
+                "notebookId": notebook["id"],
+                "anchor": { "format": "txt", "startByteOffset": 0, "endByteOffset": 5, "lineIndex": 0 },
+                "excerptText": "alpha",
+                "excerptImagePng": null,
+                "note": null,
+                "color": "#fde047",
+                "style": "highlight",
+                "locationLabel": "Line 1",
+                "expectedFileHash": doc_hash,
+            }
+        }),
+    );
+    let bm = h.ok(
+        "create_bookmark",
+        json!({
+            "input": {
+                "documentId": doc_id,
+                "anchor": { "format": "txt", "startByteOffset": 0, "endByteOffset": 5, "lineIndex": 0 },
+                "label": "Line 1 · alpha",
+            }
+        }),
+    );
+    assert_eq!(bm["sourceFileHash"], doc_hash);
+
+    // Relink to updated bytes ("Alpha\n").
+    std::fs::write(&txt_path, "Alpha\n").unwrap();
+    let relinked = h
+        .app
+        .state::<AppState>()
+        .database()
+        .unwrap()
+        .relink_document(&doc_id, &txt_path)
+        .unwrap();
+    assert!(relinked.content_changed);
+    let new_hash = relinked.document.file_hash;
+
+    // Delete & restore drifted bookmark over IPC: restores original id and original sourceFileHash!
+    h.ok("delete_bookmark", json!({ "bookmarkId": bm["id"] }));
+    let restored_bm = h.ok("restore_bookmark", json!({ "bookmarkId": bm["id"] }));
+    assert_eq!(restored_bm["id"], bm["id"]);
+    assert_eq!(restored_bm["sourceFileHash"], doc_hash);
+
+    // Re-anchor with explicit replacement excerptText over IPC.
+    let reanchored = h.ok(
+        "reanchor_annotation",
+        json!({
+            "input": {
+                "annotationId": ann["id"],
+                "anchor": { "format": "txt", "startByteOffset": 0, "endByteOffset": 5, "lineIndex": 0 },
+                "locationLabel": "Line 1",
+                "expectedFileHash": new_hash,
+                "excerptText": "Alpha",
+            }
+        }),
+    );
+    assert_eq!(reanchored["excerptText"], "Alpha");
+    assert_eq!(reanchored["sourceFileHash"], new_hash);
+}

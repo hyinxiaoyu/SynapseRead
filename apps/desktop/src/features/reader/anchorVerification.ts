@@ -7,14 +7,15 @@ export const BOOKMARK_CHANGED_MESSAGE =
   "This bookmark's passage changed when the file was updated. Review it in Bookmarks.";
 
 /**
- * Whether an annotation or bookmark was anchored on a different file version
- * than the document's current `fileHash` (#181).
+ * Whether an annotation or bookmark must be verified against the loaded file:
+ * true when its `sourceFileHash` is unknown (pre-v21 legacy rows) or differs
+ * from the document's current `fileHash` (#181).
  */
 export function needsHashVerification(
   sourceFileHash: string | null | undefined,
   currentFileHash: string,
 ): boolean {
-  return Boolean(sourceFileHash && sourceFileHash !== currentFileHash);
+  return !sourceFileHash || sourceFileHash !== currentFileHash;
 }
 
 /** Normalizes `\r\n` and `\r` to `\n` so line-ending conversions do not cause false mismatches. */
@@ -46,38 +47,11 @@ export function doesRichTextExcerptMatch(currentText: string, excerptText: strin
 }
 
 /**
- * PDF text comparison under normalized rects. Accepts an exact folded match, or
- * a tightly bounded edge sliver (<= 2 chars per side) when proportional font
- * metrics shift a run's estimated character edges slightly while the underlying
- * passage is unchanged.
+ * PDF text comparison strictly under the actual painted normalized rects (no
+ * outer padding or truncated-edge forgiveness, #181).
  */
-export function doesPdfExcerptMatch(
-  tightText: string,
-  paddedText: string,
-  excerptText: string,
-): boolean {
-  const expected = foldSearchText(excerptText, {
-    caseSensitive: true,
-    matchDiacritics: true,
-  }).text.trim();
-  if (expected.length === 0) return false;
-  const tight = foldSearchText(tightText, {
-    caseSensitive: true,
-    matchDiacritics: true,
-  }).text.trim();
-  if (tight === expected) return true;
-  const padded = foldSearchText(paddedText, {
-    caseSensitive: true,
-    matchDiacritics: true,
-  }).text.trim();
-  if (padded === expected) return true;
-  if (expected.length < 6) return false;
-  if (!padded.includes(expected) || padded.length - expected.length > 6) return false;
-  if (tight.length === 0) return false;
-  const maxMissing = Math.min(4, Math.floor(expected.length / 4));
-  if (expected.includes(tight) && expected.length - tight.length <= maxMissing) return true;
-  if (tight.includes(expected) && tight.length - expected.length <= 4) return true;
-  return false;
+export function doesPdfExcerptMatch(actualRectText: string, excerptText: string): boolean {
+  return doesRichTextExcerptMatch(actualRectText, excerptText);
 }
 
 /**

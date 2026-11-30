@@ -122,6 +122,7 @@ export interface AnnotationsController {
 
 export interface UseAnnotationsOptions {
   documentId: string;
+  documentFileHash?: string | undefined;
   selection?: ReaderSelection | null | undefined;
   annotations?: readonly Annotation[] | undefined;
   onCreateAnnotation?: ((options?: CreateAnnotationOptions) => void) | undefined;
@@ -146,6 +147,7 @@ export interface UseAnnotationsOptions {
 
 export function useAnnotationsController({
   documentId,
+  documentFileHash,
   selection,
   annotations,
   onCreateAnnotation,
@@ -206,6 +208,7 @@ export function useAnnotationsController({
         color,
         style,
         locationLabel: selection.locationLabel ?? null,
+        sourceFileHash: selection.sourceFileHash ?? documentFileHash ?? null,
         createdAt: new Date().toISOString(),
       },
     ]);
@@ -440,6 +443,7 @@ function AnnotationRow({
   const [failedNoteDraft, setFailedNoteDraft] = useState<string | null>(null);
   const [unsavedNoteWarning, setUnsavedNoteWarning] = useState(false);
   const [reanchoring, setReanchoring] = useState(false);
+  const [confirmingApproximateReanchor, setConfirmingApproximateReanchor] = useState(false);
 
   // Keep an untouched sidebar editor in sync with updates saved elsewhere (e.g., the popover),
   // while preserving local edits or failed drafts until saved or cancelled (#124).
@@ -840,34 +844,122 @@ function AnnotationRow({
           )}
           {needsReview && reanchorSuggestion && onReanchor && (
             <div className="ml-6.5 pb-1 pr-2">
-              <button
-                type="button"
-                tabIndex={-1}
-                disabled={reanchoring}
-                data-testid="annotation-reanchor-button"
-                onClick={() => {
-                  if (reanchoring) return;
-                  const result = onReanchor(reanchorSuggestion);
-                  if (isPromiseLike<boolean>(result)) {
-                    setReanchoring(true);
-                    void result.then(
-                      () => {
-                        if (mountedRef.current) setReanchoring(false);
-                      },
-                      () => {
-                        if (mountedRef.current) setReanchoring(false);
-                      },
-                    );
-                  }
-                }}
-                className="inline-flex cursor-pointer items-center gap-1 rounded bg-secondary px-1.5 py-0.5 text-[11px] font-medium text-secondary-foreground outline-none hover:bg-secondary/80 focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
-              >
-                <RefreshCw aria-hidden="true" className="size-3 shrink-0" />
-                <span>
-                  Found at {reanchorSuggestion.displayLocation ?? reanchorSuggestion.locationLabel}{' '}
-                  · Update highlight
-                </span>
-              </button>
+              {reanchorSuggestion.exact ? (
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  disabled={reanchoring}
+                  data-testid="annotation-reanchor-button"
+                  onClick={() => {
+                    if (reanchoring) return;
+                    const result = onReanchor(reanchorSuggestion);
+                    if (isPromiseLike<boolean>(result)) {
+                      setReanchoring(true);
+                      void result.then(
+                        () => {
+                          if (mountedRef.current) setReanchoring(false);
+                        },
+                        () => {
+                          if (mountedRef.current) setReanchoring(false);
+                        },
+                      );
+                    }
+                  }}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded bg-secondary px-1.5 py-0.5 text-[11px] font-medium text-secondary-foreground outline-none hover:bg-secondary/80 focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+                >
+                  <RefreshCw aria-hidden="true" className="size-3 shrink-0" />
+                  <span>
+                    Found at{' '}
+                    {reanchorSuggestion.displayLocation ?? reanchorSuggestion.locationLabel} ·
+                    Update highlight
+                  </span>
+                </button>
+              ) : !confirmingApproximateReanchor ? (
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  disabled={reanchoring}
+                  data-testid="annotation-reanchor-review-button"
+                  onClick={() => setConfirmingApproximateReanchor(true)}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded bg-secondary px-1.5 py-0.5 text-[11px] font-medium text-secondary-foreground outline-none hover:bg-secondary/80 focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+                >
+                  <RefreshCw aria-hidden="true" className="size-3 shrink-0" />
+                  <span>
+                    Similar match at{' '}
+                    {reanchorSuggestion.displayLocation ?? reanchorSuggestion.locationLabel} ·
+                    Review change
+                  </span>
+                </button>
+              ) : (
+                <div
+                  data-testid="annotation-reanchor-confirm"
+                  className="mt-1 space-y-1.5 rounded-md border bg-muted/40 p-2 text-[11px] text-foreground"
+                >
+                  <p className="font-medium">
+                    Text changed at{' '}
+                    {reanchorSuggestion.displayLocation ?? reanchorSuggestion.locationLabel}
+                  </p>
+                  <div className="space-y-1 text-muted-foreground">
+                    <p>
+                      Saved:{' '}
+                      <span data-testid="reanchor-saved-text" className="text-foreground">
+                        “{annotation.excerptText}”
+                      </span>
+                    </p>
+                    <p>
+                      Updated file:{' '}
+                      <span data-testid="reanchor-candidate-text" className="text-foreground">
+                        “{reanchorSuggestion.matchedText}”
+                      </span>
+                    </p>
+                  </div>
+                  <p className="text-[10px] leading-snug text-muted-foreground">
+                    {linkedToCard
+                      ? 'Confirming moves the highlight and updates its saved excerpt to the new text. The MindMap card keeps its title and notes.'
+                      : 'Confirming moves the highlight and updates its saved excerpt to the new text.'}
+                  </p>
+                  <div className="flex items-center gap-1.5 pt-0.5">
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      disabled={reanchoring}
+                      data-testid="annotation-reanchor-confirm-button"
+                      onClick={() => {
+                        if (reanchoring) return;
+                        const result = onReanchor(reanchorSuggestion);
+                        if (isPromiseLike<boolean>(result)) {
+                          setReanchoring(true);
+                          void result.then(
+                            (ok) => {
+                              if (!mountedRef.current) return;
+                              setReanchoring(false);
+                              if (ok) setConfirmingApproximateReanchor(false);
+                            },
+                            () => {
+                              if (mountedRef.current) setReanchoring(false);
+                            },
+                          );
+                        } else {
+                          setConfirmingApproximateReanchor(false);
+                        }
+                      }}
+                      className="inline-flex cursor-pointer items-center gap-1 rounded bg-primary px-2 py-0.5 text-[11px] font-medium text-primary-foreground outline-none hover:bg-primary/90 focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+                    >
+                      Update to new text
+                    </button>
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      disabled={reanchoring}
+                      data-testid="annotation-reanchor-cancel-button"
+                      onClick={() => setConfirmingApproximateReanchor(false)}
+                      className="inline-flex cursor-pointer items-center rounded border bg-background px-2 py-0.5 text-[11px] font-medium text-foreground outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>

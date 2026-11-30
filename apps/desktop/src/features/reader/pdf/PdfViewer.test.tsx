@@ -192,6 +192,7 @@ function Harness({
       bookmarks={bookmarks}
       onAddBookmark={(anchor, label) => void state.addBookmark(documentId, anchor, label)}
       onRemoveBookmark={(id) => void state.removeBookmark(id)}
+      onRestoreBookmark={(id) => void state.restoreBookmark(id)}
       annotations={annotations}
       onCreateAnnotation={(options) => void state.createAnnotationFromSelection(options)}
       onUpdateAnnotation={(id, patch) => void state.updateAnnotation(id, patch)}
@@ -199,8 +200,8 @@ function Harness({
       canUndoAnnotationDelete={state.deletedAnnotationHistory.length > 0}
       onUndoAnnotationDelete={() => void state.undoRemoveAnnotation()}
       onAnchorVerificationChange={state.reportAnchorVerification}
-      onReanchorAnnotation={(annotationId, anchor, locationLabel, expectedFileHash) =>
-        state.reanchorAnnotation(annotationId, anchor, locationLabel, expectedFileHash)
+      onReanchorAnnotation={(annotationId, anchor, locationLabel, expectedFileHash, excerptText) =>
+        state.reanchorAnnotation(annotationId, anchor, locationLabel, expectedFileHash, excerptText)
       }
       {...(onDocumentTitle ? { onDocumentTitle } : {})}
     />
@@ -3612,6 +3613,157 @@ describe('PdfViewer', () => {
         }
         expect(updated.sourceFileHash).toBe(relinked!.document.fileHash);
       });
+      viewer.unmount();
+    });
+
+    it('rejects PDF highlights whose painted rect only partially covers the excerpt and re-anchors with full-coverage rects', async () => {
+      let pdfBytes = new Uint8Array([1, 2, 3]);
+      const backend = createMemoryBackend({
+        library: { '/books/rect-strict.pdf': async () => pdfBytes },
+      });
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      await store.getState().openDocument();
+      const documentId = store.getState().activeDocumentId as string;
+      const oldHash = store.getState().documents[0]!.fileHash;
+
+      // Full run on page 0 spans x = [0.10, 0.40] for 15 chars ("The quick brown", 0.02/char).
+      // Truncated old rect spans x = [0.12, 0.36], covering only "he quick brow" (missing 'T' and 'n')
+      // — within the old 0.015 padding margin, so only strict actual-rect extraction rejects it.
+      const truncatedRect = { x: 0.12, y: 0.2, width: 0.24, height: 0.03 };
+      store.getState().setSelection({
+        documentId,
+        anchor: { format: 'pdf', pageIndex: 0, rects: [truncatedRect] },
+        text: 'The quick brown',
+        imagePng: null,
+        locationLabel: 'p. 1',
+        sourceFileHash: oldHash,
+      });
+      const partialAnn = (await store.getState().createAnnotationFromSelection())!;
+
+      pdfBytes = new Uint8Array([4, 5, 6]);
+      engineState.overrideRuns.set(0, [
+        {
+          text: 'The quick brown',
+          rect: { x: 0.1, y: 0.2, width: 0.3, height: 0.03 },
+        },
+      ]);
+      const relinked = await act(() => store.getState().relinkDocument(documentId, true));
+      expect(relinked?.contentChanged).toBe(true);
+
+      const viewer = render(<Harness store={store} documentId={documentId} />);
+      const page0 = await pageElement(0);
+
+      // Must NOT trust or paint the truncated rect covering only "he quick brow".
+      await waitFor(() => {
+        const report = store.getState().anchorVerificationByDocumentId[documentId];
+        expect(report?.mismatchedAnnotationIds).toEqual([partialAnn.id]);
+      });
+      expect(page0.querySelector(`[data-annotation-id="${partialAnn.id}"]`)).toBeNull();
+
+      // Re-anchor suggestion produces rects that cover the FULL "The quick brown" strictly.
+      fireEvent.click(screen.getByTestId('sidebar-toggle'));
+      fireEvent.click(screen.getByTestId('navigator-tab-notes'));
+      const reanchorBtn = await screen.findByTestId('annotation-reanchor-button');
+      expect(reanchorBtn).toHaveTextContent(/Found at .*Update highlight/);
+      await act(async () => {
+        fireEvent.click(reanchorBtn);
+      });
+      await waitFor(() => {
+        const updated = store.getState().annotations.find((a) => a.id === partialAnn.id)!;
+        expect(updated.sourceFileHash).toBe(relinked!.document.fileHash);
+        expect(updated.anchor.format).toBe('pdf');
+        if (updated.anchor.format === 'pdf') {
+          expect(updated.anchor.rects[0]!.x).toBeCloseTo(0.1, 3);
+          expect(updated.anchor.rects[0]!.width).toBeCloseTo(0.3, 3);
+        }
+        expect(page0.querySelector(`[data-annotation-id="${partialAnn.id}"]`)).not.toBeNull();
+      });
+      viewer.unmount();
+    });
+
+    it('verifies unknown-provenance (pre-v21) PDF highlights strictly while keeping image captures and bookmarks in Needs review', async () => {
+      const backend = createMemoryBackend({
+        library: { '/books/legacy-pdf.pdf': new Uint8Array([7, 8, 9]) },
+      });
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      await store.getState().openDocument();
+      const documentId = store.getState().activeDocumentId as string;
+      const notebookId = store.getState().notebook!.id;
+
+      engineState.overrideRuns.set(0, [
+        {
+          text: 'The quick brown',
+          rect: { x: 0.1, y: 0.2, width: 0.3, height: 0.03 },
+        },
+      ]);
+
+      store.setState({
+        annotations: [
+          {
+            id: 'legacy-pdf-text',
+            documentId,
+            notebookId,
+            anchor: {
+              format: 'pdf',
+              pageIndex: 0,
+              rects: [{ x: 0.1, y: 0.2, width: 0.3, height: 0.03 }],
+            },
+            excerptText: 'The quick brown',
+            excerptImagePath: null,
+            note: null,
+            color: '#fde047',
+            style: 'highlight',
+            locationLabel: 'p. 1',
+            sourceFileHash: null,
+            createdAt: new Date().toISOString(),
+          },
+          {
+            id: 'legacy-pdf-capture',
+            documentId,
+            notebookId,
+            anchor: {
+              format: 'pdf',
+              pageIndex: 0,
+              rects: [{ x: 0.2, y: 0.5, width: 0.3, height: 0.2 }],
+            },
+            excerptText: null,
+            excerptImagePath: 'captures/legacy-pdf-capture.png',
+            note: null,
+            color: '#fde047',
+            style: 'highlight',
+            locationLabel: 'p. 1',
+            sourceFileHash: null,
+            createdAt: new Date().toISOString(),
+          },
+        ],
+        bookmarks: [
+          {
+            id: 'legacy-pdf-bm',
+            documentId,
+            anchor: {
+              format: 'pdf',
+              pageIndex: 0,
+              rects: [{ x: 0, y: 0, width: 1, height: 0.001 }],
+            },
+            label: 'Page 1',
+            sourceFileHash: null,
+            createdAt: new Date().toISOString(),
+          },
+        ],
+      });
+
+      const viewer = render(<Harness store={store} documentId={documentId} />);
+      const page0 = await pageElement(0);
+      await waitFor(() => {
+        const report = store.getState().anchorVerificationByDocumentId[documentId];
+        expect(report?.matchedAnnotationIds).toEqual(['legacy-pdf-text']);
+        expect(report?.mismatchedAnnotationIds).toEqual(['legacy-pdf-capture']);
+        expect(report?.mismatchedBookmarkIds).toEqual(['legacy-pdf-bm']);
+      });
+      expect(page0.querySelector('[data-annotation-id="legacy-pdf-text"]')).not.toBeNull();
+      expect(page0.querySelector('[data-annotation-id="legacy-pdf-capture"]')).toBeNull();
       viewer.unmount();
     });
   });

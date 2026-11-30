@@ -19,6 +19,8 @@ import type {
 export interface PdfSearchMatch extends DocumentSearchResultItem {
   pageIndex: number;
   rects: readonly NormalizedRect[];
+  /** Raw substring matched in the page's extracted text. */
+  matchedText: string;
 }
 
 const asPdfAnchor = (anchor: { format: string } | null | undefined): PdfAnchor | null =>
@@ -77,15 +79,16 @@ export function searchPdfPage(
       id: `pdf-${pageText.pageIndex}-${matchIndex}`,
       pageIndex: pageText.pageIndex,
       rects: rects.length > 0 ? rects : [{ x: 0.1, y: 0.1, width: 0.2, height: 0.02 }],
+      matchedText: fullText.slice(start, end),
       locationLabel: `Page ${pageText.pageIndex + 1}`,
       ...snippet,
     };
   });
 }
 
-function extractRectText(pageText: PdfPageText, rect: NormalizedRect, padX: number): string {
-  const left = Math.max(0, rect.x - padX);
-  const right = Math.min(1, rect.x + rect.width + padX);
+function extractRectText(pageText: PdfPageText, rect: NormalizedRect): string {
+  const left = Math.max(0, rect.x);
+  const right = Math.min(1, rect.x + rect.width);
   const rectBottom = rect.y + rect.height;
 
   const overlapping = pageText.runs
@@ -121,31 +124,25 @@ function extractRectText(pageText: PdfPageText, rect: NormalizedRect, padX: numb
   return parts.join('');
 }
 
-/** Extracts tight and slightly padded text under every rect/span of a PDF anchor. */
+/** Extracts text strictly inside every painted rect/span of a PDF anchor (no padding, #181). */
 export function extractPdfAnchorText(
   pageTexts: ReadonlyMap<number, PdfPageText>,
   anchor: PdfAnchor,
-): { tight: string; padded: string } | null {
+): string | null {
   const spans =
     anchor.pageSpans && anchor.pageSpans.length > 0
       ? anchor.pageSpans
       : [{ pageIndex: anchor.pageIndex, rects: anchor.rects }];
-  const tightParts: string[] = [];
-  const paddedParts: string[] = [];
+  const parts: string[] = [];
   for (const span of spans) {
     const pageText = pageTexts.get(span.pageIndex);
     if (!pageText) return null;
     for (const rect of span.rects) {
-      const tight = extractRectText(pageText, rect, 0);
-      const padded = extractRectText(pageText, rect, 0.015);
-      if (tight) tightParts.push(tight);
-      if (padded) paddedParts.push(padded);
+      const covered = extractRectText(pageText, rect);
+      if (covered) parts.push(covered);
     }
   }
-  return {
-    tight: tightParts.join(' '),
-    padded: paddedParts.join(' '),
-  };
+  return parts.join(' ');
 }
 
 /** Verifies a PDF annotation against the loaded `engine` when its `sourceFileHash` changed (#181). */
@@ -181,10 +178,8 @@ export async function verifyPdfAnnotation(
     pageTexts.set(span.pageIndex, text);
   }
   const extracted = extractPdfAnchorText(pageTexts, anchor);
-  if (!extracted) return 'needs_review';
-  return doesPdfExcerptMatch(extracted.tight, extracted.padded, annotation.excerptText)
-    ? 'matched'
-    : 'needs_review';
+  if (extracted === null) return 'needs_review';
+  return doesPdfExcerptMatch(extracted, annotation.excerptText) ? 'matched' : 'needs_review';
 }
 
 /** PDF bookmarks hold only a page index and label, so any changed file marks them for review. */
@@ -237,21 +232,30 @@ export async function findPdfReanchorSuggestion(
     return best;
   };
 
-  let exact = true;
   let match = await searchPass({ caseSensitive: true, matchDiacritics: true });
   if (!match && !isCancelled()) {
-    exact = false;
     match = await searchPass({ caseSensitive: false, matchDiacritics: false });
   }
   if (!match || isCancelled()) return null;
 
+  const candidateAnchor: PdfAnchor = {
+    format: 'pdf',
+    pageIndex: match.pageIndex,
+    rects: [...match.rects],
+  };
+  const pageText = await getPageTextCached(match.pageIndex);
+  if (isCancelled()) return null;
+  const coveredText =
+    pageText !== null
+      ? (extractPdfAnchorText(new Map([[match.pageIndex, pageText]]), candidateAnchor) ??
+        match.matchedText)
+      : match.matchedText;
+  const matchedText = coveredText.trim().length > 0 ? coveredText : match.matchedText;
+
   return {
-    anchor: {
-      format: 'pdf',
-      pageIndex: match.pageIndex,
-      rects: [...match.rects],
-    },
+    anchor: candidateAnchor,
     locationLabel: formatLocation(match.pageIndex),
-    exact,
+    matchedText,
+    exact: doesPdfExcerptMatch(matchedText, excerptText),
   };
 }

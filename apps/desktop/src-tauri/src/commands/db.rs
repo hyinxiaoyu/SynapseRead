@@ -262,6 +262,11 @@ pub fn delete_bookmark(bookmark_id: String, state: State<'_, AppState>) -> IpcRe
 }
 
 #[tauri::command]
+pub fn restore_bookmark(bookmark_id: String, state: State<'_, AppState>) -> IpcResult<Bookmark> {
+    Ok(state.database()?.restore_bookmark(&bookmark_id)?)
+}
+
+#[tauri::command]
 pub fn touch_document_opened(
     document_id: String,
     state: State<'_, AppState>,

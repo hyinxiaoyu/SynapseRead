@@ -6,18 +6,43 @@
 --
 -- Backup and rollback limits:
 -- - Forward-only migration: advancing `PRAGMA user_version` to 21 adds nullable
---   `source_file_hash` columns to `annotations` and `bookmarks` and backfills
---   existing rows from `documents.file_hash`.
+--   `source_file_hash` to `annotations` and rebuilds `bookmarks` with nullable
+--   `source_file_hash`, soft-delete `deleted_at`, and version-scoped uniqueness
+--   `(document_id, location_key, COALESCE(source_file_hash, '')) WHERE deleted_at IS NULL`.
+-- - Pre-v21 rows keep `source_file_hash = NULL` (unknown provenance) instead of
+--   backfilling from `documents.file_hash`, because an older binary may have
+--   already relinked a document to different bytes before upgrade. Readers
+--   verify unknown-provenance rows against the current file on open.
 -- - Rollback: there is no automatic down-migration. An older binary ignores the
 --   extra columns, or restore a pre-upgrade backup.
 
 ALTER TABLE annotations ADD COLUMN source_file_hash TEXT;
-ALTER TABLE bookmarks ADD COLUMN source_file_hash TEXT;
 
-UPDATE annotations
-SET source_file_hash = (SELECT file_hash FROM documents WHERE documents.id = annotations.document_id)
-WHERE source_file_hash IS NULL;
+CREATE TABLE bookmarks_new (
+    id                  TEXT PRIMARY KEY NOT NULL,
+    document_id         TEXT NOT NULL REFERENCES documents (id) ON DELETE CASCADE,
+    anchor_type         TEXT NOT NULL CHECK (anchor_type IN ('pdf', 'epub', 'txt', 'md')),
+    anchor_payload_json TEXT NOT NULL,
+    location_key        TEXT NOT NULL,
+    label               TEXT NOT NULL,
+    created_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    source_file_hash    TEXT,
+    deleted_at          TEXT
+);
 
-UPDATE bookmarks
-SET source_file_hash = (SELECT file_hash FROM documents WHERE documents.id = bookmarks.document_id)
-WHERE source_file_hash IS NULL;
+INSERT INTO bookmarks_new (
+    id, document_id, anchor_type, anchor_payload_json,
+    location_key, label, created_at, source_file_hash, deleted_at
+)
+SELECT
+    id, document_id, anchor_type, anchor_payload_json,
+    location_key, label, created_at, NULL, NULL
+FROM bookmarks;
+
+DROP TABLE bookmarks;
+ALTER TABLE bookmarks_new RENAME TO bookmarks;
+
+CREATE INDEX idx_bookmarks_document ON bookmarks (document_id);
+CREATE UNIQUE INDEX idx_bookmarks_document_location_hash
+    ON bookmarks (document_id, location_key, COALESCE(source_file_hash, ''))
+    WHERE deleted_at IS NULL;

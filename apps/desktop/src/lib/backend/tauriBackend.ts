@@ -182,6 +182,7 @@ export function createTauriBackend(): StudyBackend {
     listBookmarks: () => invoke<Bookmark[]>('list_bookmarks'),
     createBookmark: (input) => invoke<Bookmark>('create_bookmark', { input }),
     deleteBookmark: (bookmarkId) => invoke('delete_bookmark', { bookmarkId }),
+    restoreBookmark: (bookmarkId) => invoke<Bookmark>('restore_bookmark', { bookmarkId }),
 
     onMenuCommand: (listener) =>
       subscribe((isLive) =>

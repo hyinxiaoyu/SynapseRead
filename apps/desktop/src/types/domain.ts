@@ -201,6 +201,8 @@ export interface ReanchorAnnotationInput {
   anchor: AnchorLocation;
   locationLabel: string | null;
   expectedFileHash: string;
+  /** Replacement excerpt text when the user explicitly confirms a non-exact candidate. */
+  excerptText?: string | null;
 }
 
 /**
@@ -216,7 +218,9 @@ export interface ReanchorSuggestion {
   locationLabel: string;
   /** Concise location shown on the inline Update highlight button (e.g. `"Line 7"`). */
   displayLocation?: string;
-  /** True when the candidate matched exact text rather than folded Find matching. */
+  /** The actual text covered by `anchor` in the updated document. */
+  matchedText: string;
+  /** True when `matchedText` matches the saved excerpt without folded/case differences. */
   exact: boolean;
 }
 
@@ -655,6 +659,8 @@ export interface DocumentViewerProps<F extends DocumentFormat = DocumentFormat> 
   onAddBookmark?: (anchor: AnchorOf<F>, label?: string) => void;
   /** Removes a persisted bookmark by id. */
   onRemoveBookmark?: (bookmarkId: string) => void;
+  /** Restores a soft-deleted bookmark by id, keeping its original `sourceFileHash` (#181). */
+  onRestoreBookmark?: (bookmarkId: string) => void;
   /** Persisted annotations (both independent highlights/notes and card-linked excerpts) for this document. */
   annotations?: readonly Annotation[];
   /** Creates an independent highlight/note from the current selection without creating a MindMap node. */
@@ -716,6 +722,7 @@ export interface DocumentViewerProps<F extends DocumentFormat = DocumentFormat> 
     anchor: AnchorLocation,
     locationLabel: string | null,
     expectedFileHash: string,
+    excerptText?: string | null,
   ) => void | Promise<boolean>;
 }
 

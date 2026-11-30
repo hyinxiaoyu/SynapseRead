@@ -183,6 +183,8 @@ export interface StudyBackend extends DocumentContentReader {
   listBookmarks(): Promise<Bookmark[]>;
   createBookmark(input: CreateBookmarkInput): Promise<Bookmark>;
   deleteBookmark(bookmarkId: string): Promise<void>;
+  /** Undoes `deleteBookmark` in this session, preserving original `sourceFileHash` (#181). */
+  restoreBookmark(bookmarkId: string): Promise<Bookmark>;
 
   /** Subscribes to native menu choices, delivered as command-registry ids. */
   onMenuCommand(listener: (commandId: string) => void): () => void;

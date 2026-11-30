@@ -777,6 +777,7 @@ function DocumentTab({
   const savePdfLayout = useStudySyncStore((state) => state.savePdfLayout);
   const addBookmark = useStudySyncStore((state) => state.addBookmark);
   const removeBookmark = useStudySyncStore((state) => state.removeBookmark);
+  const restoreBookmark = useStudySyncStore((state) => state.restoreBookmark);
   const createAnnotationFromSelection = useStudySyncStore(
     (state) => state.createAnnotationFromSelection,
   );
@@ -855,6 +856,12 @@ function DocumentTab({
       void removeBookmark(bookmarkId);
     },
     [removeBookmark],
+  );
+  const onRestoreBookmark = useCallback(
+    (bookmarkId: string) => {
+      void restoreBookmark(bookmarkId);
+    },
+    [restoreBookmark],
   );
   const onCreateAnnotation = useCallback(
     (options?: { color?: string; note?: string }) => {
@@ -950,6 +957,7 @@ function DocumentTab({
         bookmarks={bookmarks}
         onAddBookmark={onAddBookmark}
         onRemoveBookmark={onRemoveBookmark}
+        onRestoreBookmark={onRestoreBookmark}
         annotations={documentAnnotations}
         onCreateAnnotation={onCreateAnnotation}
         onUpdateAnnotation={onUpdateAnnotation}

@@ -305,6 +305,7 @@ function Harness({
       bookmarks={bookmarks}
       onAddBookmark={(anchor, label) => void state.addBookmark(documentId, anchor, label)}
       onRemoveBookmark={(id) => void state.removeBookmark(id)}
+      onRestoreBookmark={(id) => void state.restoreBookmark(id)}
       annotations={annotations}
       onCreateAnnotation={(options) => void state.createAnnotationFromSelection(options)}
       onUpdateAnnotation={(id, patch) => void state.updateAnnotation(id, patch)}
@@ -312,8 +313,8 @@ function Harness({
       canUndoAnnotationDelete={state.deletedAnnotationHistory.length > 0}
       onUndoAnnotationDelete={() => void state.undoRemoveAnnotation()}
       onAnchorVerificationChange={state.reportAnchorVerification}
-      onReanchorAnnotation={(annotationId, anchor, locationLabel, expectedFileHash) =>
-        state.reanchorAnnotation(annotationId, anchor, locationLabel, expectedFileHash)
+      onReanchorAnnotation={(annotationId, anchor, locationLabel, expectedFileHash, excerptText) =>
+        state.reanchorAnnotation(annotationId, anchor, locationLabel, expectedFileHash, excerptText)
       }
       {...(onDocumentTitle ? { onDocumentTitle } : {})}
     />

@@ -52,6 +52,7 @@ fn with_commands<R: Runtime>(builder: Builder<R>) -> Builder<R> {
         commands::db::list_bookmarks,
         commands::db::create_bookmark,
         commands::db::delete_bookmark,
+        commands::db::restore_bookmark,
         commands::db::touch_document_opened,
         commands::db::hide_document_from_recent,
         commands::db::set_document_display_title,

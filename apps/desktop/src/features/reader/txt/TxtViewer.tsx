@@ -253,6 +253,7 @@ export function TxtViewer({
   bookmarks,
   onAddBookmark,
   onRemoveBookmark,
+  onRestoreBookmark,
   annotations,
   onCreateAnnotation,
   onUpdateAnnotation,
@@ -795,9 +796,11 @@ export function TxtViewer({
 
   const bookmarksController = useBookmarksController<'txt'>({
     documentId,
+    documentFileHash: sourceFileHash,
     bookmarks,
     onAddBookmark,
     onRemoveBookmark,
+    onRestoreBookmark,
     getCurrentLocation,
     isActiveBookmark,
     isStaleBookmark,
@@ -853,6 +856,7 @@ export function TxtViewer({
 
   const annotationsController = useAnnotationsController({
     documentId,
+    documentFileHash: sourceFileHash,
     selection: activeSelection,
     annotations,
     onCreateAnnotation: onCreateAnnotation
@@ -887,6 +891,7 @@ export function TxtViewer({
             suggestion.anchor,
             suggestion.locationLabel,
             sourceFileHash,
+            suggestion.exact ? undefined : suggestion.matchedText,
           )
       : undefined,
     onSelectAnnotation: handleSelectAnnotation,
