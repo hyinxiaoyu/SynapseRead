@@ -158,6 +158,7 @@ import {
 } from './pdfGeometry';
 import {
   findPdfReanchorSuggestion,
+  hasWordGapBetweenRuns,
   type PdfSearchMatch,
   searchPdfPage,
   verifyPdfAnnotation,
@@ -882,9 +883,13 @@ function readPageSelection(
 
   const boxes: DOMRect[] = [];
   let text = '';
+  let prevPartRect: NormalizedRect | null = null;
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
     if (node.nodeType === Node.ELEMENT_NODE) {
-      if ((node as Element).tagName === 'BR' && text && range.intersectsNode(node)) text += '\n';
+      if ((node as Element).tagName === 'BR' && text && range.intersectsNode(node)) {
+        text += '\n';
+        prevPartRect = null;
+      }
       continue;
     }
     if (!range.intersectsNode(node)) continue;
@@ -894,8 +899,24 @@ function readPageSelection(
     if (range.startContainer === textNode) part.setStart(textNode, range.startOffset);
     if (range.endContainer === textNode) part.setEnd(textNode, range.endOffset);
     if (part.collapsed) continue;
-    boxes.push(...part.getClientRects());
-    text += part.toString();
+    const partClientRects = Array.from(part.getClientRects());
+    boxes.push(...partClientRects);
+    const partText = part.toString();
+    const partNormalized = mergeLineRects(normalizeBoxes(partClientRects, box)).map((rect) =>
+      unrotateNormalizedRect(rect, rotation),
+    );
+    const firstPartRect = partNormalized[0] ?? null;
+    if (
+      prevPartRect &&
+      firstPartRect &&
+      hasWordGapBetweenRuns({ text, rect: prevPartRect }, { text: partText, rect: firstPartRect })
+    ) {
+      text += ' ';
+    }
+    text += partText;
+    if (partNormalized.length > 0) {
+      prevPartRect = partNormalized[partNormalized.length - 1] ?? null;
+    }
   }
 
   const viewportRects = mergeLineRects(normalizeBoxes(boxes, box));
@@ -2010,6 +2031,7 @@ function PdfPages({
     statuses: new Map(),
     suggestions: new Map(),
   });
+  const hasReportedVerificationRef = useRef(false);
   const [pdfVerificationState, setPdfVerificationState] = useState<{
     key: string;
     statuses: ReadonlyMap<string, AnchorVerificationStatus>;
@@ -2022,7 +2044,25 @@ function PdfPages({
 
   useEffect(() => {
     const { annotations: itemsToVerify, bookmarks: bookmarksToVerify } = crossHashItemsRef.current;
-    if (itemsToVerify.length === 0 && bookmarksToVerify.length === 0) return;
+    if (itemsToVerify.length === 0 && bookmarksToVerify.length === 0) {
+      if (hasReportedVerificationRef.current) {
+        hasReportedVerificationRef.current = false;
+        setPdfVerificationState({
+          key: verificationKey,
+          statuses: new Map(),
+          suggestions: new Map(),
+        });
+        onAnchorVerificationChange?.({
+          documentId,
+          fileHash: sourceFileHash,
+          mismatchedAnnotationIds: [],
+          matchedAnnotationIds: [],
+          mismatchedBookmarkIds: [],
+          matchedBookmarkIds: [],
+        });
+      }
+      return;
+    }
 
     const cache = verifiedCacheRef.current;
     if (cache.engine !== engine) {
@@ -2080,6 +2120,7 @@ function PdfPages({
       }
 
       if (cancelled) return;
+      hasReportedVerificationRef.current = true;
       setPdfVerificationState({
         key: verificationKey,
         statuses: new Map(statuses),

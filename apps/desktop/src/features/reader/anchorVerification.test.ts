@@ -392,6 +392,115 @@ describe('anchorVerification', () => {
     }
   });
 
+  it('preserves PDF word spaces when a space charRect is null or across same-line word gaps without splitting zero-width chars (#181)', async () => {
+    // 1. Single run "Hello World" with null charRect on the space (index 5).
+    const helloWorldBase = measuredRun('Hello World', {
+      x: 0.1,
+      y: 0.2,
+      width: 0.33,
+      height: 0.03,
+    });
+    const helloWorldChars = [...helloWorldBase.charRects!];
+    helloWorldChars[5] = null;
+    const nullSpacePage: PdfPageText = {
+      pageIndex: 0,
+      hasGlyphGeometry: true,
+      runs: [{ ...helloWorldBase, charRects: helloWorldChars }],
+    };
+    const helloWorldAnchor = {
+      format: 'pdf' as const,
+      pageIndex: 0,
+      rects: [{ x: 0.1, y: 0.2, width: 0.33, height: 0.03 }],
+    };
+    expect(extractPdfAnchorText(new Map([[0, nullSpacePage]]), helloWorldAnchor)).toBe(
+      'Hello World',
+    );
+    const helloWorldAnn: Annotation = {
+      id: 'ann-space-null',
+      documentId: 'doc-1',
+      notebookId: 'nb-1',
+      anchor: helloWorldAnchor,
+      excerptText: 'Hello World',
+      excerptImagePath: null,
+      note: null,
+      color: '#fde047',
+      style: 'highlight',
+      locationLabel: 'Page 1',
+      sourceFileHash: 'hash-old',
+      createdAt: '2026-01-01T00:00:00Z',
+    };
+    const nullSpaceEngine = {
+      pageCount: 1,
+      getPageText: async () => nullSpacePage,
+    } as unknown as PdfDocumentHandle;
+    expect(
+      await verifyPdfAnnotation(
+        nullSpaceEngine,
+        'hash-new',
+        helloWorldAnn,
+        async () => nullSpacePage,
+      ),
+    ).toBe('matched');
+
+    // 2. Single run "foo\u200Bbar" with null charRect on \u200B (index 3) must stay "foobar",
+    //    NOT insert a bogus space between "foo" and "bar".
+    const zwBase = measuredRun('foo\u200Bbar', { x: 0.1, y: 0.3, width: 0.21, height: 0.03 });
+    const zwChars = [...zwBase.charRects!];
+    zwChars[3] = null;
+    const zwPage: PdfPageText = {
+      pageIndex: 0,
+      hasGlyphGeometry: true,
+      runs: [{ ...zwBase, charRects: zwChars }],
+    };
+    expect(
+      extractPdfAnchorText(new Map([[0, zwPage]]), {
+        format: 'pdf',
+        pageIndex: 0,
+        rects: [{ x: 0.1, y: 0.3, width: 0.21, height: 0.03 }],
+      }),
+    ).toBe('foobar');
+
+    // 3. Two adjacent same-line runs "Hello" (0.10..0.18) and "World" (0.20..0.28) separated by
+    //    a horizontal word gap (> 0.15 * height): both verification and re-anchoring see "Hello World".
+    const splitRunsPage: PdfPageText = {
+      pageIndex: 0,
+      hasGlyphGeometry: true,
+      runs: [
+        measuredRun('Hello', { x: 0.1, y: 0.2, width: 0.08, height: 0.03 }),
+        measuredRun('World', { x: 0.2, y: 0.2, width: 0.08, height: 0.03 }),
+      ],
+    };
+    const splitAnchor = {
+      format: 'pdf' as const,
+      pageIndex: 0,
+      rects: [{ x: 0.1, y: 0.2, width: 0.18, height: 0.03 }],
+    };
+    const splitEngine = {
+      pageCount: 1,
+      getPageText: async () => splitRunsPage,
+    } as unknown as PdfDocumentHandle;
+    expect(extractPdfAnchorText(new Map([[0, splitRunsPage]]), splitAnchor)).toBe('Hello World');
+    expect(
+      await verifyPdfAnnotation(
+        splitEngine,
+        'hash-new',
+        { ...helloWorldAnn, anchor: splitAnchor },
+        async () => splitRunsPage,
+      ),
+    ).toBe('matched');
+    const splitSuggestion = await findPdfReanchorSuggestion(
+      splitEngine,
+      { format: 'pdf', pageIndex: 0, rects: [{ x: 0.1, y: 0.8, width: 0.18, height: 0.03 }] },
+      'Hello World',
+      async () => splitRunsPage,
+      (pageIndex) => `Page ${pageIndex + 1}`,
+      () => false,
+    );
+    expect(splitSuggestion).not.toBeNull();
+    expect(splitSuggestion?.exact).toBe(true);
+    expect(splitSuggestion?.matchedText).toBe('Hello World');
+  });
+
   it('skips EPUB candidates whose CFI fails resolution and returns null when none resolve (#181)', async () => {
     const badCfi = 'epubcfi(/6/2!/4/2,/1:0,/1:13)';
     const goodCfi = 'epubcfi(/6/4!/4/2,/1:0,/1:13)';

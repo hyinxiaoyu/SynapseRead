@@ -4084,5 +4084,61 @@ describe('PdfViewer', () => {
       expect(engineState.pageTextCalls).toBe(callsAfterSettle);
       viewer.unmount();
     });
+
+    it('clears stale deleted IDs from anchorVerificationByDocumentId when the last Needs review annotation and bookmark are deleted (#181)', async () => {
+      let pdfBytes = new Uint8Array([1, 2, 3]);
+      const backend = createMemoryBackend({
+        library: { '/books/clear-last-review.pdf': async () => pdfBytes },
+      });
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      await store.getState().openDocument();
+      const documentId = store.getState().activeDocumentId as string;
+      const oldHash = store.getState().documents[0]!.fileHash;
+
+      store.getState().setSelection({
+        documentId,
+        anchor: {
+          format: 'pdf',
+          pageIndex: 0,
+          rects: [{ x: 0.1, y: 0.2, width: 0.4, height: 0.03 }],
+        },
+        text: 'Old drifted quote',
+        imagePng: null,
+        locationLabel: 'p. 1',
+        sourceFileHash: oldHash,
+      });
+      const driftedAnn = (await store.getState().createAnnotationFromSelection())!;
+      const driftedBm = (await store
+        .getState()
+        .addBookmark(
+          documentId,
+          { format: 'pdf', pageIndex: 0, rects: [{ x: 0, y: 0, width: 1, height: 0.001 }] },
+          'Page 1',
+          oldHash,
+        ))!;
+
+      pdfBytes = new Uint8Array([4, 5, 6]);
+      await act(() => store.getState().relinkDocument(documentId, true));
+
+      const viewer = render(<Harness store={store} documentId={documentId} />);
+      await pageElement(0);
+      await waitFor(() => {
+        const report = store.getState().anchorVerificationByDocumentId[documentId];
+        expect(report?.mismatchedAnnotationIds).toEqual([driftedAnn.id]);
+        expect(report?.mismatchedBookmarkIds).toEqual([driftedBm.id]);
+      });
+
+      await act(async () => {
+        await store.getState().removeAnnotation(driftedAnn.id);
+        await store.getState().removeBookmark(driftedBm.id);
+      });
+      await waitFor(() => {
+        const report = store.getState().anchorVerificationByDocumentId[documentId];
+        expect(report?.mismatchedAnnotationIds).toEqual([]);
+        expect(report?.mismatchedBookmarkIds).toEqual([]);
+      });
+      viewer.unmount();
+    });
   });
 });

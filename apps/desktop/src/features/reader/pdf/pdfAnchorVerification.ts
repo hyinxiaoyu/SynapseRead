@@ -34,9 +34,38 @@ export interface PdfSearchOptions extends SearchOptions {
 }
 
 const IGNORABLE_GLYPH_RE = /^[\s\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]$/;
+const WHITESPACE_CHAR_RE = /^\s$/;
 
 const asPdfAnchor = (anchor: { format: string } | null | undefined): PdfAnchor | null =>
   anchor?.format === 'pdf' ? (anchor as PdfAnchor) : null;
+
+/**
+ * Returns `true` when two adjacent same-line PDF text runs are separated by an
+ * explicit skipped whitespace node or a horizontal word gap, and neither run
+ * already carries boundary whitespace (#181). Shared by selection extraction,
+ * page search, and strict rect text extraction so all three agree on spaces.
+ */
+export function hasWordGapBetweenRuns(
+  prev: { text: string; rect: NormalizedRect; followedBySpace?: boolean },
+  next: { text: string; rect: NormalizedRect },
+): boolean {
+  if (
+    prev.text.length === 0 ||
+    next.text.length === 0 ||
+    /\s$/.test(prev.text) ||
+    /^\s/.test(next.text)
+  ) {
+    return false;
+  }
+  if (prev.followedBySpace) return true;
+  const prevBottom = prev.rect.y + prev.rect.height;
+  const nextBottom = next.rect.y + next.rect.height;
+  const verticalOverlap = Math.min(prevBottom, nextBottom) - Math.max(prev.rect.y, next.rect.y);
+  const minHeight = Math.min(prev.rect.height, next.rect.height);
+  if (minHeight <= 0 || verticalOverlap < minHeight * 0.4) return false;
+  const horizontalGap = next.rect.x - (prev.rect.x + prev.rect.width);
+  return horizontalGap > minHeight * 0.15;
+}
 
 function isValidPdfRect(rect: NormalizedRect): boolean {
   return (
@@ -93,6 +122,7 @@ export function searchPdfPage(
     charRects?: readonly (NormalizedRect | null)[];
   }[] = [];
   let prevHadEOL = false;
+  let prevRun: PdfPageText['runs'][number] | null = null;
 
   for (const run of pageText.runs) {
     if (
@@ -103,6 +133,8 @@ export function searchPdfPage(
       !run.text.startsWith(' ')
     ) {
       fullText += '\n';
+    } else if (prevRun && hasWordGapBetweenRuns(prevRun, run)) {
+      fullText += ' ';
     }
     const start = fullText.length;
     fullText += run.text;
@@ -115,6 +147,7 @@ export function searchPdfPage(
       ...(run.charRects ? { charRects: run.charRects } : {}),
     });
     prevHadEOL = Boolean(run.hasEOL);
+    prevRun = run;
   }
 
   const rawMatches = findSearchMatches(fullText, query, options);
@@ -207,6 +240,7 @@ function extractRectText(pageText: PdfPageText, rect: NormalizedRect): string | 
     .sort((a, b) => a.rect.x - b.rect.x);
 
   const parts: string[] = [];
+  let prevTakenRun: PdfPageText['runs'][number] | null = null;
   for (const run of overlapping) {
     const chars = Array.from(run.text);
     if (chars.length === 0) continue;
@@ -216,9 +250,18 @@ function extractRectText(pageText: PdfPageText, rect: NormalizedRect): string | 
       return null;
     }
     let taken = '';
+    let pendingSpace = false;
     for (let index = 0; index < chars.length; index += 1) {
+      const ch = chars[index] as string;
       const charBox = run.charRects?.[index];
-      if (!charBox || !isValidPdfRect(charBox)) continue;
+      if (!charBox || !isValidPdfRect(charBox)) {
+        // Preserve real whitespace between covered glyphs when a space has no layout rect,
+        // without turning zero-width / BiDi format characters (e.g. `\u200B`) into spaces.
+        if (WHITESPACE_CHAR_RE.test(ch) && taken.length > 0) {
+          pendingSpace = true;
+        }
+        continue;
+      }
       const charBottom = charBox.y + charBox.height;
       const verticalOverlap = Math.min(rectBottom, charBottom) - Math.max(rect.y, charBox.y);
       const minHeight = Math.min(rect.height, charBox.height);
@@ -232,10 +275,26 @@ function extractRectText(pageText: PdfPageText, rect: NormalizedRect): string | 
       // Include any glyph substantially covered (>= 30% of its real width) so both
       // truncated rects and rects bleeding onto adjacent proportional glyphs fail strict matching.
       if (overlapX >= charBox.width * 0.3) {
-        taken += chars[index] as string;
+        if (pendingSpace && !taken.endsWith(' ') && !WHITESPACE_CHAR_RE.test(ch)) {
+          taken += ' ';
+        }
+        pendingSpace = false;
+        taken += ch;
       }
     }
-    if (taken) parts.push(taken);
+    if (taken) {
+      if (
+        parts.length > 0 &&
+        prevTakenRun &&
+        hasWordGapBetweenRuns(prevTakenRun, run) &&
+        !parts[parts.length - 1]!.endsWith(' ') &&
+        !taken.startsWith(' ')
+      ) {
+        parts.push(' ');
+      }
+      parts.push(taken);
+      prevTakenRun = run;
+    }
   }
   return parts.join('');
 }
@@ -311,7 +370,11 @@ export function verifyPdfBookmark(
     : 'matched';
 }
 
-/** Searches PDF pages (nearest to original page first) for a mismatched annotation's text (#181). */
+/**
+ * Searches individual PDF pages (nearest to original page first) for a mismatched
+ * annotation's text (#181). Search is intentionally single-page scoped: excerpts
+ * spanning a page break stay in `Needs review` for manual re-selection.
+ */
 export async function findPdfReanchorSuggestion(
   engine: PdfDocumentHandle,
   anchor: PdfAnchor,

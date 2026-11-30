@@ -842,6 +842,7 @@ export function createStudySyncStore(backend: StudyBackend) {
      */
     const pendingDeletes = new Map<string, PendingAnnotationDelete>();
     const pendingBookmarkDeletes = new Map<string, Promise<void>>();
+    const pendingBookmarkDeletesByKey = new Map<string, Promise<void>>();
     /**
      * Monotonic mutation sequence numbers for bookmarks (#181). Tracks the latest
      * committed write per bookmark ID and per versioned `(documentId, locationKey,
@@ -856,6 +857,39 @@ export function createStudySyncStore(backend: StudyBackend) {
       anchor: Bookmark['anchor'],
       sourceFileHash: string | null | undefined,
     ) => `${documentId}\0${bookmarkLocationKey(anchor)}\0${sourceFileHash ?? ''}`;
+    const stripIdFromVerificationReport = (
+      verifications: Record<string, DocumentAnchorVerificationReport>,
+      documentId: string,
+      kind: 'annotation' | 'bookmark',
+      targetId: string,
+    ): Record<string, DocumentAnchorVerificationReport> => {
+      const report = verifications[documentId];
+      if (!report) return verifications;
+      if (kind === 'annotation') {
+        const hasMismatched = report.mismatchedAnnotationIds.includes(targetId);
+        const hasMatched = report.matchedAnnotationIds.includes(targetId);
+        if (!hasMismatched && !hasMatched) return verifications;
+        return {
+          ...verifications,
+          [documentId]: {
+            ...report,
+            mismatchedAnnotationIds: report.mismatchedAnnotationIds.filter((id) => id !== targetId),
+            matchedAnnotationIds: report.matchedAnnotationIds.filter((id) => id !== targetId),
+          },
+        };
+      }
+      const hasMismatched = report.mismatchedBookmarkIds.includes(targetId);
+      const hasMatched = report.matchedBookmarkIds.includes(targetId);
+      if (!hasMismatched && !hasMatched) return verifications;
+      return {
+        ...verifications,
+        [documentId]: {
+          ...report,
+          mismatchedBookmarkIds: report.mismatchedBookmarkIds.filter((id) => id !== targetId),
+          matchedBookmarkIds: report.matchedBookmarkIds.filter((id) => id !== targetId),
+        },
+      };
+    };
     /** Monotonic operation IDs for `undoableDeletions` across annotations and cards (#186). */
     let deletionOpSeq = 0;
     interface CardDeleteOp {
@@ -3045,6 +3079,12 @@ export function createStudySyncStore(backend: StudyBackend) {
             ],
             undoableDeletions,
             deletionOrder: undoableDeletions.map((entry) => entry.kind),
+            anchorVerificationByDocumentId: stripIdFromVerificationReport(
+              state.anchorVerificationByDocumentId,
+              removed.documentId,
+              'annotation',
+              annotationId,
+            ),
             cards: state.cards.map((card) =>
               removedFromCards.has(card.id)
                 ? {
@@ -4050,6 +4090,12 @@ export function createStudySyncStore(backend: StudyBackend) {
         let created: Bookmark | null = null;
         const seq = ++bookmarkMutationSeq;
         const resolvedExpectedHash = expectedFileHash ?? getDocumentVersion(documentId).fileHash;
+        const targetVersionKey = bookmarkVersionKey(documentId, anchor, resolvedExpectedHash);
+        // Drain any in-flight delete for the same versioned location so a quick
+        // delete -> re-create never collides with the old row or gets wiped by a late delete (#181).
+        while (pendingBookmarkDeletesByKey.has(targetVersionKey)) {
+          await pendingBookmarkDeletesByKey.get(targetVersionKey);
+        }
         await guarded(async () => {
           const saved = await backend.createBookmark({
             documentId,
@@ -4096,13 +4142,23 @@ export function createStudySyncStore(backend: StudyBackend) {
         );
         const prevIdSeq = bookmarkCommittedSeqById.get(removed.id);
         const prevKeySeq = bookmarkCommittedSeqByKey.get(versionKey);
+        const priorKeyDelete = pendingBookmarkDeletesByKey.get(versionKey);
         bookmarkCommittedSeqById.set(removed.id, seq);
         bookmarkCommittedSeqByKey.set(versionKey, seq);
         set((state) => ({
           bookmarks: state.bookmarks.filter((bookmark) => bookmark.id !== bookmarkId),
+          anchorVerificationByDocumentId: stripIdFromVerificationReport(
+            state.anchorVerificationByDocumentId,
+            removed.documentId,
+            'bookmark',
+            bookmarkId,
+          ),
         }));
         const deleting = guarded(
-          () => backend.deleteBookmark(bookmarkId),
+          async () => {
+            if (priorKeyDelete) await priorKeyDelete;
+            await backend.deleteBookmark(bookmarkId);
+          },
           () => {
             if (bookmarkCommittedSeqById.get(removed.id) === seq) {
               if (prevIdSeq === undefined) bookmarkCommittedSeqById.delete(removed.id);
@@ -4121,11 +4177,15 @@ export function createStudySyncStore(backend: StudyBackend) {
           },
         );
         pendingBookmarkDeletes.set(bookmarkId, deleting);
+        pendingBookmarkDeletesByKey.set(versionKey, deleting);
         try {
           await deleting;
         } finally {
           if (pendingBookmarkDeletes.get(bookmarkId) === deleting) {
             pendingBookmarkDeletes.delete(bookmarkId);
+          }
+          if (pendingBookmarkDeletesByKey.get(versionKey) === deleting) {
+            pendingBookmarkDeletesByKey.delete(versionKey);
           }
         }
       },

@@ -616,8 +616,23 @@ export function TxtViewer({
     };
   }, [annotations, bookmarks, sourceFileHash, annotationVerification, bookmarkVerification]);
 
+  const hasReportedVerificationRef = useRef(false);
   useEffect(() => {
-    if (!onAnchorVerificationChange || !verificationCounts.hasCrossHashItems) return;
+    if (!onAnchorVerificationChange) return;
+    if (!verificationCounts.hasCrossHashItems) {
+      if (!hasReportedVerificationRef.current) return;
+      hasReportedVerificationRef.current = false;
+      onAnchorVerificationChange({
+        documentId,
+        fileHash: sourceFileHash,
+        mismatchedAnnotationIds: [],
+        matchedAnnotationIds: [],
+        mismatchedBookmarkIds: [],
+        matchedBookmarkIds: [],
+      });
+      return;
+    }
+    hasReportedVerificationRef.current = true;
     onAnchorVerificationChange({
       documentId,
       fileHash: sourceFileHash,

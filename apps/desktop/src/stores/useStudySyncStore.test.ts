@@ -7714,5 +7714,77 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
       expect(persisted?.label).toBe('New Label');
       expect(persisted?.anchor).toEqual(anchor);
     });
+
+    it('drains an in-flight deleteBookmark before creating a replacement bookmark at the same location (#181)', async () => {
+      const base = createMemoryBackend({
+        library: { '/books/bm-delete-create-race.txt': new TextEncoder().encode('alpha line\n') },
+      });
+      const events: string[] = [];
+      let releaseDelete!: () => void;
+      const deleteGate = new Promise<void>((resolve) => {
+        releaseDelete = resolve;
+      });
+      const backend = {
+        ...base,
+        async deleteBookmark(bookmarkId: string) {
+          events.push(`delete:start:${bookmarkId}`);
+          await deleteGate;
+          await base.deleteBookmark(bookmarkId);
+          events.push(`delete:end:${bookmarkId}`);
+        },
+        async createBookmark(input: Parameters<typeof base.createBookmark>[0]) {
+          events.push(`create:start:${input.label ?? ''}`);
+          const saved = await base.createBookmark(input);
+          events.push(`create:end:${saved.id}`);
+          return saved;
+        },
+      };
+
+      const store = createStudySyncStore(backend);
+      const state = () => store.getState();
+      await state().initialize();
+      await state().openDocument();
+      const docId = state().activeDocumentId as string;
+      const fileHash = state().documents[0]!.fileHash;
+      const anchor = {
+        format: 'txt' as const,
+        startByteOffset: 0,
+        endByteOffset: 10,
+        lineIndex: 0,
+      };
+
+      const original = (await state().addBookmark(docId, anchor, 'First Label', fileHash))!;
+      events.length = 0;
+
+      // Start deleting `original`, then immediately create a replacement at the same location.
+      const removePromise = state().removeBookmark(original.id);
+      const createPromise = state().addBookmark(docId, anchor, 'Replacement Label', fileHash);
+
+      // Yield microtasks: createBookmark MUST NOT start while deleteBookmark is still in flight.
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(events).toEqual([`delete:start:${original.id}`]);
+
+      releaseDelete();
+      await removePromise;
+      const replacement = (await createPromise)!;
+
+      expect(replacement.id).not.toBe(original.id);
+      expect(replacement.label).toBe('Replacement Label');
+      expect(events).toEqual([
+        `delete:start:${original.id}`,
+        `delete:end:${original.id}`,
+        'create:start:Replacement Label',
+        `create:end:${replacement.id}`,
+      ]);
+      expect(state().bookmarks).toHaveLength(1);
+      expect(state().bookmarks[0]?.id).toBe(replacement.id);
+      expect(state().bookmarks[0]?.label).toBe('Replacement Label');
+
+      const persisted = await base.listBookmarks();
+      expect(persisted).toHaveLength(1);
+      expect(persisted[0]?.id).toBe(replacement.id);
+      expect(persisted[0]?.label).toBe('Replacement Label');
+    });
   });
 });

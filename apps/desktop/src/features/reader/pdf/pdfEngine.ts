@@ -49,6 +49,11 @@ export interface PdfTextRun {
    */
   charRects?: readonly (NormalizedRect | null)[];
   hasEOL?: boolean;
+  /**
+   * Set when a subsequent DOM text node contained whitespace whose client rects
+   * were empty, so word boundaries are preserved between adjacent runs (#181).
+   */
+  followedBySpace?: boolean;
 }
 
 export interface PdfPageText {
@@ -295,6 +300,9 @@ async function measureTextLayerRuns(
         // Do not silently omit a visible text node — fall back to getTextContent() with
         // `hasGlyphGeometry: false` so Find keeps full text and anchor verification stays safe.
         if (textNode.data.trim().length > 0) return null;
+        if (/\s/.test(textNode.data) && runs.length > 0) {
+          runs[runs.length - 1]!.followedBySpace = true;
+        }
         continue;
       }
 

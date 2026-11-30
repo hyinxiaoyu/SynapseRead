@@ -443,7 +443,13 @@ function AnnotationRow({
   const [failedNoteDraft, setFailedNoteDraft] = useState<string | null>(null);
   const [unsavedNoteWarning, setUnsavedNoteWarning] = useState(false);
   const [reanchoring, setReanchoring] = useState(false);
-  const [confirmingApproximateReanchor, setConfirmingApproximateReanchor] = useState(false);
+  const suggestionKey =
+    needsReview && reanchorSuggestion && !reanchorSuggestion.exact
+      ? `${reanchorSuggestion.matchedText}\0${JSON.stringify(reanchorSuggestion.anchor)}`
+      : null;
+  const [confirmingSuggestionKey, setConfirmingSuggestionKey] = useState<string | null>(null);
+  const confirmingApproximateReanchor =
+    suggestionKey !== null && confirmingSuggestionKey === suggestionKey;
 
   // Keep an untouched sidebar editor in sync with updates saved elsewhere (e.g., the popover),
   // while preserving local edits or failed drafts until saved or cancelled (#124).
@@ -880,7 +886,7 @@ function AnnotationRow({
                   tabIndex={-1}
                   disabled={reanchoring}
                   data-testid="annotation-reanchor-review-button"
-                  onClick={() => setConfirmingApproximateReanchor(true)}
+                  onClick={() => setConfirmingSuggestionKey(suggestionKey)}
                   className="inline-flex cursor-pointer items-center gap-1 rounded bg-secondary px-1.5 py-0.5 text-[11px] font-medium text-secondary-foreground outline-none hover:bg-secondary/80 focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
                 >
                   <RefreshCw aria-hidden="true" className="size-3 shrink-0" />
@@ -933,14 +939,14 @@ function AnnotationRow({
                             (ok) => {
                               if (!mountedRef.current) return;
                               setReanchoring(false);
-                              if (ok) setConfirmingApproximateReanchor(false);
+                              if (ok) setConfirmingSuggestionKey(null);
                             },
                             () => {
                               if (mountedRef.current) setReanchoring(false);
                             },
                           );
                         } else {
-                          setConfirmingApproximateReanchor(false);
+                          setConfirmingSuggestionKey(null);
                         }
                       }}
                       className="inline-flex cursor-pointer items-center gap-1 rounded bg-primary px-2 py-0.5 text-[11px] font-medium text-primary-foreground outline-none hover:bg-primary/90 focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
@@ -952,7 +958,7 @@ function AnnotationRow({
                       tabIndex={-1}
                       disabled={reanchoring}
                       data-testid="annotation-reanchor-cancel-button"
-                      onClick={() => setConfirmingApproximateReanchor(false)}
+                      onClick={() => setConfirmingSuggestionKey(null)}
                       className="inline-flex cursor-pointer items-center rounded border bg-background px-2 py-0.5 text-[11px] font-medium text-foreground outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
                     >
                       Cancel

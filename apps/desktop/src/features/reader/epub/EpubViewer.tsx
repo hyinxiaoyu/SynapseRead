@@ -869,6 +869,7 @@ export function EpubViewer({
     statuses: new Map(),
     suggestions: new Map(),
   });
+  const hasReportedVerificationRef = useRef(false);
   const [epubVerificationState, setEpubVerificationState] = useState<{
     key: string;
     statuses: ReadonlyMap<string, AnchorVerificationStatus>;
@@ -882,7 +883,25 @@ export function EpubViewer({
   useEffect(() => {
     if (!handle) return;
     const { annotations: itemsToVerify, bookmarks: bookmarksToVerify } = crossHashItemsRef.current;
-    if (itemsToVerify.length === 0 && bookmarksToVerify.length === 0) return;
+    if (itemsToVerify.length === 0 && bookmarksToVerify.length === 0) {
+      if (hasReportedVerificationRef.current) {
+        hasReportedVerificationRef.current = false;
+        setEpubVerificationState({
+          key: verificationKey,
+          statuses: new Map(),
+          suggestions: new Map(),
+        });
+        onAnchorVerificationChange?.({
+          documentId,
+          fileHash: sourceFileHash,
+          mismatchedAnnotationIds: [],
+          matchedAnnotationIds: [],
+          mismatchedBookmarkIds: [],
+          matchedBookmarkIds: [],
+        });
+      }
+      return;
+    }
 
     const cache = verifiedCacheRef.current;
     if (cache.handle !== handle) {
@@ -927,6 +946,7 @@ export function EpubViewer({
       }
 
       if (cancelled) return;
+      hasReportedVerificationRef.current = true;
       setEpubVerificationState({
         key: verificationKey,
         statuses: new Map(statuses),
