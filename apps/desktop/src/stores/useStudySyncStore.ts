@@ -411,10 +411,20 @@ export interface StudySyncState {
   /** Records and persists a PDF's whole layout. */
   savePdfLayout(documentId: string, layout: PdfLayout): Promise<void>;
 
-  addBookmark(documentId: string, anchor: AnchorLocation, label?: string): Promise<Bookmark | null>;
+  addBookmark(
+    documentId: string,
+    anchor: AnchorLocation,
+    label?: string,
+    expectedFileHash?: string,
+  ): Promise<Bookmark | null>;
   removeBookmark(bookmarkId: string): Promise<void>;
   restoreBookmark(bookmarkId: string): Promise<Bookmark | null>;
-  toggleBookmark(documentId: string, anchor: AnchorLocation, label?: string): Promise<void>;
+  toggleBookmark(
+    documentId: string,
+    anchor: AnchorLocation,
+    label?: string,
+    expectedFileHash?: string,
+  ): Promise<void>;
   jumpToBookmark(bookmarkId: string): void;
 
   // ---- LAN Book Sync actions (ADR 0008, #144) -----------------------------
@@ -4022,13 +4032,15 @@ export function createStudySyncStore(backend: StudyBackend) {
         });
       },
 
-      async addBookmark(documentId, anchor, label) {
+      async addBookmark(documentId, anchor, label, expectedFileHash) {
         let created: Bookmark | null = null;
+        const resolvedExpectedHash = expectedFileHash ?? getDocumentVersion(documentId).fileHash;
         await guarded(async () => {
           const saved = await backend.createBookmark({
             documentId,
             anchor,
             label: label ?? null,
+            expectedFileHash: resolvedExpectedHash,
           });
           created = saved;
           set((state) => {
@@ -4089,7 +4101,7 @@ export function createStudySyncStore(backend: StudyBackend) {
         return restored;
       },
 
-      async toggleBookmark(documentId, anchor, label) {
+      async toggleBookmark(documentId, anchor, label, expectedFileHash) {
         const key = bookmarkLocationKey(anchor);
         const { bookmarks, documents, anchorVerificationByDocumentId } = get();
         const existing = bookmarks.find(
@@ -4101,7 +4113,7 @@ export function createStudySyncStore(backend: StudyBackend) {
         if (existing) {
           await get().removeBookmark(existing.id);
         } else {
-          await get().addBookmark(documentId, anchor, label);
+          await get().addBookmark(documentId, anchor, label, expectedFileHash);
         }
       },
 

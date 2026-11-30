@@ -7601,5 +7601,51 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
         expect(fromReopen).toEqual(fromBackend);
       }
     });
+
+    it('rejects stale cross-version bookmark writes whose expectedFileHash precedes a content-changing relink (#181)', async () => {
+      const bytesA = new TextEncoder().encode('alpha line\n');
+      const bytesB = new TextEncoder().encode('beta line\n');
+      let currentBytes = bytesA;
+      const backend = createMemoryBackend({
+        library: { '/books/bm-stale-hash.txt': async () => currentBytes },
+      });
+      const store = createStudySyncStore(backend);
+      const state = () => store.getState();
+      await state().initialize();
+      await state().openDocument();
+      const docId = state().activeDocumentId as string;
+      const hashA = state().documents[0]!.fileHash;
+
+      // Relink the document to B before the reader's stale bookmark request from A arrives.
+      currentBytes = bytesB;
+      const relinked = await state().relinkDocument(docId, true);
+      expect(relinked?.contentChanged).toBe(true);
+      const hashB = relinked!.document.fileHash;
+      expect(hashB).not.toBe(hashA);
+
+      // Late bookmark write carrying A's coordinates and hashA must be rejected, NEVER
+      // stamped with hashB!
+      const rejected = await state().addBookmark(
+        docId,
+        { format: 'txt', startByteOffset: 0, endByteOffset: 10, lineIndex: 0 },
+        'Line 1 · alpha line',
+        hashA,
+      );
+      expect(rejected).toBeNull();
+      expect(state().error).toMatch(/changed/i);
+      expect(state().bookmarks).toHaveLength(0);
+      expect(await backend.listBookmarks()).toHaveLength(0);
+
+      // A bookmark created against the current file hash B succeeds cleanly.
+      state().dismissError();
+      const accepted = await state().addBookmark(
+        docId,
+        { format: 'txt', startByteOffset: 0, endByteOffset: 9, lineIndex: 0 },
+        'Line 1 · beta line',
+        hashB,
+      );
+      expect(accepted?.sourceFileHash).toBe(hashB);
+      expect(state().bookmarks).toHaveLength(1);
+    });
   });
 });

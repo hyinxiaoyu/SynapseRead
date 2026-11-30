@@ -846,8 +846,8 @@ function DocumentTab({
     [savePdfLayout, document.id],
   );
   const onAddBookmark = useCallback(
-    (anchor: AnchorLocation, label?: string) => {
-      void addBookmark(document.id, anchor, label);
+    (anchor: AnchorLocation, label?: string, sourceFileHash?: string) => {
+      void addBookmark(document.id, anchor, label, sourceFileHash);
     },
     [addBookmark, document.id],
   );

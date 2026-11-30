@@ -888,6 +888,7 @@ mod tests {
                     document_id: shared_doc.id.clone(),
                     anchor: txt_anchor(0, 6, 0),
                     label: Some("Start".into()),
+                    expected_file_hash: None,
                 })
                 .expect("create bookmark");
         }
@@ -1000,6 +1001,7 @@ mod tests {
                     document_id: doc.id.clone(),
                     anchor: txt_anchor(0, 9, 0),
                     label: Some("Intro\u{0007}\u{202E}\nSecond line".into()),
+                    expected_file_hash: None,
                 })
                 .expect("create bookmark");
         }
@@ -1245,6 +1247,7 @@ mod tests {
                     document_id: doc.id.clone(),
                     anchor: txt_anchor(0, 5, 0),
                     label: Some("Mark".into()),
+                    expected_file_hash: None,
                 })
                 .expect("create bookmark");
         }
@@ -1314,6 +1317,7 @@ mod tests {
                         document_id: doc.id.clone(),
                         anchor: txt_anchor(idx, idx + 1, 0),
                         label: Some(format!("BM {idx}")),
+                        expected_file_hash: None,
                     })
                     .expect("create bookmark");
             }
@@ -1525,6 +1529,7 @@ mod tests {
                     line_index: 0,
                 },
                 label: Some("Line 1 · alpha line".into()),
+                expected_file_hash: None,
             })
             .expect("bookmark on A");
 
@@ -1547,6 +1552,7 @@ mod tests {
                     line_index: 0,
                 },
                 label: Some("Line 1 · beta line".into()),
+                expected_file_hash: None,
             })
             .expect("bookmark on B");
 

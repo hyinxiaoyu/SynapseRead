@@ -22,7 +22,8 @@ export interface UseBookmarksOptions<F extends DocumentFormat> {
   documentId: string;
   documentFileHash?: string | undefined;
   bookmarks?: readonly Bookmark[] | undefined;
-  onAddBookmark?: ((anchor: AnchorOf<F>, label?: string) => void) | undefined;
+  onAddBookmark?:
+    ((anchor: AnchorOf<F>, label?: string, sourceFileHash?: string) => void) | undefined;
   onRemoveBookmark?: ((bookmarkId: string) => void) | undefined;
   onRestoreBookmark?:
     ((bookmarkId: string) => void | Promise<Bookmark | null | boolean>) | undefined;
@@ -93,7 +94,7 @@ export function useBookmarksController<F extends DocumentFormat>({
   const addBookmark = useCallback(
     (anchor: AnchorOf<F>, label?: string) => {
       if (onAddBookmark) {
-        onAddBookmark(anchor, label);
+        onAddBookmark(anchor, label, documentFileHash);
         return;
       }
       const key = bookmarkLocationKey(anchor);
@@ -200,7 +201,11 @@ export function useBookmarksController<F extends DocumentFormat>({
       // never re-stamp a needs-review bookmark with the current file hash.
       if (!isBookmarkNeedsReview(last)) {
         setRemoved((prev) => prev.filter((item) => item.id !== last.id));
-        onAddBookmark(last.anchor as AnchorOf<F>, last.label);
+        onAddBookmark(
+          last.anchor as AnchorOf<F>,
+          last.label,
+          last.sourceFileHash ?? documentFileHash,
+        );
       }
       return;
     }
@@ -215,7 +220,14 @@ export function useBookmarksController<F extends DocumentFormat>({
     if (hasConflict) return;
     setRemoved((prev) => prev.filter((item) => item.id !== last.id));
     setLocalBookmarks((prev) => [...prev.filter((candidate) => candidate.id !== last.id), last]);
-  }, [isBookmarkNeedsReview, localBookmarks, onAddBookmark, onRestoreBookmark, undoableRemoved]);
+  }, [
+    documentFileHash,
+    isBookmarkNeedsReview,
+    localBookmarks,
+    onAddBookmark,
+    onRestoreBookmark,
+    undoableRemoved,
+  ]);
 
   const toggleCurrentBookmark = useCallback(() => {
     const existing = effectiveBookmarks.find((bookmark) => isBookmarkActive(bookmark));

@@ -160,6 +160,64 @@ describe('anchorVerification', () => {
     expect(noSuggestion).toBeNull();
   });
 
+  it('uses real per-character text-layer rects under proportional fonts (WWiiii) so re-anchored highlights never bleed onto wide glyphs (#181)', async () => {
+    // Proportional font geometry: 'W' is 0.14 wide, 'i' is 0.03 wide (total run [0.10, 0.50]).
+    // Uniform-width estimation would place "iiii" at [0.233, 0.50], covering the second 'W'!
+    const proportionalPage: PdfPageText = {
+      pageIndex: 0,
+      runs: [
+        {
+          text: 'WWiiii',
+          rect: { x: 0.1, y: 0.2, width: 0.4, height: 0.04 },
+          charRects: [
+            { x: 0.1, y: 0.2, width: 0.14, height: 0.04 }, // W
+            { x: 0.24, y: 0.2, width: 0.14, height: 0.04 }, // W
+            { x: 0.38, y: 0.2, width: 0.03, height: 0.04 }, // i
+            { x: 0.41, y: 0.2, width: 0.03, height: 0.04 }, // i
+            { x: 0.44, y: 0.2, width: 0.03, height: 0.04 }, // i
+            { x: 0.47, y: 0.2, width: 0.03, height: 0.04 }, // i
+          ],
+        },
+      ],
+    };
+
+    // A uniform-width rect [0.233, 0.50] bleeds over the second 'W' and MUST extract "Wiiii" (rejected!).
+    const uniformBleedText = extractPdfAnchorText(new Map([[0, proportionalPage]]), {
+      format: 'pdf',
+      pageIndex: 0,
+      rects: [{ x: 0.233, y: 0.2, width: 0.267, height: 0.04 }],
+    });
+    expect(uniformBleedText).toBe('Wiiii');
+    expect(doesPdfExcerptMatch(uniformBleedText!, 'iiii')).toBe(false);
+
+    // Re-anchoring "iiii" produces the exact narrow [0.38, 0.50] rect covering ONLY "iiii".
+    const engine = {
+      pageCount: 1,
+      getPageText: async () => proportionalPage,
+    } as unknown as PdfDocumentHandle;
+    const suggestion = await findPdfReanchorSuggestion(
+      engine,
+      { format: 'pdf', pageIndex: 0, rects: [{ x: 0.1, y: 0.8, width: 0.12, height: 0.04 }] },
+      'iiii',
+      async () => proportionalPage,
+      (pageIndex) => `Page ${pageIndex + 1}`,
+      () => false,
+    );
+    expect(suggestion).not.toBeNull();
+    expect(suggestion?.exact).toBe(true);
+    expect(suggestion?.matchedText).toBe('iiii');
+    expect(suggestion?.anchor.format).toBe('pdf');
+    if (suggestion?.anchor.format === 'pdf') {
+      expect(suggestion.anchor.rects).toHaveLength(1);
+      expect(suggestion.anchor.rects[0]!.x).toBeCloseTo(0.38, 4);
+      expect(suggestion.anchor.rects[0]!.width).toBeCloseTo(0.12, 4);
+      // Strictly extracts "iiii" with zero overlap onto "WW".
+      expect(extractPdfAnchorText(new Map([[0, proportionalPage]]), suggestion.anchor)).toBe(
+        'iiii',
+      );
+    }
+  });
+
   it('skips EPUB candidates whose CFI fails resolution and returns null when none resolve (#181)', async () => {
     const badCfi = 'epubcfi(/6/2!/4/2,/1:0,/1:13)';
     const goodCfi = 'epubcfi(/6/4!/4/2,/1:0,/1:13)';

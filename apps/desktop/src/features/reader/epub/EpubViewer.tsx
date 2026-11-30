@@ -296,7 +296,8 @@ export function EpubViewer({
   onReanchorAnnotation,
 }: DocumentViewerProps<'epub'>) {
   const documentId = document.id;
-  const sourceFileHash = document.fileHash;
+  // Snapshot the source hash this EPUB handle was opened from (#181).
+  const [sourceFileHash] = useState(document.fileHash);
   const hostRef = useRef<HTMLDivElement>(null);
   const curlHostRef = useRef<HTMLDivElement>(null);
   const turnShadowRef = useRef<HTMLDivElement>(null);

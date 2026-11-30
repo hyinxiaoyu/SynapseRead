@@ -334,6 +334,7 @@ async fn e2e_new_books_all_formats_and_ui_plan_hides_anchor_internals() {
             document_id: pdf_doc.id.clone(),
             anchor: pdf_anchor(1),
             label: Some("PDF BM".into()),
+            expected_file_hash: None,
         })
         .expect("pdf bm");
 
@@ -347,6 +348,7 @@ async fn e2e_new_books_all_formats_and_ui_plan_hides_anchor_internals() {
             document_id: epub_doc.id.clone(),
             anchor: epub_anchor("ch2.xhtml", "epubcfi(/6/4!/4/2/1:0)"),
             label: Some("EPUB BM".into()),
+            expected_file_hash: None,
         })
         .expect("epub bm");
 
@@ -356,6 +358,7 @@ async fn e2e_new_books_all_formats_and_ui_plan_hides_anchor_internals() {
             document_id: txt_doc.id.clone(),
             anchor: txt_anchor(13, 25, 1),
             label: Some("TXT BM".into()),
+            expected_file_hash: None,
         })
         .expect("txt bm");
 
@@ -365,6 +368,7 @@ async fn e2e_new_books_all_formats_and_ui_plan_hides_anchor_internals() {
             document_id: md_doc.id.clone(),
             anchor: txt_anchor(20, 35, 2),
             label: Some("MD BM".into()),
+            expected_file_hash: None,
         })
         .expect("md bm");
     }
@@ -503,6 +507,7 @@ async fn e2e_renamed_duplicate_transfers_zero_file_bytes() {
             document_id: src_doc.id.clone(),
             anchor: txt_anchor(30, 40, 2),
             label: Some("Synced BM".into()),
+            expected_file_hash: None,
         })
         .expect("set bm");
     }
@@ -611,6 +616,7 @@ async fn e2e_missing_file_restore_preserves_md_extension_and_study_data() {
             document_id: dst_doc.id.clone(),
             anchor: txt_anchor(14, 25, 1),
             label: Some("Keep Me".into()),
+            expected_file_hash: None,
         })
         .expect("create rx bm");
         db.update_document_cursor(&dst_doc.id, &txt_anchor(14, 25, 1), Some(0.4))
@@ -815,6 +821,7 @@ async fn e2e_local_file_changed_is_ineligible_at_stat_plan_and_execute() {
             document_id: sc.id.clone(),
             anchor: txt_anchor(0, 6, 0),
             label: Some("Should Not Apply".into()),
+            expected_file_hash: None,
         })
         .expect("bm");
 
@@ -959,6 +966,7 @@ async fn e2e_bookmark_and_position_only_idempotent_and_preserves_receiver_bookma
             document_id: dst_doc.id.clone(),
             anchor: txt_anchor(0, 10, 0),
             label: Some("Receiver Custom Label".into()),
+            expected_file_hash: None,
         })
         .expect("rx bm");
 
@@ -969,12 +977,14 @@ async fn e2e_bookmark_and_position_only_idempotent_and_preserves_receiver_bookma
             document_id: src_doc.id.clone(),
             anchor: txt_anchor(0, 10, 0),
             label: Some("Source Different Label".into()),
+            expected_file_hash: None,
         })
         .expect("src bm 1");
         db.create_bookmark(&CreateBookmarkInput {
             document_id: src_doc.id.clone(),
             anchor: txt_anchor(20, 30, 2),
             label: Some("New Remote BM".into()),
+            expected_file_hash: None,
         })
         .expect("src bm 2");
         db.update_document_cursor(&src_doc.id, &txt_anchor(40, 50, 4), Some(0.65))
@@ -2573,6 +2583,7 @@ async fn e2e_relink_after_preview_and_mid_execute_blocks_position_and_bookmarks(
             document_id: src_doc.id.clone(),
             anchor: txt_anchor(40, 55, 2),
             label: Some("Source V1 Bookmark".into()),
+            expected_file_hash: None,
         })
         .expect("set remote bookmark");
     }
@@ -2924,12 +2935,14 @@ async fn e2e_per_bookmark_deselection_repeat_and_repreview_with_zero_file_bytes(
             document_id: src_doc.id.clone(),
             anchor: txt_anchor(10, 20, 0),
             label: Some("First Bookmark".into()),
+            expected_file_hash: None,
         })
         .expect("bm 0");
         db.create_bookmark(&CreateBookmarkInput {
             document_id: src_doc.id.clone(),
             anchor: txt_anchor(40, 55, 2),
             label: Some("Second Bookmark".into()),
+            expected_file_hash: None,
         })
         .expect("bm 1");
     }
@@ -3311,6 +3324,7 @@ async fn e2e_post_publish_already_present_modified_on_disk_blocks_metadata_and_p
             document_id: src_doc.id.clone(),
             anchor: txt_anchor(30, 45, 2),
             label: Some("Remote Bookmark".into()),
+            expected_file_hash: None,
         })
         .expect("remote bookmark");
     }
@@ -3788,6 +3802,7 @@ async fn e2e_concurrent_missing_markdown_records_preserve_md_and_markdown_extens
                     document_id: md_doc.id.clone(),
                     anchor: txt_anchor(0, 10, 0),
                     label: Some("Keep MD Bookmark".into()),
+                    expected_file_hash: None,
                 })
                 .expect("bookmark");
                 db.create_excerpt(&CreateExcerptInput {

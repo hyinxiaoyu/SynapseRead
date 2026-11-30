@@ -2,9 +2,60 @@ import { assert } from './harness.mjs';
 
 const SEGMENT = '[data-testid="txt-scroll"] [data-unit]';
 const visibleTxtViewer = `[...document.querySelectorAll('[data-testid="txt-viewer"]')].find((e) => e.checkVisibility({ visibilityProperty: true }))`;
+const visiblePdfViewer = `[...document.querySelectorAll('[data-testid="pdf-viewer"]')].find((e) => e.checkVisibility({ visibilityProperty: true }))`;
 const tabs = `[...document.querySelectorAll('[role="tab"]')]`;
 
+/** Builds a minimal valid 1-page Helvetica (proportional font) PDF with one line per entry. */
+function buildHelveticaPdf(lines) {
+  const esc = (text) => text.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
+  const streamLines = lines
+    .map((line, index) => `BT /F1 24 Tf 72 ${700 - index * 60} Td (${esc(line)}) Tj ET`)
+    .join('\n');
+  const objects = [
+    '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
+    '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n',
+    '3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n',
+    '4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n',
+    `5 0 obj\n<< /Length ${Buffer.byteLength(streamLines, 'utf8')} >>\nstream\n${streamLines}\nendstream\nendobj\n`,
+  ];
+  let out = '%PDF-1.4\n';
+  const offsets = [0];
+  for (const obj of objects) {
+    offsets.push(Buffer.byteLength(out, 'utf8'));
+    out += obj;
+  }
+  const xrefPos = Buffer.byteLength(out, 'utf8');
+  out += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (let index = 1; index < offsets.length; index += 1) {
+    out += `${String(offsets[index]).padStart(10, '0')} 00000 n \n`;
+  }
+  out += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefPos}\n%%EOF\n`;
+  return Buffer.from(out, 'utf8');
+}
+
 export async function anchorDriftFlow(page, server) {
+  let mutateTxt = false;
+  let pdfBytes = buildHelveticaPdf(['WWiiii']);
+  server.addAssetOverride((relative, original) => {
+    if (relative.endsWith('.txt') && mutateTxt) {
+      const text = original.toString('utf8');
+      if (!text.startsWith('SynapseRead sample text')) return null;
+      const updated = text.replace(
+        'SynapseRead sample text\n\n',
+        'SynapseRead sample text\n\nInserted preface line after annotating.\n',
+      );
+      return Buffer.from(updated, 'utf8');
+    }
+    if (
+      relative.endsWith('.pdf') &&
+      !relative.includes('footnotes') &&
+      !relative.includes('labels')
+    ) {
+      return pdfBytes;
+    }
+    return null;
+  });
+
   await page.clickButton('Show MindMap');
   await page.clickButton('Open');
   await page.waitFor(
@@ -49,16 +100,7 @@ export async function anchorDriftFlow(page, server) {
   await page.waitFor(`${tabs}.length === 2`, 'second tab to open');
 
   // Mutate the TXT fixture bytes on disk (via the test server) by inserting a line below line 2.
-  server.addAssetOverride((relative, original) => {
-    if (!relative.endsWith('.txt')) return null;
-    const text = original.toString('utf8');
-    if (!text.startsWith('SynapseRead sample text')) return null;
-    const updated = text.replace(
-      'SynapseRead sample text\n\n',
-      'SynapseRead sample text\n\nInserted preface line after annotating.\n',
-    );
-    return Buffer.from(updated, 'utf8');
-  });
+  mutateTxt = true;
 
   // Switch back to sample.txt -> recovery screen explains what changed and what is preserved.
   await page.evaluate(`${tabs}[0].click()`);
@@ -171,7 +213,7 @@ export async function anchorDriftFlow(page, server) {
   );
 
   // Acceptance #2: Relinking back to the original file restores the un-reanchored highlight.
-  server.clearAssetOverrides();
+  mutateTxt = false;
   await page.evaluate(`${tabs}[1].click()`);
   await page.waitFor(`!${visibleTxtViewer}`, 'switching away to second tab');
   await page.evaluate(`${tabs}[0].click()`);
@@ -188,5 +230,95 @@ export async function anchorDriftFlow(page, server) {
   await page.waitFor(
     `[...${visibleTxtViewer}.querySelectorAll('[data-annotation-id]')].some((e) => e.textContent === 'The quick brown fox jumps over the lazy dog.')`,
     'original un-reanchored highlight to be restored when relinked back to original file',
+  );
+
+  // Proportional-font PDF re-anchoring (#181): in Helvetica, "W" is >4x wider than "i".
+  // Re-anchoring "iiii" inside "WWiiii" after a shift must paint ONLY "iiii", never bleeding onto "WW".
+  await page.evaluate(`${tabs}[1].click()`);
+  await page.waitFor(
+    `[...${visiblePdfViewer}?.querySelectorAll('.textLayer span') ?? []].some((e) => e.textContent === 'WWiiii')`,
+    'proportional Helvetica PDF text layer to render WWiiii',
+  );
+  await page.selectText('[data-testid="pdf-viewer"] .textLayer span', 'iiii');
+  await page.clickButton('Yellow highlight');
+  await page.waitFor(
+    `${visiblePdfViewer}?.querySelectorAll('[data-annotation-id]').length === 1`,
+    'initial PDF highlight on iiii to paint',
+  );
+
+  // Shift "WWiiii" down by inserting a header line above it, then switch away and back.
+  pdfBytes = buildHelveticaPdf(['Inserted header line', 'WWiiii']);
+  await page.evaluate(`${tabs}[0].click()`);
+  await page.waitFor(`!${visiblePdfViewer}`, 'switching away from PDF tab');
+  await page.evaluate(`${tabs}[1].click()`);
+  await page.waitFor(
+    `document.querySelector('[data-testid="source-recovery-dialog"]')?.checkVisibility({ visibilityProperty: true })`,
+    'source recovery dialog after PDF bytes changed',
+  );
+  await page.clickButton('Use updated file');
+  await page.waitFor(
+    `[...${visiblePdfViewer}?.querySelectorAll('.textLayer span') ?? []].some((e) => e.textContent === 'Inserted header line')`,
+    'updated PDF text layer to render',
+  );
+  await page.waitFor(
+    `${visiblePdfViewer}?.querySelector('[data-testid="anchor-review-notice"]')?.checkVisibility({ visibilityProperty: true })`,
+    'PDF anchor review notice after content change',
+  );
+  const paintedBeforeReanchor = await page.evaluate(
+    `${visiblePdfViewer}.querySelectorAll('[data-annotation-id]:not([data-annotation-id^="__"])').length`,
+  );
+  assert(
+    paintedBeforeReanchor === 0,
+    `mismatched PDF highlight must not paint before re-anchoring, got ${paintedBeforeReanchor}`,
+  );
+
+  await page.showSidebarTab('Highlights & Notes');
+  const pdfReanchorLabel = await page.evaluate(`(() => {
+    const btn = ${visiblePdfViewer}.querySelector('[data-testid="annotation-reanchor-button"]');
+    if (!btn) return null;
+    const label = btn.textContent.trim();
+    btn.click();
+    return label;
+  })()`);
+  assert(
+    pdfReanchorLabel && pdfReanchorLabel.includes('Update highlight'),
+    `expected PDF Update highlight button, got: ${pdfReanchorLabel}`,
+  );
+  await page.waitFor(
+    `${visiblePdfViewer}?.querySelectorAll('[data-annotation-id]:not([data-annotation-id^="__"])').length === 1`,
+    're-anchored PDF highlight to paint',
+  );
+
+  // Measure the painted highlight box against the real DOM glyph boxes of "WW" and "iiii".
+  const geometry = await page.evaluate(`(() => {
+    const viewer = ${visiblePdfViewer};
+    const mark = viewer.querySelector('[data-annotation-id]:not([data-annotation-id^="__"])');
+    const span = [...viewer.querySelectorAll('.textLayer span')].find((s) => s.textContent === 'WWiiii');
+    const textNode = span?.firstChild;
+    if (!mark || !textNode) return null;
+    const wwRange = document.createRange();
+    wwRange.setStart(textNode, 0);
+    wwRange.setEnd(textNode, 2);
+    const iiiiRange = document.createRange();
+    iiiiRange.setStart(textNode, 2);
+    iiiiRange.setEnd(textNode, 6);
+    const m = mark.getBoundingClientRect();
+    const ww = wwRange.getBoundingClientRect();
+    const iiii = iiiiRange.getBoundingClientRect();
+    return {
+      mark: { left: m.left, right: m.right, top: m.top, bottom: m.bottom },
+      ww: { left: ww.left, right: ww.right },
+      iiii: { left: iiii.left, right: iiii.right, top: iiii.top, bottom: iiii.bottom },
+    };
+  })()`);
+  assert(geometry !== null, 'measured PDF highlight and text-layer glyph boxes');
+  assert(
+    geometry.mark.left >= geometry.ww.right - 2,
+    `re-anchored PDF highlight must not bleed onto "WW": ${JSON.stringify(geometry)}`,
+  );
+  assert(
+    Math.abs(geometry.mark.left - geometry.iiii.left) <= 4 &&
+      Math.abs(geometry.mark.right - geometry.iiii.right) <= 4,
+    `re-anchored PDF highlight must align tightly with "iiii": ${JSON.stringify(geometry)}`,
   );
 }

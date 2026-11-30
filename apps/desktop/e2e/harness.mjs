@@ -61,8 +61,8 @@ export function serveDist() {
         break;
       }
     }
-    // Text fixtures can be mutated mid-flow (e.g. anchor drift tests), so never cache them.
-    if (extname(file) === '.txt') headers['Cache-Control'] = 'no-store';
+    // Text and PDF fixtures can be mutated mid-flow (e.g. anchor drift tests), so never cache them.
+    if (extname(file) === '.txt' || extname(file) === '.pdf') headers['Cache-Control'] = 'no-store';
     response.writeHead(200, headers).end(body);
   });
   return new Promise((done) => {

@@ -1443,6 +1443,9 @@ export function createMemoryBackendWithPreview({
           `${input.anchor.format} anchor on a ${document.format} document`,
         );
       }
+      if (input.expectedFileHash != null && input.expectedFileHash !== document.fileHash) {
+        throw fail('invalid_anchor', 'the document changed since this selection was made');
+      }
       bookmarkMutationCount += 1;
       const firstLine = input.label
         ?.split('\n')

@@ -732,6 +732,11 @@ pub struct CreateBookmarkInput {
     pub document_id: String,
     pub anchor: AnchorLocation,
     pub label: Option<String>,
+    /// File hash the bookmark anchor was generated against; when present, core
+    /// rejects the write inside the transaction if the document was relinked to
+    /// different bytes in the meantime (#181).
+    #[serde(default)]
+    pub expected_file_hash: Option<String>,
 }
 
 /// Bounds applied to untrusted LAN-sync payloads during import (ADR 0008).

@@ -396,6 +396,8 @@ export interface CreateBookmarkInput {
   documentId: string;
   anchor: AnchorLocation;
   label: string | null;
+  /** File hash when the bookmark anchor was generated; core rejects stale writes after a relink (#181). */
+  expectedFileHash?: string | null;
 }
 
 /** Canonical key identifying a bookmarkable reading location within a document. */
@@ -656,7 +658,7 @@ export interface DocumentViewerProps<F extends DocumentFormat = DocumentFormat> 
   /** Persisted bookmarks for this document. */
   bookmarks?: readonly Bookmark[];
   /** Adds (or updates if at the same location) a bookmark for this document. */
-  onAddBookmark?: (anchor: AnchorOf<F>, label?: string) => void;
+  onAddBookmark?: (anchor: AnchorOf<F>, label?: string, sourceFileHash?: string) => void;
   /** Removes a persisted bookmark by id. */
   onRemoveBookmark?: (bookmarkId: string) => void;
   /** Restores a soft-deleted bookmark by id, keeping its original `sourceFileHash` (#181). */

@@ -3072,6 +3072,22 @@ fn restore_bookmark_and_reanchor_excerpt_text_round_trip_over_ipc() {
     assert!(relinked.content_changed);
     let new_hash = relinked.document.file_hash;
 
+    // Stale cross-version bookmark creation with old expectedFileHash is rejected over IPC (#181).
+    let stale_bm_err = h
+        .call(
+            "create_bookmark",
+            json!({
+                "input": {
+                    "documentId": doc_id,
+                    "anchor": { "format": "txt", "startByteOffset": 0, "endByteOffset": 5, "lineIndex": 0 },
+                    "label": "Line 1 · stale",
+                    "expectedFileHash": doc_hash,
+                }
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(stale_bm_err["code"], "invalid_anchor");
+
     // Delete & restore drifted bookmark over IPC: restores original id and original sourceFileHash!
     h.ok("delete_bookmark", json!({ "bookmarkId": bm["id"] }));
     let restored_bm = h.ok("restore_bookmark", json!({ "bookmarkId": bm["id"] }));

@@ -34,7 +34,13 @@ export function searchPdfPage(
   options: SearchOptions,
 ): PdfSearchMatch[] {
   let fullText = '';
-  const spans: { start: number; end: number; text: string; rect: NormalizedRect }[] = [];
+  const spans: {
+    start: number;
+    end: number;
+    text: string;
+    rect: NormalizedRect;
+    charRects?: readonly (NormalizedRect | null)[];
+  }[] = [];
   let prevHadEOL = false;
 
   for (const run of pageText.runs) {
@@ -50,7 +56,13 @@ export function searchPdfPage(
     const start = fullText.length;
     fullText += run.text;
     const end = fullText.length;
-    spans.push({ start, end, text: run.text, rect: run.rect });
+    spans.push({
+      start,
+      end,
+      text: run.text,
+      rect: run.rect,
+      ...(run.charRects ? { charRects: run.charRects } : {}),
+    });
     prevHadEOL = Boolean(run.hasEOL);
   }
 
@@ -61,11 +73,22 @@ export function searchPdfPage(
       if (span.end <= start || span.start >= end) continue;
       const overlapStart = Math.max(start, span.start) - span.start;
       const overlapEnd = Math.min(end, span.end) - span.start;
-      // Measure fractions in Unicode code points to stay aligned with `extractRectText`,
-      // which distributes character centers by `Array.from(run.text)` (#181).
-      const totalCodePoints = Math.max(Array.from(span.text).length, 1);
       const startCodePoint = Array.from(span.text.slice(0, overlapStart)).length;
       const endCodePoint = Array.from(span.text.slice(0, overlapEnd)).length;
+
+      // Prefer real per-code-point glyph rects measured from the `.textLayer` DOM so
+      // proportional fonts (e.g. `WWiiii`) never bleed onto adjacent wide glyphs (#181).
+      if (span.charRects && span.charRects.length > 0) {
+        for (let cp = startCodePoint; cp < endCodePoint; cp += 1) {
+          const charRect = span.charRects[cp];
+          if (charRect && isValidPdfRect(charRect)) {
+            rawRects.push(charRect);
+          }
+        }
+        continue;
+      }
+
+      const totalCodePoints = Math.max(Array.from(span.text).length, 1);
       const x = Math.min(
         1,
         Math.max(0, span.rect.x + span.rect.width * (startCodePoint / totalCodePoints)),
@@ -86,7 +109,7 @@ export function searchPdfPage(
     return {
       id: `pdf-${pageText.pageIndex}-${matchIndex}`,
       pageIndex: pageText.pageIndex,
-      rects: rects.length > 0 ? rects : [{ x: 0.1, y: 0.1, width: 0.2, height: 0.02 }],
+      rects,
       matchedText: fullText.slice(start, end),
       locationLabel: `Page ${pageText.pageIndex + 1}`,
       ...snippet,
@@ -136,12 +159,34 @@ function extractRectText(pageText: PdfPageText, rect: NormalizedRect): string {
     const box = run.rect;
     const chars = Array.from(run.text);
     if (chars.length === 0) continue;
-    const step = box.width / chars.length;
     let taken = '';
-    for (let index = 0; index < chars.length; index += 1) {
-      const center = box.x + step * (index + 0.5);
-      if (center >= left && center <= right) {
-        taken += chars[index] as string;
+    if (run.charRects && run.charRects.length === chars.length) {
+      for (let index = 0; index < chars.length; index += 1) {
+        const charBox = run.charRects[index];
+        if (!charBox || !isValidPdfRect(charBox)) continue;
+        const charBottom = charBox.y + charBox.height;
+        const verticalOverlap = Math.min(rectBottom, charBottom) - Math.max(rect.y, charBox.y);
+        const minHeight = Math.min(rect.height, charBox.height);
+        const charCenterY = charBox.y + charBox.height / 2;
+        const charVertAligned =
+          (minHeight > 0 && verticalOverlap >= minHeight * 0.4) ||
+          (charCenterY >= rect.y - rect.height * 0.15 &&
+            charCenterY <= rectBottom + rect.height * 0.15);
+        if (!charVertAligned) continue;
+        const overlapX = Math.min(right, charBox.x + charBox.width) - Math.max(left, charBox.x);
+        // Include any glyph substantially covered (>= 30% of its real width) so both
+        // truncated rects and rects bleeding onto adjacent proportional glyphs fail strict matching.
+        if (overlapX >= charBox.width * 0.3) {
+          taken += chars[index] as string;
+        }
+      }
+    } else {
+      const step = box.width / chars.length;
+      for (let index = 0; index < chars.length; index += 1) {
+        const center = box.x + step * (index + 0.5);
+        if (center >= left && center <= right) {
+          taken += chars[index] as string;
+        }
       }
     }
     if (taken) parts.push(taken);

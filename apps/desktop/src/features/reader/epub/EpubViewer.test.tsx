@@ -303,7 +303,9 @@ function Harness({
       preferences={state.readingPreferences}
       onPreferencesChange={(patch) => void state.updateReadingPreferences(patch)}
       bookmarks={bookmarks}
-      onAddBookmark={(anchor, label) => void state.addBookmark(documentId, anchor, label)}
+      onAddBookmark={(anchor, label, sourceFileHash) =>
+        void state.addBookmark(documentId, anchor, label, sourceFileHash)
+      }
       onRemoveBookmark={(id) => void state.removeBookmark(id)}
       onRestoreBookmark={(id) => state.restoreBookmark(id)}
       annotations={annotations}

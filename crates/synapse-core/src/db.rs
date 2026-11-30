@@ -1905,8 +1905,12 @@ impl Database {
     pub fn create_bookmark(&mut self, input: &CreateBookmarkInput) -> CoreResult<Bookmark> {
         input.anchor.validate()?;
         let tx = self.conn.transaction()?;
-        let source_file_hash =
-            check_anchor_matches_document(&tx, &input.document_id, &input.anchor, None)?;
+        let source_file_hash = check_anchor_matches_document(
+            &tx,
+            &input.document_id,
+            &input.anchor,
+            input.expected_file_hash.as_deref(),
+        )?;
 
         let label = normalize_bookmark_label(
             input.label.as_deref(),
@@ -5013,6 +5017,7 @@ mod tests {
                 document_id: f.document_id.clone(),
                 anchor: txt_anchor(),
                 label: Some("  Line 1 · some content\nignored  ".to_owned()),
+                expected_file_hash: None,
             })
             .unwrap();
         assert_eq!(created.document_id, f.document_id);
@@ -5030,6 +5035,7 @@ mod tests {
                 document_id: f.document_id.clone(),
                 anchor: same_location.clone(),
                 label: None,
+                expected_file_hash: None,
             })
             .unwrap();
         assert_eq!(deduplicated.id, created.id);
@@ -5047,6 +5053,7 @@ mod tests {
                     line_index: 1,
                 },
                 label: Some("Chapter 2".to_owned()),
+                expected_file_hash: None,
             })
             .unwrap();
         assert_ne!(second.id, created.id);
@@ -5082,6 +5089,7 @@ mod tests {
                 document_id: "missing".to_owned(),
                 anchor: txt_anchor(),
                 label: None,
+                expected_file_hash: None,
             }),
             Err(CoreError::NotFound {
                 entity: "document",
@@ -5103,6 +5111,7 @@ mod tests {
                     page_spans: None,
                 },
                 label: None,
+                expected_file_hash: None,
             }),
             Err(CoreError::InvalidAnchor(_))
         ));
@@ -5116,6 +5125,7 @@ mod tests {
                     line_index: 0,
                 },
                 label: None,
+                expected_file_hash: None,
             }),
             Err(CoreError::InvalidAnchor(_))
         ));
@@ -5144,6 +5154,7 @@ mod tests {
                     page_spans: None,
                 },
                 label: Some("Page 3".to_owned()),
+                expected_file_hash: None,
             })
             .unwrap()
         };
@@ -5167,6 +5178,7 @@ mod tests {
                 document_id: f.document_id.clone(),
                 anchor: existing_anchor.clone(),
                 label: Some("Original receiver label".to_owned()),
+                expected_file_hash: None,
             })
             .unwrap();
 
@@ -5579,6 +5591,7 @@ mod tests {
                     "\u{0000}\u{202E}   \n  Hello\u{0007}\u{007F}\u{0085}\u{202A}\u{2066}World\u{2069}  \nSecond"
                         .to_owned(),
                 ),
+                expected_file_hash: None,
             })
             .unwrap();
         assert_eq!(created.label, "HelloWorld");
@@ -6352,6 +6365,7 @@ mod tests {
                 document_id: original.id.clone(),
                 anchor: cursor.clone(),
                 label: Some("Start".to_owned()),
+                expected_file_hash: None,
             })
             .unwrap();
         let excerpt = db
@@ -6495,6 +6509,7 @@ mod tests {
             document_id: doc.id.clone(),
             anchor: cursor.clone(),
             label: Some("Intro".to_owned()),
+            expected_file_hash: None,
         })
         .unwrap();
 
@@ -6661,6 +6676,7 @@ mod tests {
                     document_id: doc.id.clone(),
                     anchor: txt_anchor(),
                     label: Some("Start".to_owned()),
+                    expected_file_hash: None,
                 })
                 .unwrap();
 
@@ -7904,6 +7920,7 @@ mod tests {
                     line_index: 0,
                 },
                 label: Some("Line 1 · Line 1".to_owned()),
+                expected_file_hash: None,
             })
             .unwrap();
         assert_eq!(
@@ -8008,8 +8025,32 @@ mod tests {
         );
 
         // 5. Creating a new bookmark at the same location_key on file B must not
-        //    overwrite file A's bookmark, and deleting + restoring a drifted bookmark
-        //    preserves its original id and source_file_hash.
+        //    overwrite file A's bookmark, stale cross-version bookmark writes carrying
+        //    file A's expected_file_hash must be rejected inside the transaction, and
+        //    deleting + restoring a drifted bookmark preserves its original id and hash.
+        assert_eq!(
+            db.create_bookmark(&CreateBookmarkInput {
+                document_id: doc_id.clone(),
+                anchor: AnchorLocation::Txt {
+                    start_byte_offset: 0,
+                    end_byte_offset: 6,
+                    line_index: 0,
+                },
+                label: Some("Line 1 · Stale from A".to_owned()),
+                expected_file_hash: Some(original_hash.clone()),
+            })
+            .unwrap_err()
+            .code(),
+            "invalid_anchor"
+        );
+        assert!(
+            !db.list_bookmarks()
+                .unwrap()
+                .iter()
+                .any(|b| b.label == "Line 1 · Stale from A"),
+            "stale cross-version bookmark write must not be persisted under B's hash"
+        );
+
         let bm_on_b = db
             .create_bookmark(&CreateBookmarkInput {
                 document_id: doc_id.clone(),
@@ -8019,6 +8060,7 @@ mod tests {
                     line_index: 0,
                 },
                 label: Some("Line 1 · Preface added.".to_owned()),
+                expected_file_hash: Some(new_hash.clone()),
             })
             .unwrap();
         assert_ne!(bm_on_b.id, v21_bm.id);
@@ -8068,6 +8110,7 @@ mod tests {
                     line_index: 0,
                 },
                 label: Some("Line 1 · Replacement on B".to_owned()),
+                expected_file_hash: None,
             })
             .unwrap();
         assert_ne!(replacement_on_b.id, bm_on_b.id);
