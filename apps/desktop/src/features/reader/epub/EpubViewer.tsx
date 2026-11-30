@@ -159,6 +159,12 @@ interface PaintedMark {
 const asEpubAnchor = (anchor: { format: string } | null | undefined): EpubAnchor | null =>
   anchor?.format === 'epub' ? (anchor as EpubAnchor) : null;
 
+const annotationVerifySignature = (annotation: Annotation): string =>
+  `${annotation.id}:${annotation.sourceFileHash ?? ''}:${annotation.excerptText ?? ''}:${JSON.stringify(annotation.anchor)}`;
+
+const bookmarkVerifySignature = (bookmark: Bookmark): string =>
+  `${bookmark.id}:${bookmark.sourceFileHash ?? ''}:${bookmark.label}:${JSON.stringify(bookmark.anchor)}`;
+
 function toOutlineNodes(items: readonly EpubTocItem[]): OutlineNode<string>[] {
   return items.map((item) => ({
     id: item.id,
@@ -841,9 +847,28 @@ export function EpubViewer({
   );
   const verificationKey = useMemo(
     () =>
-      `${sourceFileHash}|${crossHashAnnotations.map((a) => `${a.id}:${a.sourceFileHash ?? ''}`).join(',')}|${crossHashBookmarks.map((b) => `${b.id}:${b.sourceFileHash ?? ''}`).join(',')}`,
+      `${sourceFileHash}|${crossHashAnnotations.map(annotationVerifySignature).join(',')}|${crossHashBookmarks.map(bookmarkVerifySignature).join(',')}`,
     [sourceFileHash, crossHashAnnotations, crossHashBookmarks],
   );
+  const crossHashItemsRef = useRef({
+    annotations: crossHashAnnotations,
+    bookmarks: crossHashBookmarks,
+  });
+  useEffect(() => {
+    crossHashItemsRef.current = {
+      annotations: crossHashAnnotations,
+      bookmarks: crossHashBookmarks,
+    };
+  });
+  const verifiedCacheRef = useRef<{
+    handle: EpubHandle | null;
+    statuses: Map<string, AnchorVerificationStatus>;
+    suggestions: Map<string, ReanchorSuggestion | null>;
+  }>({
+    handle: null,
+    statuses: new Map(),
+    suggestions: new Map(),
+  });
   const [epubVerificationState, setEpubVerificationState] = useState<{
     key: string;
     statuses: ReadonlyMap<string, AnchorVerificationStatus>;
@@ -856,26 +881,46 @@ export function EpubViewer({
 
   useEffect(() => {
     if (!handle) return;
-    if (crossHashAnnotations.length === 0 && crossHashBookmarks.length === 0) return;
+    const { annotations: itemsToVerify, bookmarks: bookmarksToVerify } = crossHashItemsRef.current;
+    if (itemsToVerify.length === 0 && bookmarksToVerify.length === 0) return;
+
+    const cache = verifiedCacheRef.current;
+    if (cache.handle !== handle) {
+      cache.handle = handle;
+      cache.statuses.clear();
+      cache.suggestions.clear();
+    }
 
     let cancelled = false;
     void (async () => {
       const statuses = new Map<string, AnchorVerificationStatus>();
+      const cachedSuggestions = new Map<string, ReanchorSuggestion | null>();
       const mismatchedAnnotationIds: string[] = [];
       const matchedAnnotationIds: string[] = [];
 
-      for (const annotation of crossHashAnnotations) {
+      for (const annotation of itemsToVerify) {
         if (cancelled) return;
-        const status = await verifyEpubAnnotation(handle, sourceFileHash, annotation);
-        if (cancelled) return;
-        statuses.set(annotation.id, status);
-        if (status === 'needs_review') mismatchedAnnotationIds.push(annotation.id);
-        else if (status === 'matched') matchedAnnotationIds.push(annotation.id);
+        const signature = annotationVerifySignature(annotation);
+        let status = cache.statuses.get(signature);
+        if (status === undefined) {
+          status = await verifyEpubAnnotation(handle, sourceFileHash, annotation);
+          if (cancelled) return;
+          cache.statuses.set(signature, status);
+        }
+        statuses.set(signature, status);
+        if (status === 'needs_review') {
+          mismatchedAnnotationIds.push(annotation.id);
+          if (cache.suggestions.has(signature)) {
+            cachedSuggestions.set(signature, cache.suggestions.get(signature) ?? null);
+          }
+        } else if (status === 'matched') {
+          matchedAnnotationIds.push(annotation.id);
+        }
       }
 
       const mismatchedBookmarkIds: string[] = [];
       const matchedBookmarkIds: string[] = [];
-      for (const bookmark of crossHashBookmarks) {
+      for (const bookmark of bookmarksToVerify) {
         const status = verifyEpubBookmark(sourceFileHash, bookmark);
         if (status === 'needs_review') mismatchedBookmarkIds.push(bookmark.id);
         else if (status === 'matched') matchedBookmarkIds.push(bookmark.id);
@@ -885,7 +930,7 @@ export function EpubViewer({
       setEpubVerificationState({
         key: verificationKey,
         statuses: new Map(statuses),
-        suggestions: new Map(),
+        suggestions: new Map(cachedSuggestions),
       });
       onAnchorVerificationChange?.({
         documentId,
@@ -896,12 +941,18 @@ export function EpubViewer({
         matchedBookmarkIds,
       });
 
-      const suggestions = new Map<string, ReanchorSuggestion | null>();
-      for (const annotation of crossHashAnnotations) {
+      const suggestions = new Map<string, ReanchorSuggestion | null>(cachedSuggestions);
+      let computedAny = false;
+      for (const annotation of itemsToVerify) {
         if (cancelled) return;
-        if (statuses.get(annotation.id) !== 'needs_review') continue;
+        const signature = annotationVerifySignature(annotation);
+        if (statuses.get(signature) !== 'needs_review') continue;
+        if (cache.suggestions.has(signature)) continue;
         const epubAnchor = asEpubAnchor(annotation.anchor);
-        if (!epubAnchor) continue;
+        if (!epubAnchor) {
+          cache.suggestions.set(signature, null);
+          continue;
+        }
         const suggestion = await findEpubReanchorSuggestion(
           handle,
           epubAnchor,
@@ -909,9 +960,11 @@ export function EpubViewer({
           () => cancelled,
         );
         if (cancelled) return;
-        suggestions.set(annotation.id, suggestion);
+        cache.suggestions.set(signature, suggestion);
+        suggestions.set(signature, suggestion);
+        computedAny = true;
       }
-      if (!cancelled && suggestions.size > 0) {
+      if (!cancelled && computedAny) {
         setEpubVerificationState((current) =>
           current.key === verificationKey
             ? { ...current, suggestions: new Map(suggestions) }
@@ -923,15 +976,7 @@ export function EpubViewer({
     return () => {
       cancelled = true;
     };
-  }, [
-    handle,
-    documentId,
-    sourceFileHash,
-    verificationKey,
-    crossHashAnnotations,
-    crossHashBookmarks,
-    onAnchorVerificationChange,
-  ]);
+  }, [handle, documentId, sourceFileHash, verificationKey, onAnchorVerificationChange]);
 
   const epubVerificationSettled =
     (crossHashAnnotations.length === 0 && crossHashBookmarks.length === 0) ||
@@ -940,10 +985,11 @@ export function EpubViewer({
   const annotationStatusOf = useCallback(
     (annotation: Annotation): AnchorVerificationStatus => {
       if (!needsHashVerification(annotation.sourceFileHash, sourceFileHash)) return 'matched';
-      if (epubVerificationState.key !== verificationKey) return 'checking';
-      return epubVerificationState.statuses.get(annotation.id) ?? 'checking';
+      return (
+        epubVerificationState.statuses.get(annotationVerifySignature(annotation)) ?? 'checking'
+      );
     },
-    [epubVerificationState, verificationKey, sourceFileHash],
+    [epubVerificationState, sourceFileHash],
   );
 
   const annotationStatusById = useMemo(() => {
@@ -1060,7 +1106,9 @@ export function EpubViewer({
 
   const navigateToAnnotation = useCallback(
     (annotation: Annotation) => {
-      if (annotationStatusOf(annotation) === 'needs_review') {
+      const status = annotationStatusOf(annotation);
+      if (status === 'checking') return;
+      if (status === 'needs_review') {
         setPassageChangedNotice({ message: PASSAGE_CHANGED_MESSAGE, targetTab: 'notes' });
         return;
       }
@@ -1130,9 +1178,7 @@ export function EpubViewer({
       annotationStatusOf(annotation) !== 'needs_review' && staleAnnotationIds.has(annotation.id),
     isNeedsReviewAnnotation: (annotation) => annotationStatusOf(annotation) === 'needs_review',
     getReanchorSuggestion: (annotation) =>
-      epubVerificationState.key === verificationKey
-        ? (epubVerificationState.suggestions.get(annotation.id) ?? null)
-        : null,
+      epubVerificationState.suggestions.get(annotationVerifySignature(annotation)) ?? null,
     onReanchorAnnotation: onReanchorAnnotation
       ? (annotationId, suggestion) =>
           onReanchorAnnotation(

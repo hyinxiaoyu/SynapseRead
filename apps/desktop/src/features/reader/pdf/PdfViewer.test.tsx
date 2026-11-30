@@ -38,6 +38,7 @@ const engineState = vi.hoisted(() => ({
   destroyed: 0,
   outline: [] as PdfOutlineItem[],
   pageTextGate: null as (() => Promise<void>) | null,
+  pageTextCalls: 0,
   pageAnnotations: new Map<number, PdfPageAnnotations>(),
   /** Holds back one page's annotations until the test resolves it. */
   pageAnnotationsGate: new Map<number, Promise<void>>(),
@@ -100,6 +101,7 @@ vi.mock('./pdfEngine', () => ({
         );
       },
       getPageText: async (pageIndex: number): Promise<PdfPageText> => {
+        engineState.pageTextCalls += 1;
         if (engineState.pageTextGate) {
           await engineState.pageTextGate();
         }
@@ -284,6 +286,7 @@ describe('PdfViewer', () => {
     engineState.opened = 0;
     engineState.destroyed = 0;
     engineState.pageTextGate = null;
+    engineState.pageTextCalls = 0;
     engineState.pageAnnotations = new Map();
     engineState.pageAnnotationsGate = new Map();
     engineState.pageLabels = null;
@@ -3890,6 +3893,196 @@ describe('PdfViewer', () => {
 
         viewer.unmount();
       }
+    });
+
+    it('blocks sidebar annotation clicks while PDF verification is checking and routes by result once settled (#181)', async () => {
+      let pdfBytes = new Uint8Array([1, 2, 3]);
+      const backend = createMemoryBackend({
+        library: { '/books/checking-click.pdf': async () => pdfBytes },
+      });
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      await store.getState().openDocument();
+      const documentId = store.getState().activeDocumentId as string;
+      const oldHash = store.getState().documents[0]!.fileHash;
+
+      // Two annotations on page 3 (far down the document): one stays matched, one drifts.
+      store.getState().setSelection({
+        documentId,
+        anchor: {
+          format: 'pdf',
+          pageIndex: 3,
+          rects: [{ x: 0.1, y: 0.2, width: 0.5, height: 0.03 }],
+        },
+        text: 'First line of page 3',
+        imagePng: null,
+        locationLabel: 'p. 4',
+        sourceFileHash: oldHash,
+      });
+      const matchedAnn = (await store.getState().createAnnotationFromSelection())!;
+
+      store.getState().setSelection({
+        documentId,
+        anchor: {
+          format: 'pdf',
+          pageIndex: 3,
+          rects: [{ x: 0.1, y: 0.4, width: 0.6, height: 0.03 }],
+        },
+        text: 'Old shifted passage on page 3',
+        imagePng: null,
+        locationLabel: 'p. 4',
+        sourceFileHash: oldHash,
+      });
+      const driftedAnn = (await store.getState().createAnnotationFromSelection())!;
+
+      let releasePageText!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        releasePageText = resolve;
+      });
+      engineState.pageTextGate = () => gate;
+      pdfBytes = new Uint8Array([4, 5, 6]);
+      await act(() => store.getState().relinkDocument(documentId, true));
+
+      const viewer = render(<Harness store={store} documentId={documentId} />);
+      await pageElement(0);
+      const scrollEl = await scroller();
+      scrollEl.scrollTop = 0;
+
+      fireEvent.click(screen.getByTestId('sidebar-toggle'));
+      fireEvent.click(screen.getByTestId('navigator-tab-notes'));
+      const rows = await screen.findAllByTestId('annotation-item');
+      const driftedRow = rows.find((el) =>
+        el.textContent?.includes('Old shifted passage on page 3'),
+      )!;
+      const matchedRow = rows.find((el) => el.textContent?.includes('First line of page 3'))!;
+
+      // While verification is still `checking`, clicking either sidebar annotation MUST NOT
+      // scroll or show a passage-changed / missed-jump notice.
+      fireEvent.click(within(driftedRow).getByRole('button', { name: /Old shifted passage/i }));
+      fireEvent.click(within(matchedRow).getByRole('button', { name: /First line of page 3/i }));
+      expect(scrollEl.scrollTop).toBe(0);
+      expect(screen.queryByTestId('passage-changed-notice')).toBeNull();
+      expect(screen.queryByTestId('missed-jump-notice')).toBeNull();
+
+      // Settle verification: `driftedAnn` -> needs_review, `matchedAnn` -> matched.
+      await act(async () => {
+        releasePageText();
+        await gate;
+      });
+      await waitFor(() => {
+        const report = store.getState().anchorVerificationByDocumentId[documentId];
+        expect(report?.matchedAnnotationIds).toEqual([matchedAnn.id]);
+        expect(report?.mismatchedAnnotationIds).toEqual([driftedAnn.id]);
+      });
+
+      // Clicking the needs_review row now shows passage-changed-notice without scrolling.
+      fireEvent.click(within(driftedRow).getByRole('button', { name: /Old shifted passage/i }));
+      expect(await screen.findByTestId('passage-changed-notice')).toHaveTextContent(
+        /This passage changed/i,
+      );
+      expect(scrollEl.scrollTop).toBe(0);
+
+      // Clicking the matched row scrolls down to page 3 cleanly.
+      fireEvent.click(within(matchedRow).getByRole('button', { name: /First line of page 3/i }));
+      await waitFor(() => {
+        expect(scrollEl.scrollTop).toBeGreaterThan(0);
+      });
+      viewer.unmount();
+    });
+
+    it('does not rescan the PDF or dismiss approximate re-anchor confirmation on unrelated edits, new highlights, or async pageLabels (#181)', async () => {
+      let pdfBytes = new Uint8Array([1, 2, 3]);
+      const backend = createMemoryBackend({
+        library: { '/books/stable-confirm.pdf': async () => pdfBytes },
+      });
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      await store.getState().openDocument();
+      const documentId = store.getState().activeDocumentId as string;
+      const oldHash = store.getState().documents[0]!.fileHash;
+
+      store.getState().setSelection({
+        documentId,
+        anchor: {
+          format: 'pdf',
+          pageIndex: 0,
+          rects: [{ x: 0.1, y: 0.2, width: 0.2, height: 0.03 }],
+        },
+        text: 'alpha',
+        imagePng: null,
+        locationLabel: 'p. 1',
+        sourceFileHash: oldHash,
+      });
+      const driftedAnn = (await store.getState().createAnnotationFromSelection())!;
+
+      // Delay pageLabels until after the user has opened the approximate confirmation box.
+      let releaseLabels!: () => void;
+      const labelsGate = new Promise<void>((resolve) => {
+        releaseLabels = resolve;
+      });
+      engineState.pageLabels = ['i', 'ii', 'iii', 'iv', 'v'];
+      engineState.pageLabelsGate = () => labelsGate;
+
+      // Updated page 0 has case-changed "Alpha" -> approximate suggestion (exact: false).
+      pdfBytes = new Uint8Array([4, 5, 6]);
+      engineState.overrideRuns.set(0, [
+        {
+          text: 'Preface changed',
+          rect: { x: 0.1, y: 0.2, width: 0.4, height: 0.03 },
+          hasEOL: true,
+        },
+        { text: 'Alpha', rect: { x: 0.1, y: 0.4, width: 0.2, height: 0.03 } },
+      ]);
+      const relinked = await act(() => store.getState().relinkDocument(documentId, true));
+      const newHash = relinked!.document.fileHash;
+
+      const viewer = render(<Harness store={store} documentId={documentId} />);
+      await pageElement(0);
+
+      fireEvent.click(screen.getByTestId('sidebar-toggle'));
+      fireEvent.click(screen.getByTestId('navigator-tab-notes'));
+      const reviewBtn = await screen.findByTestId('annotation-reanchor-review-button');
+      fireEvent.click(reviewBtn);
+      expect(await screen.findByTestId('annotation-reanchor-confirm')).toBeInTheDocument();
+
+      const callsAfterSettle = engineState.pageTextCalls;
+
+      // 1. Edit note and color of the drifted annotation.
+      await act(async () => {
+        await store
+          .getState()
+          .updateAnnotation(driftedAnn.id, { note: 'Keep confirm open', color: '#93c5fd' });
+      });
+      // 2. Create a new highlight on the current file hash.
+      await act(async () => {
+        store.getState().setSelection({
+          documentId,
+          anchor: {
+            format: 'pdf',
+            pageIndex: 0,
+            rects: [{ x: 0.1, y: 0.2, width: 0.3, height: 0.03 }],
+          },
+          text: 'Preface changed',
+          imagePng: null,
+          locationLabel: 'p. 1',
+          sourceFileHash: newHash,
+        });
+        await store.getState().createAnnotationFromSelection();
+      });
+      // 3. Resolve async pageLabels while confirmation is open.
+      await act(async () => {
+        releaseLabels();
+        await labelsGate;
+      });
+
+      // Confirmation box MUST stay mounted and reflect the resolved label, with zero PDF rescan!
+      await waitFor(() => {
+        expect(screen.getByTestId('annotation-reanchor-confirm')).toHaveTextContent(
+          'Text changed at Part One · p. i',
+        );
+      });
+      expect(engineState.pageTextCalls).toBe(callsAfterSettle);
+      viewer.unmount();
     });
   });
 });

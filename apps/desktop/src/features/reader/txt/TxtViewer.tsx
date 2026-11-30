@@ -789,7 +789,9 @@ export function TxtViewer({
 
   const handleSelectBookmark = useCallback(
     (bookmark: Bookmark) => {
-      if (bookmarkVerification.get(bookmark.id) === 'needs_review') {
+      const status = bookmarkVerification.get(bookmark.id);
+      if (status === 'checking') return;
+      if (status === 'needs_review') {
         setPassageChangedNotice({ message: BOOKMARK_CHANGED_MESSAGE, targetTab: 'bookmarks' });
         return;
       }
@@ -827,7 +829,9 @@ export function TxtViewer({
 
   const handleSelectAnnotation = useCallback(
     (annotation: Annotation) => {
-      if (annotationVerification.get(annotation.id) === 'needs_review') {
+      const status = annotationVerification.get(annotation.id);
+      if (status === 'checking') return;
+      if (status === 'needs_review') {
         setPassageChangedNotice({ message: PASSAGE_CHANGED_MESSAGE, targetTab: 'notes' });
         return;
       }
