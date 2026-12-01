@@ -1510,7 +1510,7 @@ export async function openEpubDocument(
     }
     reportSelection({ cfiRange, text, range, document: contents.document ?? null }, false);
   });
-  rendition.on('relocated', (location: Location) => {
+  const emitRelocated = (location: Location) => {
     clearCodeBlockHover();
     for (const contents of contentsList()) {
       syncCodeBlockTabStops(contents);
@@ -1538,7 +1538,7 @@ export async function openEpubDocument(
         : 0;
     locationListener({
       cfi: location.start.cfi,
-      endCfi: location.end.cfi,
+      ...(location.end?.cfi !== undefined ? { endCfi: location.end.cfi } : {}),
       href: location.start.href,
       chapterIndex,
       totalChapters,
@@ -1548,7 +1548,9 @@ export async function openEpubDocument(
       chapterEnd: chapterFraction,
       ...(displayed ? { page: displayed.page, totalPages: displayed.total } : {}),
     });
-  });
+  };
+
+  rendition.on('relocated', emitRelocated);
 
   const contentsList = () => rendition.getContents() as unknown as Contents[];
 
@@ -1751,6 +1753,12 @@ export async function openEpubDocument(
     if (current) current.container.style.visibility = hidden ? 'hidden' : '';
   };
 
+  const isReportedLocation = (value: unknown): value is Location => {
+    if (!value || typeof value !== 'object') return false;
+    const start = (value as { start?: { cfi?: unknown; href?: unknown } }).start;
+    return typeof start?.cfi === 'string' && typeof start.href === 'string';
+  };
+
   const syncCurrentCfiFromScroll = () => {
     try {
       const located = (
@@ -1759,6 +1767,7 @@ export async function openEpubDocument(
       if (located?.start?.cfi) {
         currentCfi = located.start.cfi;
         Reflect.set(rendition, 'location', located);
+        if (isReportedLocation(located)) emitRelocated(located);
       }
     } catch {
       // Fake or unmounted renditions may not implement `currentLocation()`.
@@ -1768,7 +1777,10 @@ export async function openEpubDocument(
 
   const restoreScrubBaseLocation = (baseCfi: string | undefined, baseLocation: unknown) => {
     if (baseCfi !== undefined) currentCfi = baseCfi;
-    if (baseLocation !== undefined) Reflect.set(rendition, 'location', baseLocation);
+    if (baseLocation !== undefined) {
+      Reflect.set(rendition, 'location', baseLocation);
+      if (isReportedLocation(baseLocation)) emitRelocated(baseLocation);
+    }
     reportLocation();
   };
 
@@ -2591,6 +2603,9 @@ export async function openEpubDocument(
           captured,
           token,
         });
+        if (completed && epoch === navigation && !destroyed) {
+          syncCurrentCfiFromScroll();
+        }
         return completed && epoch === navigation && !destroyed;
       }
       clearCurlStage();
@@ -2787,7 +2802,7 @@ export async function openEpubDocument(
       setStripHidden(false);
       const token = Symbol('curl');
       curlRunToken = token;
-      await runCurlAnimation({
+      const completed = await runCurlAnimation({
         from: activeCurl.progress,
         to: 1,
         duration,
@@ -2796,6 +2811,9 @@ export async function openEpubDocument(
         captured: activeCurl.captured,
         token,
       });
+      if (completed && epoch === navigation && !destroyed && !scrubbing) {
+        syncCurrentCfiFromScroll();
+      }
       return;
     }
 
@@ -2823,9 +2841,10 @@ export async function openEpubDocument(
         return;
       }
       if (!stage.seam) {
+        const epoch = navigation;
         stage.landing = base + stage.direction * current.stride;
         await animateSlideStage(-stage.direction * stage.paneWidth, PAGE_SLIDE_MS);
-        if (slideStage !== stage) return;
+        if (epoch !== navigation || slideStage !== stage || destroyed) return;
         endSlideStage();
         syncCurrentCfiFromScroll();
         return;
@@ -3188,6 +3207,7 @@ export async function openEpubDocument(
         await (rendition.display(target) as unknown as Promise<void>).catch(
           () => rendition.display() as unknown as Promise<void>,
         );
+        if (epoch === navigation && !destroyed) await settled();
       } finally {
         if (epoch === navigation) pendingTarget = undefined;
       }

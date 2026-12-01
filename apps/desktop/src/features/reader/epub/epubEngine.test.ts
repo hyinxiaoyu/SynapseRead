@@ -3673,4 +3673,67 @@ describe('EPUB chapter wheel, consecutive click, selection, and seam queue (#106
       nextSpy.mockRestore();
     }
   });
+
+  it('emits the landing location before turnPage resolves so deferred bookmarks do not read the outgoing page (#121)', async () => {
+    const host = document.createElement('div');
+    const epubContainer = document.createElement('div');
+    epubContainer.className = 'epub-container';
+    let scrollLeft = 0;
+    Object.defineProperty(epubContainer, 'clientWidth', { value: 640, configurable: true });
+    Object.defineProperty(epubContainer, 'scrollWidth', { value: 1280, configurable: true });
+    Object.defineProperty(epubContainer, 'scrollLeft', {
+      get: () => scrollLeft,
+      set: (value: number) => {
+        scrollLeft = value;
+      },
+      configurable: true,
+    });
+    host.appendChild(epubContainer);
+
+    const reportLocation = vi.fn();
+    Reflect.set(fake.rendition, 'reportLocation', reportLocation);
+    Reflect.set(fake.rendition, 'currentLocation', () => ({
+      start: {
+        href: 'chapter1.xhtml',
+        cfi: scrollLeft > 0 ? 'epubcfi(/6/2!/4/8,/1:0,/1:12)' : 'epubcfi(/6/2!/4/2,/1:0,/1:10)',
+        index: 0,
+        displayed: { page: scrollLeft > 0 ? 2 : 1, total: 2 },
+      },
+      end: {
+        cfi: scrollLeft > 0 ? 'epubcfi(/6/2!/4/8,/1:12,/1:20)' : 'epubcfi(/6/2!/4/2,/1:10,/1:20)',
+      },
+    }));
+    Reflect.set(fake.rendition, 'manager', {
+      container: epubContainer,
+      layout: { delta: 640, divisor: 1 },
+      views: { _views: [{ section: { index: 0 } }] },
+    });
+
+    try {
+      const handle = await openEpubDocument(
+        { kind: 'bytes', bytes: new Uint8Array() },
+        host,
+        'paged',
+      );
+      const reported: string[] = [];
+      handle.onLocation((location) => {
+        reported.push(location.cfi);
+      });
+
+      const turned = await handle.turnPage(1, {
+        animate: false,
+        transition: 'none',
+        spread: false,
+      });
+      expect(turned).toBe(true);
+      expect(scrollLeft).toBe(640);
+      expect(reported).toContain('epubcfi(/6/2!/4/8,/1:0,/1:12)');
+      expect(reportLocation).toHaveBeenCalled();
+      handle.destroy();
+    } finally {
+      Reflect.set(fake.rendition, 'manager', undefined);
+      Reflect.set(fake.rendition, 'currentLocation', undefined);
+      Reflect.set(fake.rendition, 'reportLocation', undefined);
+    }
+  });
 });

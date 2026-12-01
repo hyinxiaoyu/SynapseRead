@@ -1175,6 +1175,7 @@ export function EpubViewer({
 
   const annotationsController = useAnnotationsController({
     documentId,
+    documentTitle: documentDisplayName(document),
     documentFileHash: sourceFileHash,
     selection: activeSelection,
     annotations,
@@ -1486,8 +1487,8 @@ export function EpubViewer({
   useEffect(() => {
     if (!handle) return;
     cancelTurnAnimation();
-    void handle.setReadingMode(readingMode);
-  }, [cancelTurnAnimation, handle, readingMode]);
+    void trackNavigation(handle.setReadingMode(readingMode)).catch(() => undefined);
+  }, [cancelTurnAnimation, handle, readingMode, trackNavigation]);
 
   useEffect(() => {
     if (!handle) return;
@@ -1704,8 +1705,9 @@ export function EpubViewer({
     const slides = paged && effectiveTransition === 'slide';
     const engineCurls =
       paged && effectiveTransition === 'curl' && typeof handle.setCurlElements === 'function';
-    void handle
-      .turnPage(direction, { animate: slides, transition: effectiveTransition, spread })
+    void trackNavigation(
+      handle.turnPage(direction, { animate: slides, transition: effectiveTransition, spread }),
+    )
       .then((turned) => {
         if (!turned) return;
         if (!slides && !engineCurls && effectiveTransition !== 'none') {
@@ -1732,8 +1734,7 @@ export function EpubViewer({
         committed !== null &&
         paged &&
         (effectiveTransition === 'fade' || effectiveTransition === 'stack');
-      void handle
-        .endScrub(committed)
+      void trackNavigation(handle.endScrub(committed))
         .then(() => {
           if (motion) {
             animatePageTurn(
