@@ -879,6 +879,9 @@ export async function openEpubDocument(
   let currentMode: EpubReadingMode = initialMode;
   let currentColumns: 1 | 2 = initialColumns;
   let currentCfi: string | undefined;
+  /** Last location confirmed as visible; never seeded with an unconfirmed jump target. */
+  let confirmedCfi: string | undefined;
+  let confirmedLocation: Location | undefined;
 
   const rendition = book.renderTo(element, {
     flow: MODE_FLOW[currentMode],
@@ -1519,6 +1522,8 @@ export async function openEpubDocument(
     // keep the reported location on the resting page until the turn settles.
     if (scrubbing || settlingSpringBack) return;
     currentCfi = location.start.cfi;
+    confirmedCfi = location.start.cfi;
+    confirmedLocation = location;
     const displayed = location.start.displayed;
     const totalChapters = Math.max(spineItems.length, 1);
     const rawIndex =
@@ -1768,27 +1773,41 @@ export async function openEpubDocument(
     return typeof start?.cfi === 'string' && typeof start.href === 'string';
   };
 
-  const syncCurrentCfiFromScroll = () => {
+  const readVisibleLocation = (): Location | undefined => {
     try {
       const located = (
         rendition as unknown as { currentLocation?: () => Location | undefined }
       ).currentLocation?.();
-      if (located?.start?.cfi) {
-        currentCfi = located.start.cfi;
-        Reflect.set(rendition, 'location', located);
-        if (isReportedLocation(located)) emitRelocated(located);
-      }
+      return isReportedLocation(located) ? located : undefined;
     } catch {
       // Fake or unmounted renditions may not implement `currentLocation()`.
+      return undefined;
+    }
+  };
+
+  const syncCurrentCfiFromScroll = () => {
+    const located = readVisibleLocation();
+    if (located) {
+      currentCfi = located.start.cfi;
+      Reflect.set(rendition, 'location', located);
+      emitRelocated(located);
     }
     reportLocation();
   };
 
   const restoreScrubBaseLocation = (baseCfi: string | undefined, baseLocation: unknown) => {
-    if (baseCfi !== undefined) currentCfi = baseCfi;
-    if (baseLocation !== undefined) {
+    // Prefer the actually visible location after spring-back; fall back to the
+    // confirmed location captured before the scrub (never an unconfirmed jump target).
+    const visible = readVisibleLocation();
+    const resolvedLocation =
+      visible ?? (isReportedLocation(baseLocation) ? baseLocation : confirmedLocation);
+    const resolvedCfi = resolvedLocation?.start.cfi ?? baseCfi ?? confirmedCfi;
+    if (resolvedCfi !== undefined) currentCfi = resolvedCfi;
+    if (resolvedLocation !== undefined) {
+      Reflect.set(rendition, 'location', resolvedLocation);
+      emitRelocated(resolvedLocation);
+    } else if (baseLocation !== undefined) {
       Reflect.set(rendition, 'location', baseLocation);
-      if (isReportedLocation(baseLocation)) emitRelocated(baseLocation);
     }
     reportLocation();
   };
@@ -3075,8 +3094,9 @@ export async function openEpubDocument(
       scrubMoved = false;
       settlingSpringBack = false;
       scrubBase = strip()?.container.scrollLeft ?? 0;
-      scrubBaseCfi = currentCfi;
-      scrubBaseLocation = renditionState().location;
+      const visible = readVisibleLocation();
+      scrubBaseCfi = visible?.start.cfi ?? confirmedCfi;
+      scrubBaseLocation = visible ?? confirmedLocation;
       scrubTransition = options?.transition;
       scrubSpread = options?.spread ?? false;
       if (

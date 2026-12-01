@@ -43,7 +43,8 @@ use uuid::Uuid;
 use crate::CoreResult;
 use crate::db::Database;
 use crate::domain::{
-    Annotation, Document, MarkdownExportResult, MindMapEdge, MindMapNode, NoteCard, NotebookGraph,
+    AnchorLocation, Annotation, Document, MarkdownExportResult, MindMapEdge, MindMapNode, NoteCard,
+    NotebookGraph,
 };
 
 const MAX_TEMP_CREATE_ATTEMPTS: usize = 32;
@@ -128,24 +129,81 @@ fn document_display_name(doc: &Document) -> &str {
         .unwrap_or_else(|| doc.title.trim())
 }
 
+fn format_anchor_fallback(anchor: &AnchorLocation) -> Option<String> {
+    match anchor {
+        AnchorLocation::Pdf {
+            page_index,
+            page_spans,
+            ..
+        } => {
+            if let Some(spans) = page_spans
+                && spans.len() > 1
+                && let (Some(first), Some(last)) = (spans.first(), spans.last())
+                && first.page_index != last.page_index
+            {
+                return Some(format!(
+                    "Pages {}\u{2013}{}",
+                    u64::from(first.page_index) + 1,
+                    u64::from(last.page_index) + 1,
+                ));
+            }
+            Some(format!("Page {}", u64::from(*page_index) + 1))
+        }
+        AnchorLocation::Txt { line_index, .. } => {
+            Some(format!("Line {}", line_index.saturating_add(1)))
+        }
+        AnchorLocation::Epub { chapter_href, .. } => {
+            let trimmed = chapter_href.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        AnchorLocation::Md { ast_node_id, .. } => {
+            let trimmed = ast_node_id.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+    }
+}
+
+fn is_annotation_needs_review(annotation: &Annotation, doc: Option<&Document>) -> bool {
+    match (annotation.source_file_hash.as_deref(), doc) {
+        (Some(hash), Some(document)) => hash != document.file_hash,
+        _ => false,
+    }
+}
+
 fn format_citation(
     annotation: &Annotation,
     docs_by_id: &HashMap<&str, &Document>,
 ) -> Option<String> {
-    let title = docs_by_id
-        .get(annotation.document_id.as_str())
-        .map(|doc| document_display_name(doc))
-        .unwrap_or("");
-    let location = annotation
+    let doc = docs_by_id.get(annotation.document_id.as_str()).copied();
+    let title = doc.map(document_display_name).unwrap_or("");
+    let stored_location = annotation
         .location_label
         .as_deref()
         .map(str::trim)
-        .unwrap_or("");
-    match (!title.is_empty(), !location.is_empty()) {
-        (true, true) => Some(format!("— {title}, {location}")),
-        (true, false) => Some(format!("— {title}")),
-        (false, true) => Some(format!("— {location}")),
-        (false, false) => None,
+        .filter(|value| !value.is_empty());
+    let location = if is_annotation_needs_review(annotation, doc) {
+        match stored_location {
+            Some(label) => Some(format!("{label} (location unconfirmed)")),
+            None => Some("location unconfirmed".to_owned()),
+        }
+    } else {
+        stored_location
+            .map(str::to_owned)
+            .or_else(|| format_anchor_fallback(&annotation.anchor))
+    };
+    match (!title.is_empty(), location) {
+        (true, Some(loc)) => Some(format!("— {title}, {loc}")),
+        (true, None) => Some(format!("— {title}")),
+        (false, Some(loc)) => Some(format!("— {loc}")),
+        (false, None) => None,
     }
 }
 
@@ -588,6 +646,9 @@ fn create_unique_temp_dir(parent: &Path, prefix: &str) -> io::Result<TempDirGuar
 
 pub(crate) trait ExportFsOps {
     fn copy_capture(&mut self, src: &Path, dst: &Path) -> io::Result<()>;
+    /// Atomically publishes a staged PNG into `target` without ever overwriting
+    /// an existing entry; must return `ErrorKind::AlreadyExists` on collision.
+    fn publish_asset_no_clobber(&mut self, staged: &Path, target: &Path) -> io::Result<()>;
     fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()>;
     fn remove_file(&mut self, path: &Path) -> io::Result<()>;
     fn remove_dir(&mut self, path: &Path) -> io::Result<()>;
@@ -598,6 +659,29 @@ struct RealExportFsOps;
 impl ExportFsOps for RealExportFsOps {
     fn copy_capture(&mut self, src: &Path, dst: &Path) -> io::Result<()> {
         fs::copy(src, dst).map(|_| ())
+    }
+
+    fn publish_asset_no_clobber(&mut self, staged: &Path, target: &Path) -> io::Result<()> {
+        match fs::hard_link(staged, target) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Err(err),
+            Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+                // Fallback for filesystems without hard links (e.g. FAT32/exFAT):
+                // `create_new(true)` is still atomic (`O_CREAT | O_EXCL`) and never clobbers.
+                let bytes = fs::read(staged)?;
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(target)?;
+                if let Err(write_err) = file.write_all(&bytes).and_then(|()| file.flush()) {
+                    drop(file);
+                    let _ = fs::remove_file(target);
+                    return Err(write_err);
+                }
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
@@ -808,23 +892,41 @@ impl Database {
                 let StagedAsset::InstallNew { staged, target } = asset else {
                     continue;
                 };
-                match fs::symlink_metadata(&target) {
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                    Ok(_) => {
-                        let conflict = io::Error::new(
-                            io::ErrorKind::AlreadyExists,
-                            "export asset target appeared concurrently",
-                        );
-                        let rb_err = rollback_newly_published_assets(
-                            ops,
-                            &published_files,
-                            created_assets_dir.then_some(final_assets_dir.as_path()),
-                        );
-                        return Err(format_publish_error(
-                            "publishing export assets",
-                            conflict,
-                            rb_err,
-                        ));
+                match ops.publish_asset_no_clobber(&staged, &target) {
+                    Ok(()) => {
+                        published_files.push(target);
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                        // A concurrent writer created `target` after pre-flight.
+                        // Reuse only when it is a regular file with identical bytes;
+                        // never add it to `published_files` so rollback cannot delete it.
+                        let identical = match fs::symlink_metadata(&target) {
+                            Ok(meta)
+                                if !meta.file_type().is_symlink() && meta.file_type().is_file() =>
+                            {
+                                match (fs::read(&target), fs::read(&staged)) {
+                                    (Ok(existing), Ok(expected)) => existing == expected,
+                                    _ => false,
+                                }
+                            }
+                            _ => false,
+                        };
+                        if !identical {
+                            let conflict = io::Error::new(
+                                io::ErrorKind::AlreadyExists,
+                                "export assets directory already contains a different file with the same name",
+                            );
+                            let rb_err = rollback_newly_published_assets(
+                                ops,
+                                &published_files,
+                                created_assets_dir.then_some(final_assets_dir.as_path()),
+                            );
+                            return Err(format_publish_error(
+                                "publishing export assets",
+                                conflict,
+                                rb_err,
+                            ));
+                        }
                     }
                     Err(err) => {
                         let rb_err = rollback_newly_published_assets(
@@ -839,19 +941,6 @@ impl Database {
                         ));
                     }
                 }
-                if let Err(err) = ops.rename(&staged, &target) {
-                    let rb_err = rollback_newly_published_assets(
-                        ops,
-                        &published_files,
-                        created_assets_dir.then_some(final_assets_dir.as_path()),
-                    );
-                    return Err(format_publish_error(
-                        "publishing export assets",
-                        err,
-                        rb_err,
-                    ));
-                }
-                published_files.push(target);
             }
         }
 
@@ -1273,6 +1362,9 @@ mod tests {
                     return Err(io::Error::new(io::ErrorKind::PermissionDenied, "disk full"));
                 }
                 fs::copy(src, dst).map(|_| ())
+            }
+            fn publish_asset_no_clobber(&mut self, staged: &Path, target: &Path) -> io::Result<()> {
+                RealExportFsOps.publish_asset_no_clobber(staged, target)
             }
             fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
                 fs::rename(from, to)
@@ -1698,6 +1790,9 @@ mod tests {
             fn copy_capture(&mut self, src: &Path, dst: &Path) -> io::Result<()> {
                 fs::copy(src, dst).map(|_| ())
             }
+            fn publish_asset_no_clobber(&mut self, staged: &Path, target: &Path) -> io::Result<()> {
+                RealExportFsOps.publish_asset_no_clobber(staged, target)
+            }
             fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
                 if to == self.dest {
                     return Err(io::Error::new(io::ErrorKind::ReadOnlyFilesystem, "ro"));
@@ -1734,6 +1829,119 @@ mod tests {
         // Existing markdown and existing user asset remain completely intact.
         assert_eq!(fs::read_to_string(&dest).unwrap(), "existing markdown");
         assert_eq!(fs::read(&existing_user).unwrap(), b"keep me");
+    }
+
+    #[test]
+    fn concurrent_conflicting_asset_during_publish_is_not_clobbered_and_rolls_back_only_new_files()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("synapse.db")).unwrap();
+        let book_path = dir.path().join("book.pdf");
+        fs::write(&book_path, b"%PDF-1.7\n").unwrap();
+        let doc = db.register_document(&book_path).unwrap();
+        let nb = db.create_notebook("TOCTOU Study").unwrap();
+
+        let first = db
+            .create_excerpt(&CreateExcerptInput {
+                document_id: doc.id.clone(),
+                notebook_id: nb.id.clone(),
+                anchor: AnchorLocation::Pdf {
+                    page_index: 0,
+                    rects: vec![NormalizedRect {
+                        x: 0.1,
+                        y: 0.1,
+                        width: 0.3,
+                        height: 0.2,
+                    }],
+                    page_spans: None,
+                },
+                excerpt_text: None,
+                excerpt_image_png: Some(STANDARD.encode(TINY_PNG)),
+                color: "#fde047".to_owned(),
+                location_label: Some("Page 1".to_owned()),
+                expected_file_hash: Some(doc.file_hash.clone()),
+                parent_node_id: None,
+                pos_x: 0.0,
+                pos_y: 0.0,
+            })
+            .unwrap();
+        let second = db
+            .create_excerpt(&CreateExcerptInput {
+                document_id: doc.id.clone(),
+                notebook_id: nb.id.clone(),
+                anchor: AnchorLocation::Pdf {
+                    page_index: 1,
+                    rects: vec![NormalizedRect {
+                        x: 0.1,
+                        y: 0.1,
+                        width: 0.3,
+                        height: 0.2,
+                    }],
+                    page_spans: None,
+                },
+                excerpt_text: None,
+                excerpt_image_png: Some(STANDARD.encode(SECOND_PNG)),
+                color: "#fde047".to_owned(),
+                location_label: Some("Page 2".to_owned()),
+                expected_file_hash: Some(doc.file_hash.clone()),
+                parent_node_id: None,
+                pos_x: 0.0,
+                pos_y: 100.0,
+            })
+            .unwrap();
+
+        let export_dir = tempfile::tempdir().unwrap();
+        let dest = export_dir.path().join("toctou.md");
+        fs::write(&dest, "original markdown").unwrap();
+        let assets_dir = export_dir.path().join("toctou.assets");
+        let first_target = assets_dir.join(format!("{}.png", first.annotation.id));
+        let second_target = assets_dir.join(format!("{}.png", second.annotation.id));
+
+        // Simulate a concurrent process creating a conflicting file at the second
+        // target right before atomic no-clobber publish runs.
+        struct RaceConflictOnSecondPublish {
+            publishes: usize,
+        }
+        impl ExportFsOps for RaceConflictOnSecondPublish {
+            fn copy_capture(&mut self, src: &Path, dst: &Path) -> io::Result<()> {
+                fs::copy(src, dst).map(|_| ())
+            }
+            fn publish_asset_no_clobber(&mut self, staged: &Path, target: &Path) -> io::Result<()> {
+                self.publishes += 1;
+                if self.publishes == 2 {
+                    fs::write(target, b"concurrently created user image")?;
+                }
+                RealExportFsOps.publish_asset_no_clobber(staged, target)
+            }
+            fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+                fs::rename(from, to)
+            }
+            fn remove_file(&mut self, path: &Path) -> io::Result<()> {
+                fs::remove_file(path)
+            }
+            fn remove_dir(&mut self, path: &Path) -> io::Result<()> {
+                fs::remove_dir(path)
+            }
+        }
+
+        let mut ops = RaceConflictOnSecondPublish { publishes: 0 };
+        let err = db
+            .export_notebook_markdown_with_ops(&nb.id, &dest, &mut ops)
+            .unwrap_err();
+        assert_eq!(err.code(), "io");
+        assert!(
+            !err.to_string()
+                .contains(&export_dir.path().to_string_lossy().to_string())
+        );
+
+        // The concurrently created file and original Markdown are untouched,
+        // while the first capture written by this export was rolled back.
+        assert_eq!(
+            fs::read(&second_target).unwrap(),
+            b"concurrently created user image"
+        );
+        assert!(!first_target.exists());
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "original markdown");
     }
 
     #[test]

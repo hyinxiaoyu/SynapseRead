@@ -342,6 +342,8 @@ function CardEditor({
         nodes,
         edges,
         cards,
+        isNeedsReview: (annotation) =>
+          isAnnotationNeedsReview(annotation, documents, anchorVerificationByDocumentId),
       },
     );
     const ok = await copyTextToClipboard(markdown);

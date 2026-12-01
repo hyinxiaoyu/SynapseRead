@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { PageGestureSample, WheelSample } from '@/features/reader/paging/pageTurn';
+import { createMemoryBackend } from '@/lib/backend/memoryBackend';
+import { createStudySyncStore } from '@/stores/useStudySyncStore';
 import { DEFAULT_READING_PREFERENCES } from '@/types/domain';
 import {
   decorateWithNoteMarker,
@@ -3896,5 +3898,152 @@ describe('EPUB chapter wheel, consecutive click, selection, and seam queue (#106
     displaySpy.mockRestore();
     Reflect.set(fake.rendition, 'currentLocation', undefined);
     handle.destroy();
+  });
+
+  it('keeps cancelled scrub and queued bookmarks on confirmed Chapter 1 across failed jump, late jump, and committed scrub (#121)', async () => {
+    const backend = createMemoryBackend({
+      library: { '/books/sample.epub': new Uint8Array([1, 2, 3]) },
+    });
+    const store = createStudySyncStore(backend);
+    await store.getState().initialize();
+    await store.getState().openDocument();
+    const documentId = store.getState().activeDocumentId!;
+
+    const host = document.createElement('div');
+    const epubContainer = document.createElement('div');
+    epubContainer.className = 'epub-container';
+    let scrollLeft = 0;
+    Object.defineProperty(epubContainer, 'clientWidth', { value: 640, configurable: true });
+    Object.defineProperty(epubContainer, 'offsetWidth', { value: 640, configurable: true });
+    Object.defineProperty(epubContainer, 'scrollWidth', { value: 1280, configurable: true });
+    Object.defineProperty(epubContainer, 'scrollLeft', {
+      get: () => scrollLeft,
+      set: (value: number) => {
+        scrollLeft = value;
+      },
+      configurable: true,
+    });
+    host.appendChild(epubContainer);
+
+    const ch1Page1Cfi = 'epubcfi(/6/2!/4/2/1:0)';
+    const ch1Page2Cfi = 'epubcfi(/6/2!/4/4/1:4)';
+    const ch2Cfi = 'epubcfi(/6/4!/4/2/1:0)';
+    const makeVisibleLoc = (left: number) => ({
+      start: {
+        href: 'chapter1.xhtml',
+        cfi: left > 0 ? ch1Page2Cfi : ch1Page1Cfi,
+        index: 0,
+        displayed: { page: left > 0 ? 2 : 1, total: 2 },
+      },
+      end: { cfi: left > 0 ? ch1Page2Cfi : ch1Page1Cfi },
+    });
+
+    Reflect.set(fake.rendition, 'manager', {
+      container: epubContainer,
+      layout: { delta: 640, divisor: 1 },
+      views: { _views: [{ section: { index: 0 } }] },
+    });
+    // Start without `currentLocation` to also exercise the confirmedLocation fallback path.
+    Reflect.set(fake.rendition, 'currentLocation', undefined);
+
+    const handle = await openEpubDocument(
+      { kind: 'bytes', bytes: new Uint8Array() },
+      host,
+      'paged',
+    );
+    const reported: { cfi: string; href: string }[] = [];
+    handle.onLocation((location) => {
+      reported.push({ cfi: location.cfi, href: location.href });
+    });
+
+    // Confirm initial visible location at Chapter 1, Page 1.
+    const ch1Page1Loc = makeVisibleLoc(0);
+    fake.rendition.location = ch1Page1Loc;
+    fake.state.listeners.relocated?.(ch1Page1Loc);
+
+    const persistBookmarkAtLastReported = async () => {
+      const last = reported.at(-1)!;
+      await store
+        .getState()
+        .toggleBookmark(
+          documentId,
+          { format: 'epub', cfiRange: last.cfi, chapterHref: last.href },
+          last.href,
+        );
+      return store.getState().bookmarks.at(-1);
+    };
+
+    const displaySpy = vi.spyOn(fake.rendition, 'display');
+    try {
+      // 1. Launch jump to Chapter 2 -> start scrub mid-load -> jump FAILS -> cancel scrub.
+      let rejectJump: (reason?: unknown) => void = () => undefined;
+      displaySpy.mockImplementationOnce(
+        () =>
+          new Promise<void>((_resolve, reject) => {
+            rejectJump = reject;
+          }),
+      );
+      const failedJump = handle.display(ch2Cfi);
+      handle.beginScrub({ transition: 'fade', spread: false });
+      handle.scrubTo(80);
+      rejectJump(new Error('network/parse error'));
+      await expect(failedJump).rejects.toThrow('network/parse error');
+      await handle.endScrub(null);
+
+      expect(scrollLeft).toBe(0);
+      expect(reported.at(-1)).toEqual({ cfi: ch1Page1Cfi, href: 'chapter1.xhtml' });
+      const bm1 = await persistBookmarkAtLastReported();
+      expect(bm1?.anchor).toEqual({
+        format: 'epub',
+        cfiRange: ch1Page1Cfi,
+        chapterHref: 'chapter1.xhtml',
+      });
+
+      // 2. Launch jump to Chapter 2 -> start scrub mid-load -> jump resolves LATE -> cancel scrub.
+      let resolveLateJump = () => undefined as void;
+      displaySpy.mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveLateJump = resolve;
+          }),
+      );
+      const lateJump = handle.display(ch2Cfi);
+      handle.beginScrub({ transition: 'fade', spread: false });
+      handle.scrubTo(60);
+      resolveLateJump();
+      await lateJump;
+      await handle.endScrub(null);
+
+      expect(scrollLeft).toBe(0);
+      expect(reported.at(-1)).toEqual({ cfi: ch1Page1Cfi, href: 'chapter1.xhtml' });
+      // Remove bm1 and re-add at last reported -> still Chapter 1, Page 1 (never ch2Cfi).
+      await store.getState().removeBookmark(bm1!.id);
+      const bm2 = await persistBookmarkAtLastReported();
+      expect(bm2?.anchor).toEqual({
+        format: 'epub',
+        cfiRange: ch1Page1Cfi,
+        chapterHref: 'chapter1.xhtml',
+      });
+
+      // 3. Commit scrub to Page 2 with live currentLocation -> visible page, last report, and bookmark match Page 2.
+      Reflect.set(fake.rendition, 'currentLocation', () => makeVisibleLoc(scrollLeft));
+      handle.beginScrub({ transition: 'fade', spread: false });
+      handle.scrubTo(120);
+      await handle.endScrub(1);
+
+      expect(scrollLeft).toBe(640);
+      expect(reported.at(-1)).toEqual({ cfi: ch1Page2Cfi, href: 'chapter1.xhtml' });
+      const bm3 = await persistBookmarkAtLastReported();
+      expect(bm3?.anchor).toEqual({
+        format: 'epub',
+        cfiRange: ch1Page2Cfi,
+        chapterHref: 'chapter1.xhtml',
+      });
+    } finally {
+      displaySpy.mockRestore();
+      Reflect.set(fake.rendition, 'manager', undefined);
+      Reflect.set(fake.rendition, 'currentLocation', undefined);
+      handle.destroy();
+    }
   });
 });

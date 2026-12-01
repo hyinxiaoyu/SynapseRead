@@ -1,5 +1,5 @@
 {
-  "$comment": "Shared Markdown export contract fixture verified by both Rust (crates/synapse-core/src/export.rs) and TypeScript (apps/desktop/src/lib/markdownExport.test.ts) to guarantee identical hierarchy ordering, cross-link sorting, raw Markdown note preservation, URI percent-encoding, and capture placeholder vs missing-capture output (#187).",
+  "$comment": "Shared Markdown export contract fixture verified by both Rust (crates/synapse-core/src/export.rs) and TypeScript (apps/desktop/src/lib/markdownExport.test.ts) to guarantee identical hierarchy ordering, cross-link sorting, raw Markdown note preservation, URI percent-encoding, legacy anchor fallbacks when locationLabel is null, needs-review unconfirmed semantics, and capture placeholder vs missing-capture output (#187).",
   "assetDirName": "笔记 (2026) #1?.assets",
   "availableCapturePaths": ["captures/ann-img-present.png"],
   "documents": [
@@ -23,6 +23,20 @@
       "filePath": "/books/local-first.epub",
       "fileHash": "h2",
       "format": "epub",
+      "encoding": "utf-8",
+      "lastCursorAnchor": null,
+      "lastOpenedAt": null,
+      "createdAt": "2026-01-01T00:00:00Z",
+      "lastProgress": null,
+      "hiddenFromRecentAt": null,
+      "displayTitle": null
+    },
+    {
+      "id": "doc-3",
+      "title": "Field Notes",
+      "filePath": "/books/field-notes.txt",
+      "fileHash": "h3",
+      "format": "txt",
       "encoding": "utf-8",
       "lastCursorAnchor": null,
       "lastOpenedAt": null,
@@ -81,6 +95,88 @@
         "locationLabel": "Page 5",
         "sourceFileHash": null,
         "createdAt": "2026-01-01T03:00:00Z"
+      },
+      {
+        "id": "ann-legacy-pdf-single",
+        "documentId": "doc-1",
+        "notebookId": "nb-parity",
+        "anchor": { "format": "pdf", "pageIndex": 11, "rects": [] },
+        "excerptText": "Legacy PDF single-page excerpt.",
+        "excerptImagePath": null,
+        "note": null,
+        "color": "#fde047",
+        "style": "highlight",
+        "locationLabel": null,
+        "sourceFileHash": null,
+        "createdAt": "2026-01-01T04:00:00Z"
+      },
+      {
+        "id": "ann-legacy-pdf-span",
+        "documentId": "doc-1",
+        "notebookId": "nb-parity",
+        "anchor": {
+          "format": "pdf",
+          "pageIndex": 1,
+          "rects": [],
+          "pageSpans": [
+            { "pageIndex": 1, "rects": [] },
+            { "pageIndex": 3, "rects": [] }
+          ]
+        },
+        "excerptText": "Legacy PDF multi-page excerpt.",
+        "excerptImagePath": null,
+        "note": null,
+        "color": "#fde047",
+        "style": "highlight",
+        "locationLabel": null,
+        "sourceFileHash": null,
+        "createdAt": "2026-01-01T05:00:00Z"
+      },
+      {
+        "id": "ann-legacy-txt",
+        "documentId": "doc-3",
+        "notebookId": "nb-parity",
+        "anchor": { "format": "txt", "startByteOffset": 0, "endByteOffset": 10, "lineIndex": 4 },
+        "excerptText": "Legacy TXT excerpt.",
+        "excerptImagePath": null,
+        "note": null,
+        "color": "#fde047",
+        "style": "highlight",
+        "locationLabel": null,
+        "sourceFileHash": null,
+        "createdAt": "2026-01-01T06:00:00Z"
+      },
+      {
+        "id": "ann-legacy-epub",
+        "documentId": "doc-2",
+        "notebookId": "nb-parity",
+        "anchor": {
+          "format": "epub",
+          "cfiRange": "epubcfi(/6/6!/4/2)",
+          "chapterHref": "OEBPS/ch4.xhtml"
+        },
+        "excerptText": "Legacy EPUB excerpt.",
+        "excerptImagePath": null,
+        "note": null,
+        "color": "#fde047",
+        "style": "highlight",
+        "locationLabel": null,
+        "sourceFileHash": null,
+        "createdAt": "2026-01-01T07:00:00Z"
+      },
+      {
+        "id": "ann-needs-review",
+        "documentId": "doc-1",
+        "notebookId": "nb-parity",
+        "anchor": { "format": "pdf", "pageIndex": 11, "rects": [] },
+        "excerptText": "Drifted passage after file edit.",
+        "excerptImagePath": null,
+        "note": null,
+        "color": "#fde047",
+        "style": "highlight",
+        "locationLabel": null,
+        "sourceFileHash": "old-hash",
+        "createdAt": "2026-01-01T08:00:00Z"
       }
     ],
     "cards": [
@@ -110,7 +206,13 @@
         "title": "alpha",
         "markdownNotes": "Lowercase alpha comes after uppercase Alpha in code-point order.",
         "tags": [],
-        "annotationIds": [],
+        "annotationIds": [
+          "ann-legacy-pdf-single",
+          "ann-legacy-pdf-span",
+          "ann-legacy-txt",
+          "ann-legacy-epub",
+          "ann-needs-review"
+        ],
         "origin": "own",
         "createdAt": "2026-01-01T03:00:00Z"
       }
@@ -185,6 +287,6 @@
       }
     ]
   },
-  "expectedClipboardMarkdown": "# Parity Study\n\n## zeta\n\nTags: #alpha, #beta\n\n    codeBlock()\nLine with hard break  \nNext line\n\n> Line one\n> Line two\n>\n> — The Design of Reading Tools, Page 2\n\n    indented annotation note  \n\n### Alpha\n\n> *[Image excerpt]*\n>\n> — 本地优先, 第 1 章\n\n> *[Image excerpt]*\n>\n> — The Design of Reading Tools, Page 5\n\nLinks:\n\n- see → alpha\n- Back → zeta\n\n### alpha\n\nLowercase alpha comes after uppercase Alpha in code-point order.\n",
-  "expectedFileMarkdown": "# Parity Study\n\n## zeta\n\nTags: #alpha, #beta\n\n    codeBlock()\nLine with hard break  \nNext line\n\n> Line one\n> Line two\n>\n> — The Design of Reading Tools, Page 2\n\n    indented annotation note  \n\n### Alpha\n\n![Captured excerpt](%E7%AC%94%E8%AE%B0%20%282026%29%20%231%3F.assets/ann-img-present.png)\n\n— 本地优先, 第 1 章\n\n> *[Image excerpt missing]*\n>\n> — The Design of Reading Tools, Page 5\n\nLinks:\n\n- see → alpha\n- Back → zeta\n\n### alpha\n\nLowercase alpha comes after uppercase Alpha in code-point order.\n"
+  "expectedClipboardMarkdown": "# Parity Study\n\n## zeta\n\nTags: #alpha, #beta\n\n    codeBlock()\nLine with hard break  \nNext line\n\n> Line one\n> Line two\n>\n> — The Design of Reading Tools, Page 2\n\n    indented annotation note  \n\n### Alpha\n\n> *[Image excerpt]*\n>\n> — 本地优先, 第 1 章\n\n> *[Image excerpt]*\n>\n> — The Design of Reading Tools, Page 5\n\nLinks:\n\n- see → alpha\n- Back → zeta\n\n### alpha\n\nLowercase alpha comes after uppercase Alpha in code-point order.\n\n> Legacy PDF single-page excerpt.\n>\n> — The Design of Reading Tools, Page 12\n\n> Legacy PDF multi-page excerpt.\n>\n> — The Design of Reading Tools, Pages 2–4\n\n> Legacy TXT excerpt.\n>\n> — Field Notes, Line 5\n\n> Legacy EPUB excerpt.\n>\n> — 本地优先, OEBPS/ch4.xhtml\n\n> Drifted passage after file edit.\n>\n> — The Design of Reading Tools, location unconfirmed\n",
+  "expectedFileMarkdown": "# Parity Study\n\n## zeta\n\nTags: #alpha, #beta\n\n    codeBlock()\nLine with hard break  \nNext line\n\n> Line one\n> Line two\n>\n> — The Design of Reading Tools, Page 2\n\n    indented annotation note  \n\n### Alpha\n\n![Captured excerpt](%E7%AC%94%E8%AE%B0%20%282026%29%20%231%3F.assets/ann-img-present.png)\n\n— 本地优先, 第 1 章\n\n> *[Image excerpt missing]*\n>\n> — The Design of Reading Tools, Page 5\n\nLinks:\n\n- see → alpha\n- Back → zeta\n\n### alpha\n\nLowercase alpha comes after uppercase Alpha in code-point order.\n\n> Legacy PDF single-page excerpt.\n>\n> — The Design of Reading Tools, Page 12\n\n> Legacy PDF multi-page excerpt.\n>\n> — The Design of Reading Tools, Pages 2–4\n\n> Legacy TXT excerpt.\n>\n> — Field Notes, Line 5\n\n> Legacy EPUB excerpt.\n>\n> — 本地优先, OEBPS/ch4.xhtml\n\n> Drifted passage after file edit.\n>\n> — The Design of Reading Tools, location unconfirmed\n"
 }

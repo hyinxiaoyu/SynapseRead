@@ -51,7 +51,7 @@ import {
   computeSidePaneMaxSizes,
 } from '@/features/workspace/paneLayout';
 import { SUPPORTED_FORMAT_LIST } from '@/lib/documentFormats';
-import { flushBeforeClose } from '@/lib/flushBeforeClose';
+import { flushBeforeClose, flushPendingEdits } from '@/lib/flushBeforeClose';
 import { announceInLiveRegion } from '@/lib/liveRegion';
 import {
   selectLatestUndoableDeletion,
@@ -129,7 +129,10 @@ export function StudyWorkspace() {
   const [importDialogOpen, setImportDialogOpen] = useState(false);
   const [isImportPreparingFlush, setIsImportPreparingFlush] = useState(false);
   const [exportingMarkdown, setExportingMarkdown] = useState(false);
-  const [exportNotice, setExportNotice] = useState<string | null>(null);
+  const [exportNotice, setExportNotice] = useState<{
+    kind: 'success' | 'error';
+    message: string;
+  } | null>(null);
   const exportNoticeTimerRef = useRef<number | null>(null);
 
   useEffect(
@@ -145,11 +148,25 @@ export function StudyWorkspace() {
     if (exportingMarkdown) return;
     setExportingMarkdown(true);
     try {
-      await flushBeforeClose();
+      const saved = await flushPendingEdits();
+      if (!saved) {
+        if (exportNoticeTimerRef.current !== null) {
+          window.clearTimeout(exportNoticeTimerRef.current);
+          exportNoticeTimerRef.current = null;
+        }
+        setExportNotice({
+          kind: 'error',
+          message: 'Could not save pending card edits. Retry saving before exporting.',
+        });
+        return;
+      }
       const summary = await exportNotebookMarkdown();
       if (!summary) return;
       const cardsLabel = summary.cardCount === 1 ? '1 card' : `${summary.cardCount} cards`;
-      setExportNotice(`Exported notebook as Markdown (${cardsLabel}).`);
+      setExportNotice({
+        kind: 'success',
+        message: `Exported notebook as Markdown (${cardsLabel}).`,
+      });
       if (exportNoticeTimerRef.current !== null) {
         window.clearTimeout(exportNoticeTimerRef.current);
       }
@@ -913,11 +930,17 @@ export function StudyWorkspace() {
         {shortcutsOpen && <KeyboardShortcutsDialog onClose={closeShortcuts} />}
         {exportNotice && (
           <div
-            role="status"
-            data-testid="markdown-export-notice"
-            className="flex shrink-0 items-center justify-between gap-2 border-b bg-muted/60 px-3 py-1.5 text-xs text-foreground"
+            role={exportNotice.kind === 'error' ? 'alert' : 'status'}
+            data-testid={
+              exportNotice.kind === 'error' ? 'markdown-export-error' : 'markdown-export-notice'
+            }
+            className={
+              exportNotice.kind === 'error'
+                ? 'flex shrink-0 items-center justify-between gap-2 border-b bg-destructive/10 px-3 py-1.5 text-xs text-destructive'
+                : 'flex shrink-0 items-center justify-between gap-2 border-b bg-muted/60 px-3 py-1.5 text-xs text-foreground'
+            }
           >
-            <span>{exportNotice}</span>
+            <span>{exportNotice.message}</span>
             <Button
               variant="ghost"
               size="sm"

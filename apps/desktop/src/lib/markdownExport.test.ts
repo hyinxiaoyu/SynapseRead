@@ -292,4 +292,110 @@ describe('markdownExport (#187)', () => {
       ].join('\n\n'),
     );
   });
+
+  it('uses identical anchor fallbacks and unconfirmed-location semantics across card copy and highlights copy', () => {
+    const pdfSingle: Annotation = {
+      id: 'ann-pdf-single',
+      documentId: DOC_1.id,
+      notebookId: 'nb-1',
+      anchor: {
+        format: 'pdf',
+        pageIndex: 11,
+        rects: [{ x: 0.1, y: 0.1, width: 0.4, height: 0.05 }],
+      },
+      excerptText: 'Legacy single-page excerpt.',
+      excerptImagePath: null,
+      note: null,
+      color: '#fde047',
+      style: 'highlight',
+      locationLabel: null,
+      sourceFileHash: DOC_1.fileHash,
+      createdAt: '2026-04-01T00:00:00Z',
+    };
+    const pdfSpan: Annotation = {
+      id: 'ann-pdf-span',
+      documentId: DOC_1.id,
+      notebookId: 'nb-1',
+      anchor: {
+        format: 'pdf',
+        pageIndex: 1,
+        rects: [{ x: 0.1, y: 0.8, width: 0.4, height: 0.05 }],
+        pageSpans: [
+          { pageIndex: 1, rects: [{ x: 0.1, y: 0.8, width: 0.4, height: 0.05 }] },
+          { pageIndex: 3, rects: [{ x: 0.1, y: 0.1, width: 0.4, height: 0.05 }] },
+        ],
+      },
+      excerptText: 'Legacy multi-page excerpt.',
+      excerptImagePath: null,
+      note: null,
+      color: '#fde047',
+      style: 'highlight',
+      locationLabel: null,
+      sourceFileHash: DOC_1.fileHash,
+      createdAt: '2026-04-01T00:00:01Z',
+    };
+    const needsReviewNoLabel: Annotation = {
+      id: 'ann-unconfirmed-no-label',
+      documentId: DOC_1.id,
+      notebookId: 'nb-1',
+      anchor: {
+        format: 'pdf',
+        pageIndex: 6,
+        rects: [{ x: 0.1, y: 0.1, width: 0.4, height: 0.05 }],
+      },
+      excerptText: 'Unconfirmed excerpt without stored label.',
+      excerptImagePath: null,
+      note: null,
+      color: '#fde047',
+      style: 'highlight',
+      locationLabel: null,
+      sourceFileHash: 'stale-hash',
+      createdAt: '2026-04-01T00:00:02Z',
+    };
+    const needsReviewWithLabel: Annotation = {
+      id: 'ann-unconfirmed-with-label',
+      documentId: DOC_1.id,
+      notebookId: 'nb-1',
+      anchor: {
+        format: 'pdf',
+        pageIndex: 7,
+        rects: [{ x: 0.1, y: 0.1, width: 0.4, height: 0.05 }],
+      },
+      excerptText: 'Unconfirmed excerpt with stored label.',
+      excerptImagePath: null,
+      note: null,
+      color: '#fde047',
+      style: 'highlight',
+      locationLabel: 'Page 8',
+      sourceFileHash: 'stale-hash',
+      createdAt: '2026-04-01T00:00:03Z',
+    };
+
+    const all = [pdfSingle, pdfSpan, needsReviewNoLabel, needsReviewWithLabel];
+    const cardMd = formatCardMarkdown(
+      {
+        title: 'Legacy Card',
+        markdownNotes: '',
+        tags: [],
+        annotationIds: all.map((a) => a.id),
+      },
+      { annotations: all, documents: [DOC_1] },
+    );
+    const highlightsMd = formatHighlightsMarkdown(all, {
+      documentTitle: DOC_1.displayTitle,
+      isNeedsReview: (ann) => ann.sourceFileHash !== DOC_1.fileHash,
+    });
+
+    for (const expectedCitation of [
+      '— The Design of Reading Tools, Page 12',
+      '— The Design of Reading Tools, Pages 2–4',
+      '— The Design of Reading Tools, location unconfirmed',
+      '— The Design of Reading Tools, Page 8 (location unconfirmed)',
+    ]) {
+      expect(cardMd).toContain(expectedCitation);
+      expect(highlightsMd).toContain(expectedCitation);
+    }
+    expect(cardMd).not.toContain('Page 7');
+    expect(highlightsMd).not.toContain('Page 7');
+  });
 });

@@ -1,5 +1,6 @@
 import { documentDisplayName } from '@/lib/documentTitles';
 import type {
+  AnchorLocation,
   Annotation,
   MarkdownExportResult,
   MindMapEdge,
@@ -89,6 +90,60 @@ function preserveMarkdownBlock(raw: string): string | null {
   return raw.replace(/\r\n/g, '\n').replace(/\n+$/, '');
 }
 
+/**
+ * Derives a human-readable location label from a trusted anchor when a legacy
+ * annotation has no stored `locationLabel`, matching `format_anchor_fallback`
+ * in `crates/synapse-core/src/export.rs`.
+ */
+export function formatAnchorLocationFallback(anchor: AnchorLocation): string | null {
+  switch (anchor.format) {
+    case 'pdf': {
+      const spans = anchor.pageSpans;
+      if (spans && spans.length > 1) {
+        const first = spans[0]?.pageIndex;
+        const last = spans.at(-1)?.pageIndex;
+        if (first !== undefined && last !== undefined && first !== last) {
+          return `Pages ${first + 1}–${last + 1}`;
+        }
+      }
+      return `Page ${anchor.pageIndex + 1}`;
+    }
+    case 'txt':
+      return `Line ${anchor.lineIndex + 1}`;
+    case 'epub': {
+      const href = anchor.chapterHref.trim();
+      return href.length > 0 ? href : null;
+    }
+    case 'md': {
+      const id = anchor.astNodeId.trim();
+      return id.length > 0 ? id : null;
+    }
+  }
+}
+
+function defaultIsAnnotationNeedsReview(
+  annotation: Annotation,
+  doc: StudyDocument | undefined,
+): boolean {
+  return Boolean(doc && annotation.sourceFileHash && annotation.sourceFileHash !== doc.fileHash);
+}
+
+function resolveCitationLocation(
+  annotation: Annotation,
+  options: {
+    needsReview: boolean;
+    fallbackLocation?: string | null | undefined;
+  },
+): string | null {
+  const stored = annotation.locationLabel?.trim() || null;
+  if (options.needsReview) {
+    return stored ? `${stored} (location unconfirmed)` : 'location unconfirmed';
+  }
+  return (
+    stored || options.fallbackLocation?.trim() || formatAnchorLocationFallback(annotation.anchor)
+  );
+}
+
 function formatCitation(
   documentTitle: string | null | undefined,
   locationLabel: string | null | undefined,
@@ -174,6 +229,8 @@ export interface CardMarkdownContext extends CaptureRenderOptions {
   cards?: readonly NoteCard[];
   /** Heading depth (2..6). Defaults to 2 (`##`). */
   headingLevel?: number;
+  /** Optional override for whether an annotation's anchor needs review (#181). */
+  isNeedsReview?: ((annotation: Annotation) => boolean) | undefined;
 }
 
 /**
@@ -204,10 +261,11 @@ export function formatCardMarkdown(
     const annotation = annotationsById.get(annotationId);
     if (!annotation) continue;
     const doc = docsById.get(annotation.documentId);
-    const citation = formatCitation(
-      doc ? documentDisplayName(doc) : null,
-      annotation.locationLabel,
-    );
+    const needsReview = context.isNeedsReview
+      ? context.isNeedsReview(annotation)
+      : defaultIsAnnotationNeedsReview(annotation, doc);
+    const location = resolveCitationLocation(annotation, { needsReview });
+    const citation = formatCitation(doc ? documentDisplayName(doc) : null, location);
     blocks.push(
       ...formatAnnotationBlock(annotation, citation, {
         assetDirName: context.assetDirName,
@@ -376,6 +434,7 @@ export function formatNotebookMarkdown(
 export interface HighlightsMarkdownOptions {
   documentTitle?: string | null | undefined;
   locationLabelOf?: (annotation: Annotation) => string | null | undefined;
+  isNeedsReview?: ((annotation: Annotation) => boolean) | undefined;
 }
 
 /**
@@ -393,8 +452,11 @@ export function formatHighlightsMarkdown(
   }
 
   for (const annotation of annotations) {
-    const location =
-      annotation.locationLabel?.trim() || options.locationLabelOf?.(annotation)?.trim() || null;
+    const needsReview = Boolean(options.isNeedsReview?.(annotation));
+    const location = resolveCitationLocation(annotation, {
+      needsReview,
+      fallbackLocation: options.locationLabelOf?.(annotation),
+    });
     const citation = formatCitation(title, location);
     sections.push(...formatAnnotationBlock(annotation, citation));
   }

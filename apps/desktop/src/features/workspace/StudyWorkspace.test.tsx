@@ -3468,5 +3468,80 @@ describe('StudyWorkspace', () => {
         unbind();
       }
     });
+
+    it('aborts export when Inspector draft persistence fails twice, keeps the draft, and exports latest edits after recovery (#187)', async () => {
+      const exported: string[] = [];
+      const backend = createMemoryBackend({
+        onExportMarkdown: (markdown) => {
+          exported.push(markdown);
+        },
+      });
+      const exportSpy = vi.spyOn(backend, 'exportNotebookMarkdown');
+      const realUpdateCard = backend.updateCard.bind(backend);
+      let failSavesRemaining = 2;
+      vi.spyOn(backend, 'updateCard').mockImplementation(async (cardId, patch) => {
+        if (failSavesRemaining > 0) {
+          failSavesRemaining -= 1;
+          throw new Error('disk busy');
+        }
+        return realUpdateCard(cardId, patch);
+      });
+
+      const temp = createStudySyncStore(backend);
+      useStudySyncStore.setState(temp.getState(), true);
+      const unbind = temp.subscribe((next) => {
+        useStudySyncStore.setState(next);
+      });
+      const rendered = render(<StudyWorkspace />);
+      try {
+        await waitFor(() => expect(temp.getState().status).toBe('ready'));
+        await act(async () => {
+          await temp.getState().createOwnCard({ title: 'Old Title' });
+        });
+        // Open Inspector so CardEditor mounts for the selected card.
+        act(() => {
+          expect(runCommand('window.inspector', 'menu')).toBe(true);
+        });
+        const titleInput = await screen.findByLabelText('Title');
+        const notesInput = screen.getByLabelText('Notes');
+        const tagsInput = screen.getByLabelText('Tags');
+
+        fireEvent.change(titleInput, { target: { value: 'Fresh Title' } });
+        fireEvent.change(notesInput, { target: { value: 'Fresh **notes** body' } });
+        fireEvent.change(tagsInput, { target: { value: 'revised, final' } });
+
+        // First export attempt: both initial save and retry fail -> export must abort.
+        await act(async () => {
+          expect(runCommand('file.exportMarkdown', 'menu')).toBe(true);
+        });
+        expect(await screen.findByTestId('markdown-export-error')).toHaveTextContent(
+          'Could not save pending card edits',
+        );
+        expect(screen.queryByTestId('markdown-export-notice')).toBeNull();
+        expect(exportSpy).not.toHaveBeenCalled();
+        expect(exported).toEqual([]);
+        // Draft stays intact in Inspector.
+        expect(titleInput).toHaveValue('Fresh Title');
+        expect(notesInput).toHaveValue('Fresh **notes** body');
+        expect(tagsInput).toHaveValue('revised, final');
+
+        // Retry after save recovers -> persists draft and exports latest title, tags, and notes.
+        await act(async () => {
+          expect(runCommand('file.exportMarkdown', 'menu')).toBe(true);
+        });
+        await waitFor(() => expect(exported).toHaveLength(1));
+        expect(screen.queryByTestId('markdown-export-error')).toBeNull();
+        expect(await screen.findByTestId('markdown-export-notice')).toHaveTextContent(
+          'Exported notebook as Markdown (1 card).',
+        );
+        expect(exported[0]).toContain('## Fresh Title');
+        expect(exported[0]).toContain('Tags: #revised, #final');
+        expect(exported[0]).toContain('Fresh **notes** body');
+        expect(exported[0]).not.toContain('## Old Title');
+      } finally {
+        rendered.unmount();
+        unbind();
+      }
+    });
   });
 });

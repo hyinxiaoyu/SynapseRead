@@ -1372,8 +1372,8 @@ export function AnnotationsList({
       placed.map(({ annotation }) => annotation),
       {
         documentTitle: controller.documentTitle,
-        locationLabelOf: (annotation) =>
-          placementById.get(annotation.id)?.label ?? formatAnnotationLocation(annotation),
+        locationLabelOf: (annotation) => placementById.get(annotation.id)?.label ?? null,
+        isNeedsReview: controller.isAnnotationNeedsReview,
       },
     );
     const ok = await copyTextToClipboard(markdown);

@@ -45,6 +45,7 @@ import {
 import { registerBeforeCloseFlush } from '@/lib/flushBeforeClose';
 import { formatCardSource } from '@/lib/sourceAttribution';
 import {
+  isAnnotationNeedsReview,
   selectCardsNeedingReviewCount,
   selectLatestUndoableDeletion,
   selectLatestUndoableDeletionKind,
@@ -1147,6 +1148,7 @@ export function MindMapPane({
             jumpToNode(activeCardMenu.nodeId);
           }}
           onCopyMarkdown={() => {
+            const verificationByDocId = useStudySyncStore.getState().anchorVerificationByDocumentId;
             const markdown = formatCardMarkdown(activeCardMenu.card, {
               annotations,
               documents,
@@ -1154,6 +1156,8 @@ export function MindMapPane({
               nodes,
               edges,
               cards,
+              isNeedsReview: (annotation) =>
+                isAnnotationNeedsReview(annotation, documents, verificationByDocId),
             });
             closeContextMenu();
             void handleCopyCardMarkdown(markdown);
