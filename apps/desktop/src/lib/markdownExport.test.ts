@@ -7,6 +7,7 @@ import {
   formatHighlightsMarkdown,
   formatNotebookMarkdown,
 } from '@/lib/markdownExport';
+import { isAnnotationNeedsReview } from '@/stores/useStudySyncStore';
 import type {
   Annotation,
   MindMapEdge,
@@ -87,7 +88,7 @@ const ANN_IMG: Annotation = {
   color: '#fde047',
   style: 'highlight',
   locationLabel: 'Page 15',
-  sourceFileHash: null,
+  sourceFileHash: 'h1',
   createdAt: '2026-01-01T03:00:00Z',
 };
 
@@ -106,7 +107,7 @@ describe('markdownExport (#187)', () => {
       isCaptureAvailable: (relPath) => available.has(relPath),
     });
     expect(file.markdown).toBe(parityFixture.expectedFileMarkdown);
-    expect(file.summary.captureCount).toBe(1);
+    expect(file.summary.captureCount).toBe(3);
   });
 
   it('percent-encodes spaces, reserved URI delimiters, and Unicode in relative image segments', () => {
@@ -370,8 +371,51 @@ describe('markdownExport (#187)', () => {
       sourceFileHash: 'stale-hash',
       createdAt: '2026-04-01T00:00:03Z',
     };
+    const legacyImageNoLabel: Annotation = {
+      id: 'ann-legacy-img-no-label',
+      documentId: DOC_1.id,
+      notebookId: 'nb-1',
+      anchor: {
+        format: 'pdf',
+        pageIndex: 14,
+        rects: [{ x: 0.1, y: 0.1, width: 0.4, height: 0.05 }],
+      },
+      excerptText: null,
+      excerptImagePath: 'captures/ann-legacy-img-no-label.png',
+      note: null,
+      color: '#fde047',
+      style: 'highlight',
+      locationLabel: null,
+      sourceFileHash: null,
+      createdAt: '2026-04-01T00:00:04Z',
+    };
+    const legacyImageWithLabel: Annotation = {
+      id: 'ann-legacy-img-with-label',
+      documentId: DOC_1.id,
+      notebookId: 'nb-1',
+      anchor: {
+        format: 'pdf',
+        pageIndex: 14,
+        rects: [{ x: 0.1, y: 0.1, width: 0.4, height: 0.05 }],
+      },
+      excerptText: null,
+      excerptImagePath: 'captures/ann-legacy-img-with-label.png',
+      note: null,
+      color: '#fde047',
+      style: 'highlight',
+      locationLabel: 'Page 15',
+      sourceFileHash: null,
+      createdAt: '2026-04-01T00:00:05Z',
+    };
 
-    const all = [pdfSingle, pdfSpan, needsReviewNoLabel, needsReviewWithLabel];
+    const all = [
+      pdfSingle,
+      pdfSpan,
+      needsReviewNoLabel,
+      needsReviewWithLabel,
+      legacyImageNoLabel,
+      legacyImageWithLabel,
+    ];
     const cardMd = formatCardMarkdown(
       {
         title: 'Legacy Card',
@@ -383,7 +427,7 @@ describe('markdownExport (#187)', () => {
     );
     const highlightsMd = formatHighlightsMarkdown(all, {
       documentTitle: DOC_1.displayTitle,
-      isNeedsReview: (ann) => ann.sourceFileHash !== DOC_1.fileHash,
+      isNeedsReview: (ann) => isAnnotationNeedsReview(ann, [DOC_1], {}),
     });
 
     for (const expectedCitation of [
@@ -391,11 +435,14 @@ describe('markdownExport (#187)', () => {
       '— The Design of Reading Tools, Pages 2–4',
       '— The Design of Reading Tools, location unconfirmed',
       '— The Design of Reading Tools, Page 8 (location unconfirmed)',
+      '— The Design of Reading Tools, Page 15 (location unconfirmed)',
     ]) {
       expect(cardMd).toContain(expectedCitation);
       expect(highlightsMd).toContain(expectedCitation);
     }
     expect(cardMd).not.toContain('Page 7');
     expect(highlightsMd).not.toContain('Page 7');
+    expect(cardMd).not.toContain('— The Design of Reading Tools, Page 15\n');
+    expect(highlightsMd).not.toContain('— The Design of Reading Tools, Page 15\n');
   });
 });

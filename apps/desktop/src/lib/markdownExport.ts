@@ -125,7 +125,14 @@ function defaultIsAnnotationNeedsReview(
   annotation: Annotation,
   doc: StudyDocument | undefined,
 ): boolean {
-  return Boolean(doc && annotation.sourceFileHash && annotation.sourceFileHash !== doc.fileHash);
+  if (!doc) return false;
+  if (annotation.sourceFileHash !== null && annotation.sourceFileHash !== undefined) {
+    return annotation.sourceFileHash !== doc.fileHash;
+  }
+  // Pre-v21 image/area captures carry neither a source hash nor excerpt text to
+  // verify against the current file, matching `isAnnotationNeedsReview` in
+  // `useStudySyncStore.ts` and `is_annotation_needs_review` in `export.rs` (#181, #187).
+  return !annotation.excerptText || annotation.excerptText.trim().length === 0;
 }
 
 function resolveCitationLocation(

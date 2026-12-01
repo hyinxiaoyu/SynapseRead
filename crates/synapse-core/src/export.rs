@@ -37,6 +37,7 @@ use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use uuid::Uuid;
 
@@ -172,10 +173,21 @@ fn format_anchor_fallback(anchor: &AnchorLocation) -> Option<String> {
 }
 
 fn is_annotation_needs_review(annotation: &Annotation, doc: Option<&Document>) -> bool {
-    match (annotation.source_file_hash.as_deref(), doc) {
-        (Some(hash), Some(document)) => hash != document.file_hash,
-        _ => false,
+    let Some(document) = doc else {
+        return false;
+    };
+    if let Some(hash) = annotation.source_file_hash.as_deref() {
+        return hash != document.file_hash;
     }
+    // Pre-v21 image/area captures carry neither a source hash nor excerpt text to
+    // verify against the current document, matching `isAnnotationNeedsReview` in
+    // `apps/desktop/src/stores/useStudySyncStore.ts` (#181, #187).
+    annotation
+        .excerpt_text
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty()
 }
 
 fn format_citation(
@@ -769,6 +781,37 @@ fn format_publish_error(
     }
 }
 
+static EXPORT_ASSETS_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+
+struct AssetsDirLockEntry {
+    key: PathBuf,
+    lock: Arc<Mutex<()>>,
+}
+
+impl Drop for AssetsDirLockEntry {
+    fn drop(&mut self) {
+        let map = EXPORT_ASSETS_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = map.lock().unwrap_or_else(|err| err.into_inner());
+        if guard.get(&self.key).is_some_and(|existing| {
+            Arc::ptr_eq(existing, &self.lock) && Arc::strong_count(existing) == 2
+        }) {
+            guard.remove(&self.key);
+        }
+    }
+}
+
+fn acquire_assets_dir_lock(parent: &Path, asset_dir_name: &str) -> AssetsDirLockEntry {
+    let canonical_parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    let key = canonical_parent.join(asset_dir_name);
+    let map = EXPORT_ASSETS_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|err| err.into_inner());
+    let lock = guard
+        .entry(key.clone())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone();
+    AssetsDirLockEntry { key, lock }
+}
+
 impl Database {
     /// Exports a notebook as one Markdown file at `destination`, staging any
     /// referenced rectangle-capture PNGs into a unique sibling directory before
@@ -805,6 +848,15 @@ impl Database {
             .filter(|dir| !dir.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent)?;
+
+        // Serialize pre-flight, asset publishing, Markdown publishing, and rollback
+        // per canonical `<stem>.assets` directory across all export entrypoints so a
+        // failing export's rollback can never delete a PNG reused by a succeeding one.
+        let _assets_lock_entry = acquire_assets_dir_lock(parent, &asset_dir_name);
+        let _assets_lock_guard = _assets_lock_entry
+            .lock
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
 
         let final_assets_dir = parent.join(&asset_dir_name);
         let mut assets_dir_existed = false;
@@ -1018,8 +1070,18 @@ mod tests {
             |path| available.contains(path),
         );
         assert_eq!(file.markdown, fixture.expected_file_markdown);
-        assert_eq!(file.captures.len(), 1);
-        assert_eq!(file.captures[0].annotation_id, "ann-img-present");
+        assert_eq!(file.captures.len(), 3);
+        assert_eq!(
+            file.captures
+                .iter()
+                .map(|c| c.annotation_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "ann-img-present",
+                "ann-legacy-img-no-label",
+                "ann-legacy-img-with-label"
+            ]
+        );
     }
 
     #[test]
@@ -1088,7 +1150,7 @@ mod tests {
                     color: "#fde047".to_owned(),
                     style: AnnotationStyle::Highlight,
                     location_label: Some("Page 15".to_owned()),
-                    source_file_hash: None,
+                    source_file_hash: Some("h1".to_owned()),
                     created_at: "2026-01-01T03:00:00Z".to_owned(),
                 },
             ],
@@ -1942,6 +2004,152 @@ mod tests {
         );
         assert!(!first_target.exists());
         assert_eq!(fs::read_to_string(&dest).unwrap(), "original markdown");
+    }
+
+    #[test]
+    fn failed_concurrent_export_rollback_cannot_delete_png_referenced_by_successful_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("synapse.db");
+        let mut db_a = Database::open(&db_path).unwrap();
+        let book_path = dir.path().join("book.pdf");
+        fs::write(&book_path, b"%PDF-1.7\n").unwrap();
+        let doc = db_a.register_document(&book_path).unwrap();
+        let nb = db_a.create_notebook("Concurrent Export Study").unwrap();
+        let created = db_a
+            .create_excerpt(&CreateExcerptInput {
+                document_id: doc.id.clone(),
+                notebook_id: nb.id.clone(),
+                anchor: AnchorLocation::Pdf {
+                    page_index: 0,
+                    rects: vec![NormalizedRect {
+                        x: 0.1,
+                        y: 0.1,
+                        width: 0.3,
+                        height: 0.2,
+                    }],
+                    page_spans: None,
+                },
+                excerpt_text: None,
+                excerpt_image_png: Some(STANDARD.encode(TINY_PNG)),
+                color: "#fde047".to_owned(),
+                location_label: Some("Page 1".to_owned()),
+                expected_file_hash: Some(doc.file_hash.clone()),
+                parent_node_id: None,
+                pos_x: 0.0,
+                pos_y: 0.0,
+            })
+            .unwrap();
+        let db_b = Database::open(&db_path).unwrap();
+
+        let export_dir = tempfile::tempdir().unwrap();
+        let dest = export_dir.path().join("shared.md");
+
+        let (a_published_tx, a_published_rx) = std::sync::mpsc::channel::<()>();
+        let (release_a_tx, release_a_rx) = std::sync::mpsc::channel::<()>();
+
+        struct PauseAfterPublishThenFailMd {
+            dest: PathBuf,
+            published_tx: Option<std::sync::mpsc::Sender<()>>,
+            release_rx: Option<std::sync::mpsc::Receiver<()>>,
+        }
+        impl ExportFsOps for PauseAfterPublishThenFailMd {
+            fn copy_capture(&mut self, src: &Path, dst: &Path) -> io::Result<()> {
+                fs::copy(src, dst).map(|_| ())
+            }
+            fn publish_asset_no_clobber(&mut self, staged: &Path, target: &Path) -> io::Result<()> {
+                RealExportFsOps.publish_asset_no_clobber(staged, target)?;
+                if let Some(tx) = self.published_tx.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release_rx.take() {
+                    let _ = rx.recv();
+                }
+                Ok(())
+            }
+            fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+                if to == self.dest {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ReadOnlyFilesystem,
+                        "simulated md publish failure",
+                    ));
+                }
+                fs::rename(from, to)
+            }
+            fn remove_file(&mut self, path: &Path) -> io::Result<()> {
+                fs::remove_file(path)
+            }
+            fn remove_dir(&mut self, path: &Path) -> io::Result<()> {
+                fs::remove_dir(path)
+            }
+        }
+
+        let nb_id_a = nb.id.clone();
+        let dest_a = dest.clone();
+        let handle_a = std::thread::spawn(move || {
+            let mut ops = PauseAfterPublishThenFailMd {
+                dest: dest_a.clone(),
+                published_tx: Some(a_published_tx),
+                release_rx: Some(release_a_rx),
+            };
+            db_a.export_notebook_markdown_with_ops(&nb_id_a, &dest_a, &mut ops)
+        });
+
+        // Wait until Export A has published the PNG and is paused before MD publish.
+        a_published_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("Export A should publish PNG");
+
+        // Start Export B to the exact same destination; serialization must hold B until
+        // Export A finishes its failure rollback so A can never delete B's referenced PNG.
+        let nb_id_b = nb.id.clone();
+        let dest_b = dest.clone();
+        let (b_done_tx, b_done_rx) = std::sync::mpsc::channel::<()>();
+        let handle_b = std::thread::spawn(move || {
+            let result = db_b.export_notebook_markdown(&nb_id_b, &dest_b);
+            let _ = b_done_tx.send(());
+            result
+        });
+
+        // Export B must wait while Export A holds the shared assets-dir lock.
+        assert!(
+            b_done_rx
+                .recv_timeout(std::time::Duration::from_millis(40))
+                .is_err(),
+            "Export B should serialize behind Export A for the same assets directory"
+        );
+
+        // Release Export A so its Markdown publish fails and rolls back its PNG.
+        release_a_tx.send(()).unwrap();
+
+        let res_a = handle_a.join().unwrap();
+        let err_a = res_a.unwrap_err();
+        assert_eq!(err_a.code(), "io");
+
+        let summary_b = handle_b.join().unwrap().unwrap();
+        assert_eq!(summary_b.capture_count, 1);
+
+        // Parse every image link from Export B's Markdown and verify the PNG exists
+        // on disk with the exact expected bytes (no dangling link).
+        let md = fs::read_to_string(&dest).unwrap();
+        let image_links: Vec<&str> = md
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix("![Captured excerpt](")
+                    .and_then(|rest| rest.strip_suffix(')'))
+            })
+            .collect();
+        assert_eq!(
+            image_links,
+            vec![format!("shared.assets/{}.png", created.annotation.id)]
+        );
+        for rel in image_links {
+            let referenced = export_dir.path().join(rel);
+            assert!(
+                referenced.is_file(),
+                "referenced PNG missing after concurrent rollback: {rel}"
+            );
+            assert_eq!(fs::read(&referenced).unwrap(), TINY_PNG);
+        }
     }
 
     #[test]

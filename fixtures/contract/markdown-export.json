@@ -1,7 +1,11 @@
 {
   "$comment": "Shared Markdown export contract fixture verified by both Rust (crates/synapse-core/src/export.rs) and TypeScript (apps/desktop/src/lib/markdownExport.test.ts) to guarantee identical hierarchy ordering, cross-link sorting, raw Markdown note preservation, URI percent-encoding, legacy anchor fallbacks when locationLabel is null, needs-review unconfirmed semantics, and capture placeholder vs missing-capture output (#187).",
   "assetDirName": "笔记 (2026) #1?.assets",
-  "availableCapturePaths": ["captures/ann-img-present.png"],
+  "availableCapturePaths": [
+    "captures/ann-img-present.png",
+    "captures/ann-legacy-img-no-label.png",
+    "captures/ann-legacy-img-with-label.png"
+  ],
   "documents": [
     {
       "id": "doc-1",
@@ -79,7 +83,7 @@
         "color": "#fde047",
         "style": "highlight",
         "locationLabel": "第 1 章",
-        "sourceFileHash": null,
+        "sourceFileHash": "h2",
         "createdAt": "2026-01-01T02:00:00Z"
       },
       {
@@ -93,7 +97,7 @@
         "color": "#fde047",
         "style": "highlight",
         "locationLabel": "Page 5",
-        "sourceFileHash": null,
+        "sourceFileHash": "h1",
         "createdAt": "2026-01-01T03:00:00Z"
       },
       {
@@ -177,6 +181,34 @@
         "locationLabel": null,
         "sourceFileHash": "old-hash",
         "createdAt": "2026-01-01T08:00:00Z"
+      },
+      {
+        "id": "ann-legacy-img-no-label",
+        "documentId": "doc-1",
+        "notebookId": "nb-parity",
+        "anchor": { "format": "pdf", "pageIndex": 14, "rects": [] },
+        "excerptText": null,
+        "excerptImagePath": "captures/ann-legacy-img-no-label.png",
+        "note": null,
+        "color": "#fde047",
+        "style": "highlight",
+        "locationLabel": null,
+        "sourceFileHash": null,
+        "createdAt": "2026-01-01T09:00:00Z"
+      },
+      {
+        "id": "ann-legacy-img-with-label",
+        "documentId": "doc-1",
+        "notebookId": "nb-parity",
+        "anchor": { "format": "pdf", "pageIndex": 14, "rects": [] },
+        "excerptText": null,
+        "excerptImagePath": "captures/ann-legacy-img-with-label.png",
+        "note": null,
+        "color": "#fde047",
+        "style": "highlight",
+        "locationLabel": "Page 15",
+        "sourceFileHash": null,
+        "createdAt": "2026-01-01T10:00:00Z"
       }
     ],
     "cards": [
@@ -211,7 +243,9 @@
           "ann-legacy-pdf-span",
           "ann-legacy-txt",
           "ann-legacy-epub",
-          "ann-needs-review"
+          "ann-needs-review",
+          "ann-legacy-img-no-label",
+          "ann-legacy-img-with-label"
         ],
         "origin": "own",
         "createdAt": "2026-01-01T03:00:00Z"
@@ -287,6 +321,6 @@
       }
     ]
   },
-  "expectedClipboardMarkdown": "# Parity Study\n\n## zeta\n\nTags: #alpha, #beta\n\n    codeBlock()\nLine with hard break  \nNext line\n\n> Line one\n> Line two\n>\n> — The Design of Reading Tools, Page 2\n\n    indented annotation note  \n\n### Alpha\n\n> *[Image excerpt]*\n>\n> — 本地优先, 第 1 章\n\n> *[Image excerpt]*\n>\n> — The Design of Reading Tools, Page 5\n\nLinks:\n\n- see → alpha\n- Back → zeta\n\n### alpha\n\nLowercase alpha comes after uppercase Alpha in code-point order.\n\n> Legacy PDF single-page excerpt.\n>\n> — The Design of Reading Tools, Page 12\n\n> Legacy PDF multi-page excerpt.\n>\n> — The Design of Reading Tools, Pages 2–4\n\n> Legacy TXT excerpt.\n>\n> — Field Notes, Line 5\n\n> Legacy EPUB excerpt.\n>\n> — 本地优先, OEBPS/ch4.xhtml\n\n> Drifted passage after file edit.\n>\n> — The Design of Reading Tools, location unconfirmed\n",
-  "expectedFileMarkdown": "# Parity Study\n\n## zeta\n\nTags: #alpha, #beta\n\n    codeBlock()\nLine with hard break  \nNext line\n\n> Line one\n> Line two\n>\n> — The Design of Reading Tools, Page 2\n\n    indented annotation note  \n\n### Alpha\n\n![Captured excerpt](%E7%AC%94%E8%AE%B0%20%282026%29%20%231%3F.assets/ann-img-present.png)\n\n— 本地优先, 第 1 章\n\n> *[Image excerpt missing]*\n>\n> — The Design of Reading Tools, Page 5\n\nLinks:\n\n- see → alpha\n- Back → zeta\n\n### alpha\n\nLowercase alpha comes after uppercase Alpha in code-point order.\n\n> Legacy PDF single-page excerpt.\n>\n> — The Design of Reading Tools, Page 12\n\n> Legacy PDF multi-page excerpt.\n>\n> — The Design of Reading Tools, Pages 2–4\n\n> Legacy TXT excerpt.\n>\n> — Field Notes, Line 5\n\n> Legacy EPUB excerpt.\n>\n> — 本地优先, OEBPS/ch4.xhtml\n\n> Drifted passage after file edit.\n>\n> — The Design of Reading Tools, location unconfirmed\n"
+  "expectedClipboardMarkdown": "# Parity Study\n\n## zeta\n\nTags: #alpha, #beta\n\n    codeBlock()\nLine with hard break  \nNext line\n\n> Line one\n> Line two\n>\n> — The Design of Reading Tools, Page 2\n\n    indented annotation note  \n\n### Alpha\n\n> *[Image excerpt]*\n>\n> — 本地优先, 第 1 章\n\n> *[Image excerpt]*\n>\n> — The Design of Reading Tools, Page 5\n\nLinks:\n\n- see → alpha\n- Back → zeta\n\n### alpha\n\nLowercase alpha comes after uppercase Alpha in code-point order.\n\n> Legacy PDF single-page excerpt.\n>\n> — The Design of Reading Tools, Page 12\n\n> Legacy PDF multi-page excerpt.\n>\n> — The Design of Reading Tools, Pages 2–4\n\n> Legacy TXT excerpt.\n>\n> — Field Notes, Line 5\n\n> Legacy EPUB excerpt.\n>\n> — 本地优先, OEBPS/ch4.xhtml\n\n> Drifted passage after file edit.\n>\n> — The Design of Reading Tools, location unconfirmed\n\n> *[Image excerpt]*\n>\n> — The Design of Reading Tools, location unconfirmed\n\n> *[Image excerpt]*\n>\n> — The Design of Reading Tools, Page 15 (location unconfirmed)\n",
+  "expectedFileMarkdown": "# Parity Study\n\n## zeta\n\nTags: #alpha, #beta\n\n    codeBlock()\nLine with hard break  \nNext line\n\n> Line one\n> Line two\n>\n> — The Design of Reading Tools, Page 2\n\n    indented annotation note  \n\n### Alpha\n\n![Captured excerpt](%E7%AC%94%E8%AE%B0%20%282026%29%20%231%3F.assets/ann-img-present.png)\n\n— 本地优先, 第 1 章\n\n> *[Image excerpt missing]*\n>\n> — The Design of Reading Tools, Page 5\n\nLinks:\n\n- see → alpha\n- Back → zeta\n\n### alpha\n\nLowercase alpha comes after uppercase Alpha in code-point order.\n\n> Legacy PDF single-page excerpt.\n>\n> — The Design of Reading Tools, Page 12\n\n> Legacy PDF multi-page excerpt.\n>\n> — The Design of Reading Tools, Pages 2–4\n\n> Legacy TXT excerpt.\n>\n> — Field Notes, Line 5\n\n> Legacy EPUB excerpt.\n>\n> — 本地优先, OEBPS/ch4.xhtml\n\n> Drifted passage after file edit.\n>\n> — The Design of Reading Tools, location unconfirmed\n\n![Captured excerpt](%E7%AC%94%E8%AE%B0%20%282026%29%20%231%3F.assets/ann-legacy-img-no-label.png)\n\n— The Design of Reading Tools, location unconfirmed\n\n![Captured excerpt](%E7%AC%94%E8%AE%B0%20%282026%29%20%231%3F.assets/ann-legacy-img-with-label.png)\n\n— The Design of Reading Tools, Page 15 (location unconfirmed)\n"
 }
