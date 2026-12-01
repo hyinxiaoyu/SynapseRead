@@ -841,22 +841,35 @@ export function createStudySyncStore(backend: StudyBackend) {
      * one, so a quick ⌘Z cannot reach the backend before the delete it undoes.
      */
     const pendingDeletes = new Map<string, PendingAnnotationDelete>();
-    const pendingBookmarkDeletes = new Map<string, Promise<void>>();
-    const pendingBookmarkDeletesByKey = new Map<string, Promise<void>>();
     /**
-     * Monotonic mutation sequence numbers for bookmarks (#181). Tracks the latest
-     * committed write per bookmark ID and per versioned `(documentId, locationKey,
-     * sourceFileHash)` key so a late `restoreBookmark` or `addBookmark` response
-     * never overwrites a newer label or resurrects a deleted bookmark.
+     * Per-`(documentId, locationKey, sourceFileHash)` FIFO write queue for bookmarks (#181).
+     * Serializes create, delete, and restore for the same versioned location so backend
+     * commit order and frontend store state never diverge even under delayed requests.
      */
-    let bookmarkMutationSeq = 0;
-    const bookmarkCommittedSeqById = new Map<string, number>();
-    const bookmarkCommittedSeqByKey = new Map<string, number>();
+    const bookmarkWriteQueues = new Map<string, Promise<void>>();
+    const deletedBookmarkVersionKeyById = new Map<string, string>();
+    const pendingBookmarkDeleteCountById = new Map<string, number>();
+    const latestBookmarkSnapshotById = new Map<string, Bookmark>();
     const bookmarkVersionKey = (
       documentId: string,
       anchor: Bookmark['anchor'],
       sourceFileHash: string | null | undefined,
     ) => `${documentId}\0${bookmarkLocationKey(anchor)}\0${sourceFileHash ?? ''}`;
+    const enqueueBookmarkWrite = <T>(versionKey: string, run: () => Promise<T>): Promise<T> => {
+      const previous = bookmarkWriteQueues.get(versionKey) ?? Promise.resolve();
+      const next = previous.then(run, run);
+      const settled = next.then(
+        () => undefined,
+        () => undefined,
+      );
+      bookmarkWriteQueues.set(versionKey, settled);
+      void settled.finally(() => {
+        if (bookmarkWriteQueues.get(versionKey) === settled) {
+          bookmarkWriteQueues.delete(versionKey);
+        }
+      });
+      return next;
+    };
     const stripIdFromVerificationReport = (
       verifications: Record<string, DocumentAnchorVerificationReport>,
       documentId: string,
@@ -4087,64 +4100,50 @@ export function createStudySyncStore(backend: StudyBackend) {
       },
 
       async addBookmark(documentId, anchor, label, expectedFileHash) {
-        let created: Bookmark | null = null;
-        const seq = ++bookmarkMutationSeq;
         const resolvedExpectedHash = expectedFileHash ?? getDocumentVersion(documentId).fileHash;
         const targetVersionKey = bookmarkVersionKey(documentId, anchor, resolvedExpectedHash);
-        // Drain any in-flight delete for the same versioned location so a quick
-        // delete -> re-create never collides with the old row or gets wiped by a late delete (#181).
-        while (pendingBookmarkDeletesByKey.has(targetVersionKey)) {
-          await pendingBookmarkDeletesByKey.get(targetVersionKey);
-        }
-        await guarded(async () => {
-          const saved = await backend.createBookmark({
-            documentId,
-            anchor,
-            label: label ?? null,
-            expectedFileHash: resolvedExpectedHash,
+        return enqueueBookmarkWrite(targetVersionKey, async () => {
+          let created: Bookmark | null = null;
+          await guarded(async () => {
+            const saved = await backend.createBookmark({
+              documentId,
+              anchor,
+              label: label ?? null,
+              expectedFileHash: resolvedExpectedHash,
+            });
+            created = saved;
+            latestBookmarkSnapshotById.set(saved.id, saved);
+            if ((pendingBookmarkDeleteCountById.get(saved.id) ?? 0) > 0) {
+              return;
+            }
+            set((state) => {
+              const exists = state.bookmarks.some((candidate) => candidate.id === saved.id);
+              return {
+                bookmarks: exists
+                  ? state.bookmarks.map((candidate) =>
+                      candidate.id === saved.id ? saved : candidate,
+                    )
+                  : [...state.bookmarks, saved],
+              };
+            });
           });
-          created = saved;
-          const versionKey = bookmarkVersionKey(
-            saved.documentId,
-            saved.anchor,
-            saved.sourceFileHash,
-          );
-          if (
-            (bookmarkCommittedSeqById.get(saved.id) ?? 0) > seq ||
-            (bookmarkCommittedSeqByKey.get(versionKey) ?? 0) > seq
-          ) {
-            return;
-          }
-          bookmarkCommittedSeqById.set(saved.id, seq);
-          bookmarkCommittedSeqByKey.set(versionKey, seq);
-          set((state) => {
-            const exists = state.bookmarks.some((candidate) => candidate.id === saved.id);
-            return {
-              bookmarks: exists
-                ? state.bookmarks.map((candidate) =>
-                    candidate.id === saved.id ? saved : candidate,
-                  )
-                : [...state.bookmarks, saved],
-            };
-          });
+          return created;
         });
-        return created;
       },
 
       async removeBookmark(bookmarkId) {
         const removed = get().bookmarks.find((bookmark) => bookmark.id === bookmarkId);
         if (!removed) return;
-        const seq = ++bookmarkMutationSeq;
         const versionKey = bookmarkVersionKey(
           removed.documentId,
           removed.anchor,
           removed.sourceFileHash,
         );
-        const prevIdSeq = bookmarkCommittedSeqById.get(removed.id);
-        const prevKeySeq = bookmarkCommittedSeqByKey.get(versionKey);
-        const priorKeyDelete = pendingBookmarkDeletesByKey.get(versionKey);
-        bookmarkCommittedSeqById.set(removed.id, seq);
-        bookmarkCommittedSeqByKey.set(versionKey, seq);
+        deletedBookmarkVersionKeyById.set(bookmarkId, versionKey);
+        pendingBookmarkDeleteCountById.set(
+          bookmarkId,
+          (pendingBookmarkDeleteCountById.get(bookmarkId) ?? 0) + 1,
+        );
         set((state) => ({
           bookmarks: state.bookmarks.filter((bookmark) => bookmark.id !== bookmarkId),
           anchorVerificationByDocumentId: stripIdFromVerificationReport(
@@ -4154,75 +4153,70 @@ export function createStudySyncStore(backend: StudyBackend) {
             bookmarkId,
           ),
         }));
-        const deleting = guarded(
-          async () => {
-            if (priorKeyDelete) await priorKeyDelete;
-            await backend.deleteBookmark(bookmarkId);
-          },
-          () => {
-            if (bookmarkCommittedSeqById.get(removed.id) === seq) {
-              if (prevIdSeq === undefined) bookmarkCommittedSeqById.delete(removed.id);
-              else bookmarkCommittedSeqById.set(removed.id, prevIdSeq);
+        await enqueueBookmarkWrite(versionKey, async () => {
+          let succeeded = false;
+          try {
+            await guarded(
+              async () => {
+                await backend.deleteBookmark(bookmarkId);
+                succeeded = true;
+              },
+              () => {
+                const restoreSnapshot = latestBookmarkSnapshotById.get(bookmarkId) ?? removed;
+                set((state) => ({
+                  bookmarks: state.bookmarks.some(
+                    (candidate) => candidate.id === restoreSnapshot.id,
+                  )
+                    ? state.bookmarks
+                    : [...state.bookmarks, restoreSnapshot],
+                }));
+              },
+            );
+          } finally {
+            const remaining = (pendingBookmarkDeleteCountById.get(bookmarkId) ?? 1) - 1;
+            if (remaining <= 0) pendingBookmarkDeleteCountById.delete(bookmarkId);
+            else pendingBookmarkDeleteCountById.set(bookmarkId, remaining);
+            if (succeeded) {
+              latestBookmarkSnapshotById.delete(bookmarkId);
+              set((state) =>
+                state.bookmarks.some((candidate) => candidate.id === bookmarkId)
+                  ? {
+                      bookmarks: state.bookmarks.filter((candidate) => candidate.id !== bookmarkId),
+                    }
+                  : state,
+              );
             }
-            if (bookmarkCommittedSeqByKey.get(versionKey) === seq) {
-              if (prevKeySeq === undefined) bookmarkCommittedSeqByKey.delete(versionKey);
-              else bookmarkCommittedSeqByKey.set(versionKey, prevKeySeq);
-            }
-            if ((bookmarkCommittedSeqById.get(removed.id) ?? 0) > seq) return;
-            set((state) => ({
-              bookmarks: state.bookmarks.some((candidate) => candidate.id === removed.id)
-                ? state.bookmarks
-                : [...state.bookmarks, removed],
-            }));
-          },
-        );
-        pendingBookmarkDeletes.set(bookmarkId, deleting);
-        pendingBookmarkDeletesByKey.set(versionKey, deleting);
-        try {
-          await deleting;
-        } finally {
-          if (pendingBookmarkDeletes.get(bookmarkId) === deleting) {
-            pendingBookmarkDeletes.delete(bookmarkId);
           }
-          if (pendingBookmarkDeletesByKey.get(versionKey) === deleting) {
-            pendingBookmarkDeletesByKey.delete(versionKey);
-          }
-        }
+        });
       },
 
       async restoreBookmark(bookmarkId) {
-        // Wait for an in-flight delete of this bookmark to settle before restoring (#181).
-        await pendingBookmarkDeletes.get(bookmarkId);
-        const alreadyPresent = get().bookmarks.find((candidate) => candidate.id === bookmarkId);
-        if (alreadyPresent) return alreadyPresent;
+        const executeRestore = async (): Promise<Bookmark | null> => {
+          const alreadyPresent = get().bookmarks.find((candidate) => candidate.id === bookmarkId);
+          if (alreadyPresent) return alreadyPresent;
 
-        const seq = ++bookmarkMutationSeq;
-        let restored: Bookmark | null = null;
-        await guarded(async () => {
-          const saved = await backend.restoreBookmark(bookmarkId);
-          restored = saved;
-          const versionKey = bookmarkVersionKey(
-            saved.documentId,
-            saved.anchor,
-            saved.sourceFileHash,
-          );
-          if (
-            (bookmarkCommittedSeqById.get(saved.id) ?? 0) > seq ||
-            (bookmarkCommittedSeqByKey.get(versionKey) ?? 0) > seq
-          ) {
-            const current = get().bookmarks.find((candidate) => candidate.id === saved.id);
-            if (current) restored = current;
-            return;
-          }
-          bookmarkCommittedSeqById.set(saved.id, seq);
-          bookmarkCommittedSeqByKey.set(versionKey, seq);
-          set((state) => ({
-            bookmarks: state.bookmarks.some((candidate) => candidate.id === saved.id)
-              ? state.bookmarks
-              : [...state.bookmarks, saved],
-          }));
-        });
-        return restored;
+          let restored: Bookmark | null = null;
+          await guarded(async () => {
+            const saved = await backend.restoreBookmark(bookmarkId);
+            restored = saved;
+            latestBookmarkSnapshotById.set(saved.id, saved);
+            if ((pendingBookmarkDeleteCountById.get(saved.id) ?? 0) > 0) {
+              return;
+            }
+            set((state) => ({
+              bookmarks: state.bookmarks.some((candidate) => candidate.id === saved.id)
+                ? state.bookmarks
+                : [...state.bookmarks, saved],
+            }));
+          });
+          return restored;
+        };
+
+        const versionKey = deletedBookmarkVersionKeyById.get(bookmarkId);
+        if (versionKey !== undefined) {
+          return enqueueBookmarkWrite(versionKey, executeRestore);
+        }
+        return executeRestore();
       },
 
       async toggleBookmark(documentId, anchor, label, expectedFileHash) {

@@ -5,6 +5,7 @@ import type { FileDropEvent, StudyBackend } from '@/lib/backend/types';
 import { documentDisplayName } from '@/lib/documentTitles';
 import {
   type Annotation,
+  type Bookmark,
   DEFAULT_PDF_LAYOUT,
   type PdfLayout,
   type ReaderSelection,
@@ -7648,143 +7649,274 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
       expect(state().bookmarks).toHaveLength(1);
     });
 
-    it('keeps newer bookmark label and anchor when a delayed restoreBookmark response resolves after a same-location create (#181)', async () => {
-      const base = createMemoryBackend({
-        library: {
-          '/books/bm-restore-race.txt': new TextEncoder().encode('alpha line\nbeta line\n'),
-        },
-      });
-      let releaseRestore: (() => void) | null = null;
-      let restoreCommittedResolve: (() => void) | null = null;
-      const restoreCommitted = new Promise<void>((resolve) => {
-        restoreCommittedResolve = resolve;
-      });
-      const backend = {
-        ...base,
-        async restoreBookmark(bookmarkId: string) {
-          const result = await base.restoreBookmark(bookmarkId);
-          restoreCommittedResolve?.();
-          await new Promise<void>((resolve) => {
-            releaseRestore = resolve;
+    it('serializes same-location bookmark create, delete, and restore across before-commit and after-commit pauses (#181)', async () => {
+      type PauseMode = 'before-commit' | 'after-commit';
+      type OpKind = 'create' | 'delete' | 'restore';
+
+      const createControlledSetup = async (fileName: string) => {
+        const base = createMemoryBackend({
+          library: {
+            [`/books/${fileName}`]: new TextEncoder().encode('alpha line\nbeta line\n'),
+          },
+        });
+        const events: string[] = [];
+        let pauseConfig: {
+          op: OpKind;
+          mode: PauseMode;
+          entered: () => void;
+          release: Promise<void>;
+        } | null = null;
+
+        const armPause = (op: OpKind, mode: PauseMode) => {
+          let enteredResolve!: () => void;
+          let releaseResolve!: () => void;
+          const entered = new Promise<void>((resolve) => {
+            enteredResolve = resolve;
           });
+          const release = new Promise<void>((resolve) => {
+            releaseResolve = resolve;
+          });
+          pauseConfig = { op, mode, entered: enteredResolve, release };
+          return { entered, release: releaseResolve };
+        };
+
+        const runWithPause = async <T>(
+          op: OpKind,
+          tag: string,
+          work: () => Promise<T>,
+        ): Promise<T> => {
+          events.push(`${op}:start:${tag}`);
+          const active = pauseConfig?.op === op ? pauseConfig : null;
+          if (active) pauseConfig = null;
+          if (active?.mode === 'before-commit') {
+            active.entered();
+            await active.release;
+          }
+          const result = await work();
+          if (active?.mode === 'after-commit') {
+            active.entered();
+            await active.release;
+          }
+          events.push(`${op}:end:${tag}`);
           return result;
-        },
+        };
+
+        const backend = {
+          ...base,
+          createBookmark: (input: Parameters<typeof base.createBookmark>[0]) =>
+            runWithPause('create', input.label ?? '', () => base.createBookmark(input)),
+          deleteBookmark: (bookmarkId: string) =>
+            runWithPause('delete', bookmarkId, () => base.deleteBookmark(bookmarkId)),
+          restoreBookmark: (bookmarkId: string) =>
+            runWithPause('restore', bookmarkId, () => base.restoreBookmark(bookmarkId)),
+        };
+
+        const store = createStudySyncStore(backend);
+        await store.getState().initialize();
+        await store.getState().openDocument();
+        const docId = store.getState().activeDocumentId as string;
+        const fileHash = store.getState().documents[0]!.fileHash;
+
+        const assertConsistent = async (
+          expected: readonly { id?: string; label: string; anchor: Bookmark['anchor'] }[],
+        ) => {
+          const live = store.getState().bookmarks;
+          const fromBackend = await base.listBookmarks();
+          const reopened = createStudySyncStore(base);
+          await reopened.getState().initialize();
+          const fromReopen = reopened.getState().bookmarks;
+
+          for (const list of [live, fromBackend, fromReopen]) {
+            expect(list).toHaveLength(expected.length);
+            expected.forEach((want, index) => {
+              const got = list[index]!;
+              if (want.id !== undefined) expect(got.id).toBe(want.id);
+              expect(got.label).toBe(want.label);
+              expect(got.anchor).toEqual(want.anchor);
+            });
+          }
+          expect(live).toEqual(fromBackend);
+          expect(fromReopen).toEqual(fromBackend);
+        };
+
+        return { store, base, docId, fileHash, events, armPause, assertConsistent };
       };
 
-      const store = createStudySyncStore(backend);
-      const state = () => store.getState();
-      await state().initialize();
-      await state().openDocument();
-      const docId = state().activeDocumentId as string;
-      const fileHash = state().documents[0]!.fileHash;
-      const anchor = {
+      const anchorA = {
         format: 'txt' as const,
         startByteOffset: 0,
         endByteOffset: 10,
         lineIndex: 0,
       };
-
-      const original = (await state().addBookmark(docId, anchor, 'Old Label', fileHash))!;
-      await state().removeBookmark(original.id);
-      expect(state().bookmarks).toHaveLength(0);
-
-      // Start restore: backend commits immediately, then pauses before returning.
-      const restorePromise = state().restoreBookmark(original.id);
-      await restoreCommitted;
-
-      // While restore's response is still in flight, create/update a bookmark at the same
-      // location with a newer label (updating the same backend record).
-      const updated = (await state().addBookmark(docId, anchor, 'New Label', fileHash))!;
-      expect(updated.id).toBe(original.id);
-      expect(updated.label).toBe('New Label');
-      expect(state().bookmarks.find((b) => b.id === original.id)?.label).toBe('New Label');
-
-      // Release the stale restore response; live store MUST keep the newer label & anchor.
-      releaseRestore!();
-      await restorePromise;
-
-      const live = state().bookmarks.find((b) => b.id === original.id);
-      expect(live?.label).toBe('New Label');
-      expect(live?.anchor).toEqual(anchor);
-
-      // Reopening in a fresh store MUST match the live store (newer label & anchor preserved).
-      const reopened = createStudySyncStore(base);
-      await reopened.getState().initialize();
-      const persisted = reopened.getState().bookmarks.find((b) => b.id === original.id);
-      expect(persisted?.label).toBe('New Label');
-      expect(persisted?.anchor).toEqual(anchor);
-    });
-
-    it('drains an in-flight deleteBookmark before creating a replacement bookmark at the same location (#181)', async () => {
-      const base = createMemoryBackend({
-        library: { '/books/bm-delete-create-race.txt': new TextEncoder().encode('alpha line\n') },
-      });
-      const events: string[] = [];
-      let releaseDelete!: () => void;
-      const deleteGate = new Promise<void>((resolve) => {
-        releaseDelete = resolve;
-      });
-      const backend = {
-        ...base,
-        async deleteBookmark(bookmarkId: string) {
-          events.push(`delete:start:${bookmarkId}`);
-          await deleteGate;
-          await base.deleteBookmark(bookmarkId);
-          events.push(`delete:end:${bookmarkId}`);
-        },
-        async createBookmark(input: Parameters<typeof base.createBookmark>[0]) {
-          events.push(`create:start:${input.label ?? ''}`);
-          const saved = await base.createBookmark(input);
-          events.push(`create:end:${saved.id}`);
-          return saved;
-        },
-      };
-
-      const store = createStudySyncStore(backend);
-      const state = () => store.getState();
-      await state().initialize();
-      await state().openDocument();
-      const docId = state().activeDocumentId as string;
-      const fileHash = state().documents[0]!.fileHash;
-      const anchor = {
+      // Same locationKey (lineIndex: 0, startByteOffset: 0), updated endByteOffset:
+      const anchorB = {
         format: 'txt' as const,
         startByteOffset: 0,
-        endByteOffset: 10,
+        endByteOffset: 5,
         lineIndex: 0,
       };
 
-      const original = (await state().addBookmark(docId, anchor, 'First Label', fileHash))!;
-      events.length = 0;
+      for (const mode of ['before-commit', 'after-commit'] as const) {
+        // 1. Two overlapping creates at the same location: 2nd waits for 1st so final label &
+        //    anchor match across live list, backend, and reopened store.
+        {
+          const { store, docId, fileHash, events, armPause, assertConsistent } =
+            await createControlledSetup(`two-creates-${mode}.txt`);
+          const pause = armPause('create', mode);
+          const firstPromise = store
+            .getState()
+            .addBookmark(docId, anchorA, 'First Label', fileHash);
+          await pause.entered;
+          const secondPromise = store
+            .getState()
+            .addBookmark(docId, anchorB, 'Second Label', fileHash);
+          await Promise.resolve();
+          await Promise.resolve();
+          expect(events).toEqual(['create:start:First Label']);
 
-      // Start deleting `original`, then immediately create a replacement at the same location.
-      const removePromise = state().removeBookmark(original.id);
-      const createPromise = state().addBookmark(docId, anchor, 'Replacement Label', fileHash);
+          pause.release();
+          const [first, second] = await Promise.all([firstPromise, secondPromise]);
+          expect(first?.id).toBeTruthy();
+          expect(second?.id).toBe(first?.id);
+          expect(events).toEqual([
+            'create:start:First Label',
+            'create:end:First Label',
+            'create:start:Second Label',
+            'create:end:Second Label',
+          ]);
+          await assertConsistent([{ id: first!.id, label: 'Second Label', anchor: anchorB }]);
+        }
 
-      // Yield microtasks: createBookmark MUST NOT start while deleteBookmark is still in flight.
-      await Promise.resolve();
-      await Promise.resolve();
-      expect(events).toEqual([`delete:start:${original.id}`]);
+        // 2. Create (updating an existing bookmark) followed by delete while create is paused:
+        //    delete runs strictly after create, leaving live list, backend, and reopen empty.
+        {
+          const { store, docId, fileHash, events, armPause, assertConsistent } =
+            await createControlledSetup(`create-then-delete-${mode}.txt`);
+          const existing = (await store
+            .getState()
+            .addBookmark(docId, anchorA, 'Initial Label', fileHash))!;
+          events.length = 0;
 
-      releaseDelete();
-      await removePromise;
-      const replacement = (await createPromise)!;
+          const pause = armPause('create', mode);
+          const updatePromise = store
+            .getState()
+            .addBookmark(docId, anchorB, 'Late Create Label', fileHash);
+          await pause.entered;
 
-      expect(replacement.id).not.toBe(original.id);
-      expect(replacement.label).toBe('Replacement Label');
-      expect(events).toEqual([
-        `delete:start:${original.id}`,
-        `delete:end:${original.id}`,
-        'create:start:Replacement Label',
-        `create:end:${replacement.id}`,
-      ]);
-      expect(state().bookmarks).toHaveLength(1);
-      expect(state().bookmarks[0]?.id).toBe(replacement.id);
-      expect(state().bookmarks[0]?.label).toBe('Replacement Label');
+          const deletePromise = store.getState().removeBookmark(existing.id);
+          expect(store.getState().bookmarks).toHaveLength(0);
+          await Promise.resolve();
+          await Promise.resolve();
+          expect(events).toEqual(['create:start:Late Create Label']);
 
-      const persisted = await base.listBookmarks();
-      expect(persisted).toHaveLength(1);
-      expect(persisted[0]?.id).toBe(replacement.id);
-      expect(persisted[0]?.label).toBe('Replacement Label');
+          pause.release();
+          await Promise.all([updatePromise, deletePromise]);
+          expect(events).toEqual([
+            'create:start:Late Create Label',
+            'create:end:Late Create Label',
+            `delete:start:${existing.id}`,
+            `delete:end:${existing.id}`,
+          ]);
+          await assertConsistent([]);
+        }
+
+        // 3. Delete followed by same-location recreate while delete is paused:
+        //    recreate waits for delete and creates a new record preserved everywhere.
+        {
+          const { store, docId, fileHash, events, armPause, assertConsistent } =
+            await createControlledSetup(`delete-then-create-${mode}.txt`);
+          const original = (await store
+            .getState()
+            .addBookmark(docId, anchorA, 'First Label', fileHash))!;
+          events.length = 0;
+
+          const pause = armPause('delete', mode);
+          const removePromise = store.getState().removeBookmark(original.id);
+          await pause.entered;
+          const createPromise = store
+            .getState()
+            .addBookmark(docId, anchorB, 'Replacement Label', fileHash);
+          await Promise.resolve();
+          await Promise.resolve();
+          expect(events).toEqual([`delete:start:${original.id}`]);
+
+          pause.release();
+          await removePromise;
+          const replacement = (await createPromise)!;
+          expect(replacement.id).not.toBe(original.id);
+          expect(events).toEqual([
+            `delete:start:${original.id}`,
+            `delete:end:${original.id}`,
+            'create:start:Replacement Label',
+            'create:end:Replacement Label',
+          ]);
+          await assertConsistent([
+            { id: replacement.id, label: 'Replacement Label', anchor: anchorB },
+          ]);
+        }
+
+        // 4a. Restore paused followed by same-location create:
+        //     create waits for restore and updates the restored record to the newer label & anchor.
+        {
+          const { store, docId, fileHash, events, armPause, assertConsistent } =
+            await createControlledSetup(`restore-then-create-${mode}.txt`);
+          const original = (await store
+            .getState()
+            .addBookmark(docId, anchorA, 'Old Label', fileHash))!;
+          await store.getState().removeBookmark(original.id);
+          events.length = 0;
+
+          const pause = armPause('restore', mode);
+          const restorePromise = store.getState().restoreBookmark(original.id);
+          await pause.entered;
+          const createPromise = store.getState().addBookmark(docId, anchorB, 'New Label', fileHash);
+          await Promise.resolve();
+          await Promise.resolve();
+          expect(events).toEqual([`restore:start:${original.id}`]);
+
+          pause.release();
+          await restorePromise;
+          const updated = (await createPromise)!;
+          expect(updated.id).toBe(original.id);
+          expect(events).toEqual([
+            `restore:start:${original.id}`,
+            `restore:end:${original.id}`,
+            'create:start:New Label',
+            'create:end:New Label',
+          ]);
+          await assertConsistent([{ id: original.id, label: 'New Label', anchor: anchorB }]);
+        }
+
+        // 4b. Create paused followed by restore of a previously deleted bookmark at the same location:
+        //     restore runs after create, hits conflict, and preserves the newly created bookmark.
+        {
+          const { store, docId, fileHash, events, armPause, assertConsistent } =
+            await createControlledSetup(`create-then-restore-conflict-${mode}.txt`);
+          const original = (await store
+            .getState()
+            .addBookmark(docId, anchorA, 'Old Label', fileHash))!;
+          await store.getState().removeBookmark(original.id);
+          events.length = 0;
+
+          const pause = armPause('create', mode);
+          const createPromise = store
+            .getState()
+            .addBookmark(docId, anchorB, 'Fresh Label', fileHash);
+          await pause.entered;
+          const restorePromise = store.getState().restoreBookmark(original.id);
+          await Promise.resolve();
+          await Promise.resolve();
+          expect(events).toEqual(['create:start:Fresh Label']);
+
+          pause.release();
+          const created = (await createPromise)!;
+          const restored = await restorePromise;
+          expect(created.id).not.toBe(original.id);
+          expect(restored).toBeNull();
+          expect(store.getState().error).toMatch(/already exists/i);
+          await assertConsistent([{ id: created.id, label: 'Fresh Label', anchor: anchorB }]);
+        }
+      }
     });
   });
 });
