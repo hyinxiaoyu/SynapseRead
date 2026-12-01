@@ -4,23 +4,33 @@
 //! any referenced rectangle-capture PNGs in a sibling `<stem>.assets/` folder)
 //! strictly to the path chosen in the native save panel (ADR 0001).
 //!
-//! ## Commit order and failure recovery
+//! ## Commit order and non-destructive failure recovery
 //!
 //! Standard filesystems do not provide multi-file atomic transactions across a
-//! `.md` file and a sibling `.assets/` directory. To protect existing user data
-//! when overwriting an earlier export, we use a staged commit sequence:
-//! 1. Stage all referenced capture PNGs into a unique sibling directory
-//!    (`.synapse-export-assets-<uuid>`).
-//! 2. Stage the Markdown document into a unique, exclusively created temp file
+//! `.md` file and a sibling `<stem>.assets/` directory. To protect existing user
+//! data (including user-added files or nested folders inside `<stem>.assets/`)
+//! on both successful overwrites and failed exports, we use a non-destructive
+//! staged commit sequence:
+//! 1. Pre-flight check `<stem>.assets/` via `symlink_metadata`: refuse symbolic
+//!    links or non-directory entries before writing anything.
+//! 2. Stage all referenced capture PNGs into a unique sibling directory
+//!    (`.synapse-export-assets-<uuid>`). For any capture whose target filename
+//!    already exists in `<stem>.assets/`, compare bytes: identical bytes are
+//!    reused idempotently without overwriting; different bytes (or a symlink /
+//!    non-file) abort the export before touching any existing file.
+//! 3. Stage the Markdown document into a unique, exclusively created temp file
 //!    (`.synapse-export-md-<uuid>.tmp`, opened with `create_new(true)`).
-//! 3. If any staging step fails, only this operation's unique staging artifacts
-//!    are removed; any pre-existing `.md` and `<stem>.assets/` are untouched.
-//! 4. Publish assets first (moving any pre-existing `<stem>.assets/` aside to a
-//!    unique backup directory), then atomically rename the staged Markdown file
-//!    into place.
-//! 5. If publishing the Markdown file fails, roll back `<stem>.assets/` from
-//!    its backup (or remove the newly published directory if none existed).
-//! 6. Once the Markdown file is published, remove the backup directory.
+//! 4. Publish newly staged assets into `<stem>.assets/` one by one (creating
+//!    `<stem>.assets/` only if it did not exist; never moving, wiping, or
+//!    recursively deleting pre-existing user directories).
+//! 5. Publish the final Markdown file by renaming the staged `.md` into place.
+//! 6. If step 4 or step 5 fails, roll back only the files newly installed by
+//!    this export (and non-recursively remove `<stem>.assets/` only if this
+//!    export created it). Rollback errors are never silently ignored: the
+//!    returned error distinguishes the original publish error from the rollback
+//!    error without leaking host filesystem paths (ADR 0001).
+//! 7. Normal staging temp file/directory cleanup remains best-effort via RAII
+//!    guards scoped strictly to this export's unique UUID names.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -519,7 +529,7 @@ impl Drop for TempFileGuard {
     }
 }
 
-/// Removes only its own uniquely named temporary directory on drop unless disarmed.
+/// Removes only its own uniquely named temporary directory on drop.
 struct TempDirGuard {
     path: Option<PathBuf>,
 }
@@ -531,10 +541,6 @@ impl TempDirGuard {
 
     fn path(&self) -> &Path {
         self.path.as_deref().unwrap_or_else(|| Path::new(""))
-    }
-
-    fn disarm(&mut self) {
-        self.path = None;
     }
 }
 
@@ -580,43 +586,125 @@ fn create_unique_temp_dir(parent: &Path, prefix: &str) -> io::Result<TempDirGuar
     ))
 }
 
-fn allocate_unique_backup_dir_path(parent: &Path, prefix: &str) -> io::Result<PathBuf> {
-    for _ in 0..MAX_TEMP_CREATE_ATTEMPTS {
-        let candidate = parent.join(format!(".{prefix}-{}", Uuid::new_v4().simple()));
-        if !candidate.exists() {
-            return Ok(candidate);
+pub(crate) trait ExportFsOps {
+    fn copy_capture(&mut self, src: &Path, dst: &Path) -> io::Result<()>;
+    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()>;
+    fn remove_file(&mut self, path: &Path) -> io::Result<()>;
+    fn remove_dir(&mut self, path: &Path) -> io::Result<()>;
+}
+
+struct RealExportFsOps;
+
+impl ExportFsOps for RealExportFsOps {
+    fn copy_capture(&mut self, src: &Path, dst: &Path) -> io::Result<()> {
+        fs::copy(src, dst).map(|_| ())
+    }
+
+    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        fs::rename(from, to)
+    }
+
+    fn remove_file(&mut self, path: &Path) -> io::Result<()> {
+        fs::remove_file(path)
+    }
+
+    fn remove_dir(&mut self, path: &Path) -> io::Result<()> {
+        fs::remove_dir(path)
+    }
+}
+
+enum StagedAsset {
+    InstallNew { staged: PathBuf, target: PathBuf },
+    AlreadyIdentical,
+}
+
+fn inspect_assets_dir(assets_dir: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(assets_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "export assets path is a symbolic link",
+                ));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "export assets path is occupied by a non-directory entry",
+                ));
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+fn rollback_newly_published_assets<Ops: ExportFsOps>(
+    ops: &mut Ops,
+    published_files: &[PathBuf],
+    created_assets_dir: Option<&Path>,
+) -> Option<io::Error> {
+    let mut first_err: Option<io::Error> = None;
+    for file in published_files.iter().rev() {
+        if let Err(err) = ops.remove_file(file)
+            && err.kind() != io::ErrorKind::NotFound
+            && first_err.is_none()
+        {
+            first_err = Some(err);
         }
     }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "could not allocate a unique backup directory path",
-    ))
+    if let Some(dir) = created_assets_dir
+        && let Err(err) = ops.remove_dir(dir)
+        && err.kind() != io::ErrorKind::NotFound
+        && first_err.is_none()
+    {
+        first_err = Some(err);
+    }
+    first_err
+}
+
+fn format_publish_error(
+    phase: &str,
+    publish_err: io::Error,
+    rollback_err: Option<io::Error>,
+) -> crate::CoreError {
+    match rollback_err {
+        None => crate::CoreError::Io(io::Error::new(
+            publish_err.kind(),
+            format!("{phase} failed ({:?})", publish_err.kind()),
+        )),
+        Some(rb_err) => crate::CoreError::Io(io::Error::new(
+            publish_err.kind(),
+            format!(
+                "{phase} failed ({:?}); rollback of newly written export assets also failed ({:?})",
+                publish_err.kind(),
+                rb_err.kind()
+            ),
+        )),
+    }
 }
 
 impl Database {
     /// Exports a notebook as one Markdown file at `destination`, staging any
     /// referenced rectangle-capture PNGs into a unique sibling directory before
-    /// publishing `<stem>.assets/` and then atomically renaming the staged
-    /// Markdown file into `destination`.
+    /// non-destructively publishing them into `<stem>.assets/` and renaming the
+    /// staged Markdown file into `destination`.
     pub fn export_notebook_markdown(
         &self,
         notebook_id: &str,
         destination: &Path,
     ) -> CoreResult<MarkdownExportResult> {
-        self.export_notebook_markdown_with_copier(notebook_id, destination, |src, dst| {
-            fs::copy(src, dst).map(|_| ())
-        })
+        let mut ops = RealExportFsOps;
+        self.export_notebook_markdown_with_ops(notebook_id, destination, &mut ops)
     }
 
-    pub(crate) fn export_notebook_markdown_with_copier<F>(
+    pub(crate) fn export_notebook_markdown_with_ops<Ops: ExportFsOps>(
         &self,
         notebook_id: &str,
         destination: &Path,
-        mut copy_capture: F,
-    ) -> CoreResult<MarkdownExportResult>
-    where
-        F: FnMut(&Path, &Path) -> io::Result<()>,
-    {
+        ops: &mut Ops,
+    ) -> CoreResult<MarkdownExportResult> {
         let graph = self.load_notebook_graph(notebook_id)?;
         let documents = self.list_documents()?;
         let asset_dir_name = asset_dir_name_for(destination);
@@ -634,21 +722,61 @@ impl Database {
             .unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent)?;
 
-        // 1. Stage all capture PNGs into a unique sibling directory before touching
-        //    any pre-existing destination `.md` or `<stem>.assets/` directory.
+        let final_assets_dir = parent.join(&asset_dir_name);
+        let mut assets_dir_existed = false;
+
+        // 1. Pre-flight validate `<stem>.assets/` (no symlinks, no regular-file collision)
+        //    and stage all capture PNGs into a unique sibling directory before touching
+        //    any pre-existing destination `.md` or `<stem>.assets/` entry.
         let mut capture_count = 0usize;
-        let mut staged_assets_guard: Option<TempDirGuard> = None;
+        let _staged_assets_guard: Option<TempDirGuard>;
+        let mut staged_assets: Vec<StagedAsset> = Vec::new();
+
         if !rendered.captures.is_empty()
             && let Some(store) = self.captures.as_ref()
         {
+            assets_dir_existed = inspect_assets_dir(&final_assets_dir)?;
             let guard = create_unique_temp_dir(parent, "synapse-export-assets")?;
             for capture in &rendered.captures {
                 let source = store.resolve(&capture.source_relative_path);
-                let target = guard.path().join(&capture.export_file_name);
-                copy_capture(&source, &target)?;
+                let staged_path = guard.path().join(&capture.export_file_name);
+                ops.copy_capture(&source, &staged_path)?;
+
+                let target_path = final_assets_dir.join(&capture.export_file_name);
+                if assets_dir_existed {
+                    match fs::symlink_metadata(&target_path) {
+                        Ok(meta) => {
+                            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                                return Err(crate::CoreError::Io(io::Error::new(
+                                    io::ErrorKind::AlreadyExists,
+                                    "export assets directory contains a conflicting non-file entry",
+                                )));
+                            }
+                            let existing_bytes = fs::read(&target_path)?;
+                            let staged_bytes = fs::read(&staged_path)?;
+                            if existing_bytes == staged_bytes {
+                                staged_assets.push(StagedAsset::AlreadyIdentical);
+                                capture_count += 1;
+                                continue;
+                            }
+                            return Err(crate::CoreError::Io(io::Error::new(
+                                io::ErrorKind::AlreadyExists,
+                                "export assets directory already contains a different file with the same name",
+                            )));
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+                staged_assets.push(StagedAsset::InstallNew {
+                    staged: staged_path,
+                    target: target_path,
+                });
                 capture_count += 1;
             }
-            staged_assets_guard = Some(guard);
+            _staged_assets_guard = Some(guard);
+        } else {
+            _staged_assets_guard = None;
         }
 
         // 2. Stage the Markdown document into a unique, exclusively created temp file.
@@ -658,44 +786,90 @@ impl Database {
         staged_md_file.flush()?;
         drop(staged_md_file);
 
-        // 3. Publish staged assets before publishing the final Markdown file,
-        //    backing up any existing `<stem>.assets/` so overwrite failures restore it.
-        let final_assets_dir = parent.join(&asset_dir_name);
-        let mut backup_assets_dir: Option<PathBuf> = None;
-        let mut published_new_assets = false;
+        // 3. Publish newly staged assets non-destructively into `<stem>.assets/`.
+        //    Existing user files and nested folders inside `<stem>.assets/` are never
+        //    moved, overwritten, or deleted.
+        let needs_new_files = staged_assets
+            .iter()
+            .any(|asset| matches!(asset, StagedAsset::InstallNew { .. }));
+        let mut created_assets_dir = false;
+        let mut published_files: Vec<PathBuf> = Vec::new();
 
-        if let Some(mut assets_guard) = staged_assets_guard {
-            if final_assets_dir.exists() {
-                let backup = allocate_unique_backup_dir_path(parent, "synapse-export-backup")?;
-                fs::rename(&final_assets_dir, &backup)?;
-                backup_assets_dir = Some(backup);
+        if needs_new_files {
+            if !assets_dir_existed {
+                fs::create_dir(&final_assets_dir)?;
+                created_assets_dir = true;
+            } else {
+                // Re-verify immediately before publishing that `<stem>.assets/` is still a real dir.
+                inspect_assets_dir(&final_assets_dir)?;
             }
-            if let Err(err) = fs::rename(assets_guard.path(), &final_assets_dir) {
-                if let Some(backup) = backup_assets_dir.take() {
-                    let _ = fs::rename(backup, &final_assets_dir);
+
+            for asset in staged_assets {
+                let StagedAsset::InstallNew { staged, target } = asset else {
+                    continue;
+                };
+                match fs::symlink_metadata(&target) {
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Ok(_) => {
+                        let conflict = io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            "export asset target appeared concurrently",
+                        );
+                        let rb_err = rollback_newly_published_assets(
+                            ops,
+                            &published_files,
+                            created_assets_dir.then_some(final_assets_dir.as_path()),
+                        );
+                        return Err(format_publish_error(
+                            "publishing export assets",
+                            conflict,
+                            rb_err,
+                        ));
+                    }
+                    Err(err) => {
+                        let rb_err = rollback_newly_published_assets(
+                            ops,
+                            &published_files,
+                            created_assets_dir.then_some(final_assets_dir.as_path()),
+                        );
+                        return Err(format_publish_error(
+                            "publishing export assets",
+                            err,
+                            rb_err,
+                        ));
+                    }
                 }
-                return Err(err.into());
+                if let Err(err) = ops.rename(&staged, &target) {
+                    let rb_err = rollback_newly_published_assets(
+                        ops,
+                        &published_files,
+                        created_assets_dir.then_some(final_assets_dir.as_path()),
+                    );
+                    return Err(format_publish_error(
+                        "publishing export assets",
+                        err,
+                        rb_err,
+                    ));
+                }
+                published_files.push(target);
             }
-            assets_guard.disarm();
-            published_new_assets = true;
         }
 
-        // 4. Publish the final Markdown file. If this fails, roll back `<stem>.assets/`.
-        if let Err(err) = fs::rename(staged_md_guard.path(), destination) {
-            if published_new_assets {
-                let _ = fs::remove_dir_all(&final_assets_dir);
-                if let Some(backup) = backup_assets_dir.take() {
-                    let _ = fs::rename(backup, &final_assets_dir);
-                }
-            }
-            return Err(err.into());
+        // 4. Publish the final Markdown file. On failure, roll back only the files
+        //    newly added by this export and surface any rollback error explicitly.
+        if let Err(err) = ops.rename(staged_md_guard.path(), destination) {
+            let rb_err = rollback_newly_published_assets(
+                ops,
+                &published_files,
+                created_assets_dir.then_some(final_assets_dir.as_path()),
+            );
+            return Err(format_publish_error(
+                "publishing Markdown export",
+                err,
+                rb_err,
+            ));
         }
         staged_md_guard.disarm();
-
-        // 5. Best-effort cleanup of any replaced `<stem>.assets/` backup after publish.
-        if let Some(backup) = backup_assets_dir {
-            let _ = fs::remove_dir_all(backup);
-        }
 
         Ok(MarkdownExportResult {
             card_count: rendered.card_count,
@@ -1089,15 +1263,30 @@ mod tests {
         .unwrap();
 
         // Fail on the second capture copy during overwrite export.
-        let mut copies = 0usize;
-        let err = db
-            .export_notebook_markdown_with_copier(&nb.id, &dest, |src, dst| {
-                copies += 1;
-                if copies == 2 {
+        struct FailOnSecondCopy {
+            copies: usize,
+        }
+        impl ExportFsOps for FailOnSecondCopy {
+            fn copy_capture(&mut self, src: &Path, dst: &Path) -> io::Result<()> {
+                self.copies += 1;
+                if self.copies == 2 {
                     return Err(io::Error::new(io::ErrorKind::PermissionDenied, "disk full"));
                 }
                 fs::copy(src, dst).map(|_| ())
-            })
+            }
+            fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+                fs::rename(from, to)
+            }
+            fn remove_file(&mut self, path: &Path) -> io::Result<()> {
+                fs::remove_file(path)
+            }
+            fn remove_dir(&mut self, path: &Path) -> io::Result<()> {
+                fs::remove_dir(path)
+            }
+        }
+        let mut ops = FailOnSecondCopy { copies: 0 };
+        let err = db
+            .export_notebook_markdown_with_ops(&nb.id, &dest, &mut ops)
             .unwrap_err();
         assert_eq!(err.code(), "io");
 
@@ -1199,6 +1388,123 @@ mod tests {
             },
         )
         .unwrap();
+        let created = db
+            .create_excerpt(&CreateExcerptInput {
+                document_id: doc.id.clone(),
+                notebook_id: nb.id.clone(),
+                anchor: AnchorLocation::Pdf {
+                    page_index: 0,
+                    rects: vec![NormalizedRect {
+                        x: 0.1,
+                        y: 0.1,
+                        width: 0.3,
+                        height: 0.2,
+                    }],
+                    page_spans: None,
+                },
+                excerpt_text: None,
+                excerpt_image_png: Some(STANDARD.encode(TINY_PNG)),
+                color: "#fde047".to_owned(),
+                location_label: Some("Page 1".to_owned()),
+                expected_file_hash: Some(doc.file_hash.clone()),
+                parent_node_id: None,
+                pos_x: 0.0,
+                pos_y: 100.0,
+            })
+            .unwrap();
+
+        // Make `destination` a pre-existing directory so renaming staged `.md` onto it fails,
+        // and seed an existing `blocked.assets/existing.png` that must survive while the newly
+        // published capture PNG is rolled back.
+        let export_dir = tempfile::tempdir().unwrap();
+        let dest = export_dir.path().join("blocked.md");
+        fs::create_dir(&dest).unwrap();
+        let existing_assets = export_dir.path().join("blocked.assets");
+        fs::create_dir(&existing_assets).unwrap();
+        let sentinel = existing_assets.join("existing.png");
+        fs::write(&sentinel, b"sentinel").unwrap();
+
+        let err = db.export_notebook_markdown(&nb.id, &dest).unwrap_err();
+        assert_eq!(err.code(), "io");
+        assert_eq!(fs::read(&sentinel).unwrap(), b"sentinel");
+        assert!(
+            !existing_assets
+                .join(format!("{}.png", created.annotation.id))
+                .exists()
+        );
+        assert!(dest.is_dir());
+    }
+
+    #[test]
+    fn overwrite_export_preserves_existing_user_files_and_nested_directories_in_assets() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("synapse.db")).unwrap();
+        let book_path = dir.path().join("book.pdf");
+        fs::write(&book_path, b"%PDF-1.7\n").unwrap();
+        let doc = db.register_document(&book_path).unwrap();
+        let nb = db.create_notebook("User Assets Study").unwrap();
+        let created = db
+            .create_excerpt(&CreateExcerptInput {
+                document_id: doc.id.clone(),
+                notebook_id: nb.id.clone(),
+                anchor: AnchorLocation::Pdf {
+                    page_index: 0,
+                    rects: vec![NormalizedRect {
+                        x: 0.1,
+                        y: 0.1,
+                        width: 0.3,
+                        height: 0.2,
+                    }],
+                    page_spans: None,
+                },
+                excerpt_text: None,
+                excerpt_image_png: Some(STANDARD.encode(TINY_PNG)),
+                color: "#fde047".to_owned(),
+                location_label: Some("Page 1".to_owned()),
+                expected_file_hash: Some(doc.file_hash.clone()),
+                parent_node_id: None,
+                pos_x: 0.0,
+                pos_y: 0.0,
+            })
+            .unwrap();
+
+        let export_dir = tempfile::tempdir().unwrap();
+        let dest = export_dir.path().join("notes.md");
+        fs::write(&dest, "old markdown").unwrap();
+        let assets_dir = export_dir.path().join("notes.assets");
+        let nested_dir = assets_dir.join("diagrams").join("2026");
+        fs::create_dir_all(&nested_dir).unwrap();
+        let user_file = assets_dir.join("user-sketch.png");
+        let nested_file = nested_dir.join("architecture.svg");
+        fs::write(&user_file, b"my own diagram").unwrap();
+        fs::write(&nested_file, b"<svg/>").unwrap();
+
+        let summary = db.export_notebook_markdown(&nb.id, &dest).unwrap();
+        assert_eq!(summary.capture_count, 1);
+
+        // New capture is published, while user files and nested folders remain untouched.
+        assert_eq!(
+            fs::read(assets_dir.join(format!("{}.png", created.annotation.id))).unwrap(),
+            TINY_PNG
+        );
+        assert_eq!(fs::read(&user_file).unwrap(), b"my own diagram");
+        assert_eq!(fs::read(&nested_file).unwrap(), b"<svg/>");
+
+        // Re-exporting the same notebook is idempotent and keeps all user files intact.
+        let summary_again = db.export_notebook_markdown(&nb.id, &dest).unwrap();
+        assert_eq!(summary_again.capture_count, 1);
+        assert_eq!(fs::read(&user_file).unwrap(), b"my own diagram");
+        assert_eq!(fs::read(&nested_file).unwrap(), b"<svg/>");
+    }
+
+    #[test]
+    fn export_fails_safely_when_assets_path_is_a_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("synapse.db")).unwrap();
+        let book_path = dir.path().join("book.pdf");
+        fs::write(&book_path, b"%PDF-1.7\n").unwrap();
+        let doc = db.register_document(&book_path).unwrap();
+        let nb = db.create_notebook("File Collision Study").unwrap();
         db.create_excerpt(&CreateExcerptInput {
             document_id: doc.id.clone(),
             notebook_id: nb.id.clone(),
@@ -1219,24 +1525,215 @@ mod tests {
             expected_file_hash: Some(doc.file_hash.clone()),
             parent_node_id: None,
             pos_x: 0.0,
-            pos_y: 100.0,
+            pos_y: 0.0,
         })
         .unwrap();
 
-        // Make `destination` a pre-existing directory so renaming staged `.md` onto it fails,
-        // and seed an existing `blocked.assets/existing.png` that must be restored on rollback.
         let export_dir = tempfile::tempdir().unwrap();
-        let dest = export_dir.path().join("blocked.md");
-        fs::create_dir(&dest).unwrap();
-        let existing_assets = export_dir.path().join("blocked.assets");
-        fs::create_dir(&existing_assets).unwrap();
-        let sentinel = existing_assets.join("existing.png");
-        fs::write(&sentinel, b"sentinel").unwrap();
+        let dest = export_dir.path().join("report.md");
+        fs::write(&dest, "existing report").unwrap();
+        let assets_path = export_dir.path().join("report.assets");
+        fs::write(&assets_path, b"user regular file").unwrap();
 
         let err = db.export_notebook_markdown(&nb.id, &dest).unwrap_err();
         assert_eq!(err.code(), "io");
-        assert_eq!(fs::read(&sentinel).unwrap(), b"sentinel");
-        assert!(dest.is_dir());
+        assert!(
+            !err.to_string()
+                .contains(&export_dir.path().to_string_lossy().to_string())
+        );
+        assert_eq!(fs::read(&assets_path).unwrap(), b"user regular file");
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "existing report");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_refuses_symlinked_assets_directory_without_modifying_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("synapse.db")).unwrap();
+        let book_path = dir.path().join("book.pdf");
+        fs::write(&book_path, b"%PDF-1.7\n").unwrap();
+        let doc = db.register_document(&book_path).unwrap();
+        let nb = db.create_notebook("Symlink Study").unwrap();
+        db.create_excerpt(&CreateExcerptInput {
+            document_id: doc.id.clone(),
+            notebook_id: nb.id.clone(),
+            anchor: AnchorLocation::Pdf {
+                page_index: 0,
+                rects: vec![NormalizedRect {
+                    x: 0.1,
+                    y: 0.1,
+                    width: 0.3,
+                    height: 0.2,
+                }],
+                page_spans: None,
+            },
+            excerpt_text: None,
+            excerpt_image_png: Some(STANDARD.encode(TINY_PNG)),
+            color: "#fde047".to_owned(),
+            location_label: Some("Page 1".to_owned()),
+            expected_file_hash: Some(doc.file_hash.clone()),
+            parent_node_id: None,
+            pos_x: 0.0,
+            pos_y: 0.0,
+        })
+        .unwrap();
+
+        let external_dir = tempfile::tempdir().unwrap();
+        let external_file = external_dir.path().join("do-not-touch.txt");
+        fs::write(&external_file, b"important").unwrap();
+
+        let export_dir = tempfile::tempdir().unwrap();
+        let dest = export_dir.path().join("linked.md");
+        fs::write(&dest, "original markdown").unwrap();
+        symlink(external_dir.path(), export_dir.path().join("linked.assets")).unwrap();
+
+        let err = db.export_notebook_markdown(&nb.id, &dest).unwrap_err();
+        assert_eq!(err.code(), "io");
+        assert!(
+            !err.to_string()
+                .contains(&export_dir.path().to_string_lossy().to_string())
+        );
+        assert_eq!(fs::read(&external_file).unwrap(), b"important");
+        assert_eq!(fs::read_dir(external_dir.path()).unwrap().count(), 1);
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "original markdown");
+    }
+
+    #[test]
+    fn export_refuses_to_silently_overwrite_conflicting_file_with_same_asset_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("synapse.db")).unwrap();
+        let book_path = dir.path().join("book.pdf");
+        fs::write(&book_path, b"%PDF-1.7\n").unwrap();
+        let doc = db.register_document(&book_path).unwrap();
+        let nb = db.create_notebook("Name Conflict Study").unwrap();
+        let created = db
+            .create_excerpt(&CreateExcerptInput {
+                document_id: doc.id.clone(),
+                notebook_id: nb.id.clone(),
+                anchor: AnchorLocation::Pdf {
+                    page_index: 0,
+                    rects: vec![NormalizedRect {
+                        x: 0.1,
+                        y: 0.1,
+                        width: 0.3,
+                        height: 0.2,
+                    }],
+                    page_spans: None,
+                },
+                excerpt_text: None,
+                excerpt_image_png: Some(STANDARD.encode(TINY_PNG)),
+                color: "#fde047".to_owned(),
+                location_label: Some("Page 1".to_owned()),
+                expected_file_hash: Some(doc.file_hash.clone()),
+                parent_node_id: None,
+                pos_x: 0.0,
+                pos_y: 0.0,
+            })
+            .unwrap();
+
+        let export_dir = tempfile::tempdir().unwrap();
+        let dest = export_dir.path().join("conflict.md");
+        fs::write(&dest, "original markdown").unwrap();
+        let assets_dir = export_dir.path().join("conflict.assets");
+        fs::create_dir(&assets_dir).unwrap();
+        let conflicting = assets_dir.join(format!("{}.png", created.annotation.id));
+        fs::write(&conflicting, b"user modified image").unwrap();
+
+        let err = db.export_notebook_markdown(&nb.id, &dest).unwrap_err();
+        assert_eq!(err.code(), "io");
+        assert!(
+            !err.to_string()
+                .contains(&export_dir.path().to_string_lossy().to_string())
+        );
+        assert_eq!(fs::read(&conflicting).unwrap(), b"user modified image");
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "original markdown");
+    }
+
+    #[test]
+    fn rollback_failure_distinguishes_publish_and_rollback_errors_without_leaking_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("synapse.db")).unwrap();
+        let book_path = dir.path().join("book.pdf");
+        fs::write(&book_path, b"%PDF-1.7\n").unwrap();
+        let doc = db.register_document(&book_path).unwrap();
+        let nb = db.create_notebook("Rollback Error Study").unwrap();
+        db.create_excerpt(&CreateExcerptInput {
+            document_id: doc.id.clone(),
+            notebook_id: nb.id.clone(),
+            anchor: AnchorLocation::Pdf {
+                page_index: 0,
+                rects: vec![NormalizedRect {
+                    x: 0.1,
+                    y: 0.1,
+                    width: 0.3,
+                    height: 0.2,
+                }],
+                page_spans: None,
+            },
+            excerpt_text: None,
+            excerpt_image_png: Some(STANDARD.encode(TINY_PNG)),
+            color: "#fde047".to_owned(),
+            location_label: Some("Page 1".to_owned()),
+            expected_file_hash: Some(doc.file_hash.clone()),
+            parent_node_id: None,
+            pos_x: 0.0,
+            pos_y: 0.0,
+        })
+        .unwrap();
+
+        let export_dir = tempfile::tempdir().unwrap();
+        let dest = export_dir.path().join("study.md");
+        fs::write(&dest, "existing markdown").unwrap();
+        let assets_dir = export_dir.path().join("study.assets");
+        fs::create_dir(&assets_dir).unwrap();
+        let existing_user = assets_dir.join("keep.txt");
+        fs::write(&existing_user, b"keep me").unwrap();
+
+        struct FailMdPublishAndRollback {
+            dest: PathBuf,
+        }
+        impl ExportFsOps for FailMdPublishAndRollback {
+            fn copy_capture(&mut self, src: &Path, dst: &Path) -> io::Result<()> {
+                fs::copy(src, dst).map(|_| ())
+            }
+            fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+                if to == self.dest {
+                    return Err(io::Error::new(io::ErrorKind::ReadOnlyFilesystem, "ro"));
+                }
+                fs::rename(from, to)
+            }
+            fn remove_file(&mut self, _path: &Path) -> io::Result<()> {
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "locked"))
+            }
+            fn remove_dir(&mut self, path: &Path) -> io::Result<()> {
+                fs::remove_dir(path)
+            }
+        }
+
+        let mut ops = FailMdPublishAndRollback { dest: dest.clone() };
+        let err = db
+            .export_notebook_markdown_with_ops(&nb.id, &dest, &mut ops)
+            .unwrap_err();
+        assert_eq!(err.code(), "io");
+        let message = err.to_string();
+        assert!(
+            message.contains("publishing Markdown export failed (ReadOnlyFilesystem)"),
+            "missing original publish error in: {message}"
+        );
+        assert!(
+            message
+                .contains("rollback of newly written export assets also failed (PermissionDenied)"),
+            "missing rollback error in: {message}"
+        );
+        assert!(
+            !message.contains(&export_dir.path().to_string_lossy().to_string()),
+            "host path leaked in error: {message}"
+        );
+        // Existing markdown and existing user asset remain completely intact.
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "existing markdown");
+        assert_eq!(fs::read(&existing_user).unwrap(), b"keep me");
     }
 
     #[test]
