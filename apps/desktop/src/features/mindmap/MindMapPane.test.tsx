@@ -2010,5 +2010,87 @@ describe('MindMapPane', () => {
         expect(undoRemoveEdge).toHaveBeenCalledWith(1);
       });
     });
+
+    it('copies a card as Markdown from its context menu (#187)', async () => {
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, 'clipboard', {
+        value: { writeText },
+        configurable: true,
+      });
+
+      const doc = {
+        id: 'doc-1',
+        title: 'notes',
+        displayTitle: 'Study Guide',
+        filePath: '/books/notes.txt',
+        fileHash: 'h1',
+        format: 'txt' as const,
+        encoding: 'utf-8',
+        lastCursorAnchor: null,
+        lastOpenedAt: null,
+        createdAt: '2026-01-01T00:00:00Z',
+        lastProgress: null,
+        hiddenFromRecentAt: null,
+      };
+      const ann = {
+        id: 'ann-1',
+        documentId: 'doc-1',
+        notebookId: 'nb-1',
+        anchor: { format: 'txt' as const, startByteOffset: 0, endByteOffset: 10, lineIndex: 0 },
+        excerptText: 'Key passage',
+        excerptImagePath: null,
+        note: null,
+        color: '#fde047',
+        style: 'highlight' as const,
+        locationLabel: 'Line 1',
+        sourceFileHash: null,
+        createdAt: '2026-01-01T00:00:00Z',
+      };
+      const card = {
+        id: 'card-1',
+        notebookId: 'nb-1',
+        title: 'Menu Card',
+        markdownNotes: 'Card body.',
+        tags: ['topic'],
+        annotationIds: ['ann-1'],
+        origin: 'excerpt' as const,
+        createdAt: '2026-01-01T00:00:00Z',
+      };
+      const node = {
+        id: 'node-1',
+        notebookId: 'nb-1',
+        cardId: 'card-1',
+        parentNodeId: null,
+        posX: 0,
+        posY: 0,
+        isCollapsed: false,
+        style: null,
+      };
+      useStudySyncStore.setState({
+        documents: [doc],
+        annotations: [ann],
+        cards: [card],
+        nodes: [node],
+        edges: [],
+      });
+
+      render(<MindMapPane open />);
+      const cardEl = screen.getByText('Menu Card').closest('.react-flow__node')!;
+      fireEvent.contextMenu(cardEl, { clientX: 120, clientY: 120 });
+      const menu = screen.getByTestId('card-context-menu');
+      await act(async () => {
+        fireEvent.click(within(menu).getByRole('menuitem', { name: /Copy as Markdown/i }));
+      });
+
+      expect(writeText).toHaveBeenCalledWith(
+        [
+          '## Menu Card',
+          'Tags: #topic',
+          'Card body.',
+          '> Key passage\n>\n> — Study Guide, Line 1',
+        ].join('\n\n'),
+      );
+      expect(screen.queryByTestId('card-context-menu')).toBeNull();
+    });
   });
 });

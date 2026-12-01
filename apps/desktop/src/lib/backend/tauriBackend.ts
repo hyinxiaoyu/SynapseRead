@@ -18,6 +18,7 @@ import {
   type LanImportSessionInfo,
   type LanInterface,
   type LanShareSnapshot,
+  type MarkdownExportResult,
   type MindMapEdge,
   type NoteCard,
   type NotebookGraph,
@@ -145,6 +146,8 @@ export function createTauriBackend(): StudyBackend {
     saveNotebookViewport: (notebookId, viewport) =>
       invoke('save_notebook_viewport', { notebookId, viewport }),
     loadNotebookGraph: (notebookId) => invoke<NotebookGraph>('load_notebook_graph', { notebookId }),
+    exportNotebookMarkdown: (notebookId) =>
+      invoke<MarkdownExportResult | null>('export_notebook_markdown', { notebookId }),
 
     createExcerpt: (input) => invoke<CreatedExcerpt>('create_excerpt', { input }),
     createCard: (input) => invoke<CreatedCard>('create_card', { input }),

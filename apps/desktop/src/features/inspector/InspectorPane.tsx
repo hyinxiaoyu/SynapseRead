@@ -1,4 +1,4 @@
-import { Link2, Trash2 } from 'lucide-react';
+import { Check, Copy, Link2, Trash2 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { Button } from '@/components/ui/button';
@@ -8,6 +8,7 @@ import { commandTooltip } from '@/features/commands/commands';
 import { ESCAPE_LAYER, useEscapeLayer } from '@/features/commands/escape';
 import { runCommand } from '@/features/commands/registry';
 import { registerBeforeCloseFlush } from '@/lib/flushBeforeClose';
+import { copyTextToClipboard, formatCardMarkdown } from '@/lib/markdownExport';
 import { formatAnnotationSource } from '@/lib/sourceAttribution';
 import { isAnnotationNeedsReview, useStudySyncStore } from '@/stores/useStudySyncStore';
 import {
@@ -146,6 +147,9 @@ function CardEditor({
 }) {
   const annotations = useStudySyncStore((state) => state.annotations);
   const documents = useStudySyncStore((state) => state.documents);
+  const nodes = useStudySyncStore((state) => state.nodes);
+  const edges = useStudySyncStore((state) => state.edges);
+  const cards = useStudySyncStore((state) => state.cards);
   const anchorVerificationByDocumentId = useStudySyncStore(
     (state) => state.anchorVerificationByDocumentId,
   );
@@ -312,6 +316,42 @@ function CardEditor({
     }, CARD_SAVE_DEBOUNCE_MS);
   };
 
+  const [copiedMarkdown, setCopiedMarkdown] = useState(false);
+  const copiedTimerRef = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+    },
+    [],
+  );
+
+  const handleCopyMarkdown = async () => {
+    const markdown = formatCardMarkdown(
+      {
+        title: draft.title.trim() || card.title,
+        markdownNotes: draft.notes,
+        tags: parseTags(draft.tags),
+        annotationIds: card.annotationIds,
+      },
+      {
+        annotations,
+        documents,
+        nodeId,
+        nodes,
+        edges,
+        cards,
+      },
+    );
+    const ok = await copyTextToClipboard(markdown);
+    if (!ok) return;
+    setCopiedMarkdown(true);
+    if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+    copiedTimerRef.current = window.setTimeout(() => {
+      copiedTimerRef.current = null;
+      setCopiedMarkdown(false);
+    }, 1500);
+  };
+
   const excerpts = card.annotationIds
     .map((id) => annotations.find((annotation) => annotation.id === id))
     .filter((annotation) => annotation !== undefined);
@@ -417,7 +457,18 @@ function CardEditor({
           })}
         </div>
       )}
-      <div className="mt-auto border-t pt-3">
+      <div className="mt-auto flex flex-col gap-1 border-t pt-3">
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          data-testid="inspector-copy-markdown-button"
+          className="w-full justify-start"
+          onClick={() => void handleCopyMarkdown()}
+        >
+          {copiedMarkdown ? <Check /> : <Copy />}
+          {copiedMarkdown ? 'Copied Markdown' : 'Copy as Markdown'}
+        </Button>
         <Button
           type="button"
           variant="ghost"

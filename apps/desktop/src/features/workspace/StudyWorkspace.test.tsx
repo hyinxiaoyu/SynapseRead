@@ -13,7 +13,7 @@ import {
 import { INFO_NOTICE_MS, NOTICE_FADE_MS } from '@/features/reader/ReaderNotice';
 import { TOOLBAR_HEIGHT_PX } from '@/features/reader/ReaderToolbar';
 import { AUTO_HIDE_DELAY_MS } from '@/features/workspace/UnifiedToolbar';
-import { createMemoryBackendWithPreview } from '@/lib/backend/memoryBackend';
+import { createMemoryBackend, createMemoryBackendWithPreview } from '@/lib/backend/memoryBackend';
 import type { MenuItemState, StudyBackend } from '@/lib/backend/types';
 import { createStudySyncStore, useStudySyncStore } from '@/stores/useStudySyncStore';
 import {
@@ -3426,6 +3426,46 @@ describe('StudyWorkspace', () => {
       } finally {
         rendered.unmount();
         unbindRef.current?.();
+      }
+    });
+  });
+
+  describe('File ▸ Export Notebook as Markdown (#187)', () => {
+    it('registers file.exportMarkdown in the File menu, exports the notebook, and shows a notice', async () => {
+      const exported: string[] = [];
+      const backend = createMemoryBackend({
+        onExportMarkdown: (markdown) => {
+          exported.push(markdown);
+        },
+      });
+      const temp = createStudySyncStore(backend);
+      useStudySyncStore.setState(temp.getState(), true);
+      const unbind = temp.subscribe((next) => {
+        useStudySyncStore.setState(next);
+      });
+      const rendered = render(<StudyWorkspace />);
+      try {
+        await waitFor(() => expect(temp.getState().status).toBe('ready'));
+        await act(async () => {
+          await temp.getState().createOwnCard({ title: 'Exported Card' });
+        });
+
+        const fileMenu = MENUS.find((menu) => menu.id === 'file');
+        expect(fileMenu?.items).toContain('file.exportMarkdown');
+        expect(commandState('file.exportMarkdown').enabled).toBe(true);
+
+        await act(async () => {
+          expect(runCommand('file.exportMarkdown', 'menu')).toBe(true);
+        });
+
+        await waitFor(() => expect(exported).toHaveLength(1));
+        expect(exported[0]).toContain('## Exported Card');
+        expect(await screen.findByTestId('markdown-export-notice')).toHaveTextContent(
+          'Exported notebook as Markdown (1 card).',
+        );
+      } finally {
+        rendered.unmount();
+        unbind();
       }
     });
   });

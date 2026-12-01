@@ -582,6 +582,17 @@ pub struct NotebookGraph {
     pub edges: Vec<MindMapEdge>,
 }
 
+/// Summary returned after writing a notebook Markdown export to the path
+/// chosen in the native save panel (#187). Intentionally omits the path so the
+/// webview never learns or names a host filesystem path (ADR 0001).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarkdownExportResult {
+    pub card_count: usize,
+    pub excerpt_count: usize,
+    pub capture_count: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateExcerptInput {

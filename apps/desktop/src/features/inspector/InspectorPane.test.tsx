@@ -485,4 +485,76 @@ describe('InspectorPane', () => {
       expect(screen.getByTestId('inspector-source-removed')).toHaveTextContent('Source removed');
     });
   });
+
+  describe('Copy as Markdown (#187)', () => {
+    it('copies the live card draft with tags, notes, excerpts, and source citation to the clipboard', async () => {
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, 'clipboard', {
+        value: { writeText },
+        configurable: true,
+      });
+
+      seedCard({
+        title: 'Synthesis Card',
+        markdownNotes: 'Initial **note**.',
+        tags: ['draft'],
+        annotationIds: ['ann-1'],
+      });
+      useStudySyncStore.setState({
+        documents: [
+          {
+            id: 'doc-1',
+            title: 'book',
+            displayTitle: 'Reading Tools',
+            filePath: '/books/book.pdf',
+            fileHash: 'h1',
+            format: 'pdf',
+            encoding: 'binary',
+            lastCursorAnchor: null,
+            lastOpenedAt: null,
+            createdAt: '2026-01-01T00:00:00Z',
+            lastProgress: null,
+            hiddenFromRecentAt: null,
+          },
+        ],
+        annotations: [
+          {
+            id: 'ann-1',
+            documentId: 'doc-1',
+            notebookId: 'nb-1',
+            anchor: { format: 'pdf', pageIndex: 3, rects: [] },
+            excerptText: 'Quoted insight.',
+            excerptImagePath: null,
+            note: null,
+            color: '#fde047',
+            style: 'highlight',
+            locationLabel: 'Page 4',
+            sourceFileHash: null,
+            createdAt: '2026-01-01T00:00:00Z',
+          },
+        ],
+      });
+
+      render(<InspectorPane open />);
+      fireEvent.change(screen.getByLabelText('Notes'), {
+        target: { value: 'Updated **note**.' },
+      });
+
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('inspector-copy-markdown-button'));
+      });
+
+      expect(writeText).toHaveBeenCalledWith(
+        [
+          '## Synthesis Card',
+          'Tags: #draft',
+          'Updated **note**.',
+          '> Quoted insight.\n>\n> — Reading Tools, Page 4',
+        ].join('\n\n'),
+      );
+      expect(screen.getByTestId('inspector-copy-markdown-button')).toHaveTextContent(
+        'Copied Markdown',
+      );
+    });
+  });
 });

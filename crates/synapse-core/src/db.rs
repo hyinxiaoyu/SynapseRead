@@ -84,7 +84,7 @@ struct DeletedEdgeSnapshot {
 pub struct Database {
     conn: Connection,
     /// `None` only for a purely in-memory database, which has no data directory.
-    captures: Option<CaptureStore>,
+    pub(crate) captures: Option<CaptureStore>,
     /// `None` only for a purely in-memory database, which has no data directory.
     library: Option<ManagedLibrary>,
     /// Whether this connection acquired the exclusive sole-connection lock on open.

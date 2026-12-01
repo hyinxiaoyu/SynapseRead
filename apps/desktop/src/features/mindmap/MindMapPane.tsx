@@ -12,7 +12,7 @@ import {
   useReactFlow,
   useStore,
 } from '@xyflow/react';
-import { Link2, Pencil, Plus, Trash2, Waypoints } from 'lucide-react';
+import { Copy, Link2, Pencil, Plus, Trash2, Waypoints } from 'lucide-react';
 import {
   type FocusEvent as ReactFocusEvent,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -27,6 +27,7 @@ import {
 } from 'react';
 
 import { Button } from '@/components/ui/button';
+import { copyTextToClipboard, formatCardMarkdown } from '@/lib/markdownExport';
 import { commandDefinition, commandTooltip, formatShortcut } from '@/features/commands/commands';
 import { ESCAPE_LAYER, useEscapeLayer } from '@/features/commands/escape';
 import { isEditableShortcutTarget, runCommand, useCommands } from '@/features/commands/registry';
@@ -1092,6 +1093,18 @@ export function MindMapPane({
             closeContextMenu();
             jumpToNode(activeCardMenu.nodeId);
           }}
+          onCopyMarkdown={() => {
+            const markdown = formatCardMarkdown(activeCardMenu.card, {
+              annotations,
+              documents,
+              nodeId: activeCardMenu.nodeId,
+              nodes,
+              edges,
+              cards,
+            });
+            closeContextMenu();
+            void copyTextToClipboard(markdown);
+          }}
           onDelete={() => {
             closeContextMenu();
             runCommand('edit.deleteCard', 'toolbar');
@@ -1231,6 +1244,7 @@ function CardContextMenu({
   onEdit,
   onLink,
   onJump,
+  onCopyMarkdown,
   onDelete,
   onClose,
 }: {
@@ -1241,6 +1255,7 @@ function CardContextMenu({
   onEdit: () => void;
   onLink: () => void;
   onJump: () => void;
+  onCopyMarkdown: () => void;
   onDelete: () => void;
   onClose: () => void;
 }) {
@@ -1327,6 +1342,15 @@ function CardContextMenu({
           <span className="flex-1">Jump to Source</span>
         </button>
       )}
+      <button
+        type="button"
+        role="menuitem"
+        className="flex w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-xs hover:bg-accent hover:text-accent-foreground focus:bg-accent focus:text-accent-foreground focus:outline-none"
+        onClick={onCopyMarkdown}
+      >
+        <Copy className="size-3.5 shrink-0" />
+        <span className="flex-1">Copy as Markdown</span>
+      </button>
       <div role="separator" className="my-1 h-px bg-border" />
       <button
         type="button"

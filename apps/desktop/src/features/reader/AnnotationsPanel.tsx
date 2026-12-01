@@ -1,6 +1,7 @@
 import {
   Check,
   ChevronDown,
+  Copy,
   Link2,
   Network,
   Pencil,
@@ -34,6 +35,7 @@ import { isDeleteKey, useRovingList } from '@/features/reader/navigator/useRovin
 import { useMarkupDefaults, writeMarkupDefaults } from '@/features/reader/markup/markupDefaults';
 import { NoteEditor } from '@/features/reader/markup/NoteEditor';
 import { ANNOTATION_COLORS } from '@/features/reader/markup/palette';
+import { copyTextToClipboard, formatHighlightsMarkdown } from '@/lib/markdownExport';
 import { cn } from '@/lib/utils';
 import {
   type Annotation,
@@ -74,6 +76,8 @@ export function formatAnnotationLocation(annotation: Annotation): string {
 
 export interface AnnotationsController {
   annotations: readonly Annotation[];
+  /** Human-facing document title used when copying highlights as Markdown (#187). */
+  documentTitle?: string | undefined;
   /** The last color used, which ⇧⌘H and highlight mode apply. */
   activeColor: string;
   activeStyle: AnnotationStyle;
@@ -122,6 +126,7 @@ export interface AnnotationsController {
 
 export interface UseAnnotationsOptions {
   documentId: string;
+  documentTitle?: string | undefined;
   documentFileHash?: string | undefined;
   selection?: ReaderSelection | null | undefined;
   annotations?: readonly Annotation[] | undefined;
@@ -147,6 +152,7 @@ export interface UseAnnotationsOptions {
 
 export function useAnnotationsController({
   documentId,
+  documentTitle,
   documentFileHash,
   selection,
   annotations,
@@ -270,6 +276,7 @@ export function useAnnotationsController({
 
   return {
     annotations: effectiveAnnotations,
+    documentTitle,
     activeColor,
     activeStyle,
     highlightMode,
@@ -1343,6 +1350,38 @@ export function AnnotationsList({
     focusedCanAct,
   );
 
+  const [copiedAll, setCopiedAll] = useState(false);
+  const copiedAllTimerRef = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (copiedAllTimerRef.current !== null) window.clearTimeout(copiedAllTimerRef.current);
+    },
+    [],
+  );
+
+  const handleCopyAll = async () => {
+    if (placed.length === 0) return;
+    const placementById = new Map(
+      placed.map(({ annotation, placement }) => [annotation.id, placement]),
+    );
+    const markdown = formatHighlightsMarkdown(
+      placed.map(({ annotation }) => annotation),
+      {
+        documentTitle: controller.documentTitle,
+        locationLabelOf: (annotation) =>
+          placementById.get(annotation.id)?.label ?? formatAnnotationLocation(annotation),
+      },
+    );
+    const ok = await copyTextToClipboard(markdown);
+    if (!ok) return;
+    setCopiedAll(true);
+    if (copiedAllTimerRef.current !== null) window.clearTimeout(copiedAllTimerRef.current);
+    copiedAllTimerRef.current = window.setTimeout(() => {
+      copiedAllTimerRef.current = null;
+      setCopiedAll(false);
+    }, 1500);
+  };
+
   const needsReviewCount = controller.annotations.filter((annotation) =>
     Boolean(controller.isAnnotationNeedsReview?.(annotation)),
   ).length;
@@ -1364,20 +1403,36 @@ export function AnnotationsList({
           </span>
         )}
       </span>
-      {controller.canUndoDelete && (
-        <Button
-          variant="ghost"
-          size="sm"
-          className="h-6 px-1.5 text-[11px]"
-          aria-label="Undo annotation deletion"
-          title={`Undo annotation deletion (${shortcutOf('edit.undoDelete')})`}
-          data-testid="undo-delete-annotation-button"
-          onClick={controller.undoDelete}
-        >
-          <Undo2 className="size-3" />
-          Undo
-        </Button>
-      )}
+      <span className="flex shrink-0 items-center gap-1">
+        {placed.length > 0 && (
+          <Button
+            variant="ghost"
+            size="sm"
+            className="h-6 px-1.5 text-[11px]"
+            aria-label="Copy all visible highlights as Markdown"
+            title="Copy all visible highlights as Markdown"
+            data-testid="copy-all-annotations-button"
+            onClick={() => void handleCopyAll()}
+          >
+            {copiedAll ? <Check className="size-3" /> : <Copy className="size-3" />}
+            {copiedAll ? 'Copied' : 'Copy All'}
+          </Button>
+        )}
+        {controller.canUndoDelete && (
+          <Button
+            variant="ghost"
+            size="sm"
+            className="h-6 px-1.5 text-[11px]"
+            aria-label="Undo annotation deletion"
+            title={`Undo annotation deletion (${shortcutOf('edit.undoDelete')})`}
+            data-testid="undo-delete-annotation-button"
+            onClick={controller.undoDelete}
+          >
+            <Undo2 className="size-3" />
+            Undo
+          </Button>
+        )}
+      </span>
     </div>
   );
 

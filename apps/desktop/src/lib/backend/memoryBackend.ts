@@ -22,6 +22,7 @@ export type {
   MemoryLanTestController,
 };
 import { formatForPath } from '@/lib/documentFormats';
+import { formatNotebookMarkdown } from '@/lib/markdownExport';
 import { MAX_LOCATION_LABEL_CHARS } from '@/lib/sourceAttribution';
 import sampleEpubUrl from '../../../../../fixtures/documents/sample.epub?url&no-inline';
 import sampleCodeEpubUrl from '../../../../../fixtures/documents/sample-code.epub?url&no-inline';
@@ -188,6 +189,11 @@ export interface MemoryBackendOptions {
   chunkBytes?: number;
   /** Optional deterministic fake LAN peer configuration for tests and `pnpm dev:web`. */
   lanPeer?: MemoryLanPeerOptions;
+  /**
+   * Optional hook invoked when `exportNotebookMarkdown` runs in the memory backend.
+   * Return `false` to simulate cancelling the native save panel (#187).
+   */
+  onExportMarkdown?: (markdown: string, notebookTitle: string) => boolean | void;
 }
 
 const fail = (code: string, message: string): IpcError => ({ code, message });
@@ -257,6 +263,7 @@ export function createMemoryBackendWithPreview({
   library = PREVIEW_LIBRARY,
   chunkBytes = DEFAULT_CHUNK_BYTES,
   lanPeer,
+  onExportMarkdown,
 }: MemoryBackendOptions = {}): MemoryBackendWithPreview {
   const files: Record<string, MemoryFile> = { ...library };
   const paths = Object.keys(files);
@@ -777,6 +784,23 @@ export function createMemoryBackendWithPreview({
         nodes: inNotebook(nodes, notebookId),
         edges: inNotebook(edges, notebookId),
       };
+    },
+
+    async exportNotebookMarkdown(notebookId) {
+      const notebook = require(notebooks, notebookId, 'notebook');
+      const graph = {
+        notebook,
+        annotations: inNotebook(annotations, notebookId),
+        cards: inNotebook(cards, notebookId),
+        nodes: inNotebook(nodes, notebookId),
+        edges: inNotebook(edges, notebookId),
+      };
+      const { markdown, summary } = formatNotebookMarkdown(graph, [...documents.values()]);
+      if (onExportMarkdown) {
+        const proceed = onExportMarkdown(markdown, notebook.title);
+        if (proceed === false) return null;
+      }
+      return summary;
     },
 
     async createExcerpt(input) {

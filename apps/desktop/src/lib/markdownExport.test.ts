@@ -1,0 +1,269 @@
+import { describe, expect, it } from 'vitest';
+
+import {
+  formatCardMarkdown,
+  formatHighlightsMarkdown,
+  formatNotebookMarkdown,
+} from '@/lib/markdownExport';
+import type {
+  Annotation,
+  MindMapEdge,
+  MindMapNode,
+  NoteCard,
+  NotebookGraph,
+  StudyDocument,
+} from '@/types/domain';
+
+const DOC_1: StudyDocument = {
+  id: 'doc-1',
+  title: 'design-of-tools',
+  displayTitle: 'The Design of Reading Tools',
+  filePath: '/books/design-of-tools.pdf',
+  fileHash: 'h1',
+  format: 'pdf',
+  encoding: 'binary',
+  lastCursorAnchor: null,
+  lastOpenedAt: null,
+  createdAt: '2026-01-01T00:00:00Z',
+  lastProgress: null,
+  hiddenFromRecentAt: null,
+};
+
+const DOC_2: StudyDocument = {
+  id: 'doc-2',
+  title: 'Local-First Software',
+  displayTitle: null,
+  filePath: '/books/local-first.epub',
+  fileHash: 'h2',
+  format: 'epub',
+  encoding: 'utf-8',
+  lastCursorAnchor: null,
+  lastOpenedAt: null,
+  createdAt: '2026-01-01T00:00:00Z',
+  lastProgress: null,
+  hiddenFromRecentAt: null,
+};
+
+const ANN_1: Annotation = {
+  id: 'ann-1',
+  documentId: 'doc-1',
+  notebookId: 'nb-1',
+  anchor: { format: 'pdf', pageIndex: 11, rects: [] },
+  excerptText: 'Good tools disappear into the work.\nThey keep context intact.',
+  excerptImagePath: null,
+  note: null,
+  color: '#fde047',
+  style: 'highlight',
+  locationLabel: 'Chapter 2 · Page 12',
+  sourceFileHash: null,
+  createdAt: '2026-01-01T01:00:00Z',
+};
+
+const ANN_2: Annotation = {
+  id: 'ann-2',
+  documentId: 'doc-2',
+  notebookId: 'nb-1',
+  anchor: { format: 'epub', cfiRange: 'epubcfi(/6/4!/4/2)', chapterHref: 'ch3.xhtml' },
+  excerptText: 'Local-first software lets you keep your data.',
+  excerptImagePath: null,
+  note: 'Key principle for export design.',
+  color: '#93c5fd',
+  style: 'highlight',
+  locationLabel: 'Chapter 3',
+  sourceFileHash: null,
+  createdAt: '2026-01-01T02:00:00Z',
+};
+
+const ANN_IMG: Annotation = {
+  id: 'ann-3',
+  documentId: 'doc-1',
+  notebookId: 'nb-1',
+  anchor: { format: 'pdf', pageIndex: 14, rects: [] },
+  excerptText: null,
+  excerptImagePath: 'captures/ann-3.png',
+  note: null,
+  color: '#fde047',
+  style: 'highlight',
+  locationLabel: 'Page 15',
+  sourceFileHash: null,
+  createdAt: '2026-01-01T03:00:00Z',
+};
+
+describe('markdownExport (#187)', () => {
+  it('formats a card with tags, verbatim notes, excerpts, citations, and cross-links', () => {
+    const rootCard: NoteCard = {
+      id: 'card-root',
+      notebookId: 'nb-1',
+      title: 'Core Thesis',
+      markdownNotes: 'Synthesis needs **durable** references.',
+      tags: ['synthesis', '#local-first'],
+      annotationIds: ['ann-1'],
+      origin: 'excerpt',
+      createdAt: '2026-01-01T01:00:00Z',
+    };
+    const childCard: NoteCard = {
+      id: 'card-child',
+      notebookId: 'nb-1',
+      title: 'Child Card',
+      markdownNotes: '',
+      tags: [],
+      annotationIds: [],
+      origin: 'own',
+      createdAt: '2026-01-01T02:00:00Z',
+    };
+    const peerCard: NoteCard = {
+      id: 'card-peer',
+      notebookId: 'nb-1',
+      title: 'Open Questions',
+      markdownNotes: '',
+      tags: [],
+      annotationIds: [],
+      origin: 'own',
+      createdAt: '2026-01-01T03:00:00Z',
+    };
+    const nodes: MindMapNode[] = [
+      {
+        id: 'node-root',
+        notebookId: 'nb-1',
+        cardId: 'card-root',
+        parentNodeId: null,
+        posX: 0,
+        posY: 0,
+        isCollapsed: false,
+        style: null,
+      },
+      {
+        id: 'node-child',
+        notebookId: 'nb-1',
+        cardId: 'card-child',
+        parentNodeId: 'node-root',
+        posX: 200,
+        posY: 0,
+        isCollapsed: false,
+        style: null,
+      },
+      {
+        id: 'node-peer',
+        notebookId: 'nb-1',
+        cardId: 'card-peer',
+        parentNodeId: null,
+        posX: 0,
+        posY: 200,
+        isCollapsed: false,
+        style: null,
+      },
+    ];
+    const edges: MindMapEdge[] = [
+      {
+        id: 'edge-nest',
+        notebookId: 'nb-1',
+        sourceNodeId: 'node-root',
+        targetNodeId: 'node-child',
+        label: null,
+      },
+      {
+        id: 'edge-cross',
+        notebookId: 'nb-1',
+        sourceNodeId: 'node-root',
+        targetNodeId: 'node-peer',
+        label: 'raises',
+      },
+    ];
+
+    const md = formatCardMarkdown(rootCard, {
+      annotations: [ANN_1],
+      documents: [DOC_1],
+      nodeId: 'node-root',
+      nodes,
+      edges,
+      cards: [rootCard, childCard, peerCard],
+    });
+
+    expect(md).toBe(
+      [
+        '## Core Thesis',
+        'Tags: #synthesis, #local-first',
+        'Synthesis needs **durable** references.',
+        '> Good tools disappear into the work.\n> They keep context intact.\n>\n> — The Design of Reading Tools, Chapter 2 · Page 12',
+        'Links:\n\n- raises → Open Questions',
+      ].join('\n\n'),
+    );
+  });
+
+  it('renders a notebook hierarchy with nested headings and image placeholders', () => {
+    const graph: NotebookGraph = {
+      notebook: {
+        id: 'nb-1',
+        title: 'Literature Review',
+        viewport: null,
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+      annotations: [ANN_1, ANN_2, ANN_IMG],
+      cards: [
+        {
+          id: 'card-root',
+          notebookId: 'nb-1',
+          title: 'Root',
+          markdownNotes: '',
+          tags: [],
+          annotationIds: ['ann-1'],
+          origin: 'excerpt',
+          createdAt: '2026-01-01T01:00:00Z',
+        },
+        {
+          id: 'card-child',
+          notebookId: 'nb-1',
+          title: 'Child',
+          markdownNotes: '',
+          tags: [],
+          annotationIds: ['ann-2', 'ann-3'],
+          origin: 'excerpt',
+          createdAt: '2026-01-01T02:00:00Z',
+        },
+      ],
+      nodes: [
+        {
+          id: 'node-root',
+          notebookId: 'nb-1',
+          cardId: 'card-root',
+          parentNodeId: null,
+          posX: 0,
+          posY: 0,
+          isCollapsed: false,
+          style: null,
+        },
+        {
+          id: 'node-child',
+          notebookId: 'nb-1',
+          cardId: 'card-child',
+          parentNodeId: 'node-root',
+          posX: 200,
+          posY: 40,
+          isCollapsed: false,
+          style: null,
+        },
+      ],
+      edges: [],
+    };
+
+    const { markdown, summary } = formatNotebookMarkdown(graph, [DOC_1, DOC_2]);
+    expect(summary).toEqual({ cardCount: 2, excerptCount: 3, captureCount: 0 });
+    expect(markdown).toContain('# Literature Review\n\n## Root');
+    expect(markdown).toContain('\n\n### Child\n\n');
+    expect(markdown).toContain('> *[Image excerpt]*\n>\n> — The Design of Reading Tools, Page 15');
+  });
+
+  it('formats document highlights & notes in the same blockquote + citation format', () => {
+    const md = formatHighlightsMarkdown([ANN_1, ANN_2], {
+      documentTitle: 'The Design of Reading Tools',
+    });
+    expect(md).toBe(
+      [
+        '# The Design of Reading Tools',
+        '> Good tools disappear into the work.\n> They keep context intact.\n>\n> — The Design of Reading Tools, Chapter 2 · Page 12',
+        '> Local-first software lets you keep your data.\n>\n> — The Design of Reading Tools, Chapter 3',
+        'Key principle for export design.',
+      ].join('\n\n'),
+    );
+  });
+});

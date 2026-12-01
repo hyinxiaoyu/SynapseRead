@@ -8,6 +8,7 @@ pub mod captures;
 pub mod db;
 pub mod domain;
 pub mod error;
+pub mod export;
 pub mod fs_reader;
 pub mod library;
 

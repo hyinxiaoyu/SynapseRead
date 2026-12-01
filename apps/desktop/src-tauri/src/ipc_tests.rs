@@ -3110,3 +3110,46 @@ fn restore_bookmark_and_reanchor_excerpt_text_round_trip_over_ipc() {
     assert_eq!(reanchored["excerptText"], "Alpha");
     assert_eq!(reanchored["sourceFileHash"], new_hash);
 }
+
+#[test]
+fn export_notebook_markdown_wire_format_and_file_output() {
+    let h = Harness::new();
+    let doc = h.register("notes.txt", "First quote in notes.");
+    let notebook = h.ok("create_notebook", json!({ "title": "Export Test" }));
+    let created = h.excerpt(&doc, &notebook, None);
+    h.ok(
+        "update_card",
+        json!({
+            "cardId": created["card"]["id"],
+            "patch": {
+                "title": "Main Idea",
+                "markdownNotes": "Body text.",
+                "tags": ["export"],
+            }
+        }),
+    );
+
+    let export_dir = tempfile::tempdir().unwrap();
+    let target = export_dir.path().join("export-test.md");
+    let summary = h
+        .app
+        .state::<AppState>()
+        .database()
+        .unwrap()
+        .export_notebook_markdown(notebook["id"].as_str().unwrap(), &target)
+        .unwrap();
+    let wire = serde_json::to_value(&summary).unwrap();
+    assert_eq!(
+        wire,
+        json!({
+            "cardCount": 1,
+            "excerptCount": 1,
+            "captureCount": 0,
+        })
+    );
+    let written = std::fs::read_to_string(&target).unwrap();
+    assert!(written.contains("# Export Test"));
+    assert!(written.contains("## Main Idea"));
+    assert!(written.contains("Tags: #export"));
+    assert!(written.contains("Body text."));
+}

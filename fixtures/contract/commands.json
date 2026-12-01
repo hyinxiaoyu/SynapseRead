@@ -10,6 +10,8 @@
         "file.closeTab",
         "file.reopenClosedTab",
         "separator",
+        "file.exportMarkdown",
+        "separator",
         "file.shareOnNetwork",
         "file.importFromDevice"
       ]
@@ -114,6 +116,7 @@
     "file.open": { "title": "Open…", "shortcut": "CmdOrCtrl+O" },
     "file.closeTab": { "title": "Close Tab", "shortcut": "CmdOrCtrl+W" },
     "file.reopenClosedTab": { "title": "Reopen Closed Tab", "shortcut": "Shift+CmdOrCtrl+T" },
+    "file.exportMarkdown": { "title": "Export Notebook as Markdown…" },
     "file.shareOnNetwork": { "title": "Share Books on This Network…" },
     "file.importFromDevice": { "title": "Import from Another Device…" },
     "edit.find": { "title": "Find…", "shortcut": "CmdOrCtrl+F", "allowInSearch": true },

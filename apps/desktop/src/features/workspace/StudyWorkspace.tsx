@@ -73,6 +73,8 @@ export function StudyWorkspace() {
   const dropFeedback = useStudySyncStore((state) => state.dropFeedback);
   const backendKind = useStudySyncStore((state) => state.backendKind);
   const notebookTitle = useStudySyncStore((state) => state.notebook?.title);
+  const hasNotebook = useStudySyncStore((state) => state.notebook !== null);
+  const exportNotebookMarkdown = useStudySyncStore((state) => state.exportNotebookMarkdown);
   const isDraggingFile = useStudySyncStore((state) => state.isDraggingFile);
   const initialize = useStudySyncStore((state) => state.initialize);
   const dismissError = useStudySyncStore((state) => state.dismissError);
@@ -126,6 +128,39 @@ export function StudyWorkspace() {
   const [shareDialogOpen, setShareDialogOpen] = useState(false);
   const [importDialogOpen, setImportDialogOpen] = useState(false);
   const [isImportPreparingFlush, setIsImportPreparingFlush] = useState(false);
+  const [exportingMarkdown, setExportingMarkdown] = useState(false);
+  const [exportNotice, setExportNotice] = useState<string | null>(null);
+  const exportNoticeTimerRef = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (exportNoticeTimerRef.current !== null) {
+        window.clearTimeout(exportNoticeTimerRef.current);
+      }
+    },
+    [],
+  );
+
+  const handleExportMarkdown = useCallback(async () => {
+    if (exportingMarkdown) return;
+    setExportingMarkdown(true);
+    try {
+      await flushBeforeClose();
+      const summary = await exportNotebookMarkdown();
+      if (!summary) return;
+      const cardsLabel = summary.cardCount === 1 ? '1 card' : `${summary.cardCount} cards`;
+      setExportNotice(`Exported notebook as Markdown (${cardsLabel}).`);
+      if (exportNoticeTimerRef.current !== null) {
+        window.clearTimeout(exportNoticeTimerRef.current);
+      }
+      exportNoticeTimerRef.current = window.setTimeout(() => {
+        exportNoticeTimerRef.current = null;
+        setExportNotice(null);
+      }, 4000);
+    } finally {
+      setExportingMarkdown(false);
+    }
+  }, [exportingMarkdown, exportNotebookMarkdown]);
   /** The panes focus mode collapsed, to reopen when it ends. */
   const [panesBeforeImmersive, setPanesBeforeImmersive] = useState<{
     mindMap: boolean;
@@ -535,6 +570,10 @@ export function StudyWorkspace() {
   const closeImportDialog = useCallback(() => setImportDialogOpen(false), []);
 
   const workspaceCommands: CommandHandlers = {
+    'file.exportMarkdown': {
+      run: () => void handleExportMarkdown(),
+      enabled: ready && hasNotebook && !exportingMarkdown,
+    },
     'file.shareOnNetwork': {
       run: openShareDialog,
       enabled: !isShareBlockedByImport,
@@ -872,6 +911,23 @@ export function StudyWorkspace() {
           onCloseFlushBusyChange={setIsImportPreparingFlush}
         />
         {shortcutsOpen && <KeyboardShortcutsDialog onClose={closeShortcuts} />}
+        {exportNotice && (
+          <div
+            role="status"
+            data-testid="markdown-export-notice"
+            className="flex shrink-0 items-center justify-between gap-2 border-b bg-muted/60 px-3 py-1.5 text-xs text-foreground"
+          >
+            <span>{exportNotice}</span>
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-5 px-1.5 text-xs"
+              onClick={() => setExportNotice(null)}
+            >
+              Dismiss
+            </Button>
+          </div>
+        )}
         <p
           ref={excerptStatusRef}
           data-testid="excerpt-status"
