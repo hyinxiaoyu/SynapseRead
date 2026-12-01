@@ -1622,6 +1622,8 @@ export async function openEpubDocument(
     settleSlide();
     clearCurlStage();
     const resolved = resolveTarget(target);
+    const previousCfi = currentCfi;
+    const previousLocation = renditionState().location;
     const epoch = beginNavigation();
     if (resolved !== undefined) currentCfi = resolved;
     const wanted = resolved === undefined ? undefined : book.spine.get(resolved)?.href;
@@ -1657,6 +1659,13 @@ export async function openEpubDocument(
         await (rendition.display(resolved) as unknown as Promise<void>);
         if (await landed()) return;
       }
+    } catch (err) {
+      // Never retain an unconfirmed target CFI after a failed display (#121).
+      if (epoch === navigation) {
+        currentCfi = previousCfi;
+        Reflect.set(rendition, 'location', previousLocation);
+      }
+      throw err;
     } finally {
       if (epoch === navigation) pendingTarget = undefined;
     }
@@ -3207,7 +3216,10 @@ export async function openEpubDocument(
         await (rendition.display(target) as unknown as Promise<void>).catch(
           () => rendition.display() as unknown as Promise<void>,
         );
-        if (epoch === navigation && !destroyed) await settled();
+        if (epoch === navigation && !destroyed) {
+          syncCurrentCfiFromScroll();
+          await settled();
+        }
       } finally {
         if (epoch === navigation) pendingTarget = undefined;
       }

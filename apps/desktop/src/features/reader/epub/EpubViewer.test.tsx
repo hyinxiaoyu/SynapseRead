@@ -2304,6 +2304,164 @@ describe('EpubViewer', () => {
       });
       expect(store.getState().bookmarks).toEqual([]);
     });
+
+    it('defers a bookmark toggled mid-scrub (after beginScrub/scrubTo, before endScrub) until commit lands (#121)', async () => {
+      const { store } = await openAtPageOne();
+      const area = screen.getByTestId('epub-host').parentElement?.parentElement;
+      const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
+        x: 0,
+        y: 0,
+        width: 800,
+        height: 600,
+        top: 0,
+        right: 800,
+        bottom: 600,
+        left: 0,
+        toJSON: () => ({}),
+      });
+      expect(area).toBeTruthy();
+      try {
+        let releaseCommit = () => undefined as void;
+        engine.next.mockImplementationOnce(
+          () =>
+            new Promise<undefined>((resolve) => {
+              releaseCommit = () => {
+                engine.emitLocation(chapterOnePageTwo);
+                resolve(undefined);
+              };
+            }),
+        );
+
+        // Start scrubbing and move (240px < 800px surfaceWidth), before idle endScrub fires.
+        act(() => {
+          for (let event = 0; event < 8; event += 1) {
+            engine.emitWheel({ deltaX: 30, deltaY: 2, ctrlKey: false });
+          }
+        });
+        expect(engine.scrubs.length).toBeGreaterThan(0);
+        expect(engine.scrubEnds).toEqual([]);
+
+        // Toggle bookmark mid-scrub (before endScrub is even called).
+        pressShortcut();
+        await act(async () => undefined);
+        expect(store.getState().bookmarks).toEqual([]);
+
+        // Wait for gesture idle -> endScrub(1) starts -> still waiting for releaseCommit.
+        await waitFor(() => expect(engine.scrubEnds).toEqual([1]), { timeout: 1000 });
+        expect(store.getState().bookmarks).toEqual([]);
+
+        await act(async () => {
+          releaseCommit();
+          await Promise.resolve();
+        });
+        await waitFor(() => expect(store.getState().bookmarks).toHaveLength(1));
+        expect(store.getState().bookmarks[0]?.anchor).toEqual({
+          format: 'epub',
+          cfiRange: chapterOnePageTwo.cfi,
+          chapterHref: 'OEBPS/chapter1.xhtml',
+        });
+      } finally {
+        rectSpy.mockRestore();
+      }
+    });
+
+    it('releases scrub tracking cleanly when switching to scroll mode mid-scrub (#121)', async () => {
+      const { store } = await openAtPageOne();
+      const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
+        x: 0,
+        y: 0,
+        width: 800,
+        height: 600,
+        top: 0,
+        right: 800,
+        bottom: 600,
+        left: 0,
+        toJSON: () => ({}),
+      });
+      try {
+        act(() => {
+          for (let event = 0; event < 8; event += 1) {
+            engine.emitWheel({ deltaX: 30, deltaY: 2, ctrlKey: false });
+          }
+        });
+        expect(engine.scrubs.length).toBeGreaterThan(0);
+        expect(engine.scrubEnds).toEqual([]);
+
+        pressShortcut();
+        // Switching to Scroll disables paged gestures mid-scrub; tracking must settle to 0.
+        fireEvent.click(screen.getByRole('radio', { name: 'Scroll' }));
+        await waitFor(() => expect(store.getState().bookmarks).toHaveLength(1));
+        expect(store.getState().bookmarks[0]?.anchor).toEqual({
+          format: 'epub',
+          cfiRange: chapterOnePageOne.cfi,
+          chapterHref: 'OEBPS/chapter1.xhtml',
+        });
+      } finally {
+        rectSpy.mockRestore();
+      }
+    });
+
+    it.each([
+      ['target page has no bookmark', false],
+      ['target page already has a bookmark', true],
+    ])(
+      'cancels a queued bookmark when a second toggle fires after navigation settles but before the flush effect runs (%s) (#121)',
+      async (_label, targetAlreadyBookmarked) => {
+        const { store, documentId } = await openAtPageOne();
+        if (targetAlreadyBookmarked) {
+          await store.getState().toggleBookmark(
+            documentId,
+            {
+              format: 'epub',
+              cfiRange: chapterTwoPageOne.cfi,
+              chapterHref: chapterTwoPageOne.href,
+            },
+            'Two · Page 1',
+          );
+          await waitFor(() => expect(store.getState().bookmarks).toHaveLength(1));
+        }
+
+        let releaseTurn = () => undefined as void;
+        engine.turnPage.mockImplementationOnce(
+          () =>
+            new Promise<boolean>((resolve) => {
+              releaseTurn = () => {
+                engine.emitLocation(chapterTwoPageOne);
+                resolve(true);
+              };
+            }),
+        );
+
+        fireEvent.click(screen.getByTestId('page-turn-next'));
+        // 1. First toggle while navigation is in flight -> queues bookmarkToggleQueued.
+        pressShortcut();
+        expect(store.getState().bookmarks).toHaveLength(targetAlreadyBookmarked ? 1 : 0);
+
+        // 2. Navigation Promise resolves (navigationsInFlight -> 0), then BEFORE React runs
+        //    the flush effect, a second toggle fires in the same microtask turn.
+        await act(async () => {
+          releaseTurn();
+          await Promise.resolve();
+          await Promise.resolve();
+          engine.emitKeyDown(
+            new KeyboardEvent('keydown', { key: 'd', metaKey: true, cancelable: true }),
+          );
+        });
+        await act(async () => undefined);
+
+        // 3. Both toggles must cancel out cleanly in both initial states.
+        if (targetAlreadyBookmarked) {
+          expect(store.getState().bookmarks).toHaveLength(1);
+          expect(store.getState().bookmarks[0]?.anchor).toEqual({
+            format: 'epub',
+            cfiRange: chapterTwoPageOne.cfi,
+            chapterHref: chapterTwoPageOne.href,
+          });
+        } else {
+          expect(store.getState().bookmarks).toEqual([]);
+        }
+      },
+    );
   });
 
   it('creates, lists, jumps to, edits, deletes, and undoes independent highlights and notes without creating MindMap cards', async () => {

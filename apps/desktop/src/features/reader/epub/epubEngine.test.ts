@@ -3680,6 +3680,7 @@ describe('EPUB chapter wheel, consecutive click, selection, and seam queue (#106
     epubContainer.className = 'epub-container';
     let scrollLeft = 0;
     Object.defineProperty(epubContainer, 'clientWidth', { value: 640, configurable: true });
+    Object.defineProperty(epubContainer, 'offsetWidth', { value: 640, configurable: true });
     Object.defineProperty(epubContainer, 'scrollWidth', { value: 1280, configurable: true });
     Object.defineProperty(epubContainer, 'scrollLeft', {
       get: () => scrollLeft,
@@ -3735,5 +3736,165 @@ describe('EPUB chapter wheel, consecutive click, selection, and seam queue (#106
       Reflect.set(fake.rendition, 'currentLocation', undefined);
       Reflect.set(fake.rendition, 'reportLocation', undefined);
     }
+  });
+
+  it('emits confirmed locations before resolving for cross-chapter turn, boundary no-op, and scrub commit/cancel (#121)', async () => {
+    const host = document.createElement('div');
+    const epubContainer = document.createElement('div');
+    epubContainer.className = 'epub-container';
+    let scrollLeft = 0;
+    let chapter = 0;
+    Object.defineProperty(epubContainer, 'clientWidth', { value: 640, configurable: true });
+    Object.defineProperty(epubContainer, 'offsetWidth', { value: 640, configurable: true });
+    Object.defineProperty(epubContainer, 'scrollWidth', { value: 1280, configurable: true });
+    Object.defineProperty(epubContainer, 'scrollLeft', {
+      get: () => scrollLeft,
+      set: (value: number) => {
+        scrollLeft = value;
+      },
+      configurable: true,
+    });
+    host.appendChild(epubContainer);
+
+    const makeLoc = (ch: number, left: number) => ({
+      start: {
+        href: ch === 0 ? 'chapter1.xhtml' : 'chapter2.xhtml',
+        cfi:
+          ch === 0
+            ? left > 0
+              ? 'epubcfi(/6/2!/4/8,/1:0,/1:12)'
+              : 'epubcfi(/6/2!/4/2,/1:0,/1:10)'
+            : 'epubcfi(/6/4!/4/2,/1:0,/1:10)',
+        index: ch,
+        displayed: { page: left > 0 ? 2 : 1, total: 2 },
+      },
+      end: { cfi: 'epubcfi(/6/2!/4/8,/1:12,/1:20)' },
+    });
+
+    const nextSpy = vi.spyOn(fake.rendition, 'next').mockImplementation(async () => {
+      chapter = 1;
+      scrollLeft = 0;
+      fake.rendition.location = makeLoc(chapter, scrollLeft);
+    });
+    Reflect.set(fake.rendition, 'currentLocation', () => makeLoc(chapter, scrollLeft));
+    Reflect.set(fake.rendition, 'manager', {
+      container: epubContainer,
+      layout: { delta: 640, divisor: 1 },
+      views: {
+        _views: [
+          {
+            section: {
+              get index() {
+                return chapter;
+              },
+              next: () => (chapter === 0 ? { index: 1 } : null),
+              prev: () => (chapter === 1 ? { index: 0 } : null),
+            },
+          },
+        ],
+      },
+    });
+    fake.rendition.location = makeLoc(0, 0);
+
+    try {
+      const handle = await openEpubDocument(
+        { kind: 'bytes', bytes: new Uint8Array() },
+        host,
+        'paged',
+      );
+      const reported: string[] = [];
+      handle.onLocation((location) => {
+        reported.push(location.cfi);
+      });
+
+      // 1. Boundary no-op at book start returns false and emits no location.
+      expect(await handle.turnPage(-1, { animate: false, transition: 'none', spread: false })).toBe(
+        false,
+      );
+      expect(reported).toEqual([]);
+
+      // 2. Scrub commit in-place (fade) reports page 2 before resolving.
+      handle.beginScrub({ transition: 'fade', spread: false });
+      handle.scrubTo(120);
+      await handle.endScrub(1);
+      expect(scrollLeft).toBe(640);
+      expect(reported.at(-1)).toBe('epubcfi(/6/2!/4/8,/1:0,/1:12)');
+
+      // 3. Scrub cancel (spring-back) restores and reports page 2 before resolving.
+      reported.length = 0;
+      handle.beginScrub({ transition: 'fade', spread: false });
+      handle.scrubTo(-80);
+      await handle.endScrub(null);
+      expect(scrollLeft).toBe(640);
+      expect(reported.at(-1)).toBe('epubcfi(/6/2!/4/8,/1:0,/1:12)');
+
+      // 4. Cross-chapter seam turn reports Chapter Two before resolving.
+      reported.length = 0;
+      expect(await handle.turnPage(1, { animate: false, transition: 'none', spread: false })).toBe(
+        true,
+      );
+      expect(nextSpy).toHaveBeenCalledTimes(1);
+      expect(reported.at(-1)).toBe('epubcfi(/6/4!/4/2,/1:0,/1:10)');
+      handle.destroy();
+    } finally {
+      nextSpy.mockRestore();
+      Reflect.set(fake.rendition, 'manager', undefined);
+      Reflect.set(fake.rendition, 'currentLocation', undefined);
+    }
+  });
+
+  it('restores confirmed CFI after a failed display() and settles rapid reading-mode switches cleanly (#121)', async () => {
+    const host = document.createElement('div');
+    Object.defineProperty(host, 'clientWidth', { value: 640, configurable: true });
+    Object.defineProperty(host, 'clientHeight', { value: 800, configurable: true });
+    const confirmedCfi = 'epubcfi(/6/2!/4/2/1:0)';
+    const badCfi = 'epubcfi(/6/99!/4/2/1:0)';
+
+    const handle = await openEpubDocument(
+      { kind: 'bytes', bytes: new Uint8Array() },
+      host,
+      'spread',
+    );
+    const reported: string[] = [];
+    handle.onLocation((location) => {
+      reported.push(location.cfi);
+    });
+
+    // Seed confirmed location via relocated.
+    const confirmedLoc = {
+      start: {
+        href: 'chapter1.xhtml',
+        cfi: confirmedCfi,
+        index: 0,
+        displayed: { page: 1, total: 2 },
+      },
+      end: { cfi: 'epubcfi(/6/2!/4/2,/1:10,/1:20)' },
+    };
+    fake.rendition.location = confirmedLoc;
+    fake.state.listeners.relocated?.(confirmedLoc);
+    Reflect.set(fake.rendition, 'currentLocation', () => confirmedLoc);
+
+    // 1. Failed display(badCfi) must reject AND must not retain badCfi as currentCfi.
+    const displaySpy = vi.spyOn(fake.rendition, 'display');
+    displaySpy.mockRejectedValueOnce(new Error('invalid cfi'));
+    await expect(handle.display(badCfi)).rejects.toThrow('invalid cfi');
+    expect(reported.at(-1)).toBe(confirmedCfi);
+
+    // 2. Rapid consecutive reading-mode switches re-display confirmedCfi (never badCfi) and settle cleanly.
+    displaySpy.mockClear();
+    const firstSwitch = handle.setReadingMode('paged');
+    const secondSwitch = handle.setReadingMode('scroll');
+    // Settle the final pending display for confirmedCfi (the first was superseded).
+    while (fake.state.pending.length > 0) {
+      fake.settle(fake.state.pending[0]?.target);
+    }
+    await Promise.all([firstSwitch, secondSwitch]);
+    expect(displaySpy).not.toHaveBeenCalledWith(badCfi);
+    expect(displaySpy).toHaveBeenCalledWith(confirmedCfi);
+    expect(reported.at(-1)).toBe(confirmedCfi);
+
+    displaySpy.mockRestore();
+    Reflect.set(fake.rendition, 'currentLocation', undefined);
+    handle.destroy();
   });
 });

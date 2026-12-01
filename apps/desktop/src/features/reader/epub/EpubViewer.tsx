@@ -1106,7 +1106,7 @@ export function EpubViewer({
     isActiveBookmark: (bookmark) => {
       const epubAnchor = asEpubAnchor(bookmark.anchor);
       if (!epubAnchor) return false;
-      const activeCfi = currentCfi ?? currentLocationRef.current?.cfi;
+      const activeCfi = currentLocationRef.current?.cfi ?? currentCfi;
       return activeCfi !== undefined && activeCfi !== null && epubAnchor.cfiRange === activeCfi;
     },
     isStaleBookmark: (bookmark) =>
@@ -1118,10 +1118,11 @@ export function EpubViewer({
   });
 
   // A toggle during a jump applies where the jump lands, once that render has the
-  // new location; a second toggle before then cancels the first, as it would there.
+  // new location; a second toggle before then (including after the navigation
+  // promise settles but before the flush effect runs) cancels the first (#100, #121).
   const { toggleCurrentBookmark } = bookmarksController;
   const toggleBookmark = useCallback(() => {
-    if (navigationsInFlight.current > 0) {
+    if (navigationsInFlight.current > 0 || bookmarkToggleQueued.current) {
       bookmarkToggleQueued.current = !bookmarkToggleQueued.current;
       return;
     }
