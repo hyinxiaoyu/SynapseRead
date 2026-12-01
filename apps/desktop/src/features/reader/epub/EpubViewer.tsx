@@ -432,18 +432,23 @@ export function EpubViewer({
   const currentLocationRef = useRef<EpubLocation | null>(null);
 
   /**
-   * Jumps and link-intent lookups still on their way. Until they settle,
-   * `currentLocationRef` may still be the page the reader is leaving, so a
-   * bookmark toggled now waits for them (#100).
+   * Jumps, page turns, scrubs, and relayouts still on their way. Until they
+   * settle, `currentLocationRef` may still be the page the reader is leaving,
+   * so a bookmark toggled now waits for them (#100, #121).
    */
+  const navigationSessionRef = useRef(0);
   const navigationsInFlight = useRef(0);
+  const bookmarkToggleQueued = useRef(false);
+  const scrubDoneRef = useRef<(() => void) | null>(null);
   const [navigationsSettled, setNavigationsSettled] = useState(0);
   const trackNavigation = useCallback(<T,>(navigation: Promise<T>): Promise<T> => {
+    const session = navigationSessionRef.current;
     navigationsInFlight.current += 1;
     // A counter, not a flag: a jump that settles before React renders would leave a
     // flag where it started, and nothing would run the waiting toggle.
     const settle = () => {
-      navigationsInFlight.current -= 1;
+      if (session !== navigationSessionRef.current) return;
+      navigationsInFlight.current = Math.max(0, navigationsInFlight.current - 1);
       if (navigationsInFlight.current === 0) setNavigationsSettled((count) => count + 1);
     };
     return navigation.finally(settle);
@@ -629,6 +634,11 @@ export function EpubViewer({
 
     return () => {
       cancelled = true;
+      navigationSessionRef.current += 1;
+      navigationsInFlight.current = 0;
+      bookmarkToggleQueued.current = false;
+      scrubDoneRef.current?.();
+      scrubDoneRef.current = null;
       window.clearTimeout(cursorTimer.current);
       flushCursor();
       restored.current = false;
@@ -1109,7 +1119,6 @@ export function EpubViewer({
 
   // A toggle during a jump applies where the jump lands, once that render has the
   // new location; a second toggle before then cancels the first, as it would there.
-  const bookmarkToggleQueued = useRef(false);
   const { toggleCurrentBookmark } = bookmarksController;
   const toggleBookmark = useCallback(() => {
     if (navigationsInFlight.current > 0) {
@@ -1494,12 +1503,15 @@ export function EpubViewer({
     if (!handle) return;
     // A typography change rewrites every chapter's body font.
     chapterFonts.current.clear();
-    handle.setPreferences(enginePreferences);
-  }, [handle, enginePreferences]);
+    const pending = handle.setPreferences(enginePreferences);
+    if (pending) void trackNavigation(pending).catch(() => undefined);
+  }, [handle, enginePreferences, trackNavigation]);
 
   useEffect(() => {
-    handle?.setColumns(layout.columns);
-  }, [handle, layout.columns]);
+    if (!handle) return;
+    const pending = handle.setColumns(layout.columns);
+    if (pending) void trackNavigation(pending).catch(() => undefined);
+  }, [handle, layout.columns, trackNavigation]);
 
   useLayoutEffect(() => {
     if (!handle || !isActive) return;
@@ -1722,11 +1734,32 @@ export function EpubViewer({
   // ---- A two-finger swipe scrubs the strip the chapter is laid out on ----
 
   const scrub = {
-    start: () => handle?.beginScrub({ transition: effectiveTransition, spread }),
+    start: () => {
+      if (!handle) return;
+      handle.beginScrub({ transition: effectiveTransition, spread });
+      // `beginScrub` claims navigation ownership synchronously in the engine;
+      // hold a tracked navigation until `endScrub` takes over so an in-flight
+      // display() superseded by the scrub cannot flush a queued bookmark early (#121).
+      if (scrubDoneRef.current === null) {
+        void trackNavigation(
+          new Promise<void>((resolve) => {
+            scrubDoneRef.current = resolve;
+          }),
+        );
+      }
+    },
     move: (displacement: number) => handle?.scrubTo(displacement),
     end: (_velocity: number, committed: TurnDirection | null) => {
       if (committed !== null) backChip.dismiss();
-      if (!handle) return;
+      const finishActiveScrub = () => {
+        const done = scrubDoneRef.current;
+        scrubDoneRef.current = null;
+        done?.();
+      };
+      if (!handle) {
+        finishActiveScrub();
+        return;
+      }
       // `slide` and `curl` settle the strip themselves. Fade and stack do not own
       // it, so the engine lands the page at once and the motion plays here — as a
       // turn of the same mode does, in place or across a seam.
@@ -1734,7 +1767,9 @@ export function EpubViewer({
         committed !== null &&
         paged &&
         (effectiveTransition === 'fade' || effectiveTransition === 'stack');
-      void trackNavigation(handle.endScrub(committed))
+      const settleScrub = trackNavigation(handle.endScrub(committed));
+      finishActiveScrub();
+      void settleScrub
         .then(() => {
           if (motion) {
             animatePageTurn(

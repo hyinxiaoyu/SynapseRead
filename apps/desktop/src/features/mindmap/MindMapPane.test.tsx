@@ -2091,6 +2091,20 @@ describe('MindMapPane', () => {
         ].join('\n\n'),
       );
       expect(screen.queryByTestId('card-context-menu')).toBeNull();
+      expect(screen.getByTestId('mindmap-copy-status')).toHaveTextContent(
+        'Copied card as Markdown',
+      );
+
+      // Clipboard rejection surfaces a visible failure status rather than failing silently.
+      writeText.mockRejectedValueOnce(new Error('denied'));
+      fireEvent.contextMenu(cardEl, { clientX: 120, clientY: 120 });
+      const retryMenu = screen.getByTestId('card-context-menu');
+      await act(async () => {
+        fireEvent.click(within(retryMenu).getByRole('menuitem', { name: /Copy as Markdown/i }));
+      });
+      expect(screen.getByTestId('mindmap-copy-status')).toHaveTextContent(
+        'Could not copy to clipboard',
+      );
     });
   });
 });

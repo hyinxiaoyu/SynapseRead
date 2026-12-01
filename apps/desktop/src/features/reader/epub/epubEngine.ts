@@ -237,9 +237,9 @@ export interface EpubHandle {
    * How many pages Two pages shows. The viewer decides from the reading measure;
    * other modes always show one.
    */
-  setColumns(columns: 1 | 2): void;
+  setColumns(columns: 1 | 2): Promise<void> | void;
   /** `theme` must already be resolved: `auto` renders as Light. */
-  setPreferences(preferences: ReadingPreferences): void;
+  setPreferences(preferences: ReadingPreferences): Promise<void> | void;
   /**
    * Marks a range; an underline draws only a line under the text. A mark with
    * `hasNote` also draws a dot where it ends, so a note shows on the page.
@@ -3234,12 +3234,16 @@ export async function openEpubDocument(
       if (target) {
         const epoch = beginNavigation();
         pendingTarget = target;
-        void (rendition.display(target) as unknown as Promise<void>)
+        return (rendition.display(target) as unknown as Promise<void>)
+          .then(async () => {
+            if (epoch === navigation && !destroyed) await settled();
+          })
           .catch(() => undefined)
           .finally(() => {
             if (epoch === navigation) pendingTarget = undefined;
           });
       }
+      return undefined;
     },
 
     setPreferences(preferences) {
@@ -3289,7 +3293,10 @@ export async function openEpubDocument(
           if (target && currentMode !== 'scroll') {
             const epoch = beginNavigation();
             pendingTarget = target;
-            void (rendition.display(target) as unknown as Promise<void>)
+            return (rendition.display(target) as unknown as Promise<void>)
+              .then(async () => {
+                if (epoch === navigation && !destroyed) await settled();
+              })
               .catch(() => undefined)
               .finally(() => {
                 if (epoch === navigation) pendingTarget = undefined;
@@ -3297,6 +3304,7 @@ export async function openEpubDocument(
           }
         }
       }
+      return undefined;
     },
 
     highlight(annotationId, cfiRange, color, style = 'highlight', options = {}) {

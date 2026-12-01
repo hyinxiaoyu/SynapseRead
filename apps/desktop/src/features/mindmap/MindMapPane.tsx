@@ -162,6 +162,45 @@ export function MindMapPane({
   const [selectedEdgeIds, setSelectedEdgeIds] = useState<ReadonlySet<string>>(new Set());
   const [focusedNodeId, setFocusedNodeId] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<CanvasMenuState | null>(null);
+  const [copyFeedback, setCopyFeedback] = useState<{
+    kind: 'copied' | 'failed';
+    message: string;
+  } | null>(null);
+  const copyFeedbackTimerRef = useRef<number | null>(null);
+  const copyRequestIdRef = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyFeedbackTimerRef.current !== null) {
+        window.clearTimeout(copyFeedbackTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopyCardMarkdown = useCallback(async (markdown: string) => {
+    const requestId = ++copyRequestIdRef.current;
+    const ok = await copyTextToClipboard(markdown);
+    if (!mountedRef.current || requestId !== copyRequestIdRef.current) return;
+    setCopyFeedback(
+      ok
+        ? { kind: 'copied', message: 'Copied card as Markdown' }
+        : { kind: 'failed', message: 'Could not copy to clipboard' },
+    );
+    if (copyFeedbackTimerRef.current !== null) {
+      window.clearTimeout(copyFeedbackTimerRef.current);
+    }
+    copyFeedbackTimerRef.current = window.setTimeout(
+      () => {
+        copyFeedbackTimerRef.current = null;
+        if (mountedRef.current && requestId === copyRequestIdRef.current) {
+          setCopyFeedback(null);
+        }
+      },
+      ok ? 1800 : 3000,
+    );
+  }, []);
   const [linkingSourceNodeId, setLinkingSourceNodeId] = useState<string | null>(null);
 
   const pendingLayoutsRef = useRef<Map<string, { posX: number; posY: number }>>(new Map());
@@ -1075,6 +1114,20 @@ export function MindMapPane({
           }}
         />
       )}
+      {copyFeedback && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="mindmap-copy-status"
+          className={
+            copyFeedback.kind === 'failed'
+              ? 'pointer-events-none absolute top-2 left-2 z-20 rounded-md border border-destructive/30 bg-background/95 px-2.5 py-1 text-xs font-medium text-destructive shadow-xs backdrop-blur-xs'
+              : 'pointer-events-none absolute top-2 left-2 z-20 rounded-md border bg-background/95 px-2.5 py-1 text-xs font-medium text-foreground shadow-xs backdrop-blur-xs'
+          }
+        >
+          {copyFeedback.message}
+        </div>
+      )}
       {activeCardMenu && (
         <CardContextMenu
           x={activeCardMenu.x}
@@ -1103,7 +1156,7 @@ export function MindMapPane({
               cards,
             });
             closeContextMenu();
-            void copyTextToClipboard(markdown);
+            void handleCopyCardMarkdown(markdown);
           }}
           onDelete={() => {
             closeContextMenu();

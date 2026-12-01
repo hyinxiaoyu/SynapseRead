@@ -1221,5 +1221,12 @@ describe('AnnotationsList card sources', () => {
         'Important nuance',
       ].join('\n\n'),
     );
+
+    // Clipboard rejection surfaces failure feedback on the Copy All button.
+    writeText.mockRejectedValueOnce(new Error('denied'));
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('copy-all-annotations-button'));
+    });
+    expect(screen.getByTestId('copy-all-annotations-button')).toHaveTextContent('Copy failed');
   });
 });

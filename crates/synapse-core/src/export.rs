@@ -3,16 +3,40 @@
 //! Core renders the notebook's card hierarchy and writes the `.md` file (plus
 //! any referenced rectangle-capture PNGs in a sibling `<stem>.assets/` folder)
 //! strictly to the path chosen in the native save panel (ADR 0001).
+//!
+//! ## Commit order and failure recovery
+//!
+//! Standard filesystems do not provide multi-file atomic transactions across a
+//! `.md` file and a sibling `.assets/` directory. To protect existing user data
+//! when overwriting an earlier export, we use a staged commit sequence:
+//! 1. Stage all referenced capture PNGs into a unique sibling directory
+//!    (`.synapse-export-assets-<uuid>`).
+//! 2. Stage the Markdown document into a unique, exclusively created temp file
+//!    (`.synapse-export-md-<uuid>.tmp`, opened with `create_new(true)`).
+//! 3. If any staging step fails, only this operation's unique staging artifacts
+//!    are removed; any pre-existing `.md` and `<stem>.assets/` are untouched.
+//! 4. Publish assets first (moving any pre-existing `<stem>.assets/` aside to a
+//!    unique backup directory), then atomically rename the staged Markdown file
+//!    into place.
+//! 5. If publishing the Markdown file fails, roll back `<stem>.assets/` from
+//!    its backup (or remove the newly published directory if none existed).
+//! 6. Once the Markdown file is published, remove the backup directory.
 
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fmt::Write as _;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+
+use uuid::Uuid;
 
 use crate::CoreResult;
 use crate::db::Database;
 use crate::domain::{
     Annotation, Document, MarkdownExportResult, MindMapEdge, MindMapNode, NoteCard, NotebookGraph,
 };
+
+const MAX_TEMP_CREATE_ATTEMPTS: usize = 32;
 
 /// A capture PNG referenced by an exported Markdown document.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +73,41 @@ pub fn sanitize_export_filename(title: &str) -> String {
     } else {
         format!("{stem}.md")
     }
+}
+
+/// Percent-encodes a single relative URI path segment per RFC 3986 unreserved rules
+/// so spaces, `#`, `?`, `%`, parentheses, brackets, and non-ASCII UTF-8 bytes are
+/// valid Markdown link destinations while the filesystem path stays unencoded.
+pub fn encode_uri_path_segment(segment: &str) -> String {
+    let mut encoded = String::with_capacity(segment.len());
+    for byte in segment.as_bytes() {
+        let unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~');
+        if unreserved {
+            encoded.push(char::from(*byte));
+        } else {
+            let _ = write!(&mut encoded, "%{byte:02X}");
+        }
+    }
+    encoded
+}
+
+fn format_relative_markdown_uri(dir_name: &str, file_name: &str) -> String {
+    format!(
+        "{}/{}",
+        encode_uri_path_segment(dir_name),
+        encode_uri_path_segment(file_name)
+    )
+}
+
+/// Preserves raw user Markdown content (including leading indentation for code
+/// blocks/lists and trailing two-space hard line breaks), normalizing only
+/// CRLF line endings and trailing line breaks so block spacing stays clean.
+fn preserve_markdown_block(raw: &str) -> Option<String> {
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let normalized = raw.replace("\r\n", "\n");
+    Some(normalized.trim_end_matches('\n').to_owned())
 }
 
 fn document_display_name(doc: &Document) -> &str {
@@ -100,17 +159,6 @@ fn format_blockquote(text: &str, citation: Option<&str>) -> String {
     lines.join("\n")
 }
 
-fn format_markdown_destination(relative_posix_path: &str) -> String {
-    if relative_posix_path
-        .chars()
-        .any(|ch| ch.is_whitespace() || matches!(ch, '(' | ')' | '<' | '>'))
-    {
-        format!("<{relative_posix_path}>")
-    } else {
-        relative_posix_path.to_owned()
-    }
-}
-
 fn format_tags(tags: &[String]) -> Option<String> {
     let formatted: Vec<String> = tags
         .iter()
@@ -155,10 +203,15 @@ fn compare_nodes(
 
 /// Renders a notebook's card hierarchy into Markdown.
 ///
-/// When `asset_dir_name` is `Some(dir)`, capture excerpts that pass
-/// `capture_available(relative_path)` are linked as `![Captured excerpt](dir/<id>.png)`
-/// and collected in `RenderedNotebookMarkdown::captures` so the caller can copy
-/// their PNG files beside the `.md` file.
+/// - When `asset_dir_name` is `None` (clipboard / no filesystem assets), image
+///   excerpts render as the intentional placeholder `> *[Image excerpt]*`.
+/// - When `asset_dir_name` is `Some(dir)`:
+///   - If `capture_available(relative_path)` is `true`, the image is linked with
+///     a percent-encoded relative URI `![Captured excerpt](<encoded_dir>/<encoded_file>)`
+///     and collected in `RenderedNotebookMarkdown::captures`.
+///   - If `capture_available(relative_path)` is `false` (source PNG missing on
+///     disk), it renders as `> *[Image excerpt missing]*` so no broken image link
+///     is emitted.
 pub fn render_notebook_markdown<F>(
     graph: &NotebookGraph,
     documents: &[Document],
@@ -216,14 +269,13 @@ where
         }
     }
 
-    let mut sections: Vec<String> = Vec::new();
     let notebook_title = graph.notebook.title.trim();
     let heading_title = if notebook_title.is_empty() {
         "Notebook"
     } else {
         notebook_title
     };
-    sections.push(format!("# {heading_title}"));
+    let sections = vec![format!("# {heading_title}")];
 
     struct RenderCtx<'a, F> {
         docs_by_id: HashMap<&'a str, &'a Document>,
@@ -261,9 +313,8 @@ where
                 blocks.push(tags_line);
             }
 
-            let notes = card.markdown_notes.trim();
-            if !notes.is_empty() {
-                blocks.push(notes.to_owned());
+            if let Some(notes) = preserve_markdown_block(&card.markdown_notes) {
+                blocks.push(notes);
             }
 
             for annotation_id in &card.annotation_ids {
@@ -274,22 +325,26 @@ where
                 let citation = format_citation(annotation, &self.docs_by_id);
 
                 if let Some(rel_path) = annotation.excerpt_image_path.as_deref() {
-                    if let Some(dir_name) = self.asset_dir_name
-                        && (self.capture_available)(rel_path)
-                    {
-                        let file_name = format!("{}.png", annotation.id);
-                        if self.seen_captures.insert(annotation.id.clone()) {
-                            self.captures.push(ExportedCapture {
-                                annotation_id: annotation.id.clone(),
-                                source_relative_path: rel_path.to_owned(),
-                                export_file_name: file_name.clone(),
-                            });
-                        }
-                        let relative_link = format!("{dir_name}/{file_name}");
-                        let destination = format_markdown_destination(&relative_link);
-                        blocks.push(format!("![Captured excerpt]({destination})"));
-                        if let Some(cite) = citation {
-                            blocks.push(cite);
+                    if let Some(dir_name) = self.asset_dir_name {
+                        if (self.capture_available)(rel_path) {
+                            let file_name = format!("{}.png", annotation.id);
+                            if self.seen_captures.insert(annotation.id.clone()) {
+                                self.captures.push(ExportedCapture {
+                                    annotation_id: annotation.id.clone(),
+                                    source_relative_path: rel_path.to_owned(),
+                                    export_file_name: file_name.clone(),
+                                });
+                            }
+                            let destination = format_relative_markdown_uri(dir_name, &file_name);
+                            blocks.push(format!("![Captured excerpt]({destination})"));
+                            if let Some(cite) = citation {
+                                blocks.push(cite);
+                            }
+                        } else {
+                            blocks.push(format_blockquote(
+                                "*[Image excerpt missing]*",
+                                citation.as_deref(),
+                            ));
                         }
                     } else {
                         blocks.push(format_blockquote("*[Image excerpt]*", citation.as_deref()));
@@ -303,13 +358,8 @@ where
                     blocks.push(format_blockquote(text, citation.as_deref()));
                 }
 
-                if let Some(note) = annotation
-                    .note
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                {
-                    blocks.push(note.to_owned());
+                if let Some(note) = annotation.note.as_deref().and_then(preserve_markdown_block) {
+                    blocks.push(note);
                 }
             }
 
@@ -442,30 +492,131 @@ fn asset_dir_name_for(destination: &Path) -> String {
     format!("{stem}.assets")
 }
 
-fn write_file_atomically(destination: &Path, bytes: &[u8]) -> CoreResult<()> {
-    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let file_name = destination
-        .file_name()
-        .and_then(|value| value.to_str())
-        .unwrap_or("export.md");
-    let temporary: PathBuf = parent.join(format!(".{file_name}.{}.tmp", std::process::id()));
-    let result = fs::write(&temporary, bytes).and_then(|()| fs::rename(&temporary, destination));
-    if let Err(error) = result {
-        let _ = fs::remove_file(&temporary);
-        return Err(error.into());
+/// Removes only its own uniquely named temporary file on drop unless disarmed.
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
     }
-    Ok(())
+
+    fn path(&self) -> &Path {
+        self.path.as_deref().unwrap_or_else(|| Path::new(""))
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Removes only its own uniquely named temporary directory on drop unless disarmed.
+struct TempDirGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn path(&self) -> &Path {
+        self.path.as_deref().unwrap_or_else(|| Path::new(""))
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
+fn create_unique_temp_file(parent: &Path, prefix: &str) -> io::Result<(TempFileGuard, fs::File)> {
+    for _ in 0..MAX_TEMP_CREATE_ATTEMPTS {
+        let candidate = parent.join(format!(".{prefix}-{}.tmp", Uuid::new_v4().simple()));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((TempFileGuard::new(candidate), file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate a unique temporary export file",
+    ))
+}
+
+fn create_unique_temp_dir(parent: &Path, prefix: &str) -> io::Result<TempDirGuard> {
+    for _ in 0..MAX_TEMP_CREATE_ATTEMPTS {
+        let candidate = parent.join(format!(".{prefix}-{}", Uuid::new_v4().simple()));
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(TempDirGuard::new(candidate)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate a unique temporary export directory",
+    ))
+}
+
+fn allocate_unique_backup_dir_path(parent: &Path, prefix: &str) -> io::Result<PathBuf> {
+    for _ in 0..MAX_TEMP_CREATE_ATTEMPTS {
+        let candidate = parent.join(format!(".{prefix}-{}", Uuid::new_v4().simple()));
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate a unique backup directory path",
+    ))
 }
 
 impl Database {
-    /// Exports a notebook as one Markdown file at `destination`, copying any
-    /// referenced rectangle-capture PNGs into a sibling `<stem>.assets/` folder.
+    /// Exports a notebook as one Markdown file at `destination`, staging any
+    /// referenced rectangle-capture PNGs into a unique sibling directory before
+    /// publishing `<stem>.assets/` and then atomically renaming the staged
+    /// Markdown file into `destination`.
     pub fn export_notebook_markdown(
         &self,
         notebook_id: &str,
         destination: &Path,
     ) -> CoreResult<MarkdownExportResult> {
+        self.export_notebook_markdown_with_copier(notebook_id, destination, |src, dst| {
+            fs::copy(src, dst).map(|_| ())
+        })
+    }
+
+    pub(crate) fn export_notebook_markdown_with_copier<F>(
+        &self,
+        notebook_id: &str,
+        destination: &Path,
+        mut copy_capture: F,
+    ) -> CoreResult<MarkdownExportResult>
+    where
+        F: FnMut(&Path, &Path) -> io::Result<()>,
+    {
         let graph = self.load_notebook_graph(notebook_id)?;
         let documents = self.list_documents()?;
         let asset_dir_name = asset_dir_name_for(destination);
@@ -477,21 +628,73 @@ impl Database {
                     .is_some_and(|store| store.resolve(relative_path).is_file())
             });
 
-        write_file_atomically(destination, rendered.markdown.as_bytes())?;
+        let parent = destination
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
 
+        // 1. Stage all capture PNGs into a unique sibling directory before touching
+        //    any pre-existing destination `.md` or `<stem>.assets/` directory.
         let mut capture_count = 0usize;
+        let mut staged_assets_guard: Option<TempDirGuard> = None;
         if !rendered.captures.is_empty()
             && let Some(store) = self.captures.as_ref()
         {
-            let parent = destination.parent().unwrap_or_else(|| Path::new("."));
-            let assets_dir = parent.join(&asset_dir_name);
-            fs::create_dir_all(&assets_dir)?;
+            let guard = create_unique_temp_dir(parent, "synapse-export-assets")?;
             for capture in &rendered.captures {
                 let source = store.resolve(&capture.source_relative_path);
-                let target = assets_dir.join(&capture.export_file_name);
-                fs::copy(&source, &target)?;
+                let target = guard.path().join(&capture.export_file_name);
+                copy_capture(&source, &target)?;
                 capture_count += 1;
             }
+            staged_assets_guard = Some(guard);
+        }
+
+        // 2. Stage the Markdown document into a unique, exclusively created temp file.
+        let (mut staged_md_guard, mut staged_md_file) =
+            create_unique_temp_file(parent, "synapse-export-md")?;
+        staged_md_file.write_all(rendered.markdown.as_bytes())?;
+        staged_md_file.flush()?;
+        drop(staged_md_file);
+
+        // 3. Publish staged assets before publishing the final Markdown file,
+        //    backing up any existing `<stem>.assets/` so overwrite failures restore it.
+        let final_assets_dir = parent.join(&asset_dir_name);
+        let mut backup_assets_dir: Option<PathBuf> = None;
+        let mut published_new_assets = false;
+
+        if let Some(mut assets_guard) = staged_assets_guard {
+            if final_assets_dir.exists() {
+                let backup = allocate_unique_backup_dir_path(parent, "synapse-export-backup")?;
+                fs::rename(&final_assets_dir, &backup)?;
+                backup_assets_dir = Some(backup);
+            }
+            if let Err(err) = fs::rename(assets_guard.path(), &final_assets_dir) {
+                if let Some(backup) = backup_assets_dir.take() {
+                    let _ = fs::rename(backup, &final_assets_dir);
+                }
+                return Err(err.into());
+            }
+            assets_guard.disarm();
+            published_new_assets = true;
+        }
+
+        // 4. Publish the final Markdown file. If this fails, roll back `<stem>.assets/`.
+        if let Err(err) = fs::rename(staged_md_guard.path(), destination) {
+            if published_new_assets {
+                let _ = fs::remove_dir_all(&final_assets_dir);
+                if let Some(backup) = backup_assets_dir.take() {
+                    let _ = fs::rename(backup, &final_assets_dir);
+                }
+            }
+            return Err(err.into());
+        }
+        staged_md_guard.disarm();
+
+        // 5. Best-effort cleanup of any replaced `<stem>.assets/` backup after publish.
+        if let Some(backup) = backup_assets_dir {
+            let _ = fs::remove_dir_all(backup);
         }
 
         Ok(MarkdownExportResult {
@@ -506,14 +709,55 @@ impl Database {
 mod tests {
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
+    use serde::Deserialize;
 
     use super::*;
     use crate::domain::{
-        AnchorLocation, AnnotationStyle, CardOrigin, CreateCardInput, CreateExcerptInput,
-        DocumentFormat, StudyNotebook, Viewport,
+        AnchorLocation, AnnotationStyle, CardOrigin, CardPatch, CreateCardInput,
+        CreateExcerptInput, DocumentFormat, NormalizedRect, StudyNotebook, Viewport,
     };
 
     const TINY_PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+    const SECOND_PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIDAT";
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ParityFixture {
+        asset_dir_name: String,
+        available_capture_paths: Vec<String>,
+        documents: Vec<Document>,
+        graph: NotebookGraph,
+        expected_clipboard_markdown: String,
+        expected_file_markdown: String,
+    }
+
+    #[test]
+    fn shared_contract_fixture_matches_rust_renderer() {
+        let fixture: ParityFixture = serde_json::from_str(include_str!(
+            "../../../fixtures/contract/markdown-export.json"
+        ))
+        .unwrap();
+
+        let clipboard =
+            render_notebook_markdown(&fixture.graph, &fixture.documents, None, |_| true);
+        assert_eq!(clipboard.markdown, fixture.expected_clipboard_markdown);
+        assert!(clipboard.captures.is_empty());
+
+        let available: HashSet<&str> = fixture
+            .available_capture_paths
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let file = render_notebook_markdown(
+            &fixture.graph,
+            &fixture.documents,
+            Some(&fixture.asset_dir_name),
+            |path| available.contains(path),
+        );
+        assert_eq!(file.markdown, fixture.expected_file_markdown);
+        assert_eq!(file.captures.len(), 1);
+        assert_eq!(file.captures[0].annotation_id, "ann-img-present");
+    }
 
     #[test]
     fn golden_notebook_markdown_export() {
@@ -538,7 +782,9 @@ mod tests {
                         rects: vec![],
                         page_spans: None,
                     },
-                    excerpt_text: Some("Good tools disappear into the work.\nThey keep context intact.".to_owned()),
+                    excerpt_text: Some(
+                        "Good tools disappear into the work.\nThey keep context intact.".to_owned(),
+                    ),
                     excerpt_image_path: None,
                     note: None,
                     color: "#fde047".to_owned(),
@@ -588,7 +834,9 @@ mod tests {
                     id: "card-root".to_owned(),
                     notebook_id: "nb-1".to_owned(),
                     title: "Core Thesis".to_owned(),
-                    markdown_notes: "Synthesis needs **durable** references.\n\n- Keep citations\n- Keep hierarchy".to_owned(),
+                    markdown_notes:
+                        "Synthesis needs **durable** references.\n\n- Keep citations\n- Keep hierarchy"
+                            .to_owned(),
                     tags: vec!["synthesis".to_owned(), "#local-first".to_owned()],
                     annotation_ids: vec!["ann-1".to_owned()],
                     origin: CardOrigin::Excerpt,
@@ -648,7 +896,6 @@ mod tests {
                 },
             ],
             edges: vec![
-                // Nesting edge: omitted from Links section because hierarchy already encodes it.
                 MindMapEdge {
                     id: "edge-nest".to_owned(),
                     notebook_id: "nb-1".to_owned(),
@@ -656,7 +903,6 @@ mod tests {
                     target_node_id: "node-child".to_owned(),
                     label: None,
                 },
-                // Cross-link with label.
                 MindMapEdge {
                     id: "edge-cross".to_owned(),
                     notebook_id: "nb-1".to_owned(),
@@ -710,55 +956,20 @@ mod tests {
     }
 
     #[test]
-    fn export_writes_markdown_and_sibling_captures_only_when_present() {
+    fn export_encodes_unicode_and_special_uri_while_writing_unencoded_fs_path() {
         let dir = tempfile::tempdir().unwrap();
         let mut db = Database::open(&dir.path().join("synapse.db")).unwrap();
         let book_path = dir.path().join("book.pdf");
         fs::write(&book_path, b"%PDF-1.7\n").unwrap();
         let doc = db.register_document(&book_path).unwrap();
         let nb = db.create_notebook("My Study").unwrap();
-        let plain = db
-            .create_card(&CreateCardInput {
-                notebook_id: nb.id.clone(),
-                title: "Plain Card".to_owned(),
-                parent_node_id: None,
-                pos_x: 0.0,
-                pos_y: 0.0,
-            })
-            .unwrap();
-        db.update_card(
-            &plain.card.id,
-            &crate::domain::CardPatch {
-                title: None,
-                markdown_notes: Some("Just notes.".to_owned()),
-                tags: Some(vec!["note".to_owned()]),
-            },
-        )
-        .unwrap();
-
-        // 1. Export without captures must not create an empty `.assets` folder.
-        let export_dir = tempfile::tempdir().unwrap();
-        let no_capture_md = export_dir.path().join("no-captures.md");
-        let summary = db.export_notebook_markdown(&nb.id, &no_capture_md).unwrap();
-        assert_eq!(
-            summary,
-            MarkdownExportResult {
-                card_count: 1,
-                excerpt_count: 0,
-                capture_count: 0,
-            }
-        );
-        assert!(no_capture_md.is_file());
-        assert!(!export_dir.path().join("no-captures.assets").exists());
-
-        // 2. Add a capture excerpt and export again: PNG must be copied into `<stem>.assets/`.
         let created = db
             .create_excerpt(&CreateExcerptInput {
                 document_id: doc.id.clone(),
                 notebook_id: nb.id.clone(),
                 anchor: AnchorLocation::Pdf {
                     page_index: 2,
-                    rects: vec![crate::domain::NormalizedRect {
+                    rects: vec![NormalizedRect {
                         x: 0.1,
                         y: 0.1,
                         width: 0.4,
@@ -777,23 +988,255 @@ mod tests {
             })
             .unwrap();
 
-        let with_capture_md = export_dir.path().join("with captures.md");
-        let summary = db
-            .export_notebook_markdown(&nb.id, &with_capture_md)
-            .unwrap();
+        let export_dir = tempfile::tempdir().unwrap();
+        let dest = export_dir.path().join("笔记 (2026) #1%?.md");
+        let summary = db.export_notebook_markdown(&nb.id, &dest).unwrap();
         assert_eq!(
             summary,
             MarkdownExportResult {
-                card_count: 2,
+                card_count: 1,
                 excerpt_count: 1,
                 capture_count: 1,
             }
         );
-        let content = fs::read_to_string(&with_capture_md).unwrap();
-        let expected_asset = format!("with captures.assets/{}.png", created.annotation.id);
-        assert!(content.contains(&format!("![Captured excerpt](<{expected_asset}>)")));
-        let copied_png = export_dir.path().join(&expected_asset);
-        assert_eq!(fs::read(copied_png).unwrap(), TINY_PNG);
+
+        // Filesystem uses raw Unicode/special characters.
+        let fs_png = export_dir
+            .path()
+            .join("笔记 (2026) #1%?.assets")
+            .join(format!("{}.png", created.annotation.id));
+        assert_eq!(fs::read(&fs_png).unwrap(), TINY_PNG);
+
+        // Markdown link uses RFC 3986 percent-encoded URI segments.
+        let content = fs::read_to_string(&dest).unwrap();
+        let expected_uri = format!(
+            "%E7%AC%94%E8%AE%B0%20%282026%29%20%231%25%3F.assets/{}.png",
+            created.annotation.id
+        );
+        assert!(
+            content.contains(&format!("![Captured excerpt]({expected_uri})")),
+            "unexpected markdown:\n{content}"
+        );
+    }
+
+    #[test]
+    fn failed_overwrite_preserves_existing_markdown_and_assets_and_cleans_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("synapse.db")).unwrap();
+        let book_path = dir.path().join("book.pdf");
+        fs::write(&book_path, b"%PDF-1.7\n").unwrap();
+        let doc = db.register_document(&book_path).unwrap();
+        let nb = db.create_notebook("Overwrite Study").unwrap();
+
+        let first = db
+            .create_excerpt(&CreateExcerptInput {
+                document_id: doc.id.clone(),
+                notebook_id: nb.id.clone(),
+                anchor: AnchorLocation::Pdf {
+                    page_index: 0,
+                    rects: vec![NormalizedRect {
+                        x: 0.1,
+                        y: 0.1,
+                        width: 0.3,
+                        height: 0.2,
+                    }],
+                    page_spans: None,
+                },
+                excerpt_text: None,
+                excerpt_image_png: Some(STANDARD.encode(TINY_PNG)),
+                color: "#fde047".to_owned(),
+                location_label: Some("Page 1".to_owned()),
+                expected_file_hash: Some(doc.file_hash.clone()),
+                parent_node_id: None,
+                pos_x: 0.0,
+                pos_y: 0.0,
+            })
+            .unwrap();
+
+        let export_dir = tempfile::tempdir().unwrap();
+        let dest = export_dir.path().join("study.md");
+        db.export_notebook_markdown(&nb.id, &dest).unwrap();
+        let original_md = fs::read_to_string(&dest).unwrap();
+        let original_png_path = export_dir
+            .path()
+            .join("study.assets")
+            .join(format!("{}.png", first.annotation.id));
+        assert_eq!(fs::read(&original_png_path).unwrap(), TINY_PNG);
+
+        // Add a second capture and update notes so the next export would differ.
+        db.create_excerpt(&CreateExcerptInput {
+            document_id: doc.id.clone(),
+            notebook_id: nb.id.clone(),
+            anchor: AnchorLocation::Pdf {
+                page_index: 1,
+                rects: vec![NormalizedRect {
+                    x: 0.1,
+                    y: 0.1,
+                    width: 0.3,
+                    height: 0.2,
+                }],
+                page_spans: None,
+            },
+            excerpt_text: None,
+            excerpt_image_png: Some(STANDARD.encode(SECOND_PNG)),
+            color: "#fde047".to_owned(),
+            location_label: Some("Page 2".to_owned()),
+            expected_file_hash: Some(doc.file_hash.clone()),
+            parent_node_id: None,
+            pos_x: 0.0,
+            pos_y: 100.0,
+        })
+        .unwrap();
+
+        // Fail on the second capture copy during overwrite export.
+        let mut copies = 0usize;
+        let err = db
+            .export_notebook_markdown_with_copier(&nb.id, &dest, |src, dst| {
+                copies += 1;
+                if copies == 2 {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "disk full"));
+                }
+                fs::copy(src, dst).map(|_| ())
+            })
+            .unwrap_err();
+        assert_eq!(err.code(), "io");
+
+        // Existing `.md` and `<stem>.assets/` must be completely intact.
+        assert_eq!(fs::read_to_string(&dest).unwrap(), original_md);
+        assert_eq!(fs::read(&original_png_path).unwrap(), TINY_PNG);
+
+        // No leftover `.synapse-export-*` temp files or dirs.
+        let entries: Vec<String> = fs::read_dir(export_dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            entries
+                .iter()
+                .all(|name| !name.starts_with(".synapse-export-")),
+            "leftover staging entries: {entries:?}"
+        );
+    }
+
+    #[test]
+    fn missing_source_capture_emits_missing_marker_without_failing_or_creating_assets_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("synapse.db")).unwrap();
+        let book_path = dir.path().join("book.pdf");
+        fs::write(&book_path, b"%PDF-1.7\n").unwrap();
+        let doc = db.register_document(&book_path).unwrap();
+        let nb = db.create_notebook("Missing Capture Study").unwrap();
+
+        let created = db
+            .create_excerpt(&CreateExcerptInput {
+                document_id: doc.id.clone(),
+                notebook_id: nb.id.clone(),
+                anchor: AnchorLocation::Pdf {
+                    page_index: 0,
+                    rects: vec![NormalizedRect {
+                        x: 0.1,
+                        y: 0.1,
+                        width: 0.3,
+                        height: 0.2,
+                    }],
+                    page_spans: None,
+                },
+                excerpt_text: None,
+                excerpt_image_png: Some(STANDARD.encode(TINY_PNG)),
+                color: "#fde047".to_owned(),
+                location_label: Some("Page 1".to_owned()),
+                expected_file_hash: Some(doc.file_hash.clone()),
+                parent_node_id: None,
+                pos_x: 0.0,
+                pos_y: 0.0,
+            })
+            .unwrap();
+
+        // Simulate the capture PNG disappearing from disk after creation.
+        let capture_disk_path = db.capture_path(&created.annotation.id).unwrap().unwrap();
+        fs::remove_file(&capture_disk_path).unwrap();
+
+        let export_dir = tempfile::tempdir().unwrap();
+        let dest = export_dir.path().join("missing.md");
+        let summary = db.export_notebook_markdown(&nb.id, &dest).unwrap();
+        assert_eq!(
+            summary,
+            MarkdownExportResult {
+                card_count: 1,
+                excerpt_count: 1,
+                capture_count: 0,
+            }
+        );
+        assert!(!export_dir.path().join("missing.assets").exists());
+        let content = fs::read_to_string(&dest).unwrap();
+        assert!(content.contains("> *[Image excerpt missing]*"));
+        assert!(!content.contains("![Captured excerpt]"));
+    }
+
+    #[test]
+    fn publish_failure_rolls_back_replaced_assets_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("synapse.db")).unwrap();
+        let book_path = dir.path().join("book.pdf");
+        fs::write(&book_path, b"%PDF-1.7\n").unwrap();
+        let doc = db.register_document(&book_path).unwrap();
+        let nb = db.create_notebook("Rollback Study").unwrap();
+        let plain = db
+            .create_card(&CreateCardInput {
+                notebook_id: nb.id.clone(),
+                title: "Card".to_owned(),
+                parent_node_id: None,
+                pos_x: 0.0,
+                pos_y: 0.0,
+            })
+            .unwrap();
+        db.update_card(
+            &plain.card.id,
+            &CardPatch {
+                title: None,
+                markdown_notes: Some("    indented code  ".to_owned()),
+                tags: None,
+            },
+        )
+        .unwrap();
+        db.create_excerpt(&CreateExcerptInput {
+            document_id: doc.id.clone(),
+            notebook_id: nb.id.clone(),
+            anchor: AnchorLocation::Pdf {
+                page_index: 0,
+                rects: vec![NormalizedRect {
+                    x: 0.1,
+                    y: 0.1,
+                    width: 0.3,
+                    height: 0.2,
+                }],
+                page_spans: None,
+            },
+            excerpt_text: None,
+            excerpt_image_png: Some(STANDARD.encode(TINY_PNG)),
+            color: "#fde047".to_owned(),
+            location_label: Some("Page 1".to_owned()),
+            expected_file_hash: Some(doc.file_hash.clone()),
+            parent_node_id: None,
+            pos_x: 0.0,
+            pos_y: 100.0,
+        })
+        .unwrap();
+
+        // Make `destination` a pre-existing directory so renaming staged `.md` onto it fails,
+        // and seed an existing `blocked.assets/existing.png` that must be restored on rollback.
+        let export_dir = tempfile::tempdir().unwrap();
+        let dest = export_dir.path().join("blocked.md");
+        fs::create_dir(&dest).unwrap();
+        let existing_assets = export_dir.path().join("blocked.assets");
+        fs::create_dir(&existing_assets).unwrap();
+        let sentinel = existing_assets.join("existing.png");
+        fs::write(&sentinel, b"sentinel").unwrap();
+
+        let err = db.export_notebook_markdown(&nb.id, &dest).unwrap_err();
+        assert_eq!(err.code(), "io");
+        assert_eq!(fs::read(&sentinel).unwrap(), b"sentinel");
+        assert!(dest.is_dir());
     }
 
     #[test]

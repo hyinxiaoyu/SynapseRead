@@ -556,5 +556,21 @@ describe('InspectorPane', () => {
         'Copied Markdown',
       );
     });
+
+    it('surfaces failure feedback when clipboard write rejects', async () => {
+      const writeText = vi.fn().mockRejectedValue(new Error('clipboard blocked'));
+      Object.defineProperty(navigator, 'clipboard', {
+        value: { writeText },
+        configurable: true,
+      });
+      seedCard({ title: 'Blocked Card' });
+
+      render(<InspectorPane open />);
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('inspector-copy-markdown-button'));
+      });
+
+      expect(screen.getByTestId('inspector-copy-markdown-button')).toHaveTextContent('Copy failed');
+    });
   });
 });

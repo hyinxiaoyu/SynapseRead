@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 
+import parityFixture from '../../../../fixtures/contract/markdown-export.json';
 import {
+  encodeUriPathSegment,
   formatCardMarkdown,
   formatHighlightsMarkdown,
   formatNotebookMarkdown,
@@ -90,6 +92,30 @@ const ANN_IMG: Annotation = {
 };
 
 describe('markdownExport (#187)', () => {
+  it('matches the shared Rust/TypeScript contract fixture byte-for-byte in clipboard and file modes', () => {
+    const graph = parityFixture.graph as unknown as NotebookGraph;
+    const documents = parityFixture.documents as unknown as StudyDocument[];
+
+    const clipboard = formatNotebookMarkdown(graph, documents);
+    expect(clipboard.markdown).toBe(parityFixture.expectedClipboardMarkdown);
+    expect(clipboard.summary.captureCount).toBe(0);
+
+    const available = new Set(parityFixture.availableCapturePaths);
+    const file = formatNotebookMarkdown(graph, documents, {
+      assetDirName: parityFixture.assetDirName,
+      isCaptureAvailable: (relPath) => available.has(relPath),
+    });
+    expect(file.markdown).toBe(parityFixture.expectedFileMarkdown);
+    expect(file.summary.captureCount).toBe(1);
+  });
+
+  it('percent-encodes spaces, reserved URI delimiters, and Unicode in relative image segments', () => {
+    expect(encodeUriPathSegment('review.assets')).toBe('review.assets');
+    expect(encodeUriPathSegment('笔记 (2026) #1%?.assets')).toBe(
+      '%E7%AC%94%E8%AE%B0%20%282026%29%20%231%25%3F.assets',
+    );
+  });
+
   it('formats a card with tags, verbatim notes, excerpts, citations, and cross-links', () => {
     const rootCard: NoteCard = {
       id: 'card-root',

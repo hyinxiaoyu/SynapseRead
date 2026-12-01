@@ -9,6 +9,86 @@ import type {
   StudyDocument,
 } from '@/types/domain';
 
+const UTF8_ENCODER = new TextEncoder();
+
+/**
+ * Percent-encodes a single relative URI path segment per RFC 3986 unreserved rules,
+ * matching `encode_uri_path_segment` in `crates/synapse-core/src/export.rs`.
+ */
+export function encodeUriPathSegment(segment: string): string {
+  const bytes = UTF8_ENCODER.encode(segment);
+  let out = '';
+  for (const byte of bytes) {
+    const isUnreserved =
+      (byte >= 0x41 && byte <= 0x5a) || // A-Z
+      (byte >= 0x61 && byte <= 0x7a) || // a-z
+      (byte >= 0x30 && byte <= 0x39) || // 0-9
+      byte === 0x2d || // -
+      byte === 0x2e || // .
+      byte === 0x5f || // _
+      byte === 0x7e; // ~
+    out += isUnreserved
+      ? String.fromCharCode(byte)
+      : `%${byte.toString(16).toUpperCase().padStart(2, '0')}`;
+  }
+  return out;
+}
+
+function formatRelativeMarkdownUri(dirName: string, fileName: string): string {
+  return `${encodeUriPathSegment(dirName)}/${encodeUriPathSegment(fileName)}`;
+}
+
+/**
+ * Deterministic Unicode scalar comparison matching Rust's `str::cmp`
+ * (independent of host locale and surrogate-pair ordering).
+ */
+function compareUnicodeScalar(a: string, b: string): number {
+  const iterA = a[Symbol.iterator]();
+  const iterB = b[Symbol.iterator]();
+  for (;;) {
+    const nextA = iterA.next();
+    const nextB = iterB.next();
+    if (nextA.done && nextB.done) return 0;
+    if (nextA.done) return -1;
+    if (nextB.done) return 1;
+    const cpA = nextA.value.codePointAt(0) ?? 0;
+    const cpB = nextB.value.codePointAt(0) ?? 0;
+    if (cpA !== cpB) return cpA < cpB ? -1 : 1;
+  }
+}
+
+/** Matches Rust's `Option<String>::cmp` where `None < Some(...)`. */
+function compareOptionScalar(a: string | null, b: string | null): number {
+  if (a === null && b === null) return 0;
+  if (a === null) return -1;
+  if (b === null) return 1;
+  return compareUnicodeScalar(a, b);
+}
+
+/** Matches Rust's `f64::total_cmp` for finite coordinates and NaN edge cases. */
+function compareTotalNumber(a: number, b: number): number {
+  if (Number.isNaN(a) && Number.isNaN(b)) return 0;
+  if (Number.isNaN(a)) return 1;
+  if (Number.isNaN(b)) return -1;
+  if (a === 0 && b === 0) {
+    const aNeg = Object.is(a, -0);
+    const bNeg = Object.is(b, -0);
+    if (aNeg === bNeg) return 0;
+    return aNeg ? -1 : 1;
+  }
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * Preserves raw user Markdown content (including leading indentation for code
+ * blocks/lists and trailing two-space hard line breaks), normalizing only CRLF
+ * and stripping trailing line breaks so block separators stay clean.
+ */
+function preserveMarkdownBlock(raw: string): string | null {
+  if (raw.trim().length === 0) return null;
+  return raw.replace(/\r\n/g, '\n').replace(/\n+$/, '');
+}
+
 function formatCitation(
   documentTitle: string | null | undefined,
   locationLabel: string | null | undefined,
@@ -43,27 +123,49 @@ function formatTags(tags: readonly string[]): string | null {
   return formatted.length > 0 ? `Tags: ${formatted.join(', ')}` : null;
 }
 
+interface CaptureRenderOptions {
+  assetDirName?: string | null | undefined;
+  isCaptureAvailable?: ((relativePath: string) => boolean) | undefined;
+}
+
 function formatAnnotationBlock(
-  annotation: Pick<Annotation, 'excerptText' | 'excerptImagePath' | 'note'>,
+  annotation: Pick<Annotation, 'id' | 'excerptText' | 'excerptImagePath' | 'note'>,
   citation: string | null,
+  captureOptions: CaptureRenderOptions = {},
 ): string[] {
   const blocks: string[] = [];
   if (annotation.excerptImagePath) {
-    blocks.push(formatBlockquote('*[Image excerpt]*', citation));
+    if (captureOptions.assetDirName) {
+      const available = captureOptions.isCaptureAvailable?.(annotation.excerptImagePath) ?? false;
+      if (available) {
+        const destination = formatRelativeMarkdownUri(
+          captureOptions.assetDirName,
+          `${annotation.id}.png`,
+        );
+        blocks.push(`![Captured excerpt](${destination})`);
+        if (citation) blocks.push(citation);
+      } else {
+        blocks.push(formatBlockquote('*[Image excerpt missing]*', citation));
+      }
+    } else {
+      blocks.push(formatBlockquote('*[Image excerpt]*', citation));
+    }
   } else {
     const text = annotation.excerptText?.trim();
     if (text) {
       blocks.push(formatBlockquote(text, citation));
     }
   }
-  const note = annotation.note?.trim();
-  if (note) {
-    blocks.push(note);
+  if (annotation.note) {
+    const note = preserveMarkdownBlock(annotation.note);
+    if (note) {
+      blocks.push(note);
+    }
   }
   return blocks;
 }
 
-export interface CardMarkdownContext {
+export interface CardMarkdownContext extends CaptureRenderOptions {
   annotations: readonly Annotation[];
   documents: readonly StudyDocument[];
   nodeId?: string | null;
@@ -92,7 +194,7 @@ export function formatCardMarkdown(
   const tagsLine = formatTags(card.tags);
   if (tagsLine) blocks.push(tagsLine);
 
-  const notes = card.markdownNotes.trim();
+  const notes = preserveMarkdownBlock(card.markdownNotes);
   if (notes) blocks.push(notes);
 
   const docsById = new Map(context.documents.map((doc) => [doc.id, doc]));
@@ -106,7 +208,12 @@ export function formatCardMarkdown(
       doc ? documentDisplayName(doc) : null,
       annotation.locationLabel,
     );
-    blocks.push(...formatAnnotationBlock(annotation, citation));
+    blocks.push(
+      ...formatAnnotationBlock(annotation, citation, {
+        assetDirName: context.assetDirName,
+        isCaptureAvailable: context.isCaptureAvailable,
+      }),
+    );
   }
 
   if (context.nodeId && context.nodes && context.edges && context.cards) {
@@ -129,9 +236,9 @@ export function formatCardMarkdown(
 
     links.sort(
       (a, b) =>
-        a.targetTitle.localeCompare(b.targetTitle) ||
-        (a.label ?? '').localeCompare(b.label ?? '') ||
-        a.id.localeCompare(b.id),
+        compareUnicodeScalar(a.targetTitle, b.targetTitle) ||
+        compareOptionScalar(a.label, b.label) ||
+        compareUnicodeScalar(a.id, b.id),
     );
 
     if (links.length > 0) {
@@ -152,12 +259,15 @@ function compareNodes(
   b: MindMapNode,
   cardsById: ReadonlyMap<string, NoteCard>,
 ): number {
-  if (a.posY !== b.posY) return a.posY - b.posY;
-  if (a.posX !== b.posX) return a.posX - b.posX;
-  const aCreated = cardsById.get(a.cardId)?.createdAt ?? '';
-  const bCreated = cardsById.get(b.cardId)?.createdAt ?? '';
-  if (aCreated !== bCreated) return aCreated < bCreated ? -1 : 1;
-  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  return (
+    compareTotalNumber(a.posY, b.posY) ||
+    compareTotalNumber(a.posX, b.posX) ||
+    compareUnicodeScalar(
+      cardsById.get(a.cardId)?.createdAt ?? '',
+      cardsById.get(b.cardId)?.createdAt ?? '',
+    ) ||
+    compareUnicodeScalar(a.id, b.id)
+  );
 }
 
 /**
@@ -167,6 +277,7 @@ function compareNodes(
 export function formatNotebookMarkdown(
   graph: NotebookGraph,
   documents: readonly StudyDocument[],
+  captureOptions: CaptureRenderOptions = {},
 ): { markdown: string; summary: MarkdownExportResult } {
   const cardsById = new Map(graph.cards.map((card) => [card.id, card]));
   const nodesById = new Map(graph.nodes.map((node) => [node.id, node]));
@@ -192,13 +303,23 @@ export function formatNotebookMarkdown(
   const sections: string[] = [`# ${notebookTitle}`];
   const visitedNodes = new Set<string>();
   const visitedCards = new Set<string>();
+  const seenCaptures = new Set<string>();
   let cardCount = 0;
   let excerptCount = 0;
 
   const emitCard = (card: NoteCard, nodeId: string | null, depth: number) => {
     cardCount += 1;
     for (const annId of card.annotationIds) {
-      if (annotationsById.has(annId)) excerptCount += 1;
+      const ann = annotationsById.get(annId);
+      if (!ann) continue;
+      excerptCount += 1;
+      if (
+        ann.excerptImagePath &&
+        captureOptions.assetDirName &&
+        captureOptions.isCaptureAvailable?.(ann.excerptImagePath)
+      ) {
+        seenCaptures.add(ann.id);
+      }
     }
     sections.push(
       formatCardMarkdown(card, {
@@ -209,6 +330,8 @@ export function formatNotebookMarkdown(
         edges: graph.edges,
         cards: graph.cards,
         headingLevel: depth + 2,
+        assetDirName: captureOptions.assetDirName,
+        isCaptureAvailable: captureOptions.isCaptureAvailable,
       }),
     );
   };
@@ -235,7 +358,9 @@ export function formatNotebookMarkdown(
 
   const orphanCards = graph.cards
     .filter((card) => !visitedCards.has(card.id))
-    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+    .sort(
+      (a, b) => compareUnicodeScalar(a.createdAt, b.createdAt) || compareUnicodeScalar(a.id, b.id),
+    );
   for (const card of orphanCards) emitCard(card, null, 0);
 
   return {
@@ -243,7 +368,7 @@ export function formatNotebookMarkdown(
     summary: {
       cardCount,
       excerptCount,
-      captureCount: 0,
+      captureCount: seenCaptures.size,
     },
   };
 }

@@ -1,0 +1,190 @@
+{
+  "$comment": "Shared Markdown export contract fixture verified by both Rust (crates/synapse-core/src/export.rs) and TypeScript (apps/desktop/src/lib/markdownExport.test.ts) to guarantee identical hierarchy ordering, cross-link sorting, raw Markdown note preservation, URI percent-encoding, and capture placeholder vs missing-capture output (#187).",
+  "assetDirName": "笔记 (2026) #1?.assets",
+  "availableCapturePaths": ["captures/ann-img-present.png"],
+  "documents": [
+    {
+      "id": "doc-1",
+      "title": "design-of-tools",
+      "filePath": "/books/design-of-tools.pdf",
+      "fileHash": "h1",
+      "format": "pdf",
+      "encoding": "binary",
+      "lastCursorAnchor": null,
+      "lastOpenedAt": null,
+      "createdAt": "2026-01-01T00:00:00Z",
+      "lastProgress": null,
+      "hiddenFromRecentAt": null,
+      "displayTitle": "The Design of Reading Tools"
+    },
+    {
+      "id": "doc-2",
+      "title": "本地优先",
+      "filePath": "/books/local-first.epub",
+      "fileHash": "h2",
+      "format": "epub",
+      "encoding": "utf-8",
+      "lastCursorAnchor": null,
+      "lastOpenedAt": null,
+      "createdAt": "2026-01-01T00:00:00Z",
+      "lastProgress": null,
+      "hiddenFromRecentAt": null,
+      "displayTitle": null
+    }
+  ],
+  "graph": {
+    "notebook": {
+      "id": "nb-parity",
+      "title": "Parity Study",
+      "viewport": null,
+      "createdAt": "2026-01-01T00:00:00Z"
+    },
+    "annotations": [
+      {
+        "id": "ann-text",
+        "documentId": "doc-1",
+        "notebookId": "nb-parity",
+        "anchor": { "format": "pdf", "pageIndex": 1, "rects": [] },
+        "excerptText": "Line one\nLine two",
+        "excerptImagePath": null,
+        "note": "    indented annotation note  ",
+        "color": "#fde047",
+        "style": "highlight",
+        "locationLabel": "Page 2",
+        "sourceFileHash": null,
+        "createdAt": "2026-01-01T01:00:00Z"
+      },
+      {
+        "id": "ann-img-present",
+        "documentId": "doc-2",
+        "notebookId": "nb-parity",
+        "anchor": { "format": "epub", "cfiRange": "epubcfi(/6/2!/4/2)", "chapterHref": "c1.xhtml" },
+        "excerptText": null,
+        "excerptImagePath": "captures/ann-img-present.png",
+        "note": null,
+        "color": "#fde047",
+        "style": "highlight",
+        "locationLabel": "第 1 章",
+        "sourceFileHash": null,
+        "createdAt": "2026-01-01T02:00:00Z"
+      },
+      {
+        "id": "ann-img-missing",
+        "documentId": "doc-1",
+        "notebookId": "nb-parity",
+        "anchor": { "format": "pdf", "pageIndex": 4, "rects": [] },
+        "excerptText": null,
+        "excerptImagePath": "captures/ann-img-missing.png",
+        "note": null,
+        "color": "#fde047",
+        "style": "highlight",
+        "locationLabel": "Page 5",
+        "sourceFileHash": null,
+        "createdAt": "2026-01-01T03:00:00Z"
+      }
+    ],
+    "cards": [
+      {
+        "id": "card-b",
+        "notebookId": "nb-parity",
+        "title": "zeta",
+        "markdownNotes": "    codeBlock()\nLine with hard break  \nNext line",
+        "tags": ["alpha", "#beta"],
+        "annotationIds": ["ann-text"],
+        "origin": "excerpt",
+        "createdAt": "2026-01-01T01:00:00Z"
+      },
+      {
+        "id": "card-a",
+        "notebookId": "nb-parity",
+        "title": "Alpha",
+        "markdownNotes": "",
+        "tags": [],
+        "annotationIds": ["ann-img-present", "ann-img-missing"],
+        "origin": "excerpt",
+        "createdAt": "2026-01-01T02:00:00Z"
+      },
+      {
+        "id": "card-c",
+        "notebookId": "nb-parity",
+        "title": "alpha",
+        "markdownNotes": "Lowercase alpha comes after uppercase Alpha in code-point order.",
+        "tags": [],
+        "annotationIds": [],
+        "origin": "own",
+        "createdAt": "2026-01-01T03:00:00Z"
+      }
+    ],
+    "nodes": [
+      {
+        "id": "node-b",
+        "notebookId": "nb-parity",
+        "cardId": "card-b",
+        "parentNodeId": null,
+        "posX": 0,
+        "posY": 0,
+        "isCollapsed": false,
+        "style": null
+      },
+      {
+        "id": "node-c",
+        "notebookId": "nb-parity",
+        "cardId": "card-c",
+        "parentNodeId": "node-b",
+        "posX": 100,
+        "posY": 20,
+        "isCollapsed": false,
+        "style": null
+      },
+      {
+        "id": "node-a",
+        "notebookId": "nb-parity",
+        "cardId": "card-a",
+        "parentNodeId": "node-b",
+        "posX": 100,
+        "posY": 20,
+        "isCollapsed": false,
+        "style": null
+      }
+    ],
+    "edges": [
+      {
+        "id": "edge-nest-a",
+        "notebookId": "nb-parity",
+        "sourceNodeId": "node-b",
+        "targetNodeId": "node-a",
+        "label": null
+      },
+      {
+        "id": "edge-nest-c",
+        "notebookId": "nb-parity",
+        "sourceNodeId": "node-b",
+        "targetNodeId": "node-c",
+        "label": null
+      },
+      {
+        "id": "edge-cross-2",
+        "notebookId": "nb-parity",
+        "sourceNodeId": "node-b",
+        "targetNodeId": "node-c",
+        "label": "later"
+      },
+      {
+        "id": "edge-cross-1",
+        "notebookId": "nb-parity",
+        "sourceNodeId": "node-a",
+        "targetNodeId": "node-c",
+        "label": "see"
+      },
+      {
+        "id": "edge-cross-0",
+        "notebookId": "nb-parity",
+        "sourceNodeId": "node-a",
+        "targetNodeId": "node-b",
+        "label": "Back"
+      }
+    ]
+  },
+  "expectedClipboardMarkdown": "# Parity Study\n\n## zeta\n\nTags: #alpha, #beta\n\n    codeBlock()\nLine with hard break  \nNext line\n\n> Line one\n> Line two\n>\n> — The Design of Reading Tools, Page 2\n\n    indented annotation note  \n\n### Alpha\n\n> *[Image excerpt]*\n>\n> — 本地优先, 第 1 章\n\n> *[Image excerpt]*\n>\n> — The Design of Reading Tools, Page 5\n\nLinks:\n\n- see → alpha\n- Back → zeta\n\n### alpha\n\nLowercase alpha comes after uppercase Alpha in code-point order.\n",
+  "expectedFileMarkdown": "# Parity Study\n\n## zeta\n\nTags: #alpha, #beta\n\n    codeBlock()\nLine with hard break  \nNext line\n\n> Line one\n> Line two\n>\n> — The Design of Reading Tools, Page 2\n\n    indented annotation note  \n\n### Alpha\n\n![Captured excerpt](%E7%AC%94%E8%AE%B0%20%282026%29%20%231%3F.assets/ann-img-present.png)\n\n— 本地优先, 第 1 章\n\n> *[Image excerpt missing]*\n>\n> — The Design of Reading Tools, Page 5\n\nLinks:\n\n- see → alpha\n- Back → zeta\n\n### alpha\n\nLowercase alpha comes after uppercase Alpha in code-point order.\n"
+}

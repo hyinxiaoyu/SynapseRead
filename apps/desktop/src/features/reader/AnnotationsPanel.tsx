@@ -1350,17 +1350,21 @@ export function AnnotationsList({
     focusedCanAct,
   );
 
-  const [copiedAll, setCopiedAll] = useState(false);
+  const [copyAllStatus, setCopyAllStatus] = useState<'idle' | 'copied' | 'failed'>('idle');
   const copiedAllTimerRef = useRef<number | null>(null);
-  useEffect(
-    () => () => {
+  const copyAllRequestIdRef = useRef(0);
+  const listMountedRef = useRef(true);
+  useEffect(() => {
+    listMountedRef.current = true;
+    return () => {
+      listMountedRef.current = false;
       if (copiedAllTimerRef.current !== null) window.clearTimeout(copiedAllTimerRef.current);
-    },
-    [],
-  );
+    };
+  }, []);
 
   const handleCopyAll = async () => {
     if (placed.length === 0) return;
+    const requestId = ++copyAllRequestIdRef.current;
     const placementById = new Map(
       placed.map(({ annotation, placement }) => [annotation.id, placement]),
     );
@@ -1373,13 +1377,18 @@ export function AnnotationsList({
       },
     );
     const ok = await copyTextToClipboard(markdown);
-    if (!ok) return;
-    setCopiedAll(true);
+    if (!listMountedRef.current || requestId !== copyAllRequestIdRef.current) return;
+    setCopyAllStatus(ok ? 'copied' : 'failed');
     if (copiedAllTimerRef.current !== null) window.clearTimeout(copiedAllTimerRef.current);
-    copiedAllTimerRef.current = window.setTimeout(() => {
-      copiedAllTimerRef.current = null;
-      setCopiedAll(false);
-    }, 1500);
+    copiedAllTimerRef.current = window.setTimeout(
+      () => {
+        copiedAllTimerRef.current = null;
+        if (listMountedRef.current && requestId === copyAllRequestIdRef.current) {
+          setCopyAllStatus('idle');
+        }
+      },
+      ok ? 1500 : 2500,
+    );
   };
 
   const needsReviewCount = controller.annotations.filter((annotation) =>
@@ -1408,14 +1417,25 @@ export function AnnotationsList({
           <Button
             variant="ghost"
             size="sm"
-            className="h-6 px-1.5 text-[11px]"
+            className={cn(
+              'h-6 px-1.5 text-[11px]',
+              copyAllStatus === 'failed' && 'text-destructive hover:text-destructive',
+            )}
             aria-label="Copy all visible highlights as Markdown"
             title="Copy all visible highlights as Markdown"
             data-testid="copy-all-annotations-button"
             onClick={() => void handleCopyAll()}
           >
-            {copiedAll ? <Check className="size-3" /> : <Copy className="size-3" />}
-            {copiedAll ? 'Copied' : 'Copy All'}
+            {copyAllStatus === 'copied' ? (
+              <Check className="size-3" />
+            ) : (
+              <Copy className="size-3" />
+            )}
+            {copyAllStatus === 'copied'
+              ? 'Copied'
+              : copyAllStatus === 'failed'
+                ? 'Copy failed'
+                : 'Copy All'}
           </Button>
         )}
         {controller.canUndoDelete && (

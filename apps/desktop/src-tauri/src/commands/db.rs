@@ -395,6 +395,30 @@ pub async fn relink_document<R: Runtime>(
     .map_err(|error| IpcError::internal(error.to_string()))?
 }
 
+pub(crate) fn export_notebook_markdown_with_picker<R, F>(
+    app: &impl Manager<R>,
+    notebook_id: &str,
+    pick_destination: F,
+) -> IpcResult<Option<MarkdownExportResult>>
+where
+    R: Runtime,
+    F: FnOnce(&str) -> IpcResult<Option<PathBuf>>,
+{
+    let graph = app
+        .state::<AppState>()
+        .database()?
+        .load_notebook_graph(notebook_id)?;
+    let default_name = sanitize_export_filename(&graph.notebook.title);
+    let Some(path) = pick_destination(&default_name)? else {
+        return Ok(None);
+    };
+    let summary = app
+        .state::<AppState>()
+        .database()?
+        .export_notebook_markdown(notebook_id, &path)?;
+    Ok(Some(summary))
+}
+
 /// Shows the native save panel and writes the notebook's cards, notes, tags,
 /// excerpts, and sibling captures as Markdown to the user-chosen path (#187).
 /// Returns `None` on cancel; the webview never learns or supplies a path (ADR 0001).
@@ -404,28 +428,21 @@ pub async fn export_notebook_markdown<R: Runtime>(
     app: AppHandle<R>,
 ) -> IpcResult<Option<MarkdownExportResult>> {
     tauri::async_runtime::spawn_blocking(move || {
-        let graph = app
-            .state::<AppState>()
-            .database()?
-            .load_notebook_graph(&notebook_id)?;
-        let default_name = sanitize_export_filename(&graph.notebook.title);
-        let picked = app
-            .dialog()
-            .file()
-            .set_file_name(&default_name)
-            .add_filter("Markdown", &["md"])
-            .blocking_save_file();
-        let Some(picked) = picked else {
-            return Ok(None);
-        };
-        let path = picked
-            .into_path()
-            .map_err(|error| IpcError::internal(error.to_string()))?;
-        let summary = app
-            .state::<AppState>()
-            .database()?
-            .export_notebook_markdown(&notebook_id, &path)?;
-        Ok(Some(summary))
+        export_notebook_markdown_with_picker(&app, &notebook_id, |default_name| {
+            let picked = app
+                .dialog()
+                .file()
+                .set_file_name(default_name)
+                .add_filter("Markdown", &["md"])
+                .blocking_save_file();
+            let Some(picked) = picked else {
+                return Ok(None);
+            };
+            picked
+                .into_path()
+                .map(Some)
+                .map_err(|error| IpcError::internal(error.to_string()))
+        })
     })
     .await
     .map_err(|error| IpcError::internal(error.to_string()))?

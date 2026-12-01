@@ -316,8 +316,9 @@ function CardEditor({
     }, CARD_SAVE_DEBOUNCE_MS);
   };
 
-  const [copiedMarkdown, setCopiedMarkdown] = useState(false);
+  const [copyStatus, setCopyStatus] = useState<'idle' | 'copied' | 'failed'>('idle');
   const copiedTimerRef = useRef<number | null>(null);
+  const copyRequestIdRef = useRef(0);
   useEffect(
     () => () => {
       if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
@@ -326,6 +327,7 @@ function CardEditor({
   );
 
   const handleCopyMarkdown = async () => {
+    const requestId = ++copyRequestIdRef.current;
     const markdown = formatCardMarkdown(
       {
         title: draft.title.trim() || card.title,
@@ -343,13 +345,18 @@ function CardEditor({
       },
     );
     const ok = await copyTextToClipboard(markdown);
-    if (!ok) return;
-    setCopiedMarkdown(true);
+    if (!mountedRef.current || requestId !== copyRequestIdRef.current) return;
+    setCopyStatus(ok ? 'copied' : 'failed');
     if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
-    copiedTimerRef.current = window.setTimeout(() => {
-      copiedTimerRef.current = null;
-      setCopiedMarkdown(false);
-    }, 1500);
+    copiedTimerRef.current = window.setTimeout(
+      () => {
+        copiedTimerRef.current = null;
+        if (mountedRef.current && requestId === copyRequestIdRef.current) {
+          setCopyStatus('idle');
+        }
+      },
+      ok ? 1500 : 2500,
+    );
   };
 
   const excerpts = card.annotationIds
@@ -463,11 +470,19 @@ function CardEditor({
           variant="ghost"
           size="sm"
           data-testid="inspector-copy-markdown-button"
-          className="w-full justify-start"
+          className={
+            copyStatus === 'failed'
+              ? 'w-full justify-start text-destructive hover:text-destructive'
+              : 'w-full justify-start'
+          }
           onClick={() => void handleCopyMarkdown()}
         >
-          {copiedMarkdown ? <Check /> : <Copy />}
-          {copiedMarkdown ? 'Copied Markdown' : 'Copy as Markdown'}
+          {copyStatus === 'copied' ? <Check /> : <Copy />}
+          {copyStatus === 'copied'
+            ? 'Copied Markdown'
+            : copyStatus === 'failed'
+              ? 'Copy failed'
+              : 'Copy as Markdown'}
         </Button>
         <Button
           type="button"
