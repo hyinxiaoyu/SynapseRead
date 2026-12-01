@@ -15,6 +15,12 @@ import {
 import { PanelLeft } from 'lucide-react';
 
 import { localHighlights, useAnnotationsController } from '@/features/reader/AnnotationsPanel';
+import {
+  BOOKMARK_CHANGED_MESSAGE,
+  formatNeedsReviewSummary,
+  needsHashVerification,
+  PASSAGE_CHANGED_MESSAGE,
+} from '@/features/reader/anchorVerification';
 import { BookmarkToggleButton, useBookmarksController } from '@/features/reader/BookmarksPanel';
 import { useFocusPageOnActivate } from '@/features/reader/focusPage';
 import { GoToField, parseGoToInput, useGoToField } from '@/features/reader/GoToField';
@@ -88,6 +94,11 @@ import {
   headingIndexAt,
   headingOutline,
 } from '@/features/reader/txt/chapters';
+import {
+  findTxtReanchorSuggestion,
+  verifyTxtAnnotation,
+  verifyTxtBookmark,
+} from '@/features/reader/txt/txtAnchorVerification';
 import { useJumpHistory, useSearchTrip } from '@/features/reader/useJumpHistory';
 import { useMarkupToolbar, useReaderCommands } from '@/features/reader/useReaderCommands';
 import { documentDisplayName } from '@/lib/documentTitles';
@@ -242,6 +253,7 @@ export function TxtViewer({
   bookmarks,
   onAddBookmark,
   onRemoveBookmark,
+  onRestoreBookmark,
   annotations,
   onCreateAnnotation,
   onUpdateAnnotation,
@@ -257,6 +269,8 @@ export function TxtViewer({
   canExcerpt,
   excerptTargetTitle,
   onClearExcerptTarget,
+  onAnchorVerificationChange,
+  onReanchorAnnotation,
 }: DocumentViewerProps<'txt'>) {
   const load = useTextStream(content, document.id, document.encoding);
   const { model, rowCount, complete } = load;
@@ -544,13 +558,132 @@ export function TxtViewer({
     [],
   );
 
+  // ---- Anchor verification after content-changing relinks (#181) -----------
+
+  const [passageChangedNotice, setPassageChangedNotice] = useState<{
+    message: string;
+    targetTab: 'notes' | 'bookmarks';
+  } | null>(null);
+  const [reviewNoticeDismissedKey, setReviewNoticeDismissedKey] = useState<string | null>(null);
+
+  const annotationVerification = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof verifyTxtAnnotation>>();
+    for (const annotation of annotations ?? []) {
+      map.set(annotation.id, verifyTxtAnnotation(model, sourceFileHash, annotation));
+    }
+    return map;
+    // `rowCount` and `complete` stand in for the mutable model's loaded length.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [model, rowCount, complete, sourceFileHash, annotations]);
+
+  const bookmarkVerification = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof verifyTxtBookmark>>();
+    for (const bookmark of bookmarks ?? []) {
+      map.set(bookmark.id, verifyTxtBookmark(model, sourceFileHash, bookmark));
+    }
+    return map;
+    // `rowCount` and `complete` stand in for the mutable model's loaded length.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [model, rowCount, complete, sourceFileHash, bookmarks]);
+
+  const verificationCounts = useMemo(() => {
+    const mismatchedAnnotationIds: string[] = [];
+    const matchedAnnotationIds: string[] = [];
+    const mismatchedBookmarkIds: string[] = [];
+    const matchedBookmarkIds: string[] = [];
+    let hasCrossHashItems = false;
+
+    for (const annotation of annotations ?? []) {
+      if (!needsHashVerification(annotation.sourceFileHash, sourceFileHash)) continue;
+      hasCrossHashItems = true;
+      const status = annotationVerification.get(annotation.id);
+      if (status === 'needs_review') mismatchedAnnotationIds.push(annotation.id);
+      else if (status === 'matched') matchedAnnotationIds.push(annotation.id);
+    }
+    for (const bookmark of bookmarks ?? []) {
+      if (!needsHashVerification(bookmark.sourceFileHash, sourceFileHash)) continue;
+      hasCrossHashItems = true;
+      const status = bookmarkVerification.get(bookmark.id);
+      if (status === 'needs_review') mismatchedBookmarkIds.push(bookmark.id);
+      else if (status === 'matched') matchedBookmarkIds.push(bookmark.id);
+    }
+    return {
+      hasCrossHashItems,
+      mismatchedAnnotationIds,
+      matchedAnnotationIds,
+      mismatchedBookmarkIds,
+      matchedBookmarkIds,
+    };
+  }, [annotations, bookmarks, sourceFileHash, annotationVerification, bookmarkVerification]);
+
+  const hasReportedVerificationRef = useRef(false);
+  useEffect(() => {
+    if (!onAnchorVerificationChange) return;
+    if (!verificationCounts.hasCrossHashItems) {
+      if (!hasReportedVerificationRef.current) return;
+      hasReportedVerificationRef.current = false;
+      onAnchorVerificationChange({
+        documentId,
+        fileHash: sourceFileHash,
+        mismatchedAnnotationIds: [],
+        matchedAnnotationIds: [],
+        mismatchedBookmarkIds: [],
+        matchedBookmarkIds: [],
+      });
+      return;
+    }
+    hasReportedVerificationRef.current = true;
+    onAnchorVerificationChange({
+      documentId,
+      fileHash: sourceFileHash,
+      mismatchedAnnotationIds: verificationCounts.mismatchedAnnotationIds,
+      matchedAnnotationIds: verificationCounts.matchedAnnotationIds,
+      mismatchedBookmarkIds: verificationCounts.mismatchedBookmarkIds,
+      matchedBookmarkIds: verificationCounts.matchedBookmarkIds,
+    });
+  }, [onAnchorVerificationChange, documentId, sourceFileHash, verificationCounts]);
+
+  const reanchorSuggestions = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof findTxtReanchorSuggestion>>();
+    if (!complete) return map;
+    for (const annotation of annotations ?? []) {
+      if (annotationVerification.get(annotation.id) !== 'needs_review') continue;
+      const txtAnchor = asTxtAnchor(annotation.anchor);
+      if (!txtAnchor) continue;
+      map.set(annotation.id, findTxtReanchorSuggestion(model, txtAnchor, annotation.excerptText));
+    }
+    return map;
+    // `rowCount` and `complete` stand in for the mutable model's loaded length.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [model, rowCount, complete, annotations, annotationVerification]);
+
   // ---- Jumping -------------------------------------------------------------
 
-  const jumpAnchor = asTxtAnchor(jumpRequest?.anchor);
-  const jumpRange = jumpAnchor && model.rangeFor(jumpAnchor);
+  const jumpAnnotation = jumpRequest
+    ? (annotations ?? []).find((candidate) => candidate.id === jumpRequest.annotationId)
+    : undefined;
+  const jumpBookmark =
+    jumpRequest && !jumpAnnotation
+      ? (bookmarks ?? []).find((candidate) => candidate.id === jumpRequest.annotationId)
+      : undefined;
+  // Derive both verification status and target coordinates from the same current record
+  // snapshot so a concurrent re-anchor can never validate a new anchor while scrolling to
+  // stale coordinates from an earlier `jumpRequest` (#181).
+  const jumpAnchor = asTxtAnchor(
+    jumpAnnotation?.anchor ?? jumpBookmark?.anchor ?? jumpRequest?.anchor,
+  );
+  const jumpStatus = jumpRequest
+    ? jumpAnnotation
+      ? (annotationVerification.get(jumpAnnotation.id) ?? 'matched')
+      : jumpBookmark
+        ? (bookmarkVerification.get(jumpBookmark.id) ?? 'matched')
+        : 'matched'
+    : 'matched';
+  const jumpRange = jumpStatus === 'matched' && jumpAnchor ? model.rangeFor(jumpAnchor) : null;
   const jumpNonce = jumpRequest?.nonce ?? null;
-  const jumpResolved = jumpRange !== null;
+  const jumpResolved = jumpStatus === 'matched' && jumpRange !== null;
   const jumpRow = jumpRange ? model.rowAtUnit(jumpRange.startUnit) : null;
+  const jumpIsBookmark = jumpBookmark !== undefined;
   const lastHandledJumpNonce = useRef<number | null>(null);
   const [searchPulsing, setSearchPulsing] = useState(false);
   const searchPulseTimerRef = useRef<number | null>(null);
@@ -656,15 +789,27 @@ export function TxtViewer({
 
   const isStaleBookmark = useCallback(
     (bookmark: Bookmark) => {
+      if (bookmarkVerification.get(bookmark.id) === 'needs_review') return false;
       if (!complete) return false;
       const txtAnchor = asTxtAnchor(bookmark.anchor);
       return !txtAnchor || model.rangeFor(txtAnchor) === null;
     },
-    [complete, model],
+    [bookmarkVerification, complete, model],
+  );
+
+  const isNeedsReviewBookmark = useCallback(
+    (bookmark: Bookmark) => bookmarkVerification.get(bookmark.id) === 'needs_review',
+    [bookmarkVerification],
   );
 
   const handleSelectBookmark = useCallback(
     (bookmark: Bookmark) => {
+      const status = bookmarkVerification.get(bookmark.id);
+      if (status === 'checking') return;
+      if (status === 'needs_review') {
+        setPassageChangedNotice({ message: BOOKMARK_CHANGED_MESSAGE, targetTab: 'bookmarks' });
+        return;
+      }
       const txtAnchor = asTxtAnchor(bookmark.anchor);
       const range = txtAnchor ? model.rangeFor(txtAnchor) : null;
       if (!range) {
@@ -672,6 +817,7 @@ export function TxtViewer({
         return;
       }
       setMissedJump(false);
+      setPassageChangedNotice(null);
       cancelTurnAnimation();
       const previousTop = scrollRef.current?.scrollTop ?? lastScrollTop.current;
       pushHistory(previousTop);
@@ -679,22 +825,31 @@ export function TxtViewer({
       setCurrentRow(targetRow);
       virtualizer.scrollToIndex(targetRow, { align: 'start' });
     },
-    [cancelTurnAnimation, pushHistory, model, complete, virtualizer],
+    [bookmarkVerification, cancelTurnAnimation, pushHistory, model, complete, virtualizer],
   );
 
   const bookmarksController = useBookmarksController<'txt'>({
     documentId,
+    documentFileHash: sourceFileHash,
     bookmarks,
     onAddBookmark,
     onRemoveBookmark,
+    onRestoreBookmark,
     getCurrentLocation,
     isActiveBookmark,
     isStaleBookmark,
+    isNeedsReviewBookmark,
     onSelectBookmark: handleSelectBookmark,
   });
 
   const handleSelectAnnotation = useCallback(
     (annotation: Annotation) => {
+      const status = annotationVerification.get(annotation.id);
+      if (status === 'checking') return;
+      if (status === 'needs_review') {
+        setPassageChangedNotice({ message: PASSAGE_CHANGED_MESSAGE, targetTab: 'notes' });
+        return;
+      }
       const txtAnchor = asTxtAnchor(annotation.anchor);
       const range = txtAnchor ? model.rangeFor(txtAnchor) : null;
       if (!range) {
@@ -702,6 +857,7 @@ export function TxtViewer({
         return;
       }
       setMissedJump(false);
+      setPassageChangedNotice(null);
       cancelTurnAnimation();
       const previousTop = scrollRef.current?.scrollTop ?? lastScrollTop.current;
       pushHistory(previousTop);
@@ -716,7 +872,7 @@ export function TxtViewer({
         setAnnotationPulsingId(null);
       }, PULSE_MS);
     },
-    [cancelTurnAnimation, pushHistory, model, complete, virtualizer],
+    [annotationVerification, cancelTurnAnimation, pushHistory, model, complete, virtualizer],
   );
 
   const clearSelectionAfterAnnotate = useCallback(() => {
@@ -736,6 +892,7 @@ export function TxtViewer({
 
   const annotationsController = useAnnotationsController({
     documentId,
+    documentFileHash: sourceFileHash,
     selection: activeSelection,
     annotations,
     onCreateAnnotation: onCreateAnnotation
@@ -755,10 +912,24 @@ export function TxtViewer({
     canExcerpt,
     excerptTargetTitle,
     isStaleAnnotation: (annotation) => {
+      if (annotationVerification.get(annotation.id) === 'needs_review') return false;
       if (!complete) return false;
       const txtAnchor = asTxtAnchor(annotation.anchor);
       return !txtAnchor || model.rangeFor(txtAnchor) === null;
     },
+    isNeedsReviewAnnotation: (annotation) =>
+      annotationVerification.get(annotation.id) === 'needs_review',
+    getReanchorSuggestion: (annotation) => reanchorSuggestions.get(annotation.id) ?? null,
+    onReanchorAnnotation: onReanchorAnnotation
+      ? (annotationId, suggestion) =>
+          onReanchorAnnotation(
+            annotationId,
+            suggestion.anchor,
+            suggestion.locationLabel,
+            sourceFileHash,
+            suggestion.exact ? undefined : suggestion.matchedText,
+          )
+      : undefined,
     onSelectAnnotation: handleSelectAnnotation,
   });
 
@@ -780,9 +951,16 @@ export function TxtViewer({
   };
 
   const effectiveHighlights = useMemo(() => {
-    if (annotations !== undefined) return highlights;
-    return [...highlights, ...localHighlights(annotationsController.annotations)];
-  }, [annotations, annotationsController.annotations, highlights]);
+    const raw =
+      annotations !== undefined
+        ? highlights
+        : [...highlights, ...localHighlights(annotationsController.annotations)];
+    // Never paint a highlight that is still being verified or no longer matches (#181).
+    return raw.filter(
+      (highlight) =>
+        (annotationVerification.get(highlight.annotationId) ?? 'matched') === 'matched',
+    );
+  }, [annotations, annotationsController.annotations, highlights, annotationVerification]);
 
   const activeSearchMatch = search.activeMatch;
   const activeSearchRange = useMemo(
@@ -1083,6 +1261,17 @@ export function TxtViewer({
 
   useEffect(() => {
     if (jumpNonce === null) return;
+    if (jumpStatus === 'checking') return;
+    if (jumpStatus === 'needs_review') {
+      const timer = window.setTimeout(() => {
+        setPassageChangedNotice({
+          message: jumpIsBookmark ? BOOKMARK_CHANGED_MESSAGE : PASSAGE_CHANGED_MESSAGE,
+          targetTab: jumpIsBookmark ? 'bookmarks' : 'notes',
+        });
+        onJumpHandled(jumpNonce);
+      }, 0);
+      return () => window.clearTimeout(timer);
+    }
     if (jumpResolved) {
       const timer = window.setTimeout(() => onJumpHandled(jumpNonce), PULSE_MS);
       return () => window.clearTimeout(timer);
@@ -1095,7 +1284,7 @@ export function TxtViewer({
       onJumpHandled(jumpNonce);
     }, 0);
     return () => window.clearTimeout(timer);
-  }, [jumpNonce, jumpResolved, jumpAnchor, complete, onJumpHandled]);
+  }, [jumpNonce, jumpStatus, jumpIsBookmark, jumpResolved, jumpAnchor, complete, onJumpHandled]);
 
   // ---- Rendering -----------------------------------------------------------
 
@@ -1272,6 +1461,50 @@ export function TxtViewer({
                 saved.
               </ReaderNotice>
             )}
+            {passageChangedNotice && (
+              <ReaderNotice
+                tone="warning"
+                testId="passage-changed-notice"
+                onDismiss={() => setPassageChangedNotice(null)}
+                action={{
+                  label:
+                    passageChangedNotice.targetTab === 'notes'
+                      ? 'Review highlights'
+                      : 'Review bookmarks',
+                  onClick: () => {
+                    const target = passageChangedNotice.targetTab;
+                    setPassageChangedNotice(null);
+                    navigator.show(target);
+                  },
+                }}
+              >
+                {passageChangedNotice.message}
+              </ReaderNotice>
+            )}
+            {complete &&
+              reviewNoticeDismissedKey !== loadKey &&
+              (verificationCounts.mismatchedAnnotationIds.length > 0 ||
+                verificationCounts.mismatchedBookmarkIds.length > 0) && (
+                <ReaderNotice
+                  tone="warning"
+                  testId="anchor-review-notice"
+                  onDismiss={() => setReviewNoticeDismissedKey(loadKey)}
+                  action={{
+                    label: 'Review',
+                    onClick: () =>
+                      navigator.show(
+                        verificationCounts.mismatchedAnnotationIds.length > 0
+                          ? 'notes'
+                          : 'bookmarks',
+                      ),
+                  }}
+                >
+                  {formatNeedsReviewSummary(
+                    verificationCounts.mismatchedAnnotationIds.length,
+                    verificationCounts.mismatchedBookmarkIds.length,
+                  )}
+                </ReaderNotice>
+              )}
           </ReaderPopoverLayer>
           <div className="group/page relative flex min-h-0 flex-1 flex-col">
             <div

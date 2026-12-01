@@ -19,6 +19,12 @@ import {
   localHighlights,
   useAnnotationsController,
 } from '@/features/reader/AnnotationsPanel';
+import {
+  BOOKMARK_CHANGED_MESSAGE,
+  formatNeedsReviewSummary,
+  needsHashVerification,
+  PASSAGE_CHANGED_MESSAGE,
+} from '@/features/reader/anchorVerification';
 import { BookmarkToggleButton, useBookmarksController } from '@/features/reader/BookmarksPanel';
 import { useFocusPageOnActivate } from '@/features/reader/focusPage';
 import { GoToField, parseGoToInput, useGoToField } from '@/features/reader/GoToField';
@@ -91,6 +97,7 @@ import { useJumpHistory, useSearchTrip } from '@/features/reader/useJumpHistory'
 import { documentDisplayName, normalizeMetadataTitle } from '@/lib/documentTitles';
 import { cn, describeError } from '@/lib/utils';
 import {
+  type AnchorVerificationStatus,
   type Annotation,
   type AnnotationStyle,
   type Bookmark,
@@ -99,9 +106,15 @@ import {
   type EpubAnchor,
   type ReaderSelection,
   type ReadingPreferences,
+  type ReanchorSuggestion,
 } from '@/types/domain';
 
 import { CodeBlockOverlay, type ExpandedCodeBlock } from './CodeBlockOverlay';
+import {
+  findEpubReanchorSuggestion,
+  verifyEpubAnnotation,
+  verifyEpubBookmark,
+} from './epubAnchorVerification';
 import {
   type EpubCodeBlockHover,
   type EpubHandle,
@@ -145,6 +158,12 @@ interface PaintedMark {
 
 const asEpubAnchor = (anchor: { format: string } | null | undefined): EpubAnchor | null =>
   anchor?.format === 'epub' ? (anchor as EpubAnchor) : null;
+
+const annotationVerifySignature = (annotation: Annotation): string =>
+  `${annotation.id}:${annotation.sourceFileHash ?? ''}:${annotation.excerptText ?? ''}:${JSON.stringify(annotation.anchor)}`;
+
+const bookmarkVerifySignature = (bookmark: Bookmark): string =>
+  `${bookmark.id}:${bookmark.sourceFileHash ?? ''}:${bookmark.label}:${JSON.stringify(bookmark.anchor)}`;
 
 function toOutlineNodes(items: readonly EpubTocItem[]): OutlineNode<string>[] {
   return items.map((item) => ({
@@ -262,6 +281,7 @@ export function EpubViewer({
   bookmarks,
   onAddBookmark,
   onRemoveBookmark,
+  onRestoreBookmark,
   annotations,
   onCreateAnnotation,
   onUpdateAnnotation,
@@ -278,8 +298,12 @@ export function EpubViewer({
   excerptTargetTitle,
   onClearExcerptTarget,
   onDocumentTitle,
+  onAnchorVerificationChange,
+  onReanchorAnnotation,
 }: DocumentViewerProps<'epub'>) {
   const documentId = document.id;
+  // Snapshot the source hash this EPUB handle was opened from (#181).
+  const [sourceFileHash] = useState(document.fileHash);
   const hostRef = useRef<HTMLDivElement>(null);
   const curlHostRef = useRef<HTMLDivElement>(null);
   const turnShadowRef = useRef<HTMLDivElement>(null);
@@ -800,8 +824,223 @@ export function EpubViewer({
 
   const activeSearchMatch = search.activeMatch;
 
+  // ---- Anchor verification after content-changing relinks (#181) -----------
+
+  const [passageChangedNotice, setPassageChangedNotice] = useState<{
+    message: string;
+    targetTab: 'notes' | 'bookmarks';
+  } | null>(null);
+  const [reviewNoticeDismissedHash, setReviewNoticeDismissedHash] = useState<string | null>(null);
+  const crossHashAnnotations = useMemo(
+    () =>
+      (annotations ?? []).filter((annotation) =>
+        needsHashVerification(annotation.sourceFileHash, sourceFileHash),
+      ),
+    [annotations, sourceFileHash],
+  );
+  const crossHashBookmarks = useMemo(
+    () =>
+      (bookmarks ?? []).filter((bookmark) =>
+        needsHashVerification(bookmark.sourceFileHash, sourceFileHash),
+      ),
+    [bookmarks, sourceFileHash],
+  );
+  const verificationKey = useMemo(
+    () =>
+      `${sourceFileHash}|${crossHashAnnotations.map(annotationVerifySignature).join(',')}|${crossHashBookmarks.map(bookmarkVerifySignature).join(',')}`,
+    [sourceFileHash, crossHashAnnotations, crossHashBookmarks],
+  );
+  const crossHashItemsRef = useRef({
+    annotations: crossHashAnnotations,
+    bookmarks: crossHashBookmarks,
+  });
+  useEffect(() => {
+    crossHashItemsRef.current = {
+      annotations: crossHashAnnotations,
+      bookmarks: crossHashBookmarks,
+    };
+  });
+  const verifiedCacheRef = useRef<{
+    handle: EpubHandle | null;
+    statuses: Map<string, AnchorVerificationStatus>;
+    suggestions: Map<string, ReanchorSuggestion | null>;
+  }>({
+    handle: null,
+    statuses: new Map(),
+    suggestions: new Map(),
+  });
+  const hasReportedVerificationRef = useRef(false);
+  const [epubVerificationState, setEpubVerificationState] = useState<{
+    key: string;
+    statuses: ReadonlyMap<string, AnchorVerificationStatus>;
+    suggestions: ReadonlyMap<string, ReanchorSuggestion | null>;
+  }>({
+    key: '',
+    statuses: new Map(),
+    suggestions: new Map(),
+  });
+
+  useEffect(() => {
+    if (!handle) return;
+    const { annotations: itemsToVerify, bookmarks: bookmarksToVerify } = crossHashItemsRef.current;
+    if (itemsToVerify.length === 0 && bookmarksToVerify.length === 0) {
+      if (hasReportedVerificationRef.current) {
+        hasReportedVerificationRef.current = false;
+        setEpubVerificationState({
+          key: verificationKey,
+          statuses: new Map(),
+          suggestions: new Map(),
+        });
+        onAnchorVerificationChange?.({
+          documentId,
+          fileHash: sourceFileHash,
+          mismatchedAnnotationIds: [],
+          matchedAnnotationIds: [],
+          mismatchedBookmarkIds: [],
+          matchedBookmarkIds: [],
+        });
+      }
+      return;
+    }
+
+    const cache = verifiedCacheRef.current;
+    if (cache.handle !== handle) {
+      cache.handle = handle;
+      cache.statuses.clear();
+      cache.suggestions.clear();
+    }
+
+    let cancelled = false;
+    void (async () => {
+      const statuses = new Map<string, AnchorVerificationStatus>();
+      const cachedSuggestions = new Map<string, ReanchorSuggestion | null>();
+      const mismatchedAnnotationIds: string[] = [];
+      const matchedAnnotationIds: string[] = [];
+
+      for (const annotation of itemsToVerify) {
+        if (cancelled) return;
+        const signature = annotationVerifySignature(annotation);
+        let status = cache.statuses.get(signature);
+        if (status === undefined) {
+          status = await verifyEpubAnnotation(handle, sourceFileHash, annotation);
+          if (cancelled) return;
+          cache.statuses.set(signature, status);
+        }
+        statuses.set(signature, status);
+        if (status === 'needs_review') {
+          mismatchedAnnotationIds.push(annotation.id);
+          if (cache.suggestions.has(signature)) {
+            cachedSuggestions.set(signature, cache.suggestions.get(signature) ?? null);
+          }
+        } else if (status === 'matched') {
+          matchedAnnotationIds.push(annotation.id);
+        }
+      }
+
+      const mismatchedBookmarkIds: string[] = [];
+      const matchedBookmarkIds: string[] = [];
+      for (const bookmark of bookmarksToVerify) {
+        const status = verifyEpubBookmark(sourceFileHash, bookmark);
+        if (status === 'needs_review') mismatchedBookmarkIds.push(bookmark.id);
+        else if (status === 'matched') matchedBookmarkIds.push(bookmark.id);
+      }
+
+      if (cancelled) return;
+      hasReportedVerificationRef.current = true;
+      setEpubVerificationState({
+        key: verificationKey,
+        statuses: new Map(statuses),
+        suggestions: new Map(cachedSuggestions),
+      });
+      onAnchorVerificationChange?.({
+        documentId,
+        fileHash: sourceFileHash,
+        mismatchedAnnotationIds,
+        matchedAnnotationIds,
+        mismatchedBookmarkIds,
+        matchedBookmarkIds,
+      });
+
+      const suggestions = new Map<string, ReanchorSuggestion | null>(cachedSuggestions);
+      let computedAny = false;
+      for (const annotation of itemsToVerify) {
+        if (cancelled) return;
+        const signature = annotationVerifySignature(annotation);
+        if (statuses.get(signature) !== 'needs_review') continue;
+        if (cache.suggestions.has(signature)) continue;
+        const epubAnchor = asEpubAnchor(annotation.anchor);
+        if (!epubAnchor) {
+          cache.suggestions.set(signature, null);
+          continue;
+        }
+        const suggestion = await findEpubReanchorSuggestion(
+          handle,
+          epubAnchor,
+          annotation.excerptText,
+          () => cancelled,
+        );
+        if (cancelled) return;
+        cache.suggestions.set(signature, suggestion);
+        suggestions.set(signature, suggestion);
+        computedAny = true;
+      }
+      if (!cancelled && computedAny) {
+        setEpubVerificationState((current) =>
+          current.key === verificationKey
+            ? { ...current, suggestions: new Map(suggestions) }
+            : current,
+        );
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [handle, documentId, sourceFileHash, verificationKey, onAnchorVerificationChange]);
+
+  const epubVerificationSettled =
+    (crossHashAnnotations.length === 0 && crossHashBookmarks.length === 0) ||
+    epubVerificationState.key === verificationKey;
+
+  const annotationStatusOf = useCallback(
+    (annotation: Annotation): AnchorVerificationStatus => {
+      if (!needsHashVerification(annotation.sourceFileHash, sourceFileHash)) return 'matched';
+      return (
+        epubVerificationState.statuses.get(annotationVerifySignature(annotation)) ?? 'checking'
+      );
+    },
+    [epubVerificationState, sourceFileHash],
+  );
+
+  const annotationStatusById = useMemo(() => {
+    const map = new Map<string, AnchorVerificationStatus>();
+    for (const annotation of annotations ?? []) {
+      map.set(annotation.id, annotationStatusOf(annotation));
+    }
+    return map;
+  }, [annotations, annotationStatusOf]);
+
+  const mismatchedAnnotationCount = useMemo(
+    () =>
+      (annotations ?? []).filter((annotation) => annotationStatusOf(annotation) === 'needs_review')
+        .length,
+    [annotations, annotationStatusOf],
+  );
+
+  const mismatchedBookmarkCount = useMemo(
+    () =>
+      (bookmarks ?? []).filter(
+        (bookmark) => verifyEpubBookmark(sourceFileHash, bookmark) === 'needs_review',
+      ).length,
+    [bookmarks, sourceFileHash],
+  );
+
   const navigateToBookmark = useCallback(
     (bookmark: Bookmark) => {
+      if (verifyEpubBookmark(sourceFileHash, bookmark) === 'needs_review') {
+        setPassageChangedNotice({ message: BOOKMARK_CHANGED_MESSAGE, targetTab: 'bookmarks' });
+        return;
+      }
       if (!handle) return;
       const epubAnchor = asEpubAnchor(bookmark.anchor);
       if (!epubAnchor) {
@@ -813,6 +1052,7 @@ export function EpubViewer({
       void trackNavigation(handle.display(epubAnchor.cfiRange))
         .then(() => {
           setMissedJump(false);
+          setPassageChangedNotice(null);
           if (previous && previous !== epubAnchor.cfiRange) {
             pushHistory(previous);
           }
@@ -822,14 +1062,16 @@ export function EpubViewer({
           setMissedJump(true);
         });
     },
-    [cancelTurnAnimation, handle, pushHistory, trackNavigation],
+    [sourceFileHash, cancelTurnAnimation, handle, pushHistory, trackNavigation],
   );
 
   const bookmarksController = useBookmarksController<'epub'>({
     documentId,
+    documentFileHash: sourceFileHash,
     bookmarks,
     onAddBookmark,
     onRemoveBookmark,
+    onRestoreBookmark,
     // Only a position the book has reported is bookmarkable: the saved cursor or a
     // guessed first chapter may not be where the reader is, or even in the book.
     getCurrentLocation: () => {
@@ -857,7 +1099,11 @@ export function EpubViewer({
       const activeCfi = currentCfi ?? currentLocationRef.current?.cfi;
       return activeCfi !== undefined && activeCfi !== null && epubAnchor.cfiRange === activeCfi;
     },
-    isStaleBookmark: (bookmark) => staleBookmarkIds.has(bookmark.id),
+    isStaleBookmark: (bookmark) =>
+      verifyEpubBookmark(sourceFileHash, bookmark) !== 'needs_review' &&
+      staleBookmarkIds.has(bookmark.id),
+    isNeedsReviewBookmark: (bookmark) =>
+      verifyEpubBookmark(sourceFileHash, bookmark) === 'needs_review',
     onSelectBookmark: navigateToBookmark,
   });
 
@@ -880,6 +1126,12 @@ export function EpubViewer({
 
   const navigateToAnnotation = useCallback(
     (annotation: Annotation) => {
+      const status = annotationStatusOf(annotation);
+      if (status === 'checking') return;
+      if (status === 'needs_review') {
+        setPassageChangedNotice({ message: PASSAGE_CHANGED_MESSAGE, targetTab: 'notes' });
+        return;
+      }
       if (!handle) return;
       const epubAnchor = asEpubAnchor(annotation.anchor);
       if (!epubAnchor) {
@@ -891,6 +1143,7 @@ export function EpubViewer({
       void trackNavigation(handle.display(epubAnchor.cfiRange))
         .then(() => {
           setMissedJump(false);
+          setPassageChangedNotice(null);
           if (previous && previous !== epubAnchor.cfiRange) {
             pushHistory(previous);
           }
@@ -904,7 +1157,7 @@ export function EpubViewer({
           setMissedJump(true);
         });
     },
-    [cancelTurnAnimation, handle, pushHistory, trackNavigation],
+    [annotationStatusOf, cancelTurnAnimation, handle, pushHistory, trackNavigation],
   );
 
   const clearSelectionAfterAnnotate = useCallback(() => {
@@ -922,6 +1175,7 @@ export function EpubViewer({
 
   const annotationsController = useAnnotationsController({
     documentId,
+    documentFileHash: sourceFileHash,
     selection: activeSelection,
     annotations,
     onCreateAnnotation: onCreateAnnotation
@@ -940,14 +1194,34 @@ export function EpubViewer({
     onShowAnnotationCard,
     canExcerpt,
     excerptTargetTitle,
-    isStaleAnnotation: (annotation) => staleAnnotationIds.has(annotation.id),
+    isStaleAnnotation: (annotation) =>
+      annotationStatusOf(annotation) !== 'needs_review' && staleAnnotationIds.has(annotation.id),
+    isNeedsReviewAnnotation: (annotation) => annotationStatusOf(annotation) === 'needs_review',
+    getReanchorSuggestion: (annotation) =>
+      epubVerificationState.suggestions.get(annotationVerifySignature(annotation)) ?? null,
+    onReanchorAnnotation: onReanchorAnnotation
+      ? (annotationId, suggestion) =>
+          onReanchorAnnotation(
+            annotationId,
+            suggestion.anchor,
+            suggestion.locationLabel,
+            sourceFileHash,
+            suggestion.exact ? undefined : suggestion.matchedText,
+          )
+      : undefined,
     onSelectAnnotation: navigateToAnnotation,
   });
 
   const effectiveHighlights = useMemo(() => {
-    if (annotations !== undefined) return highlights;
-    return [...highlights, ...localHighlights(annotationsController.annotations)];
-  }, [annotations, annotationsController.annotations, highlights]);
+    const raw =
+      annotations !== undefined
+        ? highlights
+        : [...highlights, ...localHighlights(annotationsController.annotations)];
+    // Never paint a highlight that is still being verified or no longer matches (#181).
+    return raw.filter(
+      (highlight) => (annotationStatusById.get(highlight.annotationId) ?? 'matched') === 'matched',
+    );
+  }, [annotations, annotationsController.annotations, highlights, annotationStatusById]);
 
   const getSelectionRect = useCallback(() => handle?.selectionRect() ?? null, [handle]);
   const popover = useSelectionPopover({
@@ -1035,8 +1309,29 @@ export function EpubViewer({
       }
     }
     // A jump can target an annotation from another notebook, with no highlight here.
-    const jumpAnchor = asEpubAnchor(jumpRequest?.anchor);
-    if (jumpRequest && jumpAnchor && !wanted.has(jumpRequest.annotationId)) {
+    const jumpAnnotation = jumpRequest
+      ? (annotations ?? []).find((candidate) => candidate.id === jumpRequest.annotationId)
+      : undefined;
+    const jumpBookmark =
+      jumpRequest && !jumpAnnotation
+        ? (bookmarks ?? []).find((candidate) => candidate.id === jumpRequest.annotationId)
+        : undefined;
+    const jumpAnchor = asEpubAnchor(
+      jumpAnnotation?.anchor ?? jumpBookmark?.anchor ?? jumpRequest?.anchor,
+    );
+    const jumpStatus = jumpRequest
+      ? jumpAnnotation
+        ? annotationStatusOf(jumpAnnotation)
+        : jumpBookmark
+          ? verifyEpubBookmark(sourceFileHash, jumpBookmark)
+          : 'matched'
+      : 'matched';
+    if (
+      jumpRequest &&
+      jumpAnchor &&
+      jumpStatus === 'matched' &&
+      !wanted.has(jumpRequest.annotationId)
+    ) {
       setWanted(jumpRequest.annotationId, {
         cfiRange: jumpAnchor.cfiRange,
         color: FALLBACK_HIGHLIGHT,
@@ -1087,7 +1382,11 @@ export function EpubViewer({
   }, [
     handle,
     effectiveHighlights,
+    annotations,
+    bookmarks,
     jumpRequest,
+    annotationStatusOf,
+    sourceFileHash,
     search.results,
     search.activeIndex,
     activeSearchMatch,
@@ -1098,9 +1397,32 @@ export function EpubViewer({
 
   useEffect(() => {
     if (!handle || !jumpRequest) return;
-    cancelTurnAnimation();
     const { nonce, annotationId } = jumpRequest;
-    const anchor = asEpubAnchor(jumpRequest.anchor);
+    const jumpAnnotation = (annotations ?? []).find((candidate) => candidate.id === annotationId);
+    const jumpBookmark = !jumpAnnotation
+      ? (bookmarks ?? []).find((candidate) => candidate.id === annotationId)
+      : undefined;
+    const jumpStatus = jumpAnnotation
+      ? annotationStatusOf(jumpAnnotation)
+      : jumpBookmark
+        ? verifyEpubBookmark(sourceFileHash, jumpBookmark)
+        : 'matched';
+    if (jumpStatus === 'checking') return;
+    if (jumpStatus === 'needs_review') {
+      const isBookmark = jumpBookmark !== undefined;
+      const timer = window.setTimeout(() => {
+        setPassageChangedNotice({
+          message: isBookmark ? BOOKMARK_CHANGED_MESSAGE : PASSAGE_CHANGED_MESSAGE,
+          targetTab: isBookmark ? 'bookmarks' : 'notes',
+        });
+        onJumpHandled(nonce);
+      }, 0);
+      return () => window.clearTimeout(timer);
+    }
+    cancelTurnAnimation();
+    const anchor = asEpubAnchor(
+      jumpAnnotation?.anchor ?? jumpBookmark?.anchor ?? jumpRequest.anchor,
+    );
     let cancelled = false;
     let endPulse: number | undefined;
     let pollForMarks: number | undefined;
@@ -1146,7 +1468,18 @@ export function EpubViewer({
       window.clearTimeout(pollForMarks);
       handle.setPulse(annotationId, false);
     };
-  }, [cancelTurnAnimation, handle, jumpRequest, onJumpHandled, pushHistory, trackNavigation]);
+  }, [
+    annotations,
+    annotationStatusOf,
+    bookmarks,
+    cancelTurnAnimation,
+    handle,
+    jumpRequest,
+    onJumpHandled,
+    pushHistory,
+    sourceFileHash,
+    trackNavigation,
+  ]);
 
   // ---- Reading mode, keyboard navigation, and pane changes -----------------
 
@@ -1894,6 +2227,42 @@ export function EpubViewer({
                 That excerpt could not be found in this book. The file may have changed.
               </ReaderNotice>
             )}
+            {passageChangedNotice && (
+              <ReaderNotice
+                tone="warning"
+                testId="passage-changed-notice"
+                onDismiss={() => setPassageChangedNotice(null)}
+                action={{
+                  label:
+                    passageChangedNotice.targetTab === 'notes'
+                      ? 'Review highlights'
+                      : 'Review bookmarks',
+                  onClick: () => {
+                    const target = passageChangedNotice.targetTab;
+                    setPassageChangedNotice(null);
+                    navigator.show(target);
+                  },
+                }}
+              >
+                {passageChangedNotice.message}
+              </ReaderNotice>
+            )}
+            {epubVerificationSettled &&
+              reviewNoticeDismissedHash !== sourceFileHash &&
+              (mismatchedAnnotationCount > 0 || mismatchedBookmarkCount > 0) && (
+                <ReaderNotice
+                  tone="warning"
+                  testId="anchor-review-notice"
+                  onDismiss={() => setReviewNoticeDismissedHash(sourceFileHash)}
+                  action={{
+                    label: 'Review',
+                    onClick: () =>
+                      navigator.show(mismatchedAnnotationCount > 0 ? 'notes' : 'bookmarks'),
+                  }}
+                >
+                  {formatNeedsReviewSummary(mismatchedAnnotationCount, mismatchedBookmarkCount)}
+                </ReaderNotice>
+              )}
           </ReaderPopoverLayer>
           {/*
             The page's color fills the margins too, so the page never sits in a

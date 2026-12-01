@@ -86,16 +86,24 @@ function Harness({
       preferences={state.readingPreferences}
       onPreferencesChange={(patch) => void state.updateReadingPreferences(patch)}
       bookmarks={bookmarks}
-      onAddBookmark={(anchor, label) => void state.addBookmark(documentId, anchor, label)}
+      onAddBookmark={(anchor, label, sourceFileHash) =>
+        void state.addBookmark(documentId, anchor, label, sourceFileHash)
+      }
       onRemoveBookmark={(id) => void state.removeBookmark(id)}
+      onRestoreBookmark={(id) => state.restoreBookmark(id)}
       annotations={annotations}
       onCreateAnnotation={(options) => void state.createAnnotationFromSelection(options)}
       onUpdateAnnotation={(id, patch) => void state.updateAnnotation(id, patch)}
       onDeleteAnnotation={(id) => void state.removeAnnotation(id)}
       canUndoAnnotationDelete={state.deletedAnnotationHistory.length > 0}
       onUndoAnnotationDelete={() => void state.undoRemoveAnnotation()}
+      cardSourceAnnotationIds={new Set(state.cards.flatMap((card) => card.annotationIds))}
       onExcerptSelection={() => void state.excerptSelection()}
       canExcerpt={!state.isExcerpting}
+      onAnchorVerificationChange={state.reportAnchorVerification}
+      onReanchorAnnotation={(annotationId, anchor, locationLabel, expectedFileHash, excerptText) =>
+        state.reanchorAnnotation(annotationId, anchor, locationLabel, expectedFileHash, excerptText)
+      }
     />
   );
 }
@@ -2026,6 +2034,817 @@ describe('TxtViewer', () => {
       expect(second.store.getState().annotations[0]?.locationLabel).toBe(
         'Chapter 1: Arrival · Line 3',
       );
+    });
+  });
+
+  describe('anchor drift protection and recovery (#181)', () => {
+    it('never paints shifted highlights after a content-changing relink, lists them for review, guards jumps, re-anchors to new byte offsets, and restores on relink back', async () => {
+      const originalText = [
+        'Header stays fixed.',
+        '',
+        'The quick brown fox jumps over the lazy dog.',
+        'Pack my box with five dozen liquor jugs.',
+        '',
+      ].join('\n');
+      const updatedText = [
+        'Header stays fixed.',
+        '',
+        'Preface: this line was added after the highlights were made.',
+        'The quick brown fox jumps over the lazy dog.',
+        'Pack my box with five dozen liquor jugs.',
+        '',
+      ].join('\n');
+      const originalBytes = new TextEncoder().encode(originalText);
+      const updatedBytes = new TextEncoder().encode(updatedText);
+      let activeBytes = originalBytes;
+
+      const backend = createMemoryBackend({
+        library: { '/books/notes.txt': async () => activeBytes },
+      });
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      await store.getState().openDocument();
+      const documentId = store.getState().activeDocumentId as string;
+
+      const view = render(<Harness store={store} documentId={documentId} />);
+      await segmentWith('Header stays fixed.');
+
+      // 1. Highlight line 1 (will stay in place) and excerpt line 3 (will shift), plus bookmark line 3.
+      await selectText('Header stays fixed.');
+      await act(() => store.getState().createAnnotationFromSelection());
+      await selectText('The quick brown fox jumps over the lazy dog.');
+      await act(() => store.getState().excerptSelection());
+      const shiftedAnn = store
+        .getState()
+        .annotations.find((a) => a.excerptText === 'The quick brown fox jumps over the lazy dog.')!;
+      const cardNodeId = store.getState().nodes[0]!.id;
+
+      await act(() =>
+        store
+          .getState()
+          .addBookmark(
+            documentId,
+            shiftedAnn.anchor,
+            'Line 3 · The quick brown fox jumps over the lazy dog.',
+          ),
+      );
+
+      // Both highlights paint cleanly on the original file.
+      await waitFor(() => {
+        const paintedTexts = [...scroller().querySelectorAll('[data-annotation-id]')].map(
+          (el) => el.textContent,
+        );
+        expect(paintedTexts).toContain('Header stays fixed.');
+        expect(paintedTexts).toContain('The quick brown fox jumps over the lazy dog.');
+      });
+
+      // 2. Mutate the file bytes and relink in place (`Use updated file`).
+      activeBytes = updatedBytes;
+      const relinked = await act(() => store.getState().relinkDocument(documentId, true));
+      expect(relinked?.contentChanged).toBe(true);
+
+      // Remount the viewer as ReaderPane does when `relinkedNonce` increments.
+      view.rerender(<Harness key="relinked-1" store={store} documentId={documentId} />);
+      await segmentWith('Preface: this line was added after the highlights were made.');
+
+      // Unchanged highlight still paints; shifted highlight does NOT paint wrong text.
+      await waitFor(() => {
+        const paintedTexts = [...scroller().querySelectorAll('[data-annotation-id]')].map(
+          (el) => el.textContent,
+        );
+        expect(paintedTexts).toEqual(['Header stays fixed.']);
+      });
+
+      // Store received the verification report.
+      await waitFor(() => {
+        const report = store.getState().anchorVerificationByDocumentId[documentId];
+        expect(report?.mismatchedAnnotationIds).toEqual([shiftedAnn.id]);
+        expect(report?.mismatchedBookmarkIds).toHaveLength(1);
+      });
+
+      // Jump from the affected card explains why instead of landing on wrong text or pulsing.
+      act(() => store.getState().jumpToNode(cardNodeId));
+      expect(await screen.findByTestId('passage-changed-notice')).toHaveTextContent(
+        /This passage changed/i,
+      );
+      expect(scroller().querySelector('.anchor-pulse')).toBeNull();
+
+      // Open Highlights & Notes: shifted highlight is listed as Needs review with a re-anchor button.
+      fireEvent.click(screen.getByTestId('sidebar-toggle'));
+      fireEvent.click(screen.getByTestId('navigator-tab-notes'));
+      expect(await screen.findByTestId('annotations-needs-review-count')).toHaveTextContent(
+        '1 needs review',
+      );
+      expect(screen.getByTestId('annotation-needs-review')).toHaveTextContent('Needs review');
+      const reanchorBtn = await screen.findByTestId('annotation-reanchor-button');
+      expect(reanchorBtn).toHaveTextContent('Found at Line 4 · Update highlight');
+
+      // Bookmarks tab also lists and counts the shifted bookmark as Needs review.
+      fireEvent.click(screen.getByTestId('navigator-tab-bookmarks'));
+      expect(await screen.findByTestId('bookmarks-needs-review-count')).toHaveTextContent(
+        '1 needs review',
+      );
+      expect(screen.getByTestId('bookmark-needs-review')).toHaveTextContent('Needs review');
+
+      // 3. Click Update highlight -> re-anchors to exact new byte offsets and paints the exact passage.
+      fireEvent.click(screen.getByTestId('navigator-tab-notes'));
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('annotation-reanchor-button'));
+      });
+      await waitFor(() => {
+        expect(screen.queryByTestId('annotation-needs-review')).not.toBeInTheDocument();
+        const paintedTexts = [...scroller().querySelectorAll('[data-annotation-id]')].map(
+          (el) => el.textContent,
+        );
+        expect(paintedTexts).toContain('The quick brown fox jumps over the lazy dog.');
+      });
+      const updatedAnn = store.getState().annotations.find((a) => a.id === shiftedAnn.id)!;
+      expect(updatedAnn.anchor.format).toBe('txt');
+      if (updatedAnn.anchor.format === 'txt') {
+        expect(new TextDecoder().decode(sourceSlice(updatedBytes, updatedAnn.anchor))).toBe(
+          'The quick brown fox jumps over the lazy dog.',
+        );
+      }
+
+      // 4. Relinking back to the original file restores the untouched bookmark cleanly.
+      activeBytes = originalBytes;
+      await act(() => store.getState().relinkDocument(documentId, true));
+      view.rerender(<Harness key="relinked-2" store={store} documentId={documentId} />);
+      await segmentWith('Header stays fixed.');
+      fireEvent.click(screen.getByTestId('sidebar-toggle'));
+      fireEvent.click(screen.getByTestId('navigator-tab-bookmarks'));
+      await waitFor(() => {
+        expect(screen.getByTestId('bookmark-item')).toBeInTheDocument();
+        expect(screen.queryByTestId('bookmark-needs-review')).not.toBeInTheDocument();
+      });
+    });
+
+    it('verifies unknown-provenance (pre-v21) highlights and bookmarks on A->B, unchanged A, and relink back to A', async () => {
+      const bytesA = new TextEncoder().encode('alpha\nsecond line\n');
+      const bytesB = new TextEncoder().encode('other\nsecond line\n');
+      let activeBytes = bytesB;
+      const backend = createMemoryBackend({
+        library: { '/books/legacy.txt': async () => activeBytes },
+      });
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      await store.getState().openDocument();
+      const documentId = store.getState().activeDocumentId as string;
+      const notebookId = store.getState().notebook!.id;
+
+      // Simulate pre-v21 unknown-provenance records (`sourceFileHash: null`) loaded on a
+      // document that was already relinked A -> B before migration 0021.
+      const legacyAnnId = 'legacy-ann-1';
+      const legacySnippetBmId = 'legacy-bm-snippet';
+      const legacyPlainBmId = 'legacy-bm-plain';
+      store.setState({
+        annotations: [
+          {
+            id: legacyAnnId,
+            documentId,
+            notebookId,
+            anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 5, lineIndex: 0 },
+            excerptText: 'alpha',
+            excerptImagePath: null,
+            note: null,
+            color: '#fde047',
+            style: 'highlight',
+            locationLabel: 'Line 1',
+            sourceFileHash: null,
+            createdAt: new Date().toISOString(),
+          },
+        ],
+        bookmarks: [
+          {
+            id: legacySnippetBmId,
+            documentId,
+            anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 5, lineIndex: 0 },
+            label: 'Line 1 · alpha',
+            sourceFileHash: null,
+            createdAt: new Date().toISOString(),
+          },
+          {
+            id: legacyPlainBmId,
+            documentId,
+            anchor: { format: 'txt', startByteOffset: 6, endByteOffset: 17, lineIndex: 1 },
+            label: 'Line 2',
+            sourceFileHash: null,
+            createdAt: new Date().toISOString(),
+          },
+        ],
+      });
+
+      const view = render(<Harness key="on-b" store={store} documentId={documentId} />);
+      await segmentWith('other');
+
+      // On B: legacy highlight (alpha vs other) and both legacy bookmarks are Needs review;
+      // nothing paints over "other".
+      await waitFor(() => {
+        const report = store.getState().anchorVerificationByDocumentId[documentId];
+        expect(report?.mismatchedAnnotationIds).toEqual([legacyAnnId]);
+        expect(report?.mismatchedBookmarkIds).toEqual(
+          expect.arrayContaining([legacySnippetBmId, legacyPlainBmId]),
+        );
+      });
+      expect(scroller().querySelectorAll('[data-annotation-id]')).toHaveLength(0);
+
+      // Relink back to A: legacy `sourceFileHash` stays `null`, text highlight and snippet
+      // bookmark verify as matched on A, while plain "Line 2" bookmark without passage evidence
+      // stays Needs review.
+      activeBytes = bytesA;
+      await act(() => store.getState().relinkDocument(documentId, true));
+      expect(store.getState().annotations[0]?.sourceFileHash).toBeNull();
+      expect(store.getState().bookmarks[0]?.sourceFileHash).toBeNull();
+
+      view.rerender(<Harness key="back-on-a" store={store} documentId={documentId} />);
+      await segmentWith('alpha');
+      await waitFor(() => {
+        const report = store.getState().anchorVerificationByDocumentId[documentId];
+        expect(report?.matchedAnnotationIds).toEqual([legacyAnnId]);
+        expect(report?.matchedBookmarkIds).toEqual([legacySnippetBmId]);
+        expect(report?.mismatchedBookmarkIds).toEqual([legacyPlainBmId]);
+      });
+      await waitFor(() => {
+        const paintedTexts = [...scroller().querySelectorAll('[data-annotation-id]')].map(
+          (el) => el.textContent,
+        );
+        expect(paintedTexts).toEqual(['alpha']);
+      });
+    });
+
+    it('requires explicit confirmation for non-exact folded matches, updates excerptText and card source, and survives reopen and card jump', async () => {
+      const bytesA = new TextEncoder().encode('alpha\nsecond line\n');
+      const bytesB = new TextEncoder().encode('Alpha\nsecond line\n');
+      let activeBytes = bytesA;
+      const backend = createMemoryBackend({
+        library: { '/books/case.txt': async () => activeBytes },
+      });
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      await store.getState().openDocument();
+      const documentId = store.getState().activeDocumentId as string;
+
+      const view = render(<Harness key="v1" store={store} documentId={documentId} />);
+      await segmentWith('alpha');
+
+      await selectText('alpha');
+      await act(() => store.getState().excerptSelection());
+      const ann = store.getState().annotations[0]!;
+      const card = store.getState().cards[0]!;
+      const cardNodeId = store.getState().nodes[0]!.id;
+      await act(() =>
+        store.getState().updateCard(card.id, {
+          title: 'My Custom Card Title',
+          markdownNotes: 'My custom notes',
+          tags: null,
+        }),
+      );
+
+      // Update file from "alpha" to "Alpha" and relink.
+      activeBytes = bytesB;
+      const relinked = await act(() => store.getState().relinkDocument(documentId, true));
+      expect(relinked?.contentChanged).toBe(true);
+
+      view.rerender(<Harness key="v2" store={store} documentId={documentId} />);
+      await segmentWith('Alpha');
+
+      // Does not paint "Alpha" automatically, and offers Review change (NOT direct Update highlight).
+      await waitFor(() => {
+        expect(scroller().querySelectorAll('[data-annotation-id]')).toHaveLength(0);
+      });
+      fireEvent.click(screen.getByTestId('sidebar-toggle'));
+      fireEvent.click(screen.getByTestId('navigator-tab-notes'));
+      expect(screen.queryByTestId('annotation-reanchor-button')).not.toBeInTheDocument();
+      const reviewBtn = await screen.findByTestId('annotation-reanchor-review-button');
+      expect(reviewBtn).toHaveTextContent(/Similar match at Line 1 · Review change/);
+
+      // Clicking Review change shows saved vs updated text; Cancel leaves saved excerpt untouched.
+      fireEvent.click(reviewBtn);
+      expect(screen.getByTestId('reanchor-saved-text')).toHaveTextContent('“alpha”');
+      expect(screen.getByTestId('reanchor-candidate-text')).toHaveTextContent('“Alpha”');
+      fireEvent.click(screen.getByTestId('annotation-reanchor-cancel-button'));
+      expect(store.getState().annotations[0]?.excerptText).toBe('alpha');
+      expect(screen.getByTestId('annotation-needs-review')).toBeInTheDocument();
+
+      // Explicit confirmation updates excerptText to "Alpha", paints "Alpha", and keeps card title/notes.
+      fireEvent.click(screen.getByTestId('annotation-reanchor-review-button'));
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('annotation-reanchor-confirm-button'));
+      });
+      await waitFor(() => {
+        const updated = store.getState().annotations[0]!;
+        expect(updated.excerptText).toBe('Alpha');
+        expect(updated.sourceFileHash).toBe(relinked!.document.fileHash);
+        const paintedTexts = [...scroller().querySelectorAll('[data-annotation-id]')].map(
+          (el) => el.textContent,
+        );
+        expect(paintedTexts).toEqual(['Alpha']);
+      });
+      const updatedCard = store.getState().cards.find((c) => c.id === card.id)!;
+      expect(updatedCard.title).toBe('My Custom Card Title');
+      expect(updatedCard.markdownNotes).toBe('My custom notes');
+      view.unmount();
+
+      // Reopen with a fresh store against the same backend: highlight paints "Alpha" cleanly and
+      // jumping from the MindMap card lands on and pulses "Alpha".
+      const reopenedStore = createStudySyncStore(backend);
+      await reopenedStore.getState().initialize();
+      const reopenedView = render(
+        <Harness key="reopened" store={reopenedStore} documentId={documentId} />,
+      );
+      await segmentWith('Alpha');
+      await waitFor(() => {
+        const paintedTexts = [...scroller().querySelectorAll('[data-annotation-id]')].map(
+          (el) => el.textContent,
+        );
+        expect(paintedTexts).toEqual(['Alpha']);
+      });
+      act(() => reopenedStore.getState().jumpToNode(cardNodeId, ann.id));
+      await waitFor(() => {
+        const pulsed = scroller().querySelector('.anchor-pulse');
+        expect(pulsed?.textContent).toBe('Alpha');
+      });
+      reopenedView.unmount();
+    });
+
+    it('excludes needs-review bookmarks from toggle, avoids same-location overwrite, and restores original sourceFileHash on Undo', async () => {
+      const bytesA = new TextEncoder().encode('alpha line\nsecond line\n');
+      const bytesB = new TextEncoder().encode('beta line\nsecond line\n');
+      let activeBytes = bytesA;
+      const backend = createMemoryBackend({
+        library: { '/books/bm-drift.txt': async () => activeBytes },
+      });
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      await store.getState().openDocument();
+      const documentId = store.getState().activeDocumentId as string;
+      const hashA = store.getState().documents[0]!.fileHash;
+
+      const view = render(<Harness key="bm-a" store={store} documentId={documentId} />);
+      await segmentWith('alpha line');
+
+      // Bookmark line 1 on file A.
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('toggle-bookmark-button'));
+      });
+      await waitFor(() => {
+        expect(store.getState().bookmarks).toHaveLength(1);
+      });
+      const bmA = store.getState().bookmarks[0]!;
+      expect(bmA.sourceFileHash).toBe(hashA);
+
+      // Update file to B and relink.
+      activeBytes = bytesB;
+      const relinked = await act(() => store.getState().relinkDocument(documentId, true));
+      const hashB = relinked!.document.fileHash;
+      view.rerender(<Harness key="bm-b" store={store} documentId={documentId} />);
+      await segmentWith('beta line');
+
+      // On B, line 1 has A's Needs review bookmark at offset 0: toolbar toggle must NOT be pressed!
+      await waitFor(() => {
+        const report = store.getState().anchorVerificationByDocumentId[documentId];
+        expect(report?.mismatchedBookmarkIds).toEqual([bmA.id]);
+      });
+      expect(screen.getByTestId('toggle-bookmark-button')).toHaveAttribute('aria-pressed', 'false');
+
+      // Clicking toggle creates a NEW bookmark for B at line 1 WITHOUT overwriting A's old bookmark!
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('toggle-bookmark-button'));
+      });
+      await waitFor(() => {
+        expect(store.getState().bookmarks).toHaveLength(2);
+      });
+      const bmB = store.getState().bookmarks.find((b) => b.id !== bmA.id)!;
+      expect(bmB.sourceFileHash).toBe(hashB);
+      expect(store.getState().bookmarks.find((b) => b.id === bmA.id)?.sourceFileHash).toBe(hashA);
+      expect(screen.getByTestId('toggle-bookmark-button')).toHaveAttribute('aria-pressed', 'true');
+
+      // Deleting A's Needs review bookmark and pressing Undo restores A's exact bookmark with hashA
+      // (still Needs review on B, NEVER turned into a matched bookmark for B!).
+      fireEvent.click(screen.getByTestId('sidebar-toggle'));
+      fireEvent.click(screen.getByTestId('navigator-tab-bookmarks'));
+      const bmItems = await screen.findAllByTestId('bookmark-item');
+      const itemA = bmItems.find((el) => el.textContent?.includes('alpha line'))!;
+      await act(async () => {
+        fireEvent.click(itemA.querySelector('[data-testid="bookmark-remove-button"]')!);
+      });
+      await waitFor(() => {
+        expect(store.getState().bookmarks.some((b) => b.id === bmA.id)).toBe(false);
+      });
+
+      // Trigger Undo (Cmd+Z) in the reader: restores original bmA with hashA, still Needs review!
+      await act(async () => {
+        fireEvent.keyDown(window, { key: 'z', metaKey: true });
+      });
+      await waitFor(() => {
+        const restored = store.getState().bookmarks.find((b) => b.id === bmA.id);
+        expect(restored).toBeDefined();
+        expect(restored?.sourceFileHash).toBe(hashA);
+      });
+      await waitFor(() => {
+        const report = store.getState().anchorVerificationByDocumentId[documentId];
+        expect(report?.mismatchedBookmarkIds).toEqual([bmA.id]);
+        expect(screen.getAllByTestId('bookmark-needs-review')).toHaveLength(1);
+      });
+
+      // Relinking back to A restores A's bookmark as active/matched while B's becomes Needs review.
+      activeBytes = bytesA;
+      await act(() => store.getState().relinkDocument(documentId, true));
+      view.rerender(<Harness key="bm-back-a" store={store} documentId={documentId} />);
+      await segmentWith('alpha line');
+      await waitFor(() => {
+        const report = store.getState().anchorVerificationByDocumentId[documentId];
+        expect(report?.mismatchedBookmarkIds).toEqual([bmB.id]);
+        expect(screen.getByTestId('toggle-bookmark-button')).toHaveAttribute(
+          'aria-pressed',
+          'true',
+        );
+      });
+    });
+
+    it('waits for paused bookmark delete on immediate Undo, keeps undo retryable on failure/conflict, and preserves live same-version bookmarks (#181)', async () => {
+      const bytesA = new TextEncoder().encode('alpha line\nsecond line\n');
+      const bytesB = new TextEncoder().encode('beta line\nsecond line\n');
+      let activeBytes = bytesA;
+      const baseBackend = createMemoryBackend({
+        library: { '/books/bm-undo-race.txt': async () => activeBytes },
+      });
+
+      let deleteGate: { attach: (fn: () => void) => void } | null = null;
+      let failNextDelete = false;
+      let failNextRestore = false;
+      const backend = {
+        ...baseBackend,
+        async deleteBookmark(bookmarkId: string) {
+          if (deleteGate) {
+            const gate = deleteGate;
+            deleteGate = null;
+            await new Promise<void>((resolve) => gate.attach(resolve));
+          }
+          if (failNextDelete) {
+            failNextDelete = false;
+            throw { code: 'io', message: 'simulated bookmark delete failure' };
+          }
+          return baseBackend.deleteBookmark(bookmarkId);
+        },
+        async restoreBookmark(bookmarkId: string) {
+          if (failNextRestore) {
+            failNextRestore = false;
+            throw { code: 'io', message: 'simulated bookmark restore failure' };
+          }
+          return baseBackend.restoreBookmark(bookmarkId);
+        },
+      };
+
+      const makeGate = () => {
+        let releaseFn: (() => void) | null = null;
+        let enteredResolve!: () => void;
+        const entered = new Promise<void>((resolve) => {
+          enteredResolve = resolve;
+        });
+        return {
+          gate: {
+            attach(fn: () => void) {
+              releaseFn = fn;
+              enteredResolve();
+            },
+          },
+          entered,
+          release() {
+            releaseFn?.();
+          },
+        };
+      };
+
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      await store.getState().openDocument();
+      const documentId = store.getState().activeDocumentId as string;
+      const hashA = store.getState().documents[0]!.fileHash;
+
+      const view = render(<Harness key="race-a" store={store} documentId={documentId} />);
+      await segmentWith('alpha line');
+
+      // Bookmark line 1 on file A, then relink to B and create a B bookmark at line 1 too.
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('toggle-bookmark-button'));
+      });
+      await waitFor(() => expect(store.getState().bookmarks).toHaveLength(1));
+      const bmA = store.getState().bookmarks[0]!;
+      expect(bmA.sourceFileHash).toBe(hashA);
+
+      activeBytes = bytesB;
+      const relinked = await act(() => store.getState().relinkDocument(documentId, true));
+      const hashB = relinked!.document.fileHash;
+      view.rerender(<Harness key="race-b" store={store} documentId={documentId} />);
+      await segmentWith('beta line');
+
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('toggle-bookmark-button'));
+      });
+      await waitFor(() => expect(store.getState().bookmarks).toHaveLength(2));
+      const bmB = store.getState().bookmarks.find((b) => b.id !== bmA.id)!;
+      expect(bmB.sourceFileHash).toBe(hashB);
+
+      fireEvent.click(screen.getByTestId('sidebar-toggle'));
+      fireEvent.click(screen.getByTestId('navigator-tab-bookmarks'));
+
+      // 1. Immediate Undo while deleteBookmark is paused: restore waits for delete and brings bmA back!
+      const pause1 = makeGate();
+      deleteGate = pause1.gate;
+      const itemA1 = (await screen.findAllByTestId('bookmark-item')).find((el) =>
+        el.textContent?.includes('alpha line'),
+      )!;
+      fireEvent.click(itemA1.querySelector('[data-testid="bookmark-remove-button"]')!);
+      await pause1.entered;
+      expect(store.getState().bookmarks.some((b) => b.id === bmA.id)).toBe(false);
+      // Immediately press Undo before delete finishes.
+      fireEvent.keyDown(window, { key: 'z', metaKey: true });
+      pause1.release();
+      await waitFor(() => {
+        const restored = store.getState().bookmarks.find((b) => b.id === bmA.id);
+        expect(restored?.sourceFileHash).toBe(hashA);
+      });
+      expect(store.getState().error).toBeNull();
+      expect(await baseBackend.listBookmarks()).toHaveLength(2);
+
+      // 2. Delete failure rolls back cleanly in UI and backend.
+      const pause2 = makeGate();
+      deleteGate = pause2.gate;
+      failNextDelete = true;
+      const itemA2 = (await screen.findAllByTestId('bookmark-item')).find((el) =>
+        el.textContent?.includes('alpha line'),
+      )!;
+      fireEvent.click(itemA2.querySelector('[data-testid="bookmark-remove-button"]')!);
+      await pause2.entered;
+      pause2.release();
+      await waitFor(() => {
+        expect(store.getState().bookmarks.some((b) => b.id === bmA.id)).toBe(true);
+      });
+      expect(store.getState().error).toContain('simulated bookmark delete failure');
+      store.getState().dismissError();
+
+      // 3. Restore failure preserves the undo entry so retrying Undo succeeds.
+      const itemA3 = (await screen.findAllByTestId('bookmark-item')).find((el) =>
+        el.textContent?.includes('alpha line'),
+      )!;
+      await act(async () => {
+        fireEvent.click(itemA3.querySelector('[data-testid="bookmark-remove-button"]')!);
+      });
+      await waitFor(() =>
+        expect(store.getState().bookmarks.some((b) => b.id === bmA.id)).toBe(false),
+      );
+
+      failNextRestore = true;
+      await act(async () => {
+        fireEvent.keyDown(window, { key: 'z', metaKey: true });
+      });
+      await waitFor(() => {
+        expect(store.getState().error).toContain('simulated bookmark restore failure');
+      });
+      expect(store.getState().bookmarks.some((b) => b.id === bmA.id)).toBe(false);
+      store.getState().dismissError();
+      // Retry Undo: succeeds because the failed attempt kept bmA on the undo stack!
+      await act(async () => {
+        fireEvent.keyDown(window, { key: 'z', metaKey: true });
+      });
+      await waitFor(() => {
+        expect(store.getState().bookmarks.find((b) => b.id === bmA.id)?.sourceFileHash).toBe(hashA);
+      });
+
+      // 4. Same-version same-location conflict: deleting bmB, creating replacement bmB2 at line 1
+      //    on version B, then hitting Undo preserves bmB2 (does NOT delete it!) and surfaces conflict.
+      const itemB = (await screen.findAllByTestId('bookmark-item')).find((el) =>
+        el.textContent?.includes('beta line'),
+      )!;
+      await act(async () => {
+        fireEvent.click(itemB.querySelector('[data-testid="bookmark-remove-button"]')!);
+      });
+      await waitFor(() =>
+        expect(store.getState().bookmarks.some((b) => b.id === bmB.id)).toBe(false),
+      );
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('toggle-bookmark-button'));
+      });
+      await waitFor(() => expect(store.getState().bookmarks).toHaveLength(2));
+      const bmB2 = store.getState().bookmarks.find((b) => b.id !== bmA.id)!;
+      expect(bmB2.id).not.toBe(bmB.id);
+      expect(bmB2.sourceFileHash).toBe(hashB);
+
+      await act(async () => {
+        fireEvent.keyDown(window, { key: 'z', metaKey: true });
+      });
+      await waitFor(() => {
+        expect(store.getState().error).toMatch(/already exists/i);
+      });
+      // Both bmA (version A) and bmB2 (version B) remain intact in live UI AND after full reload!
+      expect(
+        store
+          .getState()
+          .bookmarks.map((b) => b.id)
+          .sort(),
+      ).toEqual([bmA.id, bmB2.id].sort());
+      view.unmount();
+
+      const reloaded = createStudySyncStore(baseBackend);
+      await reloaded.getState().initialize();
+      expect(
+        reloaded
+          .getState()
+          .bookmarks.map((b) => b.id)
+          .sort(),
+      ).toEqual([bmA.id, bmB2.id].sort());
+      expect(reloaded.getState().bookmarks.find((b) => b.id === bmA.id)?.sourceFileHash).toBe(
+        hashA,
+      );
+      expect(reloaded.getState().bookmarks.find((b) => b.id === bmB2.id)?.sourceFileHash).toBe(
+        hashB,
+      );
+    });
+
+    it('never scrolls to old coordinates when card jump overlaps with in-flight re-anchor or streaming verification (#181)', async () => {
+      const originalLines = [
+        'Target passage at line 1.',
+        ...Array.from(
+          { length: 130 },
+          (_, i) => `Original filler line ${String(i + 2).padStart(3, '0')}.`,
+        ),
+      ];
+      const updatedLines = [
+        ...Array.from(
+          { length: 120 },
+          (_, i) => `Inserted preface line ${String(i + 1).padStart(3, '0')}.`,
+        ),
+        'Target passage at line 1.',
+        ...Array.from(
+          { length: 10 },
+          (_, i) => `Tail filler line ${String(i + 1).padStart(3, '0')}.`,
+        ),
+      ];
+      const originalBytes = new TextEncoder().encode(`${originalLines.join('\n')}\n`);
+      const updatedBytes = new TextEncoder().encode(`${updatedLines.join('\n')}\n`);
+      let activeBytes = originalBytes;
+
+      const baseBackend = createMemoryBackend({
+        library: { '/books/long-jump.txt': async () => activeBytes },
+      });
+
+      let reanchorGate: { attach: (fn: () => void) => void } | null = null;
+      const backend = {
+        ...baseBackend,
+        async reanchorAnnotation(input: Parameters<typeof baseBackend.reanchorAnnotation>[0]) {
+          const saved = await baseBackend.reanchorAnnotation(input);
+          if (reanchorGate) {
+            const gate = reanchorGate;
+            reanchorGate = null;
+            await new Promise<void>((resolve) => gate.attach(resolve));
+          }
+          return saved;
+        },
+      };
+
+      const makeGate = () => {
+        let releaseFn: (() => void) | null = null;
+        let enteredResolve!: () => void;
+        const entered = new Promise<void>((resolve) => {
+          enteredResolve = resolve;
+        });
+        return {
+          gate: {
+            attach(fn: () => void) {
+              releaseFn = fn;
+              enteredResolve();
+            },
+          },
+          entered,
+          release() {
+            releaseFn?.();
+          },
+        };
+      };
+
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      await store.getState().openDocument();
+      const documentId = store.getState().activeDocumentId as string;
+      const oldHash = store.getState().documents[0]!.fileHash;
+
+      // Excerpt line 1 on version A.
+      store.getState().setSelection({
+        documentId,
+        anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 25, lineIndex: 0 },
+        text: 'Target passage at line 1.',
+        imagePng: null,
+        locationLabel: 'Line 1',
+        sourceFileHash: oldHash,
+      });
+      await store.getState().excerptSelection();
+      const ann = store.getState().annotations[0]!;
+      const cardNodeId = store.getState().nodes[0]!.id;
+
+      // Relink to version B where "Target passage at line 1." moved to line 121 (index 120).
+      activeBytes = updatedBytes;
+      const relinked = await act(() => store.getState().relinkDocument(documentId, true));
+      const newHash = relinked!.document.fileHash;
+      const newStartByte = new TextEncoder().encode(
+        `${updatedLines.slice(0, 120).join('\n')}\n`,
+      ).byteLength;
+      const newAnchor = {
+        format: 'txt' as const,
+        startByteOffset: newStartByte,
+        endByteOffset: newStartByte + 25,
+        lineIndex: 120,
+      };
+
+      // Case 1: Jump BEFORE re-anchor commits -> reader refuses to scroll to old line 0.
+      const view = render(<Harness key="overlap-1" store={store} documentId={documentId} />);
+      await segmentWith('Inserted preface line 001.');
+      await waitFor(() => {
+        expect(
+          store.getState().anchorVerificationByDocumentId[documentId]?.mismatchedAnnotationIds,
+        ).toEqual([ann.id]);
+      });
+      // Scroll away from top so scrolling back to line 0 would be immediately observable.
+      scroller().scrollTop = 1200;
+      const pause = makeGate();
+      reanchorGate = pause.gate;
+      const reanchorPromise = store
+        .getState()
+        .reanchorAnnotation(ann.id, newAnchor, 'Line 121', newHash);
+      await pause.entered;
+
+      // Jump while re-anchor response is still held -> blocked as needs_review, never scrolls to 0.
+      act(() => store.getState().jumpToNode(cardNodeId));
+      expect(await screen.findByTestId('passage-changed-notice')).toHaveTextContent(
+        /This passage changed/i,
+      );
+      expect(scroller().scrollTop).toBe(1200);
+      view.unmount();
+
+      // Case 2: Jump initiated while re-anchor is pending, and re-anchor commits BEFORE
+      // the reader mounts/handles the jump -> store updates jumpRequest.anchor to line 121,
+      // so the very first jump lands on line 121 (NEVER line 0!).
+      act(() => store.getState().jumpToNode(cardNodeId));
+      expect(store.getState().jumpRequest?.anchor).toEqual(ann.anchor);
+      pause.release();
+      expect(await reanchorPromise).toBe(true);
+      expect(store.getState().jumpRequest?.anchor).toEqual(newAnchor);
+
+      const view2 = render(<Harness key="overlap-2" store={store} documentId={documentId} />);
+      await waitFor(() => {
+        expect(scroller().querySelector('.anchor-pulse')?.textContent).toBe(
+          'Target passage at line 1.',
+        );
+      });
+      // Must have scrolled down near line 121, never sitting at the old top (line 1).
+      expect(scroller().scrollTop).toBeGreaterThan(1000);
+      view2.unmount();
+
+      // Case 3: Jump while reader is still streaming/checking (un-reanchored annotation at line 121
+      // on a chunked stream) -> must not scroll to old location while checking, and must block once
+      // verification completes as needs_review.
+      const chunkedBackend = createMemoryBackend({
+        library: { '/books/streaming.txt': updatedBytes },
+        chunkBytes: 1024,
+      });
+      const chunkStore = createStudySyncStore(chunkedBackend);
+      await chunkStore.getState().initialize();
+      await chunkStore.getState().openDocument();
+      const streamDocId = chunkStore.getState().activeDocumentId as string;
+      const streamNbId = chunkStore.getState().notebook!.id;
+      chunkStore.setState({
+        annotations: [
+          {
+            id: 'stream-ann',
+            documentId: streamDocId,
+            notebookId: streamNbId,
+            anchor: newAnchor,
+            excerptText: 'Completely different excerpt',
+            excerptImagePath: null,
+            note: null,
+            color: '#fde047',
+            style: 'highlight',
+            locationLabel: null,
+            sourceFileHash: oldHash,
+            createdAt: new Date().toISOString(),
+          },
+        ],
+        jumpRequest: {
+          nonce: 1,
+          documentId: streamDocId,
+          annotationId: 'stream-ann',
+          anchor: newAnchor,
+        },
+      });
+      const view3 = render(
+        <Harness key="stream-check" store={chunkStore} documentId={streamDocId} />,
+      );
+      expect(await screen.findByTestId('passage-changed-notice')).toHaveTextContent(
+        /This passage changed/i,
+      );
+      expect(scroller().scrollTop).toBe(0);
+      expect(scroller().querySelector('.anchor-pulse')).toBeNull();
+      view3.unmount();
     });
   });
 });

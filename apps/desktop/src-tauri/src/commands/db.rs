@@ -11,8 +11,8 @@ use synapse_core::domain::{
     CreateBookmarkInput, CreateCardForAnnotationInput, CreateCardInput, CreateExcerptInput,
     CreatedCard, CreatedExcerpt, DeletedCard, DeletedEdge, Document, DocumentSourceStatus,
     MindMapEdge, NodeLayoutPatch, NoteCard, NotebookGraph, PdfLayout, ReadingPreferences,
-    RelinkDocumentResult, RestoredAnnotation, RestoredCard, RestoredEdge, StudyNotebook, Viewport,
-    WorkspaceSession,
+    ReanchorAnnotationInput, RelinkDocumentResult, RestoredAnnotation, RestoredCard, RestoredEdge,
+    StudyNotebook, Viewport, WorkspaceSession,
 };
 use tauri::{AppHandle, Manager, Runtime, State};
 use tauri_plugin_dialog::DialogExt;
@@ -130,6 +130,14 @@ pub fn update_annotation(
     Ok(state
         .database()?
         .update_annotation(&annotation_id, &patch)?)
+}
+
+#[tauri::command]
+pub fn reanchor_annotation(
+    input: ReanchorAnnotationInput,
+    state: State<'_, AppState>,
+) -> IpcResult<Annotation> {
+    Ok(state.database()?.reanchor_annotation(&input)?)
 }
 
 #[tauri::command]
@@ -251,6 +259,11 @@ pub fn create_bookmark(
 #[tauri::command]
 pub fn delete_bookmark(bookmark_id: String, state: State<'_, AppState>) -> IpcResult<()> {
     Ok(state.database()?.delete_bookmark(&bookmark_id)?)
+}
+
+#[tauri::command]
+pub fn restore_bookmark(bookmark_id: String, state: State<'_, AppState>) -> IpcResult<Bookmark> {
+    Ok(state.database()?.restore_bookmark(&bookmark_id)?)
 }
 
 #[tauri::command]

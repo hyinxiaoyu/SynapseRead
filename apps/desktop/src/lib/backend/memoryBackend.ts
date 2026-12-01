@@ -283,6 +283,7 @@ export function createMemoryBackendWithPreview({
   /** Deleted edges this session, along with whether they unnested their target node (#183). */
   const deletedEdges = new Map<string, { edge: MindMapEdge; clearedParent: boolean }>();
   const bookmarks = new Map<string, Bookmark>();
+  const deletedBookmarks = new Map<string, Bookmark>();
   const menuListeners = new Set<(commandId: string) => void>();
   const beforeCloseListeners = new Set<() => Promise<void> | void>();
   const nodeLayoutWrites: MemoryNodeLayoutWrite[] = [];
@@ -813,6 +814,7 @@ export function createMemoryBackendWithPreview({
         color: input.color,
         style: 'highlight',
         locationLabel,
+        sourceFileHash: document.fileHash,
         createdAt: now(),
       };
       const card: NoteCard = {
@@ -1002,6 +1004,7 @@ export function createMemoryBackendWithPreview({
         color: input.color.trim(),
         style: input.style,
         locationLabel: sanitizeLocationLabel(input.locationLabel),
+        sourceFileHash: document.fileHash,
         createdAt: now(),
       };
       annotations.set(annotation.id, annotation);
@@ -1021,6 +1024,33 @@ export function createMemoryBackendWithPreview({
         style: patch.style ?? existing.style,
       };
       annotations.set(annotationId, updated);
+      return updated;
+    },
+
+    async reanchorAnnotation(input) {
+      validateAnchor(input.anchor);
+      const existing = require(annotations, input.annotationId, 'annotation');
+      const document = require(documents, existing.documentId, 'document');
+      if (document.format !== input.anchor.format) {
+        throw fail(
+          'invalid_anchor',
+          `${input.anchor.format} anchor on a ${document.format} document`,
+        );
+      }
+      if (input.expectedFileHash !== document.fileHash) {
+        throw fail('invalid_anchor', 'the document changed since this selection was made');
+      }
+      if (input.excerptText != null && input.excerptText.trim() === '') {
+        throw fail('invalid_anchor', 're-anchored excerpt text cannot be blank');
+      }
+      const updated: Annotation = {
+        ...existing,
+        anchor: input.anchor,
+        locationLabel: sanitizeLocationLabel(input.locationLabel),
+        sourceFileHash: document.fileHash,
+        ...(input.excerptText != null ? { excerptText: input.excerptText } : {}),
+      };
+      annotations.set(input.annotationId, updated);
       return updated;
     },
 
@@ -1413,6 +1443,9 @@ export function createMemoryBackendWithPreview({
           `${input.anchor.format} anchor on a ${document.format} document`,
         );
       }
+      if (input.expectedFileHash != null && input.expectedFileHash !== document.fileHash) {
+        throw fail('invalid_anchor', 'the document changed since this selection was made');
+      }
       bookmarkMutationCount += 1;
       const firstLine = input.label
         ?.split('\n')
@@ -1427,13 +1460,15 @@ export function createMemoryBackendWithPreview({
       const existing = [...bookmarks.values()].find(
         (candidate) =>
           candidate.documentId === input.documentId &&
-          bookmarkLocationKey(candidate.anchor) === key,
+          bookmarkLocationKey(candidate.anchor) === key &&
+          (candidate.sourceFileHash ?? '') === document.fileHash,
       );
       if (existing) {
         const updated: Bookmark = {
           ...existing,
           anchor: input.anchor,
           label,
+          sourceFileHash: document.fileHash,
         };
         bookmarks.set(updated.id, updated);
         return updated;
@@ -1443,6 +1478,7 @@ export function createMemoryBackendWithPreview({
         documentId: input.documentId,
         anchor: input.anchor,
         label,
+        sourceFileHash: document.fileHash,
         createdAt: now(),
       };
       bookmarks.set(bookmark.id, bookmark);
@@ -1450,9 +1486,35 @@ export function createMemoryBackendWithPreview({
     },
 
     async deleteBookmark(bookmarkId) {
-      require(bookmarks, bookmarkId, 'bookmark');
+      const existing = require(bookmarks, bookmarkId, 'bookmark');
       bookmarkMutationCount += 1;
       bookmarks.delete(bookmarkId);
+      deletedBookmarks.set(bookmarkId, { ...existing });
+    },
+
+    async restoreBookmark(bookmarkId) {
+      const snapshot = deletedBookmarks.get(bookmarkId);
+      if (!snapshot) throw fail('not_found', `deleted bookmark not found: ${bookmarkId}`);
+      const key = bookmarkLocationKey(snapshot.anchor);
+      const hashKey = snapshot.sourceFileHash ?? '';
+      const hasConflict = [...bookmarks.values()].some(
+        (candidate) =>
+          candidate.documentId === snapshot.documentId &&
+          bookmarkLocationKey(candidate.anchor) === key &&
+          (candidate.sourceFileHash ?? '') === hashKey &&
+          candidate.id !== snapshot.id,
+      );
+      if (hasConflict) {
+        throw fail(
+          'invalid_graph',
+          'a bookmark already exists at this location for the same document version',
+        );
+      }
+      bookmarkMutationCount += 1;
+      deletedBookmarks.delete(bookmarkId);
+      const restored = { ...snapshot };
+      bookmarks.set(restored.id, restored);
+      return restored;
     },
 
     // A browser has no native menu, though preview tests can trigger menu choices.

@@ -100,6 +100,11 @@ const engine = vi.hoisted(() => ({
   setPreferences: vi.fn(),
   setColumns: vi.fn<(columns: 1 | 2) => void>(),
   metadataTitle: null as string | null,
+  /** Optional text resolved at a CFI for changed-file anchor verification tests (#181). */
+  cfiTexts: new Map<string, string | null>(),
+  resolveCfiTextGate: null as (() => Promise<void>) | null,
+  resolveCfiTextCalls: 0,
+  searchChapterCalls: 0,
 }));
 
 vi.mock('./epubEngine', () => ({
@@ -121,6 +126,7 @@ vi.mock('./epubEngine', () => ({
       query: string,
       options?: SearchOptions,
     ): Promise<readonly EpubSearchMatch[]> {
+      engine.searchChapterCalls += 1;
       const chapter = engine.chapters[chapterIndex];
       if (!chapter) return [];
       const matches = findSearchMatches(chapter.text, query, options);
@@ -133,6 +139,16 @@ vi.mock('./epubEngine', () => ({
         locationLabel: chapter.label,
         ...buildSearchSnippet(chapter.text, match.start, match.end),
       }));
+    },
+    async resolveCfiText(cfiRange: string): Promise<string | null> {
+      engine.resolveCfiTextCalls += 1;
+      if (engine.resolveCfiTextGate) {
+        await engine.resolveCfiTextGate();
+      }
+      if (engine.cfiTexts.has(cfiRange)) {
+        return engine.cfiTexts.get(cfiRange) ?? null;
+      }
+      return null;
     },
     async display(target?: string) {
       if (target && target === engine.failCfi) throw new Error('no such location');
@@ -295,14 +311,21 @@ function Harness({
       preferences={state.readingPreferences}
       onPreferencesChange={(patch) => void state.updateReadingPreferences(patch)}
       bookmarks={bookmarks}
-      onAddBookmark={(anchor, label) => void state.addBookmark(documentId, anchor, label)}
+      onAddBookmark={(anchor, label, sourceFileHash) =>
+        void state.addBookmark(documentId, anchor, label, sourceFileHash)
+      }
       onRemoveBookmark={(id) => void state.removeBookmark(id)}
+      onRestoreBookmark={(id) => state.restoreBookmark(id)}
       annotations={annotations}
       onCreateAnnotation={(options) => void state.createAnnotationFromSelection(options)}
       onUpdateAnnotation={(id, patch) => void state.updateAnnotation(id, patch)}
       onDeleteAnnotation={(id) => void state.removeAnnotation(id)}
       canUndoAnnotationDelete={state.deletedAnnotationHistory.length > 0}
       onUndoAnnotationDelete={() => void state.undoRemoveAnnotation()}
+      onAnchorVerificationChange={state.reportAnchorVerification}
+      onReanchorAnnotation={(annotationId, anchor, locationLabel, expectedFileHash, excerptText) =>
+        state.reanchorAnnotation(annotationId, anchor, locationLabel, expectedFileHash, excerptText)
+      }
       {...(onDocumentTitle ? { onDocumentTitle } : {})}
     />
   );
@@ -373,6 +396,10 @@ describe('EpubViewer', () => {
     engine.cursor = '';
     engine.measure = null;
     engine.peek = null;
+    engine.cfiTexts = new Map();
+    engine.resolveCfiTextGate = null;
+    engine.resolveCfiTextCalls = 0;
+    engine.searchChapterCalls = 0;
     engine.inPlace = true;
     engine.turnResult = true;
     engine.hasSelection = false;
@@ -3079,6 +3106,379 @@ describe('EpubViewer', () => {
 
       await act(() => store.getState().excerptSelection());
       expect(store.getState().annotations[0]?.locationLabel).toBe('Chapter One: Arrival');
+    });
+  });
+
+  describe('anchor drift protection and recovery (#181)', () => {
+    it('suppresses mismatched EPUB highlights after a content-changing relink, guards jumps, and re-anchors via searchChapter', async () => {
+      let epubBytes = new Uint8Array([1, 2, 3]);
+      const backend = createMemoryBackend({
+        library: { '/books/book.epub': async () => epubBytes },
+      });
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      await store.getState().openDocument();
+      const documentId = store.getState().activeDocumentId as string;
+      const oldHash = store.getState().documents.find((d) => d.id === documentId)!.fileHash;
+
+      // Two annotations created on the original EPUB: one whose CFI text stays identical,
+      // one whose CFI now resolves to different text (the passage moved to Chapter Two).
+      store.getState().setSelection({
+        documentId,
+        anchor: { format: 'epub', cfiRange: CFI, chapterHref: 'OEBPS/chapter1.xhtml' },
+        text: 'unchanged passage',
+        imagePng: null,
+        locationLabel: 'One',
+        sourceFileHash: oldHash,
+      });
+      const unchangedAnn = (await store.getState().createAnnotationFromSelection())!;
+
+      const shiftedCfi = 'epubcfi(/6/2!/4/8,/1:0,/1:21)';
+      store.getState().setSelection({
+        documentId,
+        anchor: { format: 'epub', cfiRange: shiftedCfi, chapterHref: 'OEBPS/chapter1.xhtml' },
+        text: 'final target sentence',
+        imagePng: null,
+        locationLabel: 'One',
+        sourceFileHash: oldHash,
+      });
+      await store.getState().excerptSelection();
+      const shiftedAnn = store
+        .getState()
+        .annotations.find((a) => a.excerptText === 'final target sentence')!;
+      const cardNodeId = store.getState().nodes[0]!.id;
+
+      await store
+        .getState()
+        .addBookmark(
+          documentId,
+          { format: 'epub', cfiRange: shiftedCfi, chapterHref: 'OEBPS/chapter1.xhtml' },
+          'One · Page 1',
+        );
+
+      // Update EPUB bytes: CFI still has "unchanged passage", shiftedCfi now holds unrelated text,
+      // and "final target sentence" lives in Chapter Two (`engine.chapters[1]`).
+      epubBytes = new Uint8Array([4, 5, 6]);
+      engine.cfiTexts.set(CFI, 'unchanged   passage');
+      engine.cfiTexts.set(shiftedCfi, 'completely different edited words');
+      engine.cfiTexts.set(FAR_CFI, 'final target sentence');
+
+      const relinked = await act(() => store.getState().relinkDocument(documentId, true));
+      expect(relinked?.contentChanged).toBe(true);
+
+      render(<Harness store={store} documentId={documentId} />);
+      await opened();
+
+      await waitFor(() => {
+        const report = store.getState().anchorVerificationByDocumentId[documentId];
+        expect(report?.matchedAnnotationIds).toEqual([unchangedAnn.id]);
+        expect(report?.mismatchedAnnotationIds).toEqual([shiftedAnn.id]);
+        expect(report?.mismatchedBookmarkIds).toHaveLength(1);
+      });
+
+      // Only the unchanged highlight is painted on the EPUB; the mismatched one is never painted.
+      expect(engine.highlighted.has(unchangedAnn.id)).toBe(true);
+      expect(engine.highlighted.has(shiftedAnn.id)).toBe(false);
+
+      // Jumping from the mismatched card explains why and does NOT navigate epub.js to shiftedCfi.
+      const displayedBefore = engine.displayed.length;
+      act(() => store.getState().jumpToNode(cardNodeId));
+      expect(await screen.findByTestId('passage-changed-notice')).toHaveTextContent(
+        /This passage changed/i,
+      );
+      expect(engine.displayed.slice(displayedBefore)).not.toContain(shiftedCfi);
+      expect(engine.highlighted.has(shiftedAnn.id)).toBe(false);
+
+      // Highlights & Notes marks it Needs review and offers re-anchoring to Chapter Two.
+      fireEvent.click(screen.getByTestId('sidebar-toggle'));
+      fireEvent.click(screen.getByTestId('navigator-tab-notes'));
+      expect(await screen.findByTestId('annotations-needs-review-count')).toHaveTextContent(
+        '1 needs review',
+      );
+      const reanchorBtn = await screen.findByTestId('annotation-reanchor-button');
+      expect(reanchorBtn).toHaveTextContent('Found at Two · Update highlight');
+
+      await act(async () => {
+        fireEvent.click(reanchorBtn);
+      });
+      await waitFor(() => {
+        const updated = store.getState().annotations.find((a) => a.id === shiftedAnn.id)!;
+        expect(updated.anchor).toEqual({
+          format: 'epub',
+          cfiRange: FAR_CFI,
+          chapterHref: 'OEBPS/chapter2.xhtml',
+        });
+        expect(updated.sourceFileHash).toBe(relinked!.document.fileHash);
+        expect(engine.highlighted.get(shiftedAnn.id)).toBe(FAR_CFI);
+      });
+    });
+
+    it('offers no update button when EPUB candidate CFI cannot be resolved (#181)', async () => {
+      let epubBytes = new Uint8Array([1, 2, 3]);
+      const backend = createMemoryBackend({
+        library: { '/books/unresolvable.epub': async () => epubBytes },
+      });
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      await store.getState().openDocument();
+      const documentId = store.getState().activeDocumentId as string;
+      const oldHash = store.getState().documents[0]!.fileHash;
+
+      const shiftedCfi = 'epubcfi(/6/2!/4/8,/1:0,/1:21)';
+      store.getState().setSelection({
+        documentId,
+        anchor: { format: 'epub', cfiRange: shiftedCfi, chapterHref: 'OEBPS/chapter1.xhtml' },
+        text: 'final target sentence',
+        imagePng: null,
+        locationLabel: 'One',
+        sourceFileHash: oldHash,
+      });
+      await store.getState().createAnnotationFromSelection();
+
+      epubBytes = new Uint8Array([4, 5, 6]);
+      engine.cfiTexts.set(shiftedCfi, 'different text');
+      // Candidate CFI `FAR_CFI` fails resolution -> returns null!
+      engine.cfiTexts.set(FAR_CFI, null);
+
+      await act(() => store.getState().relinkDocument(documentId, true));
+      render(<Harness store={store} documentId={documentId} />);
+      await opened();
+
+      fireEvent.click(screen.getByTestId('sidebar-toggle'));
+      fireEvent.click(screen.getByTestId('navigator-tab-notes'));
+      expect(await screen.findByTestId('annotation-needs-review')).toHaveTextContent(
+        'Needs review',
+      );
+      expect(screen.queryByTestId('annotation-reanchor-button')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('annotation-reanchor-review-button')).not.toBeInTheDocument();
+    });
+
+    it('blocks sidebar annotation clicks while EPUB verification is checking and routes by result once settled (#181)', async () => {
+      let epubBytes = new Uint8Array([1, 2, 3]);
+      const backend = createMemoryBackend({
+        library: { '/books/epub-checking-click.epub': async () => epubBytes },
+      });
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      await store.getState().openDocument();
+      const documentId = store.getState().activeDocumentId as string;
+      const oldHash = store.getState().documents[0]!.fileHash;
+
+      const matchedCfi = 'epubcfi(/6/2!/4/6,/1:4,/1:19)';
+      const driftedCfi = 'epubcfi(/6/4!/4/9,/1:0,/1:20)';
+      store.getState().setSelection({
+        documentId,
+        anchor: { format: 'epub', cfiRange: matchedCfi, chapterHref: 'OEBPS/chapter1.xhtml' },
+        text: 'quick brown fox',
+        imagePng: null,
+        locationLabel: 'One',
+        sourceFileHash: oldHash,
+      });
+      const matchedAnn = (await store.getState().createAnnotationFromSelection())!;
+
+      store.getState().setSelection({
+        documentId,
+        anchor: { format: 'epub', cfiRange: driftedCfi, chapterHref: 'OEBPS/chapter2.xhtml' },
+        text: 'old moved sentence',
+        imagePng: null,
+        locationLabel: 'Two',
+        sourceFileHash: oldHash,
+      });
+      const driftedAnn = (await store.getState().createAnnotationFromSelection())!;
+
+      let releaseCfi!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        releaseCfi = resolve;
+      });
+      engine.resolveCfiTextGate = () => gate;
+      engine.failCfi = driftedCfi;
+      engine.cfiTexts.set(matchedCfi, 'quick brown fox');
+      engine.cfiTexts.set(driftedCfi, 'completely different');
+      epubBytes = new Uint8Array([4, 5, 6]);
+      await act(() => store.getState().relinkDocument(documentId, true));
+
+      render(<Harness store={store} documentId={documentId} />);
+      await opened();
+      engine.displayed.length = 0;
+
+      fireEvent.click(screen.getByTestId('sidebar-toggle'));
+      fireEvent.click(screen.getByTestId('navigator-tab-notes'));
+      const rows = await screen.findAllByTestId('annotation-item');
+      const driftedRow = rows.find((el) => el.textContent?.includes('old moved sentence'))!;
+      const matchedRow = rows.find((el) => el.textContent?.includes('quick brown fox'))!;
+
+      // While verification is still `checking`, clicking either sidebar annotation MUST NOT
+      // call handle.display or mark anything stale.
+      fireEvent.click(within(driftedRow).getByRole('button', { name: /old moved sentence/i }));
+      fireEvent.click(within(matchedRow).getByRole('button', { name: /quick brown fox/i }));
+      expect(engine.displayed).toEqual([]);
+      expect(screen.queryByTestId('annotation-stale')).toBeNull();
+      expect(screen.queryByTestId('passage-changed-notice')).toBeNull();
+
+      // Release verification and wait for statuses to settle.
+      await act(async () => {
+        releaseCfi();
+        await gate;
+      });
+      await waitFor(() => {
+        const report = store.getState().anchorVerificationByDocumentId[documentId];
+        expect(report?.matchedAnnotationIds).toEqual([matchedAnn.id]);
+        expect(report?.mismatchedAnnotationIds).toEqual([driftedAnn.id]);
+      });
+
+      // Clicking the drifted annotation now shows passage-changed-notice and does not display.
+      fireEvent.click(within(driftedRow).getByRole('button', { name: /old moved sentence/i }));
+      expect(await screen.findByTestId('passage-changed-notice')).toHaveTextContent(
+        /This passage changed/i,
+      );
+      expect(engine.displayed).toEqual([]);
+
+      // Clicking the matched annotation navigates cleanly via handle.display.
+      fireEvent.click(within(matchedRow).getByRole('button', { name: /quick brown fox/i }));
+      await waitFor(() => {
+        expect(engine.displayed).toEqual([matchedCfi]);
+      });
+    });
+
+    it('does not rescan EPUB chapters or dismiss approximate re-anchor confirmation on unrelated edits or new highlights (#181)', async () => {
+      let epubBytes = new Uint8Array([1, 2, 3]);
+      const backend = createMemoryBackend({
+        library: { '/books/epub-stable-confirm.epub': async () => epubBytes },
+      });
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      await store.getState().openDocument();
+      const documentId = store.getState().activeDocumentId as string;
+      const oldHash = store.getState().documents[0]!.fileHash;
+
+      const oldCfi = 'epubcfi(/6/2!/4/2,/1:0,/1:3)';
+      const approxCfi = engine.chapters[1]!.cfi;
+      store.getState().setSelection({
+        documentId,
+        anchor: { format: 'epub', cfiRange: oldCfi, chapterHref: 'OEBPS/chapter1.xhtml' },
+        text: 'fox',
+        imagePng: null,
+        locationLabel: 'One',
+        sourceFileHash: oldHash,
+      });
+      const driftedAnn = (await store.getState().createAnnotationFromSelection())!;
+
+      const previousChapters = engine.chapters;
+      // Updated book: chapter 1 no longer contains "fox", chapter 2 has case-different "Fox".
+      engine.chapters = [
+        {
+          href: 'OEBPS/chapter1.xhtml',
+          label: 'One',
+          text: 'Rewritten opening paragraph without target.',
+          cfi: 'epubcfi(/6/2!/4/6,/1:0,/1:10)',
+        },
+        {
+          href: 'OEBPS/chapter2.xhtml',
+          label: 'Two',
+          text: 'Second chapter mentions Fox once.',
+          cfi: approxCfi,
+        },
+      ];
+      try {
+        engine.cfiTexts.set(oldCfi, 'Rewritten');
+        engine.cfiTexts.set(approxCfi, 'Fox');
+        epubBytes = new Uint8Array([4, 5, 6]);
+        const relinked = await act(() => store.getState().relinkDocument(documentId, true));
+        const newHash = relinked!.document.fileHash;
+
+        render(<Harness store={store} documentId={documentId} />);
+        await opened();
+
+        fireEvent.click(screen.getByTestId('sidebar-toggle'));
+        fireEvent.click(screen.getByTestId('navigator-tab-notes'));
+        const reviewBtn = await screen.findByTestId('annotation-reanchor-review-button');
+        fireEvent.click(reviewBtn);
+        expect(await screen.findByTestId('annotation-reanchor-confirm')).toBeInTheDocument();
+
+        const resolveCallsAfterSettle = engine.resolveCfiTextCalls;
+        const searchCallsAfterSettle = engine.searchChapterCalls;
+
+        // Edit note/color and create a new highlight on the current file hash.
+        await act(async () => {
+          await store
+            .getState()
+            .updateAnnotation(driftedAnn.id, { note: 'Note while confirming', color: '#86efac' });
+        });
+        await act(async () => {
+          store.getState().setSelection({
+            documentId,
+            anchor: {
+              format: 'epub',
+              cfiRange: 'epubcfi(/6/2!/4/6,/1:0,/1:9)',
+              chapterHref: 'OEBPS/chapter1.xhtml',
+            },
+            text: 'Rewritten',
+            imagePng: null,
+            locationLabel: 'One',
+            sourceFileHash: newHash,
+          });
+          await store.getState().createAnnotationFromSelection();
+        });
+
+        expect(engine.resolveCfiTextCalls).toBe(resolveCallsAfterSettle);
+        expect(engine.searchChapterCalls).toBe(searchCallsAfterSettle);
+        expect(screen.getByTestId('annotation-reanchor-confirm')).toBeInTheDocument();
+      } finally {
+        engine.chapters = previousChapters;
+      }
+    });
+
+    it('clears stale deleted IDs from anchorVerificationByDocumentId when the last EPUB Needs review annotation and bookmark are deleted (#181)', async () => {
+      let epubBytes = new Uint8Array([1, 2, 3]);
+      const backend = createMemoryBackend({
+        library: { '/books/epub-clear-last-review.epub': async () => epubBytes },
+      });
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      await store.getState().openDocument();
+      const documentId = store.getState().activeDocumentId as string;
+      const oldHash = store.getState().documents[0]!.fileHash;
+
+      const oldCfi = 'epubcfi(/6/2!/4/2,/1:0,/1:12)';
+      store.getState().setSelection({
+        documentId,
+        anchor: { format: 'epub', cfiRange: oldCfi, chapterHref: 'OEBPS/chapter1.xhtml' },
+        text: 'Old drifted quote',
+        imagePng: null,
+        locationLabel: 'One',
+        sourceFileHash: oldHash,
+      });
+      const driftedAnn = (await store.getState().createAnnotationFromSelection())!;
+      const driftedBm = (await store
+        .getState()
+        .addBookmark(
+          documentId,
+          { format: 'epub', cfiRange: oldCfi, chapterHref: 'OEBPS/chapter1.xhtml' },
+          'One',
+          oldHash,
+        ))!;
+
+      engine.cfiTexts.set(oldCfi, 'Changed text');
+      epubBytes = new Uint8Array([4, 5, 6]);
+      await act(() => store.getState().relinkDocument(documentId, true));
+
+      render(<Harness store={store} documentId={documentId} />);
+      await opened();
+      await waitFor(() => {
+        const report = store.getState().anchorVerificationByDocumentId[documentId];
+        expect(report?.mismatchedAnnotationIds).toEqual([driftedAnn.id]);
+        expect(report?.mismatchedBookmarkIds).toEqual([driftedBm.id]);
+      });
+
+      await act(async () => {
+        await store.getState().removeAnnotation(driftedAnn.id);
+        await store.getState().removeBookmark(driftedBm.id);
+      });
+      await waitFor(() => {
+        const report = store.getState().anchorVerificationByDocumentId[documentId];
+        expect(report?.mismatchedAnnotationIds).toEqual([]);
+        expect(report?.mismatchedBookmarkIds).toEqual([]);
+      });
     });
   });
 });

@@ -1,10 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { createMemoryBackend } from '@/lib/backend/memoryBackend';
+import { createMemoryBackend, type MemoryFile } from '@/lib/backend/memoryBackend';
 import type { FileDropEvent, StudyBackend } from '@/lib/backend/types';
 import { documentDisplayName } from '@/lib/documentTitles';
 import {
   type Annotation,
+  type Bookmark,
   DEFAULT_PDF_LAYOUT,
   type PdfLayout,
   type ReaderSelection,
@@ -20,8 +21,12 @@ import {
 import {
   createStudySyncStore,
   DEFAULT_NOTEBOOK_TITLE,
+  isAnnotationNeedsReview,
+  isBookmarkNeedsReview,
+  isCardNeedsReview,
   nextNodePosition,
   selectBookmarks,
+  selectCardsNeedingReviewCount,
   selectDocumentAnnotations,
   selectHighlights,
   selectLatestUndoableDeletionKind,
@@ -7229,6 +7234,689 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
       expect(reloadedChild.posY).toBe(280);
       expect(reloadedChild.isCollapsed).toBe(true);
       expect(reloadedChild.parentNodeId).toBe(parent.node.id);
+    });
+  });
+
+  describe('contentChanged relink verification and re-anchoring (#181)', () => {
+    it('tracks needs-review status on contentChanged relinks, keeps identical relinks untouched, re-anchors, and restores on relink back', async () => {
+      const originalBytes = new TextEncoder().encode(
+        'Header line\nThe quick brown fox jumps.\nPack my box.\n',
+      );
+      const changedBytes = new TextEncoder().encode(
+        'Header line\nInserted preface line.\nThe quick brown fox jumps.\nPack my box.\n',
+      );
+      let currentBytes = originalBytes;
+      const library: Record<string, MemoryFile> = {
+        '/books/notes.txt': async () => currentBytes,
+        '/books/notes-renamed.txt': async () => originalBytes,
+      };
+      const backend = createMemoryBackend({ library });
+      const customStore = createStudySyncStore(backend);
+      const state = customStore.getState;
+      await state().initialize();
+      await state().openDocument();
+      const docId = state().activeDocumentId!;
+      const originalHash = state().documents.find((d) => d.id === docId)!.fileHash;
+
+      // Create an independent highlight, a MindMap card excerpt, and a bookmark on the original file.
+      state().setSelection({
+        documentId: docId,
+        anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 11, lineIndex: 0 },
+        text: 'Header line',
+        imagePng: null,
+        locationLabel: 'Line 1',
+        sourceFileHash: originalHash,
+      });
+      const unchangedAnn = (await state().createAnnotationFromSelection())!;
+      state().setSelection({
+        documentId: docId,
+        anchor: { format: 'txt', startByteOffset: 12, endByteOffset: 38, lineIndex: 1 },
+        text: 'The quick brown fox jumps.',
+        imagePng: null,
+        locationLabel: 'Line 2',
+        sourceFileHash: originalHash,
+      });
+      await state().excerptSelection();
+      const cardAnn = state().annotations.find((a) => a.id !== unchangedAnn.id)!;
+      const card = state().cards[0]!;
+      const bookmark = (await state().addBookmark(
+        docId,
+        { format: 'txt', startByteOffset: 12, endByteOffset: 38, lineIndex: 1 },
+        'Line 2 · The quick brown fox jumps.',
+      ))!;
+
+      expect(unchangedAnn.sourceFileHash).toBe(originalHash);
+      expect(cardAnn.sourceFileHash).toBe(originalHash);
+      expect(bookmark.sourceFileHash).toBe(originalHash);
+
+      // 1. Relink to identical content (renamed file) -> contentChanged is false, nothing needs review.
+      const identicalRelink = await state().relinkDocument(docId, false);
+      expect(identicalRelink?.contentChanged).toBe(false);
+      expect(
+        isAnnotationNeedsReview(cardAnn, state().documents, state().anchorVerificationByDocumentId),
+      ).toBe(false);
+      expect(
+        isBookmarkNeedsReview(bookmark, state().documents, state().anchorVerificationByDocumentId),
+      ).toBe(false);
+
+      // 2. Mutate file bytes and confirm in place -> contentChanged is true.
+      // Relink back to `/books/notes.txt` first (picker cycles) after mutating bytes.
+      currentBytes = changedBytes;
+      const changedRelink = await state().relinkDocument(docId, false);
+      expect(changedRelink?.contentChanged).toBe(true);
+      const changedHash = changedRelink!.document.fileHash;
+      expect(changedHash).not.toBe(originalHash);
+
+      // Before reader reports verification, cross-hash items default to needing review.
+      expect(
+        isAnnotationNeedsReview(
+          state().annotations.find((a) => a.id === cardAnn.id)!,
+          state().documents,
+          state().anchorVerificationByDocumentId,
+        ),
+      ).toBe(true);
+      expect(
+        isCardNeedsReview(
+          card,
+          state().annotations,
+          state().documents,
+          state().anchorVerificationByDocumentId,
+        ),
+      ).toBe(true);
+      expect(
+        selectCardsNeedingReviewCount(
+          state().cards,
+          state().annotations,
+          state().documents,
+          state().anchorVerificationByDocumentId,
+        ),
+      ).toBe(1);
+
+      // Stale hash report is ignored.
+      state().reportAnchorVerification({
+        documentId: docId,
+        fileHash: 'wrong-hash',
+        mismatchedAnnotationIds: [],
+        matchedAnnotationIds: [unchangedAnn.id, cardAnn.id],
+        mismatchedBookmarkIds: [],
+        matchedBookmarkIds: [bookmark.id],
+      });
+      expect(state().anchorVerificationByDocumentId[docId]).toBeUndefined();
+
+      // Reader reports unchangedAnn matched while cardAnn and bookmark mismatched.
+      state().reportAnchorVerification({
+        documentId: docId,
+        fileHash: changedHash,
+        mismatchedAnnotationIds: [cardAnn.id],
+        matchedAnnotationIds: [unchangedAnn.id],
+        mismatchedBookmarkIds: [bookmark.id],
+        matchedBookmarkIds: [],
+      });
+      expect(
+        isAnnotationNeedsReview(
+          state().annotations.find((a) => a.id === unchangedAnn.id)!,
+          state().documents,
+          state().anchorVerificationByDocumentId,
+        ),
+      ).toBe(false);
+      expect(
+        isAnnotationNeedsReview(
+          state().annotations.find((a) => a.id === cardAnn.id)!,
+          state().documents,
+          state().anchorVerificationByDocumentId,
+        ),
+      ).toBe(true);
+      expect(
+        isBookmarkNeedsReview(
+          state().bookmarks[0]!,
+          state().documents,
+          state().anchorVerificationByDocumentId,
+        ),
+      ).toBe(true);
+
+      // 3. Re-anchoring cardAnn updates its anchor, locationLabel, sourceFileHash, and clears needs-review.
+      const reanchored = await state().reanchorAnnotation(
+        cardAnn.id,
+        { format: 'txt', startByteOffset: 35, endByteOffset: 61, lineIndex: 2 },
+        'Line 3',
+        changedHash,
+      );
+      expect(reanchored).toBe(true);
+      const updatedCardAnn = state().annotations.find((a) => a.id === cardAnn.id)!;
+      expect(updatedCardAnn.sourceFileHash).toBe(changedHash);
+      expect(updatedCardAnn.locationLabel).toBe('Line 3');
+      expect(
+        isCardNeedsReview(
+          card,
+          state().annotations,
+          state().documents,
+          state().anchorVerificationByDocumentId,
+        ),
+      ).toBe(false);
+      expect(
+        selectCardsNeedingReviewCount(
+          state().cards,
+          state().annotations,
+          state().documents,
+          state().anchorVerificationByDocumentId,
+        ),
+      ).toBe(0);
+
+      // 4. Relinking back to original bytes restores untouched bookmark immediately.
+      currentBytes = originalBytes;
+      const restoredRelink = await state().relinkDocument(docId, true);
+      expect(restoredRelink?.contentChanged).toBe(true);
+      expect(restoredRelink?.document.fileHash).toBe(originalHash);
+      expect(state().anchorVerificationByDocumentId[docId]).toBeUndefined();
+      expect(
+        isBookmarkNeedsReview(
+          state().bookmarks[0]!,
+          state().documents,
+          state().anchorVerificationByDocumentId,
+        ),
+      ).toBe(false);
+    });
+
+    it('serializes and field-merges note updates and re-anchors in both response orders and across delete+undo (#181)', async () => {
+      const originalBytes = new TextEncoder().encode('alpha\nbeta\n');
+      const updatedBytes = new TextEncoder().encode('preface\nalpha\nbeta\n');
+      let currentBytes = originalBytes;
+      const baseBackend = createMemoryBackend({
+        library: { '/books/race.txt': async () => currentBytes },
+      });
+
+      let holdNextUpdate: (() => void) | null = null;
+      let holdNextReanchor: (() => void) | null = null;
+      const backend = {
+        ...baseBackend,
+        async updateAnnotation(
+          annotationId: string,
+          patch: Parameters<typeof baseBackend.updateAnnotation>[1],
+        ) {
+          const saved = await baseBackend.updateAnnotation(annotationId, patch);
+          if (holdNextUpdate) {
+            const release = holdNextUpdate;
+            holdNextUpdate = null;
+            await new Promise<void>((resolve) => {
+              // Store resolver on helper callback so test can release deterministically.
+              (release as unknown as { attach: (fn: () => void) => void }).attach(resolve);
+            });
+          }
+          return saved;
+        },
+        async reanchorAnnotation(input: Parameters<typeof baseBackend.reanchorAnnotation>[0]) {
+          const saved = await baseBackend.reanchorAnnotation(input);
+          if (holdNextReanchor) {
+            const release = holdNextReanchor;
+            holdNextReanchor = null;
+            await new Promise<void>((resolve) => {
+              (release as unknown as { attach: (fn: () => void) => void }).attach(resolve);
+            });
+          }
+          return saved;
+        },
+      };
+
+      const makeGate = () => {
+        let releaseFn: (() => void) | null = null;
+        let enteredResolve!: () => void;
+        const entered = new Promise<void>((resolve) => {
+          enteredResolve = resolve;
+        });
+        const gate = Object.assign(() => undefined, {
+          attach(fn: () => void) {
+            releaseFn = fn;
+            enteredResolve();
+          },
+        });
+        return {
+          gate,
+          entered,
+          release() {
+            releaseFn?.();
+          },
+        };
+      };
+
+      const store = createStudySyncStore(backend);
+      const state = () => store.getState();
+      await state().initialize();
+      await state().openDocument();
+      const docId = state().activeDocumentId as string;
+      const notebookId = state().notebook!.id;
+      const oldHash = state().documents[0]!.fileHash;
+
+      state().setSelection({
+        documentId: docId,
+        anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 5, lineIndex: 0 },
+        text: 'alpha',
+        imagePng: null,
+        locationLabel: 'Line 1',
+        sourceFileHash: oldHash,
+      });
+      const ann1 = (await state().createAnnotationFromSelection())!;
+
+      state().setSelection({
+        documentId: docId,
+        anchor: { format: 'txt', startByteOffset: 6, endByteOffset: 10, lineIndex: 1 },
+        text: 'beta',
+        imagePng: null,
+        locationLabel: 'Line 2',
+        sourceFileHash: oldHash,
+      });
+      const ann2 = (await state().createAnnotationFromSelection())!;
+
+      state().setSelection({
+        documentId: docId,
+        anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 5, lineIndex: 0 },
+        text: 'alpha',
+        imagePng: null,
+        locationLabel: 'Line 1',
+        sourceFileHash: oldHash,
+      });
+      const ann3 = (await state().createAnnotationFromSelection())!;
+
+      // Relink to updated bytes.
+      currentBytes = updatedBytes;
+      const relinked = await state().relinkDocument(docId, true);
+      const newHash = relinked!.document.fileHash;
+
+      // Order 1: delayed note/color save followed by re-anchor on ann1.
+      const shiftedAnchor1 = {
+        format: 'txt' as const,
+        startByteOffset: 8,
+        endByteOffset: 13,
+        lineIndex: 1,
+      };
+      const updateGate = makeGate();
+      holdNextUpdate = updateGate.gate;
+      const pUpdate1 = state().updateAnnotation(ann1.id, { note: 'Saved first', color: '#86efac' });
+      await updateGate.entered;
+      const pReanchor1 = state().reanchorAnnotation(ann1.id, shiftedAnchor1, 'Line 2', newHash);
+      updateGate.release();
+      expect(await pUpdate1).toBe(true);
+      expect(await pReanchor1).toBe(true);
+
+      const live1 = state().annotations.find((a) => a.id === ann1.id)!;
+      expect(live1.note).toBe('Saved first');
+      expect(live1.color).toBe('#86efac');
+      expect(live1.anchor).toEqual(shiftedAnchor1);
+      expect(live1.locationLabel).toBe('Line 2');
+      expect(live1.sourceFileHash).toBe(newHash);
+
+      // Order 2: delayed re-anchor followed by note/color save on ann2.
+      const shiftedAnchor2 = {
+        format: 'txt' as const,
+        startByteOffset: 14,
+        endByteOffset: 18,
+        lineIndex: 2,
+      };
+      const reanchorGate = makeGate();
+      holdNextReanchor = reanchorGate.gate;
+      const pReanchor2 = state().reanchorAnnotation(ann2.id, shiftedAnchor2, 'Line 3', newHash);
+      await reanchorGate.entered;
+      const pUpdate2 = state().updateAnnotation(ann2.id, {
+        note: 'Saved second',
+        color: '#93c5fd',
+      });
+      reanchorGate.release();
+      expect(await pReanchor2).toBe(true);
+      expect(await pUpdate2).toBe(true);
+
+      const live2 = state().annotations.find((a) => a.id === ann2.id)!;
+      expect(live2.note).toBe('Saved second');
+      expect(live2.color).toBe('#93c5fd');
+      expect(live2.anchor).toEqual(shiftedAnchor2);
+      expect(live2.locationLabel).toBe('Line 3');
+      expect(live2.sourceFileHash).toBe(newHash);
+
+      // Order 3: delete + undo while re-anchor is in flight on ann3.
+      const deleteGate = makeGate();
+      holdNextReanchor = deleteGate.gate;
+      const pReanchor3 = state().reanchorAnnotation(ann3.id, shiftedAnchor1, 'Line 2', newHash);
+      await deleteGate.entered;
+      const pDelete3 = state().removeAnnotation(ann3.id);
+      deleteGate.release();
+      expect(await pReanchor3).toBe(true);
+      await pDelete3;
+      const restored3 = await state().undoRemoveAnnotation();
+      expect(restored3?.id).toBe(ann3.id);
+      expect(restored3?.anchor).toEqual(shiftedAnchor1);
+      expect(restored3?.locationLabel).toBe('Line 2');
+      expect(restored3?.sourceFileHash).toBe(newHash);
+
+      // Backend graph and a fresh reopened store agree 100% with live UI state.
+      const backendGraph = await baseBackend.loadNotebookGraph(notebookId);
+      const reopened = createStudySyncStore(baseBackend);
+      await reopened.getState().initialize();
+      for (const expected of [live1, live2, restored3!]) {
+        const fromBackend = backendGraph.annotations.find((a) => a.id === expected.id)!;
+        const fromReopen = reopened.getState().annotations.find((a) => a.id === expected.id)!;
+        expect(fromBackend).toMatchObject({
+          anchor: expected.anchor,
+          note: expected.note,
+          color: expected.color,
+          locationLabel: expected.locationLabel,
+          sourceFileHash: expected.sourceFileHash,
+        });
+        expect(fromReopen).toEqual(fromBackend);
+      }
+    });
+
+    it('rejects stale cross-version bookmark writes whose expectedFileHash precedes a content-changing relink (#181)', async () => {
+      const bytesA = new TextEncoder().encode('alpha line\n');
+      const bytesB = new TextEncoder().encode('beta line\n');
+      let currentBytes = bytesA;
+      const backend = createMemoryBackend({
+        library: { '/books/bm-stale-hash.txt': async () => currentBytes },
+      });
+      const store = createStudySyncStore(backend);
+      const state = () => store.getState();
+      await state().initialize();
+      await state().openDocument();
+      const docId = state().activeDocumentId as string;
+      const hashA = state().documents[0]!.fileHash;
+
+      // Relink the document to B before the reader's stale bookmark request from A arrives.
+      currentBytes = bytesB;
+      const relinked = await state().relinkDocument(docId, true);
+      expect(relinked?.contentChanged).toBe(true);
+      const hashB = relinked!.document.fileHash;
+      expect(hashB).not.toBe(hashA);
+
+      // Late bookmark write carrying A's coordinates and hashA must be rejected, NEVER
+      // stamped with hashB!
+      const rejected = await state().addBookmark(
+        docId,
+        { format: 'txt', startByteOffset: 0, endByteOffset: 10, lineIndex: 0 },
+        'Line 1 · alpha line',
+        hashA,
+      );
+      expect(rejected).toBeNull();
+      expect(state().error).toMatch(/changed/i);
+      expect(state().bookmarks).toHaveLength(0);
+      expect(await backend.listBookmarks()).toHaveLength(0);
+
+      // A bookmark created against the current file hash B succeeds cleanly.
+      state().dismissError();
+      const accepted = await state().addBookmark(
+        docId,
+        { format: 'txt', startByteOffset: 0, endByteOffset: 9, lineIndex: 0 },
+        'Line 1 · beta line',
+        hashB,
+      );
+      expect(accepted?.sourceFileHash).toBe(hashB);
+      expect(state().bookmarks).toHaveLength(1);
+    });
+
+    it('serializes same-location bookmark create, delete, and restore across before-commit and after-commit pauses (#181)', async () => {
+      type PauseMode = 'before-commit' | 'after-commit';
+      type OpKind = 'create' | 'delete' | 'restore';
+
+      const createControlledSetup = async (fileName: string) => {
+        const base = createMemoryBackend({
+          library: {
+            [`/books/${fileName}`]: new TextEncoder().encode('alpha line\nbeta line\n'),
+          },
+        });
+        const events: string[] = [];
+        let pauseConfig: {
+          op: OpKind;
+          mode: PauseMode;
+          entered: () => void;
+          release: Promise<void>;
+        } | null = null;
+
+        const armPause = (op: OpKind, mode: PauseMode) => {
+          let enteredResolve!: () => void;
+          let releaseResolve!: () => void;
+          const entered = new Promise<void>((resolve) => {
+            enteredResolve = resolve;
+          });
+          const release = new Promise<void>((resolve) => {
+            releaseResolve = resolve;
+          });
+          pauseConfig = { op, mode, entered: enteredResolve, release };
+          return { entered, release: releaseResolve };
+        };
+
+        const runWithPause = async <T>(
+          op: OpKind,
+          tag: string,
+          work: () => Promise<T>,
+        ): Promise<T> => {
+          events.push(`${op}:start:${tag}`);
+          const active = pauseConfig?.op === op ? pauseConfig : null;
+          if (active) pauseConfig = null;
+          if (active?.mode === 'before-commit') {
+            active.entered();
+            await active.release;
+          }
+          const result = await work();
+          if (active?.mode === 'after-commit') {
+            active.entered();
+            await active.release;
+          }
+          events.push(`${op}:end:${tag}`);
+          return result;
+        };
+
+        const backend = {
+          ...base,
+          createBookmark: (input: Parameters<typeof base.createBookmark>[0]) =>
+            runWithPause('create', input.label ?? '', () => base.createBookmark(input)),
+          deleteBookmark: (bookmarkId: string) =>
+            runWithPause('delete', bookmarkId, () => base.deleteBookmark(bookmarkId)),
+          restoreBookmark: (bookmarkId: string) =>
+            runWithPause('restore', bookmarkId, () => base.restoreBookmark(bookmarkId)),
+        };
+
+        const store = createStudySyncStore(backend);
+        await store.getState().initialize();
+        await store.getState().openDocument();
+        const docId = store.getState().activeDocumentId as string;
+        const fileHash = store.getState().documents[0]!.fileHash;
+
+        const assertConsistent = async (
+          expected: readonly { id?: string; label: string; anchor: Bookmark['anchor'] }[],
+        ) => {
+          const live = store.getState().bookmarks;
+          const fromBackend = await base.listBookmarks();
+          const reopened = createStudySyncStore(base);
+          await reopened.getState().initialize();
+          const fromReopen = reopened.getState().bookmarks;
+
+          for (const list of [live, fromBackend, fromReopen]) {
+            expect(list).toHaveLength(expected.length);
+            expected.forEach((want, index) => {
+              const got = list[index]!;
+              if (want.id !== undefined) expect(got.id).toBe(want.id);
+              expect(got.label).toBe(want.label);
+              expect(got.anchor).toEqual(want.anchor);
+            });
+          }
+          expect(live).toEqual(fromBackend);
+          expect(fromReopen).toEqual(fromBackend);
+        };
+
+        return { store, base, docId, fileHash, events, armPause, assertConsistent };
+      };
+
+      const anchorA = {
+        format: 'txt' as const,
+        startByteOffset: 0,
+        endByteOffset: 10,
+        lineIndex: 0,
+      };
+      // Same locationKey (lineIndex: 0, startByteOffset: 0), updated endByteOffset:
+      const anchorB = {
+        format: 'txt' as const,
+        startByteOffset: 0,
+        endByteOffset: 5,
+        lineIndex: 0,
+      };
+
+      for (const mode of ['before-commit', 'after-commit'] as const) {
+        // 1. Two overlapping creates at the same location: 2nd waits for 1st so final label &
+        //    anchor match across live list, backend, and reopened store.
+        {
+          const { store, docId, fileHash, events, armPause, assertConsistent } =
+            await createControlledSetup(`two-creates-${mode}.txt`);
+          const pause = armPause('create', mode);
+          const firstPromise = store
+            .getState()
+            .addBookmark(docId, anchorA, 'First Label', fileHash);
+          await pause.entered;
+          const secondPromise = store
+            .getState()
+            .addBookmark(docId, anchorB, 'Second Label', fileHash);
+          await Promise.resolve();
+          await Promise.resolve();
+          expect(events).toEqual(['create:start:First Label']);
+
+          pause.release();
+          const [first, second] = await Promise.all([firstPromise, secondPromise]);
+          expect(first?.id).toBeTruthy();
+          expect(second?.id).toBe(first?.id);
+          expect(events).toEqual([
+            'create:start:First Label',
+            'create:end:First Label',
+            'create:start:Second Label',
+            'create:end:Second Label',
+          ]);
+          await assertConsistent([{ id: first!.id, label: 'Second Label', anchor: anchorB }]);
+        }
+
+        // 2. Create (updating an existing bookmark) followed by delete while create is paused:
+        //    delete runs strictly after create, leaving live list, backend, and reopen empty.
+        {
+          const { store, docId, fileHash, events, armPause, assertConsistent } =
+            await createControlledSetup(`create-then-delete-${mode}.txt`);
+          const existing = (await store
+            .getState()
+            .addBookmark(docId, anchorA, 'Initial Label', fileHash))!;
+          events.length = 0;
+
+          const pause = armPause('create', mode);
+          const updatePromise = store
+            .getState()
+            .addBookmark(docId, anchorB, 'Late Create Label', fileHash);
+          await pause.entered;
+
+          const deletePromise = store.getState().removeBookmark(existing.id);
+          expect(store.getState().bookmarks).toHaveLength(0);
+          await Promise.resolve();
+          await Promise.resolve();
+          expect(events).toEqual(['create:start:Late Create Label']);
+
+          pause.release();
+          await Promise.all([updatePromise, deletePromise]);
+          expect(events).toEqual([
+            'create:start:Late Create Label',
+            'create:end:Late Create Label',
+            `delete:start:${existing.id}`,
+            `delete:end:${existing.id}`,
+          ]);
+          await assertConsistent([]);
+        }
+
+        // 3. Delete followed by same-location recreate while delete is paused:
+        //    recreate waits for delete and creates a new record preserved everywhere.
+        {
+          const { store, docId, fileHash, events, armPause, assertConsistent } =
+            await createControlledSetup(`delete-then-create-${mode}.txt`);
+          const original = (await store
+            .getState()
+            .addBookmark(docId, anchorA, 'First Label', fileHash))!;
+          events.length = 0;
+
+          const pause = armPause('delete', mode);
+          const removePromise = store.getState().removeBookmark(original.id);
+          await pause.entered;
+          const createPromise = store
+            .getState()
+            .addBookmark(docId, anchorB, 'Replacement Label', fileHash);
+          await Promise.resolve();
+          await Promise.resolve();
+          expect(events).toEqual([`delete:start:${original.id}`]);
+
+          pause.release();
+          await removePromise;
+          const replacement = (await createPromise)!;
+          expect(replacement.id).not.toBe(original.id);
+          expect(events).toEqual([
+            `delete:start:${original.id}`,
+            `delete:end:${original.id}`,
+            'create:start:Replacement Label',
+            'create:end:Replacement Label',
+          ]);
+          await assertConsistent([
+            { id: replacement.id, label: 'Replacement Label', anchor: anchorB },
+          ]);
+        }
+
+        // 4a. Restore paused followed by same-location create:
+        //     create waits for restore and updates the restored record to the newer label & anchor.
+        {
+          const { store, docId, fileHash, events, armPause, assertConsistent } =
+            await createControlledSetup(`restore-then-create-${mode}.txt`);
+          const original = (await store
+            .getState()
+            .addBookmark(docId, anchorA, 'Old Label', fileHash))!;
+          await store.getState().removeBookmark(original.id);
+          events.length = 0;
+
+          const pause = armPause('restore', mode);
+          const restorePromise = store.getState().restoreBookmark(original.id);
+          await pause.entered;
+          const createPromise = store.getState().addBookmark(docId, anchorB, 'New Label', fileHash);
+          await Promise.resolve();
+          await Promise.resolve();
+          expect(events).toEqual([`restore:start:${original.id}`]);
+
+          pause.release();
+          await restorePromise;
+          const updated = (await createPromise)!;
+          expect(updated.id).toBe(original.id);
+          expect(events).toEqual([
+            `restore:start:${original.id}`,
+            `restore:end:${original.id}`,
+            'create:start:New Label',
+            'create:end:New Label',
+          ]);
+          await assertConsistent([{ id: original.id, label: 'New Label', anchor: anchorB }]);
+        }
+
+        // 4b. Create paused followed by restore of a previously deleted bookmark at the same location:
+        //     restore runs after create, hits conflict, and preserves the newly created bookmark.
+        {
+          const { store, docId, fileHash, events, armPause, assertConsistent } =
+            await createControlledSetup(`create-then-restore-conflict-${mode}.txt`);
+          const original = (await store
+            .getState()
+            .addBookmark(docId, anchorA, 'Old Label', fileHash))!;
+          await store.getState().removeBookmark(original.id);
+          events.length = 0;
+
+          const pause = armPause('create', mode);
+          const createPromise = store
+            .getState()
+            .addBookmark(docId, anchorB, 'Fresh Label', fileHash);
+          await pause.entered;
+          const restorePromise = store.getState().restoreBookmark(original.id);
+          await Promise.resolve();
+          await Promise.resolve();
+          expect(events).toEqual(['create:start:Fresh Label']);
+
+          pause.release();
+          const created = (await createPromise)!;
+          const restored = await restorePromise;
+          expect(created.id).not.toBe(original.id);
+          expect(restored).toBeNull();
+          expect(store.getState().error).toMatch(/already exists/i);
+          await assertConsistent([{ id: created.id, label: 'Fresh Label', anchor: anchorB }]);
+        }
+      }
     });
   });
 });

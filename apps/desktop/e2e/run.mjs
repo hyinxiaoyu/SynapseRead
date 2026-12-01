@@ -2,6 +2,7 @@
 
 import { fileURLToPath } from 'node:url';
 
+import { anchorDriftFlow } from './anchorDrift.mjs';
 import { consecutiveClicksFlow } from './consecutiveClicks.mjs';
 import { epubFlow } from './epub.mjs';
 import { epubCodeBlocksFlow } from './epubCodeBlocks.mjs';
@@ -32,6 +33,7 @@ import { workspaceLayoutFlow } from './workspaceLayout.mjs';
 const PARSE_TIME_REPORT = 'script-src-attr inline ';
 
 const FLOWS = {
+  'anchor-drift': anchorDriftFlow,
   'consecutive-clicks': consecutiveClicksFlow,
   txt: txtFlow,
   pdf: pdfFlow,
@@ -85,7 +87,7 @@ for (const [name, flow] of Object.entries(FLOWS)) {
     const { product } = await page.cdp.send('Browser.getVersion');
     const parseReports = await page.parserReportsHandlers();
     console.log(`     ${name}: ${product}, parser reports inline handlers: ${parseReports}`);
-    await flow(page);
+    await flow(page, server);
     const violations = (await page.cspViolations()).filter(
       (violation) => !(parseReports && violation.startsWith(PARSE_TIME_REPORT)),
     );
@@ -98,6 +100,7 @@ for (const [name, flow] of Object.entries(FLOWS)) {
     if (page.errors.length > 0) console.error(`page errors: ${page.errors.join('\n')}`);
     await page.diagnose(FAILURES_DIR, name);
   } finally {
+    server.clearAssetOverrides();
     await close();
   }
 }

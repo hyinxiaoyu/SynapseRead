@@ -452,6 +452,9 @@ pub struct Annotation {
     /// (for example `"Ch. 3 · p. 41"` or `"Line 6"`), keeping anchors opaque (#125).
     #[serde(default)]
     pub location_label: Option<String>,
+    /// File hash of the document version this anchor was created or last re-anchored on (#181).
+    #[serde(default)]
+    pub source_file_hash: Option<String>,
     pub created_at: String,
 }
 
@@ -486,6 +489,23 @@ pub struct AnnotationPatch {
     /// `None` keeps the current style.
     #[serde(default)]
     pub style: Option<AnnotationStyle>,
+}
+
+/// Updates an annotation's anchor to a new location in the updated source file (#181).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReanchorAnnotationInput {
+    pub annotation_id: String,
+    pub anchor: AnchorLocation,
+    /// Optional human-readable location reported by the reader for the new anchor.
+    #[serde(default)]
+    pub location_label: Option<String>,
+    /// File hash the new anchor was derived from; rejected if the document changed again.
+    pub expected_file_hash: String,
+    /// Optional replacement excerpt text, provided only when the user explicitly
+    /// confirms a non-exact candidate match whose text differs from the saved excerpt.
+    #[serde(default)]
+    pub excerpt_text: Option<String>,
 }
 
 /// How a card was created: from a document excerpt or directly by the reader (#186).
@@ -700,6 +720,9 @@ pub struct Bookmark {
     pub document_id: String,
     pub anchor: AnchorLocation,
     pub label: String,
+    /// File hash of the document version this bookmark was anchored on (#181).
+    #[serde(default)]
+    pub source_file_hash: Option<String>,
     pub created_at: String,
 }
 
@@ -709,6 +732,11 @@ pub struct CreateBookmarkInput {
     pub document_id: String,
     pub anchor: AnchorLocation,
     pub label: Option<String>,
+    /// File hash the bookmark anchor was generated against; when present, core
+    /// rejects the write inside the transaction if the document was relinked to
+    /// different bytes in the meantime (#181).
+    #[serde(default)]
+    pub expected_file_hash: Option<String>,
 }
 
 /// Bounds applied to untrusted LAN-sync payloads during import (ADR 0008).

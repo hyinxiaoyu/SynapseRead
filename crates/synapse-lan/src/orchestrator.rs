@@ -963,6 +963,7 @@ async fn plan_single_book(
     let (bookmarks_summary, remote_bookmarks, wire_skipped_bookmarks) = build_bookmarks_plan(
         fetched_bookmarks,
         existing_local_bms,
+        candidate.local_doc.as_ref().map(|d| d.file_hash.as_str()),
         book_format,
         effective_state,
         limits,
@@ -1123,6 +1124,7 @@ fn build_position_plan(
 fn build_bookmarks_plan(
     fetched: Option<Vec<ParsedBookmark>>,
     existing_local: &[Bookmark],
+    local_file_hash: Option<&str>,
     book_format: Option<DocumentFormat>,
     state: BookSyncState,
     limits: &ImportLimits,
@@ -1137,6 +1139,10 @@ fn build_bookmarks_plan(
 
     let existing_keys: HashSet<String> = existing_local
         .iter()
+        .filter(|bm| match local_file_hash {
+            Some(hash) => bm.source_file_hash.as_deref() == Some(hash),
+            None => true,
+        })
         .map(|bm| bm.anchor.location_key())
         .collect();
     let existing_count = existing_local.len();

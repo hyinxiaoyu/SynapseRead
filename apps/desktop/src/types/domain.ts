@@ -163,6 +163,8 @@ export interface Annotation {
   style: AnnotationStyle;
   /** Optional human-readable location reported by the reader at creation time (#125). */
   locationLabel?: string | null;
+  /** File hash of the document version this anchor was created or last re-anchored on (#181). */
+  sourceFileHash?: string | null;
   createdAt: string;
 }
 
@@ -191,6 +193,45 @@ export interface AnnotationPatch {
   color: string | null;
   /** Omitted or `null` keeps the current style. */
   style?: AnnotationStyle | null;
+}
+
+/** Re-anchors an annotation onto a verified location in an updated file (#181). */
+export interface ReanchorAnnotationInput {
+  annotationId: string;
+  anchor: AnchorLocation;
+  locationLabel: string | null;
+  expectedFileHash: string;
+  /** Replacement excerpt text when the user explicitly confirms a non-exact candidate. */
+  excerptText?: string | null;
+}
+
+/**
+ * Whether an annotation or bookmark still matches the document's current file
+ * after a content-changing relink (#181).
+ */
+export type AnchorVerificationStatus = 'matched' | 'checking' | 'needs_review';
+
+/** A reader-found candidate location for a mismatched annotation (#181). */
+export interface ReanchorSuggestion {
+  anchor: AnchorLocation;
+  /** Human-readable target location persisted on re-anchor (e.g. `"Chapter 1 · Line 7"`). */
+  locationLabel: string;
+  /** Concise location shown on the inline Update highlight button (e.g. `"Line 7"`). */
+  displayLocation?: string;
+  /** The actual text covered by `anchor` in the updated document. */
+  matchedText: string;
+  /** True when `matchedText` matches the saved excerpt without folded/case differences. */
+  exact: boolean;
+}
+
+/** Reader-reported anchor verification outcome for one document's current `fileHash` (#181). */
+export interface DocumentAnchorVerificationReport {
+  documentId: string;
+  fileHash: string;
+  mismatchedAnnotationIds: readonly string[];
+  matchedAnnotationIds: readonly string[];
+  mismatchedBookmarkIds: readonly string[];
+  matchedBookmarkIds: readonly string[];
 }
 
 /** What a reader asks for when it creates an annotation from its selection. */
@@ -346,6 +387,8 @@ export interface Bookmark {
   documentId: string;
   anchor: AnchorLocation;
   label: string;
+  /** File hash of the document version this bookmark was anchored on (#181). */
+  sourceFileHash?: string | null;
   createdAt: string;
 }
 
@@ -353,6 +396,8 @@ export interface CreateBookmarkInput {
   documentId: string;
   anchor: AnchorLocation;
   label: string | null;
+  /** File hash when the bookmark anchor was generated; core rejects stale writes after a relink (#181). */
+  expectedFileHash?: string | null;
 }
 
 /** Canonical key identifying a bookmarkable reading location within a document. */
@@ -613,9 +658,11 @@ export interface DocumentViewerProps<F extends DocumentFormat = DocumentFormat> 
   /** Persisted bookmarks for this document. */
   bookmarks?: readonly Bookmark[];
   /** Adds (or updates if at the same location) a bookmark for this document. */
-  onAddBookmark?: (anchor: AnchorOf<F>, label?: string) => void;
+  onAddBookmark?: (anchor: AnchorOf<F>, label?: string, sourceFileHash?: string) => void;
   /** Removes a persisted bookmark by id. */
   onRemoveBookmark?: (bookmarkId: string) => void;
+  /** Restores a soft-deleted bookmark by id, keeping its original `sourceFileHash` (#181). */
+  onRestoreBookmark?: (bookmarkId: string) => void | Promise<Bookmark | null | boolean>;
   /** Persisted annotations (both independent highlights/notes and card-linked excerpts) for this document. */
   annotations?: readonly Annotation[];
   /** Creates an independent highlight/note from the current selection without creating a MindMap node. */
@@ -663,6 +710,22 @@ export interface DocumentViewerProps<F extends DocumentFormat = DocumentFormat> 
    * Readers only report; the store decides whether to persist it.
    */
   onDocumentTitle?: (title: string, sourceFileHash: string) => void;
+  /**
+   * Reports the reader's verification of annotations and bookmarks whose
+   * `sourceFileHash` differs from `document.fileHash` (#181).
+   */
+  onAnchorVerificationChange?: (report: DocumentAnchorVerificationReport) => void;
+  /**
+   * Re-anchors an existing annotation to a reader-found location in the updated
+   * file; resolves to `false` when the write fails (#181).
+   */
+  onReanchorAnnotation?: (
+    annotationId: string,
+    anchor: AnchorLocation,
+    locationLabel: string | null,
+    expectedFileHash: string,
+    excerptText?: string | null,
+  ) => void | Promise<boolean>;
 }
 
 const isFiniteNumber = (value: unknown): value is number =>

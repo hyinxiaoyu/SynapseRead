@@ -888,6 +888,7 @@ mod tests {
                     document_id: shared_doc.id.clone(),
                     anchor: txt_anchor(0, 6, 0),
                     label: Some("Start".into()),
+                    expected_file_hash: None,
                 })
                 .expect("create bookmark");
         }
@@ -1000,6 +1001,7 @@ mod tests {
                     document_id: doc.id.clone(),
                     anchor: txt_anchor(0, 9, 0),
                     label: Some("Intro\u{0007}\u{202E}\nSecond line".into()),
+                    expected_file_hash: None,
                 })
                 .expect("create bookmark");
         }
@@ -1245,6 +1247,7 @@ mod tests {
                     document_id: doc.id.clone(),
                     anchor: txt_anchor(0, 5, 0),
                     label: Some("Mark".into()),
+                    expected_file_hash: None,
                 })
                 .expect("create bookmark");
         }
@@ -1314,6 +1317,7 @@ mod tests {
                         document_id: doc.id.clone(),
                         anchor: txt_anchor(idx, idx + 1, 0),
                         label: Some(format!("BM {idx}")),
+                        expected_file_hash: None,
                     })
                     .expect("create bookmark");
             }
@@ -1505,5 +1509,101 @@ mod tests {
             counter.load(Ordering::Acquire) < total_len,
             "final mutated chunk must not be counted or handed to HTTP layer"
         );
+    }
+
+    #[tokio::test]
+    async fn relinked_document_excludes_old_file_bookmarks_from_catalog_and_export() {
+        let dir = TempDir::new("relink-bm-export");
+        let db = setup_db(dir.path());
+        let file_path = write_file(dir.path(), "book.txt", b"alpha line\n");
+        let doc = register_doc(&db, &file_path);
+
+        // Create a bookmark on file A.
+        db.lock()
+            .unwrap()
+            .create_bookmark(&synapse_core::domain::CreateBookmarkInput {
+                document_id: doc.id.clone(),
+                anchor: synapse_core::domain::AnchorLocation::Txt {
+                    start_byte_offset: 0,
+                    end_byte_offset: 10,
+                    line_index: 0,
+                },
+                label: Some("Line 1 · alpha line".into()),
+                expected_file_hash: None,
+            })
+            .expect("bookmark on A");
+
+        // Relink the document to changed bytes B and create one bookmark on B at the same offset.
+        std::fs::write(&file_path, b"beta line\n").expect("write B");
+        let relinked = db
+            .lock()
+            .unwrap()
+            .relink_document(&doc.id, &file_path)
+            .expect("relink A -> B");
+        assert!(relinked.content_changed);
+        let hash_b = relinked.document.file_hash;
+        db.lock()
+            .unwrap()
+            .create_bookmark(&synapse_core::domain::CreateBookmarkInput {
+                document_id: doc.id.clone(),
+                anchor: synapse_core::domain::AnchorLocation::Txt {
+                    start_byte_offset: 0,
+                    end_byte_offset: 9,
+                    line_index: 0,
+                },
+                label: Some("Line 1 · beta line".into()),
+                expected_file_hash: None,
+            })
+            .expect("bookmark on B");
+
+        // Share B over LAN: catalog count and exported bookmarks must include ONLY B's bookmark,
+        // never exporting A's drifted bookmark as valid for B (#181).
+        let snapshot = vec![SnapshotBook {
+            document_id: doc.id.clone(),
+            snapshot_file_hash: hash_b.clone(),
+        }];
+        let perms = SharePermissions {
+            positions: true,
+            bookmarks: true,
+        };
+        let bound = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 10), 49320);
+        let peer = Ipv4Addr::new(192, 168, 1, 20);
+        let clock = Arc::new(TokioMonotonicClock);
+        let (session, code) =
+            SessionManager::new(SessionConfig::default(), clock, perms, snapshot).expect("session");
+        let session = Arc::new(session);
+        let pair = session.pair(peer, code.expose()).expect("pair");
+        let token = pair.token.expose().to_owned();
+
+        let api = Arc::new(SqliteSourceApiHandler::new(Arc::clone(&db)));
+        let handler = LanHttpHandler::new(
+            bound,
+            Arc::clone(&session),
+            api,
+            HttpServerConfig::default(),
+        );
+        let stop = AtomicBool::new(false);
+
+        let cat_resp = handler
+            .route_request(authed_get(bound, &token, "/v1/catalog"), peer, &stop)
+            .await;
+        assert_eq!(cat_resp.status(), StatusCode::OK);
+        let cat_bytes = cat_resp.into_body().collect().await.unwrap().to_bytes();
+        let catalog: CatalogResponse = serde_json::from_slice(&cat_bytes).unwrap();
+        assert_eq!(catalog.books.len(), 1);
+        assert_eq!(catalog.books[0].bookmark_count, Some(1));
+
+        let bm_resp = handler
+            .route_request(
+                authed_get(bound, &token, &format!("/v1/books/{hash_b}/bookmarks")),
+                peer,
+                &stop,
+            )
+            .await;
+        assert_eq!(bm_resp.status(), StatusCode::OK);
+        let bm_bytes = bm_resp.into_body().collect().await.unwrap().to_bytes();
+        let bms: BookmarksResponse = serde_json::from_slice(&bm_bytes).unwrap();
+        assert_eq!(bms.bookmarks.len(), 1);
+        assert_eq!(bms.bookmarks[0].label, "Line 1 · beta line");
     }
 }

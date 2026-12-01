@@ -15,6 +15,7 @@ import {
   getBoundedLru,
   MAX_CACHED_ANNOTATION_PAGES,
   MAX_CACHED_TEXT_PAGES,
+  mergeLineRects,
   normalizeBoxes,
   type PdfRotation,
   setBoundedLru,
@@ -41,12 +42,30 @@ export interface PdfOutlineItem {
 export interface PdfTextRun {
   text: string;
   rect: NormalizedRect;
+  /**
+   * Per-code-point normalized bounding boxes measured from the real pdf.js
+   * `.textLayer` DOM so proportional fonts and `scaleX` transforms are exact (#181).
+   * `null` entries denote zero-width code points.
+   */
+  charRects?: readonly (NormalizedRect | null)[];
   hasEOL?: boolean;
+  /**
+   * Set when a subsequent DOM text node contained whitespace whose client rects
+   * were empty, so word boundaries are preserved between adjacent runs (#181).
+   */
+  followedBySpace?: boolean;
 }
 
 export interface PdfPageText {
   pageIndex: number;
   runs: readonly PdfTextRun[];
+  /**
+   * `true` when `runs` were measured from pdf.js's real `.textLayer` DOM with
+   * per-glyph `charRects`; `false` when `getPageText` fell back to
+   * `page.getTextContent()` estimation (still usable for Find, never trusted for
+   * cross-version anchor verification or re-anchoring, #181).
+   */
+  hasGlyphGeometry?: boolean;
 }
 
 export interface PdfInternalLink {
@@ -217,6 +236,102 @@ async function mapPdfOutline(
   return items;
 }
 
+/**
+ * Measures real per-character bounding boxes from pdf.js's rendered `.textLayer`
+ * so proportional font metrics and CSS `scaleX` transforms match what the user
+ * actually sees and selects on screen (#181). Returns `null` when DOM layout is
+ * unavailable (e.g. headless jsdom), allowing callers to fall back to text content.
+ */
+async function measureTextLayerRuns(
+  page: Awaited<ReturnType<PDFDocumentProxy['getPage']>>,
+  viewport: ReturnType<Awaited<ReturnType<PDFDocumentProxy['getPage']>>['getViewport']>,
+): Promise<PdfTextRun[] | null> {
+  if (typeof document === 'undefined' || !document.body) return null;
+  const host = document.createElement('div');
+  host.className = 'pdf-page';
+  host.style.cssText = [
+    'position: fixed',
+    'left: -100000px',
+    'top: 0',
+    `width: ${viewport.width}px`,
+    `height: ${viewport.height}px`,
+    '--scale-factor: 1',
+    'visibility: hidden',
+    'pointer-events: none',
+  ].join(';');
+  const layerContainer = document.createElement('div');
+  layerContainer.className = 'textLayer';
+  host.append(layerContainer);
+  document.body.append(host);
+
+  try {
+    const layer = new TextLayer({
+      textContentSource: page.streamTextContent({ includeMarkedContent: true }),
+      container: layerContainer,
+      viewport,
+    });
+    await layer.render();
+
+    const pageBox = host.getBoundingClientRect();
+    if (pageBox.width <= 0 || pageBox.height <= 0) return null;
+
+    const runs: PdfTextRun[] = [];
+    const walker = document.createTreeWalker(
+      layerContainer,
+      NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT,
+    );
+    const range = document.createRange();
+
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (node.nodeType === Node.ELEMENT_NODE) {
+        if ((node as Element).tagName === 'BR' && runs.length > 0) {
+          runs[runs.length - 1]!.hasEOL = true;
+        }
+        continue;
+      }
+      const textNode = node as Text;
+      if (textNode.data.length === 0) continue;
+      if (textNode.parentElement?.classList.contains('endOfContent')) continue;
+
+      range.selectNodeContents(textNode);
+      const runBoxes = mergeLineRects(normalizeBoxes(range.getClientRects(), pageBox));
+      const runRect = runBoxes[0];
+      if (!runRect) {
+        // Do not silently omit a visible text node — fall back to getTextContent() with
+        // `hasGlyphGeometry: false` so Find keeps full text and anchor verification stays safe.
+        if (textNode.data.trim().length > 0) return null;
+        if (/\s/.test(textNode.data) && runs.length > 0) {
+          runs[runs.length - 1]!.followedBySpace = true;
+        }
+        continue;
+      }
+
+      const charRects: (NormalizedRect | null)[] = [];
+      let utf16Offset = 0;
+      for (const ch of textNode.data) {
+        const nextOffset = utf16Offset + ch.length;
+        range.setStart(textNode, utf16Offset);
+        range.setEnd(textNode, nextOffset);
+        const charBoxes = mergeLineRects(normalizeBoxes(range.getClientRects(), pageBox));
+        charRects.push(charBoxes[0] ?? null);
+        utf16Offset = nextOffset;
+      }
+
+      runs.push({
+        text: textNode.data,
+        rect: runRect,
+        charRects,
+      });
+    }
+
+    return runs.length > 0 ? runs : null;
+  } catch {
+    return null;
+  } finally {
+    host.remove();
+  }
+}
+
 /** Runs `render` once the page has loaded, unless already cancelled. */
 function cancellableOnPage(
   document: PDFDocumentProxy,
@@ -321,6 +436,9 @@ export async function openPdfDocument(source: DocumentSource): Promise<PdfDocume
       const promise = (async (): Promise<PdfPageText> => {
         const page = await pdf.getPage(pageIndex + 1);
         const viewport = page.getViewport({ scale: 1 });
+        const domRuns = await measureTextLayerRuns(page, viewport);
+        if (domRuns) return { pageIndex, runs: domRuns, hasGlyphGeometry: true };
+
         const content = await page.getTextContent();
         const pageBox = { left: 0, top: 0, width: viewport.width, height: viewport.height };
         const runs: PdfTextRun[] = [];
@@ -353,7 +471,7 @@ export async function openPdfDocument(source: DocumentSource): Promise<PdfDocume
             });
           }
         }
-        return { pageIndex, runs };
+        return { pageIndex, runs, hasGlyphGeometry: false };
       })();
       setBoundedLru(pageTextCache, pageIndex, promise, MAX_CACHED_TEXT_PAGES);
       return promise;

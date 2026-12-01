@@ -18,9 +18,10 @@ use crate::domain::{
     DocumentSourceStatus, ExportBookmark, ExportCatalogBook, ExportPosition, ImportBookmarkEntry,
     ImportDocumentResult, ImportLimits, MindMapEdge, MindMapNode, NodeLayoutPatch, NoteCard,
     NotebookGraph, PageTransition, PdfDisplayMode, PdfLayout, PdfZoomMode, ReadingPreferences,
-    RelinkDocumentResult, ReplaceCursorResult, RestoredAnnotation, RestoredCard, RestoredEdge,
-    ScrollPageTransition, SkippedBookmark, StudyNotebook, Viewport, WorkspacePaneLayout,
-    WorkspaceSession, sanitize_import_title, sanitize_single_line, truncate_chars,
+    ReanchorAnnotationInput, RelinkDocumentResult, ReplaceCursorResult, RestoredAnnotation,
+    RestoredCard, RestoredEdge, ScrollPageTransition, SkippedBookmark, StudyNotebook, Viewport,
+    WorkspacePaneLayout, WorkspaceSession, sanitize_import_title, sanitize_single_line,
+    truncate_chars,
 };
 use crate::fs_reader::{UTF8_LABEL, hash_file};
 use crate::library::{
@@ -51,6 +52,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0018_annotation_location_label.sql"),
     include_str!("../migrations/0019_card_origin.sql"),
     include_str!("../migrations/0020_edge_undo_snapshots.sql"),
+    include_str!("../migrations/0021_anchor_source_file_hash.sql"),
 ];
 
 const CARD_TITLE_MAX_CHARS: usize = 80;
@@ -547,7 +549,10 @@ impl Database {
         let mut statement = self.conn.prepare(
             "SELECT d.id, d.file_hash, d.title, d.format, d.file_path,
                     d.last_cursor_anchor IS NOT NULL,
-                    (SELECT COUNT(*) FROM bookmarks b WHERE b.document_id = d.id)
+                    (SELECT COUNT(*) FROM bookmarks b
+                     WHERE b.document_id = d.id
+                       AND b.deleted_at IS NULL
+                       AND b.source_file_hash = d.file_hash)
              FROM documents d
              ORDER BY d.created_at, d.id",
         )?;
@@ -608,10 +613,13 @@ impl Database {
             return Err(not_found("document", document_id));
         }
         let mut statement = self.conn.prepare(
-            "SELECT anchor_payload_json, label, created_at
-             FROM bookmarks
-             WHERE document_id = ?1
-             ORDER BY created_at, id",
+            "SELECT b.anchor_payload_json, b.label, b.created_at
+             FROM bookmarks b
+             JOIN documents d ON d.id = b.document_id
+             WHERE b.document_id = ?1
+               AND b.deleted_at IS NULL
+               AND b.source_file_hash = d.file_hash
+             ORDER BY b.created_at, b.id",
         )?;
         let rows = statement
             .query_map([document_id], |row| {
@@ -758,7 +766,7 @@ impl Database {
         image_path: Option<&str>,
     ) -> CoreResult<CreatedExcerpt> {
         let tx = self.conn.transaction()?;
-        check_anchor_matches_document(
+        let source_file_hash = check_anchor_matches_document(
             &tx,
             &input.document_id,
             &input.anchor,
@@ -772,8 +780,9 @@ impl Database {
         let location_label = normalize_location_label(input.location_label.as_deref());
         tx.execute(
             "INSERT INTO annotations (id, document_id, notebook_id, anchor_type,
-                 anchor_payload_json, excerpt_text, excerpt_image_path, color, location_label)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                 anchor_payload_json, excerpt_text, excerpt_image_path, color, location_label,
+                 source_file_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 annotation_id,
                 input.document_id,
@@ -784,6 +793,7 @@ impl Database {
                 image_path,
                 input.color,
                 location_label,
+                source_file_hash,
             ],
         )?;
 
@@ -1057,7 +1067,7 @@ impl Database {
         image_path: Option<&str>,
     ) -> CoreResult<Annotation> {
         let tx = self.conn.transaction()?;
-        check_anchor_matches_document(
+        let source_file_hash = check_anchor_matches_document(
             &tx,
             &input.document_id,
             &input.anchor,
@@ -1075,8 +1085,8 @@ impl Database {
         tx.execute(
             "INSERT INTO annotations (id, document_id, notebook_id, anchor_type,
                  anchor_payload_json, excerpt_text, excerpt_image_path, note, color, style,
-                 location_label)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                 location_label, source_file_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 annotation_id,
                 input.document_id,
@@ -1089,6 +1099,7 @@ impl Database {
                 input.color.trim(),
                 input.style.as_str(),
                 location_label,
+                source_file_hash,
             ],
         )?;
 
@@ -1144,6 +1155,86 @@ impl Database {
             [annotation_id],
             map_annotation,
         )?)
+    }
+
+    /// Re-anchors an annotation onto a new location in its updated source file,
+    /// recording the document's current `file_hash` so it is no longer flagged
+    /// for review (#181). Rejects stale writes if the document changed again.
+    pub fn reanchor_annotation(
+        &mut self,
+        input: &ReanchorAnnotationInput,
+    ) -> CoreResult<Annotation> {
+        input.anchor.validate()?;
+        let tx = self.conn.transaction()?;
+        let document_id: String = tx
+            .query_row(
+                "SELECT document_id FROM annotations WHERE id = ?1 AND deleted_at IS NULL",
+                [&input.annotation_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| not_found("annotation", &input.annotation_id))?;
+        let current_hash = check_anchor_matches_document(
+            &tx,
+            &document_id,
+            &input.anchor,
+            Some(&input.expected_file_hash),
+        )?;
+        let anchor_type = input.anchor.format().as_str();
+        let anchor_json = serde_json::to_string(&input.anchor)?;
+        let location_label = normalize_location_label(input.location_label.as_deref());
+        let next_excerpt_text = match input.excerpt_text.as_deref() {
+            Some(text) if text.trim().is_empty() => {
+                return Err(CoreError::InvalidAnchor(
+                    "re-anchored excerpt text cannot be blank".into(),
+                ));
+            }
+            Some(text) => Some(text),
+            None => None,
+        };
+        let changed = if let Some(excerpt_text) = next_excerpt_text {
+            tx.execute(
+                "UPDATE annotations SET
+                     anchor_type = ?2,
+                     anchor_payload_json = ?3,
+                     location_label = ?4,
+                     source_file_hash = ?5,
+                     excerpt_text = ?6
+                 WHERE id = ?1 AND deleted_at IS NULL",
+                params![
+                    input.annotation_id,
+                    anchor_type,
+                    anchor_json,
+                    location_label,
+                    current_hash,
+                    excerpt_text,
+                ],
+            )?
+        } else {
+            tx.execute(
+                "UPDATE annotations SET
+                     anchor_type = ?2,
+                     anchor_payload_json = ?3,
+                     location_label = ?4,
+                     source_file_hash = ?5
+                 WHERE id = ?1 AND deleted_at IS NULL",
+                params![
+                    input.annotation_id,
+                    anchor_type,
+                    anchor_json,
+                    location_label,
+                    current_hash,
+                ],
+            )?
+        };
+        expect_changed(changed, "annotation", &input.annotation_id)?;
+        let annotation = tx.query_row(
+            &format!("{ANNOTATION_SELECT} WHERE id = ?1"),
+            [&input.annotation_id],
+            map_annotation,
+        )?;
+        tx.commit()?;
+        Ok(annotation)
     }
 
     /// Deletes an annotation as the reader sees it. The row, its `card_annotations`
@@ -1212,6 +1303,7 @@ impl Database {
                 .collect::<Result<Vec<_>, _>>()?
         };
         tx.execute("DELETE FROM annotations WHERE deleted_at IS NOT NULL", [])?;
+        tx.execute("DELETE FROM bookmarks WHERE deleted_at IS NOT NULL", [])?;
         tx.commit()?;
         if let Some(store) = &self.captures {
             for path in &image_paths {
@@ -1796,21 +1888,29 @@ impl Database {
     // ---- Bookmarks -------------------------------------------------------
 
     pub fn list_bookmarks(&self) -> CoreResult<Vec<Bookmark>> {
-        let mut statement = self
-            .conn
-            .prepare(&format!("{BOOKMARK_SELECT} ORDER BY created_at, id"))?;
+        let mut statement = self.conn.prepare(&format!(
+            "{BOOKMARK_SELECT} WHERE deleted_at IS NULL ORDER BY created_at, id"
+        ))?;
         Ok(statement
             .query_map([], map_bookmark)?
             .collect::<Result<_, _>>()?)
     }
 
     /// Creates a bookmark at `input.anchor`, or updates and returns the existing
-    /// bookmark when `(document_id, location_key)` is already bookmarked.
+    /// live bookmark when `(document_id, location_key)` is already bookmarked for
+    /// the document's current `file_hash`. Bookmarks anchored on an earlier file
+    /// version (or unknown pre-v21 provenance) at the same `location_key` are kept
+    /// intact rather than overwritten (#181).
     /// Does not create an annotation, card, or MindMap node.
     pub fn create_bookmark(&mut self, input: &CreateBookmarkInput) -> CoreResult<Bookmark> {
         input.anchor.validate()?;
         let tx = self.conn.transaction()?;
-        check_anchor_matches_document(&tx, &input.document_id, &input.anchor, None)?;
+        let source_file_hash = check_anchor_matches_document(
+            &tx,
+            &input.document_id,
+            &input.anchor,
+            input.expected_file_hash.as_deref(),
+        )?;
 
         let label = normalize_bookmark_label(
             input.label.as_deref(),
@@ -1823,11 +1923,14 @@ impl Database {
 
         tx.execute(
             "INSERT INTO bookmarks (id, document_id, anchor_type, anchor_payload_json,
-                 location_key, label)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT (document_id, location_key) DO UPDATE SET
+                 location_key, label, source_file_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (document_id, location_key, COALESCE(source_file_hash, ''))
+             WHERE deleted_at IS NULL
+             DO UPDATE SET
                  anchor_payload_json = excluded.anchor_payload_json,
-                 label = excluded.label",
+                 label = excluded.label,
+                 source_file_hash = excluded.source_file_hash",
             params![
                 new_id(),
                 input.document_id,
@@ -1835,12 +1938,19 @@ impl Database {
                 anchor_json,
                 location_key,
                 label,
+                source_file_hash,
             ],
         )?;
 
         let bookmark = tx.query_row(
-            &format!("{BOOKMARK_SELECT} WHERE document_id = ?1 AND location_key = ?2"),
-            params![input.document_id, location_key],
+            &format!(
+                "{BOOKMARK_SELECT}
+                 WHERE document_id = ?1
+                   AND location_key = ?2
+                   AND COALESCE(source_file_hash, '') = ?3
+                   AND deleted_at IS NULL"
+            ),
+            params![input.document_id, location_key, source_file_hash],
             map_bookmark,
         )?;
         tx.commit()?;
@@ -1930,7 +2040,7 @@ impl Database {
         }
 
         let count_i64: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM bookmarks WHERE document_id = ?1",
+            "SELECT COUNT(*) FROM bookmarks WHERE document_id = ?1 AND deleted_at IS NULL",
             [document_id],
             |row| row.get(0),
         )?;
@@ -1943,13 +2053,20 @@ impl Database {
         let mut inserted_bookmarks = Vec::new();
 
         {
-            let mut exists_stmt =
-                tx.prepare("SELECT 1 FROM bookmarks WHERE document_id = ?1 AND location_key = ?2")?;
+            let mut exists_stmt = tx.prepare(
+                "SELECT 1 FROM bookmarks
+                 WHERE document_id = ?1
+                   AND location_key = ?2
+                   AND COALESCE(source_file_hash, '') = ?3
+                   AND deleted_at IS NULL",
+            )?;
             let mut insert_stmt = tx.prepare(
                 "INSERT INTO bookmarks (id, document_id, anchor_type, anchor_payload_json,
-                     location_key, label, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT (document_id, location_key) DO NOTHING",
+                     location_key, label, source_file_hash, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT (document_id, location_key, COALESCE(source_file_hash, ''))
+                 WHERE deleted_at IS NULL
+                 DO NOTHING",
             )?;
 
             for (index, entry) in entries.iter().enumerate() {
@@ -1978,7 +2095,7 @@ impl Database {
                 let location_key = entry.anchor.location_key();
                 if current_count >= limits.max_bookmarks_per_book {
                     let already_exists = exists_stmt
-                        .query_row(params![document_id, location_key], |_| Ok(()))
+                        .query_row(params![document_id, location_key, file_hash], |_| Ok(()))
                         .optional()?
                         .is_some();
                     if already_exists {
@@ -2024,6 +2141,7 @@ impl Database {
                     anchor_json,
                     location_key,
                     label,
+                    file_hash,
                     created_at,
                 ])?;
                 if changed == 0 {
@@ -2036,6 +2154,7 @@ impl Database {
                         document_id: document_id.to_owned(),
                         anchor: entry.anchor.clone(),
                         label,
+                        source_file_hash: Some(file_hash.clone()),
                         created_at,
                     });
                 }
@@ -2052,11 +2171,70 @@ impl Database {
         })
     }
 
+    /// Soft-deletes a bookmark so Undo Delete can restore the original row and
+    /// its original `source_file_hash` without re-stamping the document's current
+    /// file hash (#181). Soft-deleted rows are purged on next database open.
     pub fn delete_bookmark(&self, bookmark_id: &str) -> CoreResult<()> {
-        let changed = self
-            .conn
-            .execute("DELETE FROM bookmarks WHERE id = ?1", [bookmark_id])?;
+        let changed = self.conn.execute(
+            "UPDATE bookmarks SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             WHERE id = ?1 AND deleted_at IS NULL",
+            [bookmark_id],
+        )?;
         expect_changed(changed, "bookmark", bookmark_id)
+    }
+
+    /// Undoes `delete_bookmark`: restores the original row with its id, anchor,
+    /// label, timestamp, and original `source_file_hash` (including `None` for
+    /// unknown pre-v21 provenance, #181).
+    ///
+    /// If another live bookmark already occupies the same `(document_id, location_key)`
+    /// for the same `source_file_hash`, preserves that live bookmark and returns
+    /// [`CoreError::InvalidGraph`] so Undo never silently destroys a newer bookmark.
+    pub fn restore_bookmark(&mut self, bookmark_id: &str) -> CoreResult<Bookmark> {
+        let tx = self.conn.transaction()?;
+        let row: Option<(String, String, Option<String>)> = tx
+            .query_row(
+                "SELECT document_id, location_key, source_file_hash
+                 FROM bookmarks
+                 WHERE id = ?1 AND deleted_at IS NOT NULL",
+                [bookmark_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((document_id, location_key, source_file_hash)) = row else {
+            return Err(not_found("deleted bookmark", bookmark_id));
+        };
+        let conflict_exists = tx
+            .query_row(
+                "SELECT 1 FROM bookmarks
+                 WHERE document_id = ?1
+                   AND location_key = ?2
+                   AND COALESCE(source_file_hash, '') = COALESCE(?3, '')
+                   AND deleted_at IS NULL
+                   AND id != ?4
+                 LIMIT 1",
+                params![document_id, location_key, source_file_hash, bookmark_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if conflict_exists {
+            return Err(CoreError::InvalidGraph(
+                "a bookmark already exists at this location for the same document version".into(),
+            ));
+        }
+        let changed = tx.execute(
+            "UPDATE bookmarks SET deleted_at = NULL WHERE id = ?1 AND deleted_at IS NOT NULL",
+            [bookmark_id],
+        )?;
+        expect_changed(changed, "deleted bookmark", bookmark_id)?;
+        let bookmark = tx.query_row(
+            &format!("{BOOKMARK_SELECT} WHERE id = ?1"),
+            [bookmark_id],
+            map_bookmark,
+        )?;
+        tx.commit()?;
+        Ok(bookmark)
     }
 
     // ---- Workspace Session -----------------------------------------------
@@ -2530,7 +2708,7 @@ fn check_anchor_matches_document(
     document_id: &str,
     anchor: &AnchorLocation,
     expected_file_hash: Option<&str>,
-) -> CoreResult<()> {
+) -> CoreResult<String> {
     let (format, current_hash): (String, String) = tx
         .query_row(
             "SELECT format, file_hash FROM documents WHERE id = ?1",
@@ -2552,7 +2730,7 @@ fn check_anchor_matches_document(
             "the document changed since this selection was made".to_owned(),
         ));
     }
-    Ok(())
+    Ok(current_hash)
 }
 
 fn check_notebook_exists(tx: &Transaction<'_>, notebook_id: &str) -> CoreResult<()> {
@@ -2912,7 +3090,8 @@ fn map_notebook(row: &Row<'_>) -> rusqlite::Result<StudyNotebook> {
 }
 
 const ANNOTATION_SELECT: &str = "SELECT id, document_id, notebook_id, anchor_payload_json,
-    excerpt_text, excerpt_image_path, note, color, created_at, style, location_label FROM annotations";
+    excerpt_text, excerpt_image_path, note, color, created_at, style, location_label,
+    source_file_hash FROM annotations";
 
 fn map_annotation(row: &Row<'_>) -> rusqlite::Result<Annotation> {
     Ok(Annotation {
@@ -2926,6 +3105,7 @@ fn map_annotation(row: &Row<'_>) -> rusqlite::Result<Annotation> {
         color: row.get(7)?,
         style: AnnotationStyle::from_column(&row.get::<_, String>(9)?),
         location_label: row.get(10)?,
+        source_file_hash: row.get(11)?,
         created_at: row.get(8)?,
     })
 }
@@ -2989,8 +3169,8 @@ fn map_edge(row: &Row<'_>) -> rusqlite::Result<MindMapEdge> {
     })
 }
 
-const BOOKMARK_SELECT: &str =
-    "SELECT id, document_id, anchor_payload_json, label, created_at FROM bookmarks";
+const BOOKMARK_SELECT: &str = "SELECT id, document_id, anchor_payload_json, label,
+    source_file_hash, created_at FROM bookmarks";
 
 fn map_bookmark(row: &Row<'_>) -> rusqlite::Result<Bookmark> {
     Ok(Bookmark {
@@ -2998,7 +3178,8 @@ fn map_bookmark(row: &Row<'_>) -> rusqlite::Result<Bookmark> {
         document_id: row.get(1)?,
         anchor: json_column(row, 2)?,
         label: row.get(3)?,
-        created_at: row.get(4)?,
+        source_file_hash: row.get(4)?,
+        created_at: row.get(5)?,
     })
 }
 
@@ -3102,6 +3283,7 @@ mod tests {
                     "style",
                     "deleted_at",
                     "location_label",
+                    "source_file_hash",
                 ],
             ),
             (
@@ -3154,6 +3336,8 @@ mod tests {
                     "location_key",
                     "label",
                     "created_at",
+                    "source_file_hash",
+                    "deleted_at",
                 ],
             ),
             (
@@ -4833,6 +5017,7 @@ mod tests {
                 document_id: f.document_id.clone(),
                 anchor: txt_anchor(),
                 label: Some("  Line 1 · some content\nignored  ".to_owned()),
+                expected_file_hash: None,
             })
             .unwrap();
         assert_eq!(created.document_id, f.document_id);
@@ -4850,6 +5035,7 @@ mod tests {
                 document_id: f.document_id.clone(),
                 anchor: same_location.clone(),
                 label: None,
+                expected_file_hash: None,
             })
             .unwrap();
         assert_eq!(deduplicated.id, created.id);
@@ -4867,6 +5053,7 @@ mod tests {
                     line_index: 1,
                 },
                 label: Some("Chapter 2".to_owned()),
+                expected_file_hash: None,
             })
             .unwrap();
         assert_ne!(second.id, created.id);
@@ -4902,6 +5089,7 @@ mod tests {
                 document_id: "missing".to_owned(),
                 anchor: txt_anchor(),
                 label: None,
+                expected_file_hash: None,
             }),
             Err(CoreError::NotFound {
                 entity: "document",
@@ -4923,6 +5111,7 @@ mod tests {
                     page_spans: None,
                 },
                 label: None,
+                expected_file_hash: None,
             }),
             Err(CoreError::InvalidAnchor(_))
         ));
@@ -4936,6 +5125,7 @@ mod tests {
                     line_index: 0,
                 },
                 label: None,
+                expected_file_hash: None,
             }),
             Err(CoreError::InvalidAnchor(_))
         ));
@@ -4964,6 +5154,7 @@ mod tests {
                     page_spans: None,
                 },
                 label: Some("Page 3".to_owned()),
+                expected_file_hash: None,
             })
             .unwrap()
         };
@@ -4987,6 +5178,7 @@ mod tests {
                 document_id: f.document_id.clone(),
                 anchor: existing_anchor.clone(),
                 label: Some("Original receiver label".to_owned()),
+                expected_file_hash: None,
             })
             .unwrap();
 
@@ -5399,6 +5591,7 @@ mod tests {
                     "\u{0000}\u{202E}   \n  Hello\u{0007}\u{007F}\u{0085}\u{202A}\u{2066}World\u{2069}  \nSecond"
                         .to_owned(),
                 ),
+                expected_file_hash: None,
             })
             .unwrap();
         assert_eq!(created.label, "HelloWorld");
@@ -6172,6 +6365,7 @@ mod tests {
                 document_id: original.id.clone(),
                 anchor: cursor.clone(),
                 label: Some("Start".to_owned()),
+                expected_file_hash: None,
             })
             .unwrap();
         let excerpt = db
@@ -6315,6 +6509,7 @@ mod tests {
             document_id: doc.id.clone(),
             anchor: cursor.clone(),
             label: Some("Intro".to_owned()),
+            expected_file_hash: None,
         })
         .unwrap();
 
@@ -6481,6 +6676,7 @@ mod tests {
                     document_id: doc.id.clone(),
                     anchor: txt_anchor(),
                     label: Some("Start".to_owned()),
+                    expected_file_hash: None,
                 })
                 .unwrap();
 
@@ -7622,5 +7818,413 @@ mod tests {
             reopened.restore_edge(&unlinked_edge_id).unwrap_err().code(),
             "not_found"
         );
+    }
+
+    #[test]
+    fn anchor_source_file_hash_migrates_tracks_relink_and_reanchors_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("anchor_drift.sqlite");
+        let file_path = dir.path().join("notes.txt");
+        let original_bytes = "Line 1\nThe quick brown fox.\n";
+        std::fs::write(&file_path, original_bytes).unwrap();
+
+        // 1. Create a v20 database with an annotation and bookmark, then migrate to latest.
+        let (doc_id, original_hash, notebook_id, ann_id) = {
+            let mut conn = Connection::open(&db_path).unwrap();
+            conn.pragma_update(None, "foreign_keys", true).unwrap();
+            for (version, sql) in (1_u32..).zip(&MIGRATIONS[..20]) {
+                let tx = conn.transaction().unwrap();
+                tx.execute_batch(sql).unwrap();
+                tx.pragma_update(None, "user_version", version).unwrap();
+                tx.commit().unwrap();
+            }
+            let hash = hash_file(&file_path).unwrap();
+            conn.execute(
+                "INSERT INTO documents (id, title, file_path, file_hash, format, encoding)
+                 VALUES ('doc-1', 'notes', ?1, ?2, 'txt', 'utf-8')",
+                params![file_path.to_string_lossy(), hash],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO study_notebooks (id, title) VALUES ('nb-1', 'Study')",
+                [],
+            )
+            .unwrap();
+            let anchor_json = serde_json::to_string(&AnchorLocation::Txt {
+                start_byte_offset: 7,
+                end_byte_offset: 27,
+                line_index: 1,
+            })
+            .unwrap();
+            conn.execute(
+                "INSERT INTO annotations (id, document_id, notebook_id, anchor_type,
+                     anchor_payload_json, excerpt_text, color, style, location_label)
+                 VALUES ('ann-1', 'doc-1', 'nb-1', 'txt', ?1, 'The quick brown fox.', '#fde047', 'highlight', 'Line 2')",
+                params![anchor_json],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bookmarks (id, document_id, anchor_type, anchor_payload_json,
+                     location_key, label)
+                 VALUES ('bm-1', 'doc-1', 'txt', ?1, 'txt:7', 'Line 2 · The quick brown fox.')",
+                params![anchor_json],
+            )
+            .unwrap();
+            (
+                "doc-1".to_owned(),
+                hash,
+                "nb-1".to_owned(),
+                "ann-1".to_owned(),
+            )
+        };
+
+        let mut db = Database::open(&db_path).unwrap();
+        assert_eq!(db.schema_version().unwrap() as usize, MIGRATIONS.len());
+
+        // 1. Pre-v21 rows stay unknown provenance (`None`) rather than being
+        //    blindly trusted as belonging to the current `documents.file_hash` (#181).
+        let graph = db.load_notebook_graph(&notebook_id).unwrap();
+        assert_eq!(graph.annotations[0].source_file_hash, None);
+        let bookmarks = db.list_bookmarks().unwrap();
+        assert_eq!(bookmarks[0].source_file_hash, None);
+
+        // 1b. Newly created annotations and bookmarks on v21 stamp the document's current `file_hash`.
+        let v21_ann = db
+            .create_annotation(&CreateAnnotationInput {
+                document_id: doc_id.clone(),
+                notebook_id: notebook_id.clone(),
+                anchor: AnchorLocation::Txt {
+                    start_byte_offset: 0,
+                    end_byte_offset: 6,
+                    line_index: 0,
+                },
+                excerpt_text: Some("Line 1".to_owned()),
+                excerpt_image_png: None,
+                note: None,
+                color: "#fde047".to_owned(),
+                style: AnnotationStyle::Highlight,
+                location_label: Some("Line 1".to_owned()),
+                expected_file_hash: Some(original_hash.clone()),
+            })
+            .unwrap();
+        assert_eq!(
+            v21_ann.source_file_hash.as_deref(),
+            Some(original_hash.as_str())
+        );
+        let v21_bm = db
+            .create_bookmark(&CreateBookmarkInput {
+                document_id: doc_id.clone(),
+                anchor: AnchorLocation::Txt {
+                    start_byte_offset: 0,
+                    end_byte_offset: 6,
+                    line_index: 0,
+                },
+                label: Some("Line 1 · Line 1".to_owned()),
+                expected_file_hash: None,
+            })
+            .unwrap();
+        assert_eq!(
+            v21_bm.source_file_hash.as_deref(),
+            Some(original_hash.as_str())
+        );
+
+        // 2. Content-changing relink updates document.file_hash while preserving
+        //    both known (`Some(A)`) and unknown (`None`) anchor source hashes.
+        std::fs::write(&file_path, "Preface added.\nLine 1\nThe quick brown fox.\n").unwrap();
+        let relinked = db.relink_document(&doc_id, &file_path).unwrap();
+        assert!(relinked.content_changed);
+        let new_hash = relinked.document.file_hash.clone();
+        assert_ne!(new_hash, original_hash);
+
+        let after_relink = db.load_notebook_graph(&notebook_id).unwrap();
+        let legacy_ann = after_relink
+            .annotations
+            .iter()
+            .find(|a| a.id == ann_id)
+            .unwrap();
+        let stamped_ann = after_relink
+            .annotations
+            .iter()
+            .find(|a| a.id == v21_ann.id)
+            .unwrap();
+        assert_eq!(legacy_ann.source_file_hash, None);
+        assert_eq!(
+            stamped_ann.source_file_hash.as_deref(),
+            Some(original_hash.as_str()),
+            "relinking to changed bytes preserves each annotation's original source_file_hash"
+        );
+        let bookmarks_after_relink = db.list_bookmarks().unwrap();
+        assert_eq!(
+            bookmarks_after_relink
+                .iter()
+                .find(|b| b.id == "bm-1")
+                .unwrap()
+                .source_file_hash,
+            None
+        );
+        assert_eq!(
+            bookmarks_after_relink
+                .iter()
+                .find(|b| b.id == v21_bm.id)
+                .unwrap()
+                .source_file_hash
+                .as_deref(),
+            Some(original_hash.as_str())
+        );
+
+        // 3. Stale expected_file_hash and blank excerpt_text are rejected on reanchor_annotation.
+        let shifted_anchor = AnchorLocation::Txt {
+            start_byte_offset: 22,
+            end_byte_offset: 42,
+            line_index: 2,
+        };
+        assert_eq!(
+            db.reanchor_annotation(&ReanchorAnnotationInput {
+                annotation_id: ann_id.clone(),
+                anchor: shifted_anchor.clone(),
+                location_label: Some("Line 3".to_owned()),
+                expected_file_hash: original_hash.clone(),
+                excerpt_text: None,
+            })
+            .unwrap_err()
+            .code(),
+            "invalid_anchor"
+        );
+        assert_eq!(
+            db.reanchor_annotation(&ReanchorAnnotationInput {
+                annotation_id: ann_id.clone(),
+                anchor: shifted_anchor.clone(),
+                location_label: Some("Line 3".to_owned()),
+                expected_file_hash: new_hash.clone(),
+                excerpt_text: Some("   ".to_owned()),
+            })
+            .unwrap_err()
+            .code(),
+            "invalid_anchor"
+        );
+
+        // 4. Valid reanchor updates anchor, location_label, source_file_hash, and optional excerpt_text.
+        let reanchored = db
+            .reanchor_annotation(&ReanchorAnnotationInput {
+                annotation_id: ann_id.clone(),
+                anchor: shifted_anchor.clone(),
+                location_label: Some("Line 3".to_owned()),
+                expected_file_hash: new_hash.clone(),
+                excerpt_text: Some("The Quick Brown Fox.".to_owned()),
+            })
+            .unwrap();
+        assert_eq!(reanchored.anchor, shifted_anchor);
+        assert_eq!(reanchored.location_label.as_deref(), Some("Line 3"));
+        assert_eq!(
+            reanchored.excerpt_text.as_deref(),
+            Some("The Quick Brown Fox.")
+        );
+        assert_eq!(
+            reanchored.source_file_hash.as_deref(),
+            Some(new_hash.as_str())
+        );
+
+        // 5. Creating a new bookmark at the same location_key on file B must not
+        //    overwrite file A's bookmark, stale cross-version bookmark writes carrying
+        //    file A's expected_file_hash must be rejected inside the transaction, and
+        //    deleting + restoring a drifted bookmark preserves its original id and hash.
+        assert_eq!(
+            db.create_bookmark(&CreateBookmarkInput {
+                document_id: doc_id.clone(),
+                anchor: AnchorLocation::Txt {
+                    start_byte_offset: 0,
+                    end_byte_offset: 6,
+                    line_index: 0,
+                },
+                label: Some("Line 1 · Stale from A".to_owned()),
+                expected_file_hash: Some(original_hash.clone()),
+            })
+            .unwrap_err()
+            .code(),
+            "invalid_anchor"
+        );
+        assert!(
+            !db.list_bookmarks()
+                .unwrap()
+                .iter()
+                .any(|b| b.label == "Line 1 · Stale from A"),
+            "stale cross-version bookmark write must not be persisted under B's hash"
+        );
+
+        let bm_on_b = db
+            .create_bookmark(&CreateBookmarkInput {
+                document_id: doc_id.clone(),
+                anchor: AnchorLocation::Txt {
+                    start_byte_offset: 0,
+                    end_byte_offset: 6,
+                    line_index: 0,
+                },
+                label: Some("Line 1 · Preface added.".to_owned()),
+                expected_file_hash: Some(new_hash.clone()),
+            })
+            .unwrap();
+        assert_ne!(bm_on_b.id, v21_bm.id);
+        assert_eq!(bm_on_b.source_file_hash.as_deref(), Some(new_hash.as_str()));
+        assert_eq!(db.list_bookmarks().unwrap().len(), 3);
+
+        // LAN export and catalog count on file B must ONLY include bookmarks verified
+        // against file B's hash (excluding both A's old bookmark and legacy `None` bm-1).
+        let catalog = db.export_catalog_books().unwrap();
+        assert_eq!(catalog[0].bookmark_count, 1);
+        let exported = db.export_document_bookmarks(&doc_id).unwrap();
+        assert_eq!(exported.len(), 1);
+        assert_eq!(exported[0].label, "Line 1 · Preface added.");
+
+        // Soft-delete and restore A's drifted bookmark: keeps its original id and hashA!
+        db.delete_bookmark(&v21_bm.id).unwrap();
+        assert!(
+            !db.list_bookmarks()
+                .unwrap()
+                .iter()
+                .any(|b| b.id == v21_bm.id)
+        );
+        let restored_bm = db.restore_bookmark(&v21_bm.id).unwrap();
+        assert_eq!(restored_bm.id, v21_bm.id);
+        assert_eq!(
+            restored_bm.source_file_hash.as_deref(),
+            Some(original_hash.as_str())
+        );
+        assert_eq!(restored_bm.label, "Line 1 · Line 1");
+
+        // Soft-delete and restore legacy `None` bookmark: keeps `source_file_hash == None`!
+        db.delete_bookmark("bm-1").unwrap();
+        let restored_legacy = db.restore_bookmark("bm-1").unwrap();
+        assert_eq!(restored_legacy.id, "bm-1");
+        assert_eq!(restored_legacy.source_file_hash, None);
+
+        // Same-version same-location conflict on Undo preserves the newly created live
+        // bookmark instead of hard-deleting it, and keeps the deleted bookmark recoverable
+        // once the conflicting bookmark is removed (#181).
+        db.delete_bookmark(&bm_on_b.id).unwrap();
+        let replacement_on_b = db
+            .create_bookmark(&CreateBookmarkInput {
+                document_id: doc_id.clone(),
+                anchor: AnchorLocation::Txt {
+                    start_byte_offset: 0,
+                    end_byte_offset: 6,
+                    line_index: 0,
+                },
+                label: Some("Line 1 · Replacement on B".to_owned()),
+                expected_file_hash: None,
+            })
+            .unwrap();
+        assert_ne!(replacement_on_b.id, bm_on_b.id);
+        assert_eq!(
+            db.restore_bookmark(&bm_on_b.id).unwrap_err().code(),
+            "invalid_graph"
+        );
+        // The newly created live bookmark on B is still intact!
+        assert!(
+            db.list_bookmarks()
+                .unwrap()
+                .iter()
+                .any(|b| b.id == replacement_on_b.id && b.label == "Line 1 · Replacement on B")
+        );
+        // Removing the conflicting B bookmark allows retrying Undo to recover bm_on_b.
+        db.delete_bookmark(&replacement_on_b.id).unwrap();
+        let recovered_b = db.restore_bookmark(&bm_on_b.id).unwrap();
+        assert_eq!(recovered_b.id, bm_on_b.id);
+        assert_eq!(recovered_b.label, "Line 1 · Preface added.");
+        assert_eq!(
+            recovered_b.source_file_hash.as_deref(),
+            Some(new_hash.as_str())
+        );
+
+        // 6. Relinking back to original bytes restores document.file_hash == original_hash
+        //    so A's bookmark is intact and exportable again while B's is excluded.
+        std::fs::write(&file_path, original_bytes).unwrap();
+        let restored_relink = db.relink_document(&doc_id, &file_path).unwrap();
+        assert_eq!(restored_relink.document.file_hash, original_hash);
+        let catalog_back_on_a = db.export_catalog_books().unwrap();
+        assert_eq!(catalog_back_on_a[0].bookmark_count, 1);
+        let exported_back_on_a = db.export_document_bookmarks(&doc_id).unwrap();
+        assert_eq!(exported_back_on_a.len(), 1);
+        assert_eq!(exported_back_on_a[0].label, "Line 1 · Line 1");
+    }
+
+    #[test]
+    fn v20_database_already_relinked_a_to_b_keeps_unknown_provenance_on_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("v20-relinked.sqlite3");
+        let file_path = dir.path().join("doc.txt");
+        let bytes_a = "alpha\n";
+        let bytes_b = "other\n";
+        std::fs::write(&file_path, bytes_a).unwrap();
+        let hash_a = hash_file(&file_path).unwrap();
+        // Simulate pre-v21 app relinking document from A -> B before migration 0021.
+        std::fs::write(&file_path, bytes_b).unwrap();
+        let hash_b = hash_file(&file_path).unwrap();
+        assert_ne!(hash_a, hash_b);
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+            for (index, sql) in MIGRATIONS.iter().take(20).enumerate() {
+                conn.execute_batch(sql).unwrap();
+                conn.pragma_update(None, "user_version", (index + 1) as i64)
+                    .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO documents (id, title, file_path, file_hash, format, encoding)
+                 VALUES ('doc-1', 'doc', ?1, ?2, 'txt', 'utf-8')",
+                params![file_path.to_string_lossy(), hash_b],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO study_notebooks (id, title) VALUES ('nb-1', 'Study')",
+                [],
+            )
+            .unwrap();
+            let anchor_json = serde_json::to_string(&AnchorLocation::Txt {
+                start_byte_offset: 0,
+                end_byte_offset: 5,
+                line_index: 0,
+            })
+            .unwrap();
+            conn.execute(
+                "INSERT INTO annotations (id, document_id, notebook_id, anchor_type,
+                     anchor_payload_json, excerpt_text, color, style)
+                 VALUES ('ann-1', 'doc-1', 'nb-1', 'txt', ?1, 'alpha', '#fde047', 'highlight')",
+                params![anchor_json],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bookmarks (id, document_id, anchor_type, anchor_payload_json,
+                     location_key, label)
+                 VALUES ('bm-1', 'doc-1', 'txt', ?1, 'txt:0', 'Line 1 · alpha')",
+                params![anchor_json],
+            )
+            .unwrap();
+        }
+
+        let mut db = Database::open(&db_path).unwrap();
+        let graph = db.load_notebook_graph("nb-1").unwrap();
+        assert_eq!(
+            graph.annotations[0].source_file_hash, None,
+            "v20 annotation from A must NOT be backfilled with B's hash"
+        );
+        let bookmarks = db.list_bookmarks().unwrap();
+        assert_eq!(
+            bookmarks[0].source_file_hash, None,
+            "v20 bookmark from A must NOT be backfilled with B's hash"
+        );
+        // Unknown-provenance bookmark is also excluded from LAN export for B.
+        assert_eq!(db.export_catalog_books().unwrap()[0].bookmark_count, 0);
+        assert!(db.export_document_bookmarks("doc-1").unwrap().is_empty());
+
+        // Relinking back to A preserves unknown provenance without stamping B.
+        std::fs::write(&file_path, bytes_a).unwrap();
+        let relinked_back = db.relink_document("doc-1", &file_path).unwrap();
+        assert_eq!(relinked_back.document.file_hash, hash_a);
+        assert_eq!(
+            db.load_notebook_graph("nb-1").unwrap().annotations[0].source_file_hash,
+            None
+        );
+        assert_eq!(db.list_bookmarks().unwrap()[0].source_file_hash, None);
     }
 }

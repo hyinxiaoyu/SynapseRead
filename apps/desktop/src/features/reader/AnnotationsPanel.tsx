@@ -1,4 +1,14 @@
-import { Check, ChevronDown, Link2, Network, Pencil, Quote, StickyNote, Undo2 } from 'lucide-react';
+import {
+  Check,
+  ChevronDown,
+  Link2,
+  Network,
+  Pencil,
+  Quote,
+  RefreshCw,
+  StickyNote,
+  Undo2,
+} from 'lucide-react';
 import {
   Fragment,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -33,6 +43,7 @@ import {
   type CreateAnnotationOptions,
   type ReaderHighlight,
   type ReaderSelection,
+  type ReanchorSuggestion,
 } from '@/types/domain';
 
 /** `Yellow`, or the hex value for a color outside the palette (an imported note). */
@@ -88,6 +99,13 @@ export interface AnnotationsController {
   deleteAnnotation: (annotationId: string) => void;
   undoDelete: () => void;
   isAnnotationStale: (annotation: Annotation) => boolean;
+  /** The file changed and this highlight's passage no longer matches its saved text (#181). */
+  isAnnotationNeedsReview?: (annotation: Annotation) => boolean;
+  /** Candidate location found in the updated file for a highlight needing review (#181). */
+  getReanchorSuggestion?: (annotation: Annotation) => ReanchorSuggestion | null;
+  /** Re-anchors a mismatched highlight to the suggested location (#181). */
+  reanchorAnnotation?:
+    ((annotationId: string, suggestion: ReanchorSuggestion) => void | Promise<boolean>) | undefined;
   /** The annotation is a MindMap card's source, so deleting it asks first. */
   isCardSource?: (annotationId: string) => boolean;
   /** The annotation is currently being sent to the MindMap, so deleting it is held off (#124). */
@@ -104,6 +122,7 @@ export interface AnnotationsController {
 
 export interface UseAnnotationsOptions {
   documentId: string;
+  documentFileHash?: string | undefined;
   selection?: ReaderSelection | null | undefined;
   annotations?: readonly Annotation[] | undefined;
   onCreateAnnotation?: ((options?: CreateAnnotationOptions) => void) | undefined;
@@ -119,11 +138,16 @@ export interface UseAnnotationsOptions {
   canExcerpt?: boolean | undefined;
   excerptTargetTitle?: string | null | undefined;
   isStaleAnnotation?: (annotation: Annotation) => boolean;
+  isNeedsReviewAnnotation?: (annotation: Annotation) => boolean;
+  getReanchorSuggestion?: (annotation: Annotation) => ReanchorSuggestion | null;
+  onReanchorAnnotation?:
+    ((annotationId: string, suggestion: ReanchorSuggestion) => void | Promise<boolean>) | undefined;
   onSelectAnnotation: (annotation: Annotation) => void;
 }
 
 export function useAnnotationsController({
   documentId,
+  documentFileHash,
   selection,
   annotations,
   onCreateAnnotation,
@@ -138,6 +162,9 @@ export function useAnnotationsController({
   canExcerpt,
   excerptTargetTitle,
   isStaleAnnotation,
+  isNeedsReviewAnnotation,
+  getReanchorSuggestion,
+  onReanchorAnnotation,
   onSelectAnnotation,
 }: UseAnnotationsOptions): AnnotationsController {
   // The last color and style carry over between documents, open tabs, and launches.
@@ -181,6 +208,7 @@ export function useAnnotationsController({
         color,
         style,
         locationLabel: selection.locationLabel ?? null,
+        sourceFileHash: selection.sourceFileHash ?? documentFileHash ?? null,
         createdAt: new Date().toISOString(),
       },
     ]);
@@ -263,6 +291,11 @@ export function useAnnotationsController({
     deleteAnnotation,
     undoDelete,
     isAnnotationStale: (annotation) => (isStaleAnnotation ? isStaleAnnotation(annotation) : false),
+    isAnnotationNeedsReview: (annotation) =>
+      isNeedsReviewAnnotation ? isNeedsReviewAnnotation(annotation) : false,
+    getReanchorSuggestion: (annotation) =>
+      getReanchorSuggestion ? getReanchorSuggestion(annotation) : null,
+    reanchorAnnotation: onReanchorAnnotation,
     isCardSource: (annotationId) => cardSourceAnnotationIds?.has(annotationId) ?? false,
     isExcerptingAnnotation: (annotationId) => excerptingAnnotationIds?.has(annotationId) ?? false,
     excerptAnnotation: onExcerptAnnotation,
@@ -351,6 +384,9 @@ function AnnotationRow({
   locationLabel,
   linkedToCard,
   stale,
+  needsReview = false,
+  reanchorSuggestion = null,
+  onReanchor,
   deletingDisabled = false,
   tabIndex,
   onFocus,
@@ -373,6 +409,9 @@ function AnnotationRow({
   locationLabel: string;
   linkedToCard: boolean;
   stale: boolean;
+  needsReview?: boolean;
+  reanchorSuggestion?: ReanchorSuggestion | null;
+  onReanchor?: ((suggestion: ReanchorSuggestion) => void | Promise<boolean>) | undefined;
   deletingDisabled?: boolean;
   tabIndex: number;
   onFocus: () => void;
@@ -403,6 +442,14 @@ function AnnotationRow({
   const [savingNote, setSavingNote] = useState<{ draft: string } | null>(null);
   const [failedNoteDraft, setFailedNoteDraft] = useState<string | null>(null);
   const [unsavedNoteWarning, setUnsavedNoteWarning] = useState(false);
+  const [reanchoring, setReanchoring] = useState(false);
+  const suggestionKey =
+    needsReview && reanchorSuggestion && !reanchorSuggestion.exact
+      ? `${reanchorSuggestion.matchedText}\0${JSON.stringify(reanchorSuggestion.anchor)}`
+      : null;
+  const [confirmingSuggestionKey, setConfirmingSuggestionKey] = useState<string | null>(null);
+  const confirmingApproximateReanchor =
+    suggestionKey !== null && confirmingSuggestionKey === suggestionKey;
 
   // Keep an untouched sidebar editor in sync with updates saved elsewhere (e.g., the popover),
   // while preserving local edits or failed drafts until saved or cancelled (#124).
@@ -738,13 +785,22 @@ function AnnotationRow({
                     <span data-testid="annotation-date">{date}</span>
                   </>
                 )}
-                {stale && (
+                {needsReview ? (
                   <span
-                    data-testid="annotation-stale"
-                    className="rounded bg-destructive/15 px-1.5 text-[10px] font-medium text-destructive"
+                    data-testid="annotation-needs-review"
+                    className="rounded border border-destructive/40 bg-background px-1.5 text-[10px] font-medium text-destructive"
                   >
-                    Stale
+                    Needs review
                   </span>
+                ) : (
+                  stale && (
+                    <span
+                      data-testid="annotation-stale"
+                      className="rounded border border-destructive/40 bg-background px-1.5 text-[10px] font-medium text-destructive"
+                    >
+                      Stale
+                    </span>
+                  )
                 )}
               </span>
             )}
@@ -773,13 +829,142 @@ function AnnotationRow({
                 <Link2 aria-hidden="true" className="size-2.5" />
                 In MindMap
               </button>
-              {stale && (
+              {needsReview ? (
                 <span
-                  data-testid="annotation-stale"
-                  className="rounded bg-destructive/15 px-1.5 text-[10px] font-medium text-destructive"
+                  data-testid="annotation-needs-review"
+                  className="rounded border border-destructive/40 bg-background px-1.5 text-[10px] font-medium text-destructive"
                 >
-                  Stale
+                  Needs review
                 </span>
+              ) : (
+                stale && (
+                  <span
+                    data-testid="annotation-stale"
+                    className="rounded border border-destructive/40 bg-background px-1.5 text-[10px] font-medium text-destructive"
+                  >
+                    Stale
+                  </span>
+                )
+              )}
+            </div>
+          )}
+          {needsReview && reanchorSuggestion && onReanchor && (
+            <div className="ml-6.5 pb-1 pr-2">
+              {reanchorSuggestion.exact ? (
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  disabled={reanchoring}
+                  data-testid="annotation-reanchor-button"
+                  onClick={() => {
+                    if (reanchoring) return;
+                    const result = onReanchor(reanchorSuggestion);
+                    if (isPromiseLike<boolean>(result)) {
+                      setReanchoring(true);
+                      void result.then(
+                        () => {
+                          if (mountedRef.current) setReanchoring(false);
+                        },
+                        () => {
+                          if (mountedRef.current) setReanchoring(false);
+                        },
+                      );
+                    }
+                  }}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded bg-secondary px-1.5 py-0.5 text-[11px] font-medium text-secondary-foreground outline-none hover:bg-secondary/80 focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+                >
+                  <RefreshCw aria-hidden="true" className="size-3 shrink-0" />
+                  <span>
+                    Found at{' '}
+                    {reanchorSuggestion.displayLocation ?? reanchorSuggestion.locationLabel} ·
+                    Update highlight
+                  </span>
+                </button>
+              ) : !confirmingApproximateReanchor ? (
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  disabled={reanchoring}
+                  data-testid="annotation-reanchor-review-button"
+                  onClick={() => setConfirmingSuggestionKey(suggestionKey)}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded bg-secondary px-1.5 py-0.5 text-[11px] font-medium text-secondary-foreground outline-none hover:bg-secondary/80 focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+                >
+                  <RefreshCw aria-hidden="true" className="size-3 shrink-0" />
+                  <span>
+                    Similar match at{' '}
+                    {reanchorSuggestion.displayLocation ?? reanchorSuggestion.locationLabel} ·
+                    Review change
+                  </span>
+                </button>
+              ) : (
+                <div
+                  data-testid="annotation-reanchor-confirm"
+                  className="mt-1 space-y-1.5 rounded-md border bg-muted/40 p-2 text-[11px] text-foreground"
+                >
+                  <p className="font-medium">
+                    Text changed at{' '}
+                    {reanchorSuggestion.displayLocation ?? reanchorSuggestion.locationLabel}
+                  </p>
+                  <div className="space-y-1 text-muted-foreground">
+                    <p>
+                      Saved:{' '}
+                      <span data-testid="reanchor-saved-text" className="text-foreground">
+                        “{annotation.excerptText}”
+                      </span>
+                    </p>
+                    <p>
+                      Updated file:{' '}
+                      <span data-testid="reanchor-candidate-text" className="text-foreground">
+                        “{reanchorSuggestion.matchedText}”
+                      </span>
+                    </p>
+                  </div>
+                  <p className="text-[10px] leading-snug text-muted-foreground">
+                    {linkedToCard
+                      ? 'Confirming moves the highlight and updates its saved excerpt to the new text. The MindMap card keeps its title and notes.'
+                      : 'Confirming moves the highlight and updates its saved excerpt to the new text.'}
+                  </p>
+                  <div className="flex items-center gap-1.5 pt-0.5">
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      disabled={reanchoring}
+                      data-testid="annotation-reanchor-confirm-button"
+                      onClick={() => {
+                        if (reanchoring) return;
+                        const result = onReanchor(reanchorSuggestion);
+                        if (isPromiseLike<boolean>(result)) {
+                          setReanchoring(true);
+                          void result.then(
+                            (ok) => {
+                              if (!mountedRef.current) return;
+                              setReanchoring(false);
+                              if (ok) setConfirmingSuggestionKey(null);
+                            },
+                            () => {
+                              if (mountedRef.current) setReanchoring(false);
+                            },
+                          );
+                        } else {
+                          setConfirmingSuggestionKey(null);
+                        }
+                      }}
+                      className="inline-flex cursor-pointer items-center gap-1 rounded bg-primary px-2 py-0.5 text-[11px] font-medium text-primary-foreground outline-none hover:bg-primary/90 focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+                    >
+                      Update to new text
+                    </button>
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      disabled={reanchoring}
+                      data-testid="annotation-reanchor-cancel-button"
+                      onClick={() => setConfirmingSuggestionKey(null)}
+                      className="inline-flex cursor-pointer items-center rounded border bg-background px-2 py-0.5 text-[11px] font-medium text-foreground outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
               )}
             </div>
           )}
@@ -1158,12 +1343,26 @@ export function AnnotationsList({
     focusedCanAct,
   );
 
+  const needsReviewCount = controller.annotations.filter((annotation) =>
+    Boolean(controller.isAnnotationNeedsReview?.(annotation)),
+  ).length;
+
   const header = (
     <div className="flex h-7 shrink-0 items-center justify-between gap-2 border-b px-3 text-[11px] text-muted-foreground">
-      <span data-testid="annotations-count">
-        {filtering || filter.trim() ? `${placed.length} of ` : ''}
-        {controller.annotations.length}{' '}
-        {controller.annotations.length === 1 ? 'highlight' : 'highlights'}
+      <span className="flex min-w-0 items-center gap-1.5 truncate">
+        <span data-testid="annotations-count">
+          {filtering || filter.trim() ? `${placed.length} of ` : ''}
+          {controller.annotations.length}{' '}
+          {controller.annotations.length === 1 ? 'highlight' : 'highlights'}
+        </span>
+        {needsReviewCount > 0 && (
+          <span
+            data-testid="annotations-needs-review-count"
+            className="shrink-0 rounded border border-destructive/40 bg-background px-1.5 text-[10px] font-medium text-destructive"
+          >
+            {needsReviewCount} {needsReviewCount === 1 ? 'needs' : 'need'} review
+          </span>
+        )}
       </span>
       {controller.canUndoDelete && (
         <Button
@@ -1251,6 +1450,13 @@ export function AnnotationsList({
                 locationLabel={placement.label ?? formatAnnotationLocation(annotation)}
                 linkedToCard={isLinked(annotation.id)}
                 stale={controller.isAnnotationStale(annotation)}
+                needsReview={controller.isAnnotationNeedsReview?.(annotation) ?? false}
+                reanchorSuggestion={controller.getReanchorSuggestion?.(annotation) ?? null}
+                onReanchor={
+                  controller.reanchorAnnotation
+                    ? (suggestion) => controller.reanchorAnnotation?.(annotation.id, suggestion)
+                    : undefined
+                }
                 deletingDisabled={deletingDisabled}
                 tabIndex={roving.tabIndexFor(index)}
                 onFocus={() => roving.onRowFocus(index)}

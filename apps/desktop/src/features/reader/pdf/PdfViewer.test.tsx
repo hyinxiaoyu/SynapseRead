@@ -38,6 +38,7 @@ const engineState = vi.hoisted(() => ({
   destroyed: 0,
   outline: [] as PdfOutlineItem[],
   pageTextGate: null as (() => Promise<void>) | null,
+  pageTextCalls: 0,
   pageAnnotations: new Map<number, PdfPageAnnotations>(),
   /** Holds back one page's annotations until the test resolves it. */
   pageAnnotationsGate: new Map<number, Promise<void>>(),
@@ -46,7 +47,28 @@ const engineState = vi.hoisted(() => ({
   metadataTitle: null as string | null,
   /** Runs added to a page's text, such as a footnote marker. */
   extraRuns: new Map<number, PdfPageText['runs']>(),
+  /** Optional full override for a page's runs, for testing changed PDF content (#181). */
+  overrideRuns: new Map<number, PdfPageText['runs']>(),
+  /** Optional raw PdfPageText override (e.g. failed or partial glyph measurement, #181). */
+  overridePageText: new Map<number, PdfPageText>(),
 }));
+
+function withDefaultCharRects(runs: PdfPageText['runs']): PdfPageText['runs'] {
+  return runs.map((run) => {
+    if (run.charRects !== undefined) return run;
+    const chars = Array.from(run.text);
+    const step = chars.length > 0 ? run.rect.width / chars.length : 0;
+    return {
+      ...run,
+      charRects: chars.map((_, index) => ({
+        x: run.rect.x + step * index,
+        y: run.rect.y,
+        width: step,
+        height: run.rect.height,
+      })),
+    };
+  });
+}
 
 const PNG = 'iVBORw0KGgoAAAA';
 
@@ -79,12 +101,22 @@ vi.mock('./pdfEngine', () => ({
         );
       },
       getPageText: async (pageIndex: number): Promise<PdfPageText> => {
+        engineState.pageTextCalls += 1;
         if (engineState.pageTextGate) {
           await engineState.pageTextGate();
         }
+        const rawOverride = engineState.overridePageText.get(pageIndex);
+        if (rawOverride) {
+          return rawOverride;
+        }
+        const overridden = engineState.overrideRuns.get(pageIndex);
+        if (overridden) {
+          return { pageIndex, hasGlyphGeometry: true, runs: withDefaultCharRects(overridden) };
+        }
         return {
           pageIndex,
-          runs: [
+          hasGlyphGeometry: true,
+          runs: withDefaultCharRects([
             {
               text: `First line of page ${pageIndex}`,
               rect: { x: 0.1, y: 0.2, width: 0.5, height: 0.03 },
@@ -98,7 +130,7 @@ vi.mock('./pdfEngine', () => ({
               rect: { x: 0.1, y: 0.4, width: 0.6, height: 0.03 },
             },
             ...(engineState.extraRuns.get(pageIndex) ?? []),
-          ],
+          ]),
         };
       },
       pageSize: async (index: number) =>
@@ -184,14 +216,21 @@ function Harness({
           }
         : {})}
       bookmarks={bookmarks}
-      onAddBookmark={(anchor, label) => void state.addBookmark(documentId, anchor, label)}
+      onAddBookmark={(anchor, label, sourceFileHash) =>
+        void state.addBookmark(documentId, anchor, label, sourceFileHash)
+      }
       onRemoveBookmark={(id) => void state.removeBookmark(id)}
+      onRestoreBookmark={(id) => state.restoreBookmark(id)}
       annotations={annotations}
       onCreateAnnotation={(options) => void state.createAnnotationFromSelection(options)}
       onUpdateAnnotation={(id, patch) => void state.updateAnnotation(id, patch)}
       onDeleteAnnotation={(id) => void state.removeAnnotation(id)}
       canUndoAnnotationDelete={state.deletedAnnotationHistory.length > 0}
       onUndoAnnotationDelete={() => void state.undoRemoveAnnotation()}
+      onAnchorVerificationChange={state.reportAnchorVerification}
+      onReanchorAnnotation={(annotationId, anchor, locationLabel, expectedFileHash, excerptText) =>
+        state.reanchorAnnotation(annotationId, anchor, locationLabel, expectedFileHash, excerptText)
+      }
       {...(onDocumentTitle ? { onDocumentTitle } : {})}
     />
   );
@@ -247,12 +286,15 @@ describe('PdfViewer', () => {
     engineState.opened = 0;
     engineState.destroyed = 0;
     engineState.pageTextGate = null;
+    engineState.pageTextCalls = 0;
     engineState.pageAnnotations = new Map();
     engineState.pageAnnotationsGate = new Map();
     engineState.pageLabels = null;
     engineState.pageLabelsGate = null;
     engineState.metadataTitle = null;
     engineState.extraRuns = new Map();
+    engineState.overrideRuns = new Map();
+    engineState.overridePageText = new Map();
     engineState.outline = [
       {
         id: 'outline-0',
@@ -3460,6 +3502,643 @@ describe('PdfViewer', () => {
         expect(persisted.cards[0]?.title).toBe('Figure · p. 1');
         viewer.unmount();
       }
+    });
+  });
+
+  describe('anchor drift protection and recovery (#181)', () => {
+    it('suppresses mismatched highlights, captures, and bookmarks after a content-changing relink, guards jumps, and re-anchors on request', async () => {
+      let pdfBytes = new Uint8Array([1, 2, 3]);
+      const backend = createMemoryBackend({
+        library: { '/books/paper.pdf': async () => pdfBytes },
+      });
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      await store.getState().openDocument();
+      const documentId = store.getState().activeDocumentId as string;
+      const oldHash = store.getState().documents.find((d) => d.id === documentId)!.fileHash;
+
+      // Seed an unchanged text highlight on page 0, a shifted text card excerpt on page 0,
+      // an area capture on page 0, and a bookmark on page 0 (all stamped with oldHash).
+      store.getState().setSelection({
+        documentId,
+        anchor: {
+          format: 'pdf',
+          pageIndex: 0,
+          rects: [{ x: 0.1, y: 0.2, width: 0.5, height: 0.03 }],
+        },
+        text: 'First line of page 0',
+        imagePng: null,
+        locationLabel: 'p. 1',
+        sourceFileHash: oldHash,
+      });
+      const unchangedAnn = (await store.getState().createAnnotationFromSelection())!;
+
+      store.getState().setSelection({
+        documentId,
+        anchor: {
+          format: 'pdf',
+          pageIndex: 0,
+          rects: [{ x: 0.1, y: 0.4, width: 0.6, height: 0.03 }],
+        },
+        text: 'Second line of page 0',
+        imagePng: null,
+        locationLabel: 'p. 1',
+        sourceFileHash: oldHash,
+      });
+      await store.getState().excerptSelection();
+      const shiftedAnn = store
+        .getState()
+        .annotations.find((a) => a.excerptText === 'Second line of page 0')!;
+      const cardNodeId = store.getState().nodes[0]!.id;
+
+      store.getState().setSelection({
+        documentId,
+        anchor: {
+          format: 'pdf',
+          pageIndex: 0,
+          rects: [{ x: 0.2, y: 0.6, width: 0.3, height: 0.15 }],
+        },
+        text: null,
+        imagePng: PNG,
+        locationLabel: 'p. 1',
+        sourceFileHash: oldHash,
+      });
+      const captureAnn = (await store.getState().createAnnotationFromSelection())!;
+
+      await store.getState().addBookmark(
+        documentId,
+        {
+          format: 'pdf',
+          pageIndex: 0,
+          rects: [{ x: 0, y: 0, width: 1, height: 0.001 }],
+        },
+        'Page 1',
+      );
+
+      // Update the PDF: line 1 on page 0 stays put, line 2 on page 0 changed, and the old
+      // "Second line of page 0" text moved onto page 1.
+      pdfBytes = new Uint8Array([9, 8, 7]);
+      engineState.overrideRuns.set(0, [
+        {
+          text: 'First line of page 0',
+          rect: { x: 0.1, y: 0.2, width: 0.5, height: 0.03 },
+          hasEOL: true,
+        },
+        {
+          text: 'Totally rewritten paragraph',
+          rect: { x: 0.1, y: 0.4, width: 0.6, height: 0.03 },
+        },
+      ]);
+      engineState.overrideRuns.set(1, [
+        {
+          text: 'Second line of page 0',
+          rect: { x: 0.1, y: 0.3, width: 0.6, height: 0.03 },
+        },
+      ]);
+
+      const relinked = await act(() => store.getState().relinkDocument(documentId, true));
+      expect(relinked?.contentChanged).toBe(true);
+
+      const viewer = render(<Harness store={store} documentId={documentId} />);
+      await pageElement(0);
+
+      // Wait for verification to settle: only the unchanged highlight is painted on page 0.
+      await waitFor(() => {
+        const report = store.getState().anchorVerificationByDocumentId[documentId];
+        expect(report?.matchedAnnotationIds).toEqual([unchangedAnn.id]);
+        expect(report?.mismatchedAnnotationIds).toEqual(
+          expect.arrayContaining([shiftedAnn.id, captureAnn.id]),
+        );
+        expect(report?.mismatchedBookmarkIds).toHaveLength(1);
+      });
+
+      const page0 = await pageElement(0);
+      expect(page0.querySelector(`[data-annotation-id="${unchangedAnn.id}"]`)).not.toBeNull();
+      expect(page0.querySelector(`[data-annotation-id="${shiftedAnn.id}"]`)).toBeNull();
+      expect(page0.querySelector(`[data-annotation-id="${captureAnn.id}"]`)).toBeNull();
+
+      // Jumping from the shifted card shows the passage-changed notice instead of pulsing.
+      act(() => store.getState().jumpToNode(cardNodeId));
+      expect(await screen.findByTestId('passage-changed-notice')).toHaveTextContent(
+        /This passage changed/i,
+      );
+
+      // Highlights & Notes counts 2 needing review and offers to re-anchor the moved text to page 2.
+      fireEvent.click(screen.getByTestId('sidebar-toggle'));
+      fireEvent.click(screen.getByTestId('navigator-tab-notes'));
+      expect(await screen.findByTestId('annotations-needs-review-count')).toHaveTextContent(
+        '2 need review',
+      );
+      const reanchorBtn = await screen.findByTestId('annotation-reanchor-button');
+      expect(reanchorBtn).toHaveTextContent(/Update highlight/);
+
+      await act(async () => {
+        fireEvent.click(reanchorBtn);
+      });
+      await waitFor(() => {
+        const updated = store.getState().annotations.find((a) => a.id === shiftedAnn.id)!;
+        expect(updated.anchor.format).toBe('pdf');
+        if (updated.anchor.format === 'pdf') {
+          expect(updated.anchor.pageIndex).toBe(1);
+        }
+        expect(updated.sourceFileHash).toBe(relinked!.document.fileHash);
+      });
+      viewer.unmount();
+    });
+
+    it('rejects PDF highlights whose painted rect only partially covers the excerpt and re-anchors with full-coverage rects', async () => {
+      let pdfBytes = new Uint8Array([1, 2, 3]);
+      const backend = createMemoryBackend({
+        library: { '/books/rect-strict.pdf': async () => pdfBytes },
+      });
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      await store.getState().openDocument();
+      const documentId = store.getState().activeDocumentId as string;
+      const oldHash = store.getState().documents[0]!.fileHash;
+
+      // Full run on page 0 spans x = [0.10, 0.40] for 15 chars ("The quick brown", 0.02/char).
+      // Truncated old rect spans x = [0.12, 0.36], covering only "he quick brow" (missing 'T' and 'n')
+      // — within the old 0.015 padding margin, so only strict actual-rect extraction rejects it.
+      const truncatedRect = { x: 0.12, y: 0.2, width: 0.24, height: 0.03 };
+      store.getState().setSelection({
+        documentId,
+        anchor: { format: 'pdf', pageIndex: 0, rects: [truncatedRect] },
+        text: 'The quick brown',
+        imagePng: null,
+        locationLabel: 'p. 1',
+        sourceFileHash: oldHash,
+      });
+      const partialAnn = (await store.getState().createAnnotationFromSelection())!;
+
+      pdfBytes = new Uint8Array([4, 5, 6]);
+      engineState.overrideRuns.set(0, [
+        {
+          text: 'The quick brown',
+          rect: { x: 0.1, y: 0.2, width: 0.3, height: 0.03 },
+        },
+      ]);
+      const relinked = await act(() => store.getState().relinkDocument(documentId, true));
+      expect(relinked?.contentChanged).toBe(true);
+
+      const viewer = render(<Harness store={store} documentId={documentId} />);
+      const page0 = await pageElement(0);
+
+      // Must NOT trust or paint the truncated rect covering only "he quick brow".
+      await waitFor(() => {
+        const report = store.getState().anchorVerificationByDocumentId[documentId];
+        expect(report?.mismatchedAnnotationIds).toEqual([partialAnn.id]);
+      });
+      expect(page0.querySelector(`[data-annotation-id="${partialAnn.id}"]`)).toBeNull();
+
+      // Re-anchor suggestion produces rects that cover the FULL "The quick brown" strictly.
+      fireEvent.click(screen.getByTestId('sidebar-toggle'));
+      fireEvent.click(screen.getByTestId('navigator-tab-notes'));
+      const reanchorBtn = await screen.findByTestId('annotation-reanchor-button');
+      expect(reanchorBtn).toHaveTextContent(/Found at .*Update highlight/);
+      await act(async () => {
+        fireEvent.click(reanchorBtn);
+      });
+      await waitFor(() => {
+        const updated = store.getState().annotations.find((a) => a.id === partialAnn.id)!;
+        expect(updated.sourceFileHash).toBe(relinked!.document.fileHash);
+        expect(updated.anchor.format).toBe('pdf');
+        if (updated.anchor.format === 'pdf') {
+          expect(updated.anchor.rects[0]!.x).toBeCloseTo(0.1, 3);
+          expect(updated.anchor.rects[0]!.width).toBeCloseTo(0.3, 3);
+        }
+        expect(page0.querySelector(`[data-annotation-id="${partialAnn.id}"]`)).not.toBeNull();
+      });
+      viewer.unmount();
+    });
+
+    it('verifies unknown-provenance (pre-v21) PDF highlights strictly while keeping image captures and bookmarks in Needs review', async () => {
+      const backend = createMemoryBackend({
+        library: { '/books/legacy-pdf.pdf': new Uint8Array([7, 8, 9]) },
+      });
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      await store.getState().openDocument();
+      const documentId = store.getState().activeDocumentId as string;
+      const notebookId = store.getState().notebook!.id;
+
+      engineState.overrideRuns.set(0, [
+        {
+          text: 'The quick brown',
+          rect: { x: 0.1, y: 0.2, width: 0.3, height: 0.03 },
+        },
+      ]);
+
+      store.setState({
+        annotations: [
+          {
+            id: 'legacy-pdf-text',
+            documentId,
+            notebookId,
+            anchor: {
+              format: 'pdf',
+              pageIndex: 0,
+              rects: [{ x: 0.1, y: 0.2, width: 0.3, height: 0.03 }],
+            },
+            excerptText: 'The quick brown',
+            excerptImagePath: null,
+            note: null,
+            color: '#fde047',
+            style: 'highlight',
+            locationLabel: 'p. 1',
+            sourceFileHash: null,
+            createdAt: new Date().toISOString(),
+          },
+          {
+            id: 'legacy-pdf-capture',
+            documentId,
+            notebookId,
+            anchor: {
+              format: 'pdf',
+              pageIndex: 0,
+              rects: [{ x: 0.2, y: 0.5, width: 0.3, height: 0.2 }],
+            },
+            excerptText: null,
+            excerptImagePath: 'captures/legacy-pdf-capture.png',
+            note: null,
+            color: '#fde047',
+            style: 'highlight',
+            locationLabel: 'p. 1',
+            sourceFileHash: null,
+            createdAt: new Date().toISOString(),
+          },
+        ],
+        bookmarks: [
+          {
+            id: 'legacy-pdf-bm',
+            documentId,
+            anchor: {
+              format: 'pdf',
+              pageIndex: 0,
+              rects: [{ x: 0, y: 0, width: 1, height: 0.001 }],
+            },
+            label: 'Page 1',
+            sourceFileHash: null,
+            createdAt: new Date().toISOString(),
+          },
+        ],
+      });
+
+      const viewer = render(<Harness store={store} documentId={documentId} />);
+      const page0 = await pageElement(0);
+      await waitFor(() => {
+        const report = store.getState().anchorVerificationByDocumentId[documentId];
+        expect(report?.matchedAnnotationIds).toEqual(['legacy-pdf-text']);
+        expect(report?.mismatchedAnnotationIds).toEqual(['legacy-pdf-capture']);
+        expect(report?.mismatchedBookmarkIds).toEqual(['legacy-pdf-bm']);
+      });
+      expect(page0.querySelector('[data-annotation-id="legacy-pdf-text"]')).not.toBeNull();
+      expect(page0.querySelector('[data-annotation-id="legacy-pdf-capture"]')).toBeNull();
+      viewer.unmount();
+    });
+
+    it('keeps drifted PDF highlights in Needs review without painting or offering Update highlight when glyph measurement fails or is partial (#181)', async () => {
+      for (const mode of ['whole-page-fallback', 'partial-missing-char-rects'] as const) {
+        engineState.overridePageText = new Map();
+        engineState.overrideRuns = new Map();
+
+        let pdfBytes = new Uint8Array([1, 2, 3]);
+        const backend = createMemoryBackend({
+          library: { [`/books/${mode}.pdf`]: async () => pdfBytes },
+        });
+        const store = createStudySyncStore(backend);
+        await store.getState().initialize();
+        await store.getState().openDocument();
+        const documentId = store.getState().activeDocumentId as string;
+        const oldHash = store.getState().documents[0]!.fileHash;
+
+        store.getState().setSelection({
+          documentId,
+          anchor: {
+            format: 'pdf',
+            pageIndex: 0,
+            rects: [{ x: 0.38, y: 0.2, width: 0.12, height: 0.04 }],
+          },
+          text: 'iiii',
+          imagePng: null,
+          locationLabel: 'p. 1',
+          sourceFileHash: oldHash,
+        });
+        const driftedAnn = (await store.getState().createAnnotationFromSelection())!;
+
+        pdfBytes = new Uint8Array([4, 5, 6]);
+        if (mode === 'whole-page-fallback') {
+          for (let p = 0; p < 5; p += 1) {
+            engineState.overridePageText.set(p, {
+              pageIndex: p,
+              hasGlyphGeometry: false,
+              runs:
+                p === 0
+                  ? [{ text: 'WWiiii', rect: { x: 0.1, y: 0.2, width: 0.4, height: 0.04 } }]
+                  : [],
+            });
+          }
+        } else {
+          for (let p = 0; p < 5; p += 1) {
+            engineState.overridePageText.set(p, {
+              pageIndex: p,
+              hasGlyphGeometry: true,
+              runs:
+                p === 0
+                  ? [
+                      {
+                        text: 'WWiiii',
+                        rect: { x: 0.1, y: 0.2, width: 0.4, height: 0.04 },
+                        charRects: [
+                          { x: 0.1, y: 0.2, width: 0.14, height: 0.04 },
+                          { x: 0.24, y: 0.2, width: 0.14, height: 0.04 },
+                          null, // missing glyph rect
+                          { x: 0.41, y: 0.2, width: 0.03, height: 0.04 },
+                          { x: 0.44, y: 0.2, width: 0.03, height: 0.04 },
+                          { x: 0.47, y: 0.2, width: 0.03, height: 0.04 },
+                        ],
+                      },
+                    ]
+                  : [],
+            });
+          }
+        }
+
+        const relinked = await act(() => store.getState().relinkDocument(documentId, true));
+        expect(relinked?.contentChanged).toBe(true);
+
+        const viewer = render(<Harness store={store} documentId={documentId} />);
+        const page0 = await pageElement(0);
+
+        await waitFor(() => {
+          const report = store.getState().anchorVerificationByDocumentId[documentId];
+          expect(report?.mismatchedAnnotationIds).toEqual([driftedAnn.id]);
+        });
+        // Old highlight must NOT paint on the page.
+        expect(page0.querySelector(`[data-annotation-id="${driftedAnn.id}"]`)).toBeNull();
+
+        // Sidebar shows Needs review and MUST NOT offer an Update highlight candidate.
+        fireEvent.click(screen.getByTestId('sidebar-toggle'));
+        fireEvent.click(screen.getByTestId('navigator-tab-notes'));
+        expect(await screen.findByTestId('annotations-needs-review-count')).toHaveTextContent(
+          '1 needs review',
+        );
+        // Allow async re-anchor search to settle, then verify no re-anchor button exists.
+        await act(async () => {
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(screen.queryByTestId('annotation-reanchor-button')).toBeNull();
+        expect(page0.querySelector(`[data-annotation-id="${driftedAnn.id}"]`)).toBeNull();
+
+        viewer.unmount();
+      }
+    });
+
+    it('blocks sidebar annotation clicks while PDF verification is checking and routes by result once settled (#181)', async () => {
+      let pdfBytes = new Uint8Array([1, 2, 3]);
+      const backend = createMemoryBackend({
+        library: { '/books/checking-click.pdf': async () => pdfBytes },
+      });
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      await store.getState().openDocument();
+      const documentId = store.getState().activeDocumentId as string;
+      const oldHash = store.getState().documents[0]!.fileHash;
+
+      // Two annotations on page 3 (far down the document): one stays matched, one drifts.
+      store.getState().setSelection({
+        documentId,
+        anchor: {
+          format: 'pdf',
+          pageIndex: 3,
+          rects: [{ x: 0.1, y: 0.2, width: 0.5, height: 0.03 }],
+        },
+        text: 'First line of page 3',
+        imagePng: null,
+        locationLabel: 'p. 4',
+        sourceFileHash: oldHash,
+      });
+      const matchedAnn = (await store.getState().createAnnotationFromSelection())!;
+
+      store.getState().setSelection({
+        documentId,
+        anchor: {
+          format: 'pdf',
+          pageIndex: 3,
+          rects: [{ x: 0.1, y: 0.4, width: 0.6, height: 0.03 }],
+        },
+        text: 'Old shifted passage on page 3',
+        imagePng: null,
+        locationLabel: 'p. 4',
+        sourceFileHash: oldHash,
+      });
+      const driftedAnn = (await store.getState().createAnnotationFromSelection())!;
+
+      let releasePageText!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        releasePageText = resolve;
+      });
+      engineState.pageTextGate = () => gate;
+      pdfBytes = new Uint8Array([4, 5, 6]);
+      await act(() => store.getState().relinkDocument(documentId, true));
+
+      const viewer = render(<Harness store={store} documentId={documentId} />);
+      await pageElement(0);
+      const scrollEl = await scroller();
+      scrollEl.scrollTop = 0;
+
+      fireEvent.click(screen.getByTestId('sidebar-toggle'));
+      fireEvent.click(screen.getByTestId('navigator-tab-notes'));
+      const rows = await screen.findAllByTestId('annotation-item');
+      const driftedRow = rows.find((el) =>
+        el.textContent?.includes('Old shifted passage on page 3'),
+      )!;
+      const matchedRow = rows.find((el) => el.textContent?.includes('First line of page 3'))!;
+
+      // While verification is still `checking`, clicking either sidebar annotation MUST NOT
+      // scroll or show a passage-changed / missed-jump notice.
+      fireEvent.click(within(driftedRow).getByRole('button', { name: /Old shifted passage/i }));
+      fireEvent.click(within(matchedRow).getByRole('button', { name: /First line of page 3/i }));
+      expect(scrollEl.scrollTop).toBe(0);
+      expect(screen.queryByTestId('passage-changed-notice')).toBeNull();
+      expect(screen.queryByTestId('missed-jump-notice')).toBeNull();
+
+      // Settle verification: `driftedAnn` -> needs_review, `matchedAnn` -> matched.
+      await act(async () => {
+        releasePageText();
+        await gate;
+      });
+      await waitFor(() => {
+        const report = store.getState().anchorVerificationByDocumentId[documentId];
+        expect(report?.matchedAnnotationIds).toEqual([matchedAnn.id]);
+        expect(report?.mismatchedAnnotationIds).toEqual([driftedAnn.id]);
+      });
+
+      // Clicking the needs_review row now shows passage-changed-notice without scrolling.
+      fireEvent.click(within(driftedRow).getByRole('button', { name: /Old shifted passage/i }));
+      expect(await screen.findByTestId('passage-changed-notice')).toHaveTextContent(
+        /This passage changed/i,
+      );
+      expect(scrollEl.scrollTop).toBe(0);
+
+      // Clicking the matched row scrolls down to page 3 cleanly.
+      fireEvent.click(within(matchedRow).getByRole('button', { name: /First line of page 3/i }));
+      await waitFor(() => {
+        expect(scrollEl.scrollTop).toBeGreaterThan(0);
+      });
+      viewer.unmount();
+    });
+
+    it('does not rescan the PDF or dismiss approximate re-anchor confirmation on unrelated edits, new highlights, or async pageLabels (#181)', async () => {
+      let pdfBytes = new Uint8Array([1, 2, 3]);
+      const backend = createMemoryBackend({
+        library: { '/books/stable-confirm.pdf': async () => pdfBytes },
+      });
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      await store.getState().openDocument();
+      const documentId = store.getState().activeDocumentId as string;
+      const oldHash = store.getState().documents[0]!.fileHash;
+
+      store.getState().setSelection({
+        documentId,
+        anchor: {
+          format: 'pdf',
+          pageIndex: 0,
+          rects: [{ x: 0.1, y: 0.2, width: 0.2, height: 0.03 }],
+        },
+        text: 'alpha',
+        imagePng: null,
+        locationLabel: 'p. 1',
+        sourceFileHash: oldHash,
+      });
+      const driftedAnn = (await store.getState().createAnnotationFromSelection())!;
+
+      // Delay pageLabels until after the user has opened the approximate confirmation box.
+      let releaseLabels!: () => void;
+      const labelsGate = new Promise<void>((resolve) => {
+        releaseLabels = resolve;
+      });
+      engineState.pageLabels = ['i', 'ii', 'iii', 'iv', 'v'];
+      engineState.pageLabelsGate = () => labelsGate;
+
+      // Updated page 0 has case-changed "Alpha" -> approximate suggestion (exact: false).
+      pdfBytes = new Uint8Array([4, 5, 6]);
+      engineState.overrideRuns.set(0, [
+        {
+          text: 'Preface changed',
+          rect: { x: 0.1, y: 0.2, width: 0.4, height: 0.03 },
+          hasEOL: true,
+        },
+        { text: 'Alpha', rect: { x: 0.1, y: 0.4, width: 0.2, height: 0.03 } },
+      ]);
+      const relinked = await act(() => store.getState().relinkDocument(documentId, true));
+      const newHash = relinked!.document.fileHash;
+
+      const viewer = render(<Harness store={store} documentId={documentId} />);
+      await pageElement(0);
+
+      fireEvent.click(screen.getByTestId('sidebar-toggle'));
+      fireEvent.click(screen.getByTestId('navigator-tab-notes'));
+      const reviewBtn = await screen.findByTestId('annotation-reanchor-review-button');
+      fireEvent.click(reviewBtn);
+      expect(await screen.findByTestId('annotation-reanchor-confirm')).toBeInTheDocument();
+
+      const callsAfterSettle = engineState.pageTextCalls;
+
+      // 1. Edit note and color of the drifted annotation.
+      await act(async () => {
+        await store
+          .getState()
+          .updateAnnotation(driftedAnn.id, { note: 'Keep confirm open', color: '#93c5fd' });
+      });
+      // 2. Create a new highlight on the current file hash.
+      await act(async () => {
+        store.getState().setSelection({
+          documentId,
+          anchor: {
+            format: 'pdf',
+            pageIndex: 0,
+            rects: [{ x: 0.1, y: 0.2, width: 0.3, height: 0.03 }],
+          },
+          text: 'Preface changed',
+          imagePng: null,
+          locationLabel: 'p. 1',
+          sourceFileHash: newHash,
+        });
+        await store.getState().createAnnotationFromSelection();
+      });
+      // 3. Resolve async pageLabels while confirmation is open.
+      await act(async () => {
+        releaseLabels();
+        await labelsGate;
+      });
+
+      // Confirmation box MUST stay mounted and reflect the resolved label, with zero PDF rescan!
+      await waitFor(() => {
+        expect(screen.getByTestId('annotation-reanchor-confirm')).toHaveTextContent(
+          'Text changed at Part One · p. i',
+        );
+      });
+      expect(engineState.pageTextCalls).toBe(callsAfterSettle);
+      viewer.unmount();
+    });
+
+    it('clears stale deleted IDs from anchorVerificationByDocumentId when the last Needs review annotation and bookmark are deleted (#181)', async () => {
+      let pdfBytes = new Uint8Array([1, 2, 3]);
+      const backend = createMemoryBackend({
+        library: { '/books/clear-last-review.pdf': async () => pdfBytes },
+      });
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      await store.getState().openDocument();
+      const documentId = store.getState().activeDocumentId as string;
+      const oldHash = store.getState().documents[0]!.fileHash;
+
+      store.getState().setSelection({
+        documentId,
+        anchor: {
+          format: 'pdf',
+          pageIndex: 0,
+          rects: [{ x: 0.1, y: 0.2, width: 0.4, height: 0.03 }],
+        },
+        text: 'Old drifted quote',
+        imagePng: null,
+        locationLabel: 'p. 1',
+        sourceFileHash: oldHash,
+      });
+      const driftedAnn = (await store.getState().createAnnotationFromSelection())!;
+      const driftedBm = (await store
+        .getState()
+        .addBookmark(
+          documentId,
+          { format: 'pdf', pageIndex: 0, rects: [{ x: 0, y: 0, width: 1, height: 0.001 }] },
+          'Page 1',
+          oldHash,
+        ))!;
+
+      pdfBytes = new Uint8Array([4, 5, 6]);
+      await act(() => store.getState().relinkDocument(documentId, true));
+
+      const viewer = render(<Harness store={store} documentId={documentId} />);
+      await pageElement(0);
+      await waitFor(() => {
+        const report = store.getState().anchorVerificationByDocumentId[documentId];
+        expect(report?.mismatchedAnnotationIds).toEqual([driftedAnn.id]);
+        expect(report?.mismatchedBookmarkIds).toEqual([driftedBm.id]);
+      });
+
+      await act(async () => {
+        await store.getState().removeAnnotation(driftedAnn.id);
+        await store.getState().removeBookmark(driftedBm.id);
+      });
+      await waitFor(() => {
+        const report = store.getState().anchorVerificationByDocumentId[documentId];
+        expect(report?.mismatchedAnnotationIds).toEqual([]);
+        expect(report?.mismatchedBookmarkIds).toEqual([]);
+      });
+      viewer.unmount();
     });
   });
 });
