@@ -11,33 +11,40 @@
 //! data (including user-added files or nested folders inside `<stem>.assets/`)
 //! on both successful overwrites and failed exports, we use a non-destructive
 //! staged commit sequence:
-//! 1. Pre-flight check `<stem>.assets/` via `symlink_metadata`: refuse symbolic
+//! 1. Acquire an exclusive OS file lock (`std::fs::File::lock`) on a stable lock
+//!    file resolved directly by the target filesystem (`<parent>/.<stem>.assets.synapse-lock`,
+//!    never unlinked on release so concurrent exporters never race across
+//!    unlinked/recreated inodes). Because the target filesystem resolves the lock
+//!    path, both separate processes and case-insensitive aliases (`shared.md` vs
+//!    `Shared.md` on APFS/NTFS) serialize on the same lock from pre-flight through
+//!    Markdown commit or rollback.
+//! 2. Pre-flight check `<stem>.assets/` via `symlink_metadata`: refuse symbolic
 //!    links or non-directory entries before writing anything.
-//! 2. Stage all referenced capture PNGs into a unique sibling directory
+//! 3. Stage all referenced capture PNGs into a unique sibling directory
 //!    (`.synapse-export-assets-<uuid>`). For any capture whose target filename
 //!    already exists in `<stem>.assets/`, compare bytes: identical bytes are
 //!    reused idempotently without overwriting; different bytes (or a symlink /
 //!    non-file) abort the export before touching any existing file.
-//! 3. Stage the Markdown document into a unique, exclusively created temp file
+//! 4. Stage the Markdown document into a unique, exclusively created temp file
 //!    (`.synapse-export-md-<uuid>.tmp`, opened with `create_new(true)`).
-//! 4. Publish newly staged assets into `<stem>.assets/` one by one (creating
-//!    `<stem>.assets/` only if it did not exist; never moving, wiping, or
-//!    recursively deleting pre-existing user directories).
-//! 5. Publish the final Markdown file by renaming the staged `.md` into place.
-//! 6. If step 4 or step 5 fails, roll back only the files newly installed by
+//! 5. Publish newly staged assets into `<stem>.assets/` one by one using atomic
+//!    no-clobber installation (creating `<stem>.assets/` only if it did not exist;
+//!    never moving, wiping, or recursively deleting pre-existing user directories).
+//! 6. Publish the final Markdown file by renaming the staged `.md` into place.
+//! 7. If step 5 or step 6 fails, roll back only the files newly installed by
 //!    this export (and non-recursively remove `<stem>.assets/` only if this
 //!    export created it). Rollback errors are never silently ignored: the
 //!    returned error distinguishes the original publish error from the rollback
 //!    error without leaking host filesystem paths (ADR 0001).
-//! 7. Normal staging temp file/directory cleanup remains best-effort via RAII
-//!    guards scoped strictly to this export's unique UUID names.
+//! 8. Normal staging temp file/directory cleanup remains best-effort via RAII
+//!    guards scoped strictly to this export's unique UUID names, and the lock
+//!    file is unlocked only after commit or rollback completes.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
 
 use uuid::Uuid;
 
@@ -781,35 +788,56 @@ fn format_publish_error(
     }
 }
 
-static EXPORT_ASSETS_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+const MAX_LOCK_FILE_NAME_BYTES: usize = 250;
+const FALLBACK_LOCK_FILE_NAME: &str = ".synapse-export.lock";
 
-struct AssetsDirLockEntry {
-    key: PathBuf,
-    lock: Arc<Mutex<()>>,
-}
-
-impl Drop for AssetsDirLockEntry {
-    fn drop(&mut self) {
-        let map = EXPORT_ASSETS_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-        let mut guard = map.lock().unwrap_or_else(|err| err.into_inner());
-        if guard.get(&self.key).is_some_and(|existing| {
-            Arc::ptr_eq(existing, &self.lock) && Arc::strong_count(existing) == 2
-        }) {
-            guard.remove(&self.key);
-        }
+fn assets_lock_file_path(parent: &Path, asset_dir_name: &str) -> PathBuf {
+    let candidate = format!(".{asset_dir_name}.synapse-lock");
+    if candidate.len() <= MAX_LOCK_FILE_NAME_BYTES {
+        parent.join(candidate)
+    } else {
+        parent.join(FALLBACK_LOCK_FILE_NAME)
     }
 }
 
-fn acquire_assets_dir_lock(parent: &Path, asset_dir_name: &str) -> AssetsDirLockEntry {
-    let canonical_parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
-    let key = canonical_parent.join(asset_dir_name);
-    let map = EXPORT_ASSETS_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = map.lock().unwrap_or_else(|err| err.into_inner());
-    let lock = guard
-        .entry(key.clone())
-        .or_insert_with(|| Arc::new(Mutex::new(())))
-        .clone();
-    AssetsDirLockEntry { key, lock }
+/// Exclusive OS-level lock bound to a stable lock file on the target filesystem.
+/// The lock file is intentionally never unlinked on drop so concurrent exporters
+/// always lock the exact same inode and cannot race across delete/recreate.
+struct AssetsDirLock {
+    file: fs::File,
+}
+
+impl Drop for AssetsDirLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn acquire_assets_dir_lock(parent: &Path, asset_dir_name: &str) -> io::Result<AssetsDirLock> {
+    let lock_path = assets_lock_file_path(parent, asset_dir_name);
+    if let Ok(meta) = fs::symlink_metadata(&lock_path)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "export lock path is not a regular file",
+        ));
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    let post_meta = fs::symlink_metadata(&lock_path)?;
+    if post_meta.file_type().is_symlink() || !file.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "export lock path is not a regular file",
+        ));
+    }
+    file.lock()?;
+    Ok(AssetsDirLock { file })
 }
 
 impl Database {
@@ -849,14 +877,18 @@ impl Database {
             .unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent)?;
 
-        // Serialize pre-flight, asset publishing, Markdown publishing, and rollback
-        // per canonical `<stem>.assets` directory across all export entrypoints so a
-        // failing export's rollback can never delete a PNG reused by a succeeding one.
-        let _assets_lock_entry = acquire_assets_dir_lock(parent, &asset_dir_name);
-        let _assets_lock_guard = _assets_lock_entry
-            .lock
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
+        // Acquire a stable OS lock file resolved by the target filesystem before
+        // pre-flight and hold it through staging, asset publishing, Markdown commit,
+        // and any failure rollback. Both separate processes and case-insensitive
+        // aliases (e.g. `shared.md` vs `Shared.md` on APFS/NTFS) serialize on the
+        // exact same lock inode, preventing a failed rollback from deleting a PNG
+        // reused by a succeeding export.
+        let _assets_lock = acquire_assets_dir_lock(parent, &asset_dir_name).map_err(|err| {
+            crate::CoreError::Io(io::Error::new(
+                err.kind(),
+                format!("acquiring export lock failed ({:?})", err.kind()),
+            ))
+        })?;
 
         let final_assets_dir = parent.join(&asset_dir_name);
         let mut assets_dir_existed = false;
@@ -2006,16 +2038,50 @@ mod tests {
         assert_eq!(fs::read_to_string(&dest).unwrap(), "original markdown");
     }
 
-    #[test]
-    fn failed_concurrent_export_rollback_cannot_delete_png_referenced_by_successful_export() {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("synapse.db");
-        let mut db_a = Database::open(&db_path).unwrap();
-        let book_path = dir.path().join("book.pdf");
+    struct PauseAfterPublishThenFailMd {
+        dest: PathBuf,
+        published_tx: Option<std::sync::mpsc::Sender<()>>,
+        release_rx: Option<std::sync::mpsc::Receiver<()>>,
+    }
+    impl ExportFsOps for PauseAfterPublishThenFailMd {
+        fn copy_capture(&mut self, src: &Path, dst: &Path) -> io::Result<()> {
+            fs::copy(src, dst).map(|_| ())
+        }
+        fn publish_asset_no_clobber(&mut self, staged: &Path, target: &Path) -> io::Result<()> {
+            RealExportFsOps.publish_asset_no_clobber(staged, target)?;
+            if let Some(tx) = self.published_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release_rx.take() {
+                let _ = rx.recv();
+            }
+            Ok(())
+        }
+        fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+            if to == self.dest {
+                return Err(io::Error::new(
+                    io::ErrorKind::ReadOnlyFilesystem,
+                    "simulated md publish failure",
+                ));
+            }
+            fs::rename(from, to)
+        }
+        fn remove_file(&mut self, path: &Path) -> io::Result<()> {
+            fs::remove_file(path)
+        }
+        fn remove_dir(&mut self, path: &Path) -> io::Result<()> {
+            fs::remove_dir(path)
+        }
+    }
+
+    fn setup_single_capture_db(dir: &Path) -> (PathBuf, Database, String, String) {
+        let db_path = dir.join("synapse.db");
+        let mut db = Database::open(&db_path).unwrap();
+        let book_path = dir.join("book.pdf");
         fs::write(&book_path, b"%PDF-1.7\n").unwrap();
-        let doc = db_a.register_document(&book_path).unwrap();
-        let nb = db_a.create_notebook("Concurrent Export Study").unwrap();
-        let created = db_a
+        let doc = db.register_document(&book_path).unwrap();
+        let nb = db.create_notebook("Concurrent Export Study").unwrap();
+        let created = db
             .create_excerpt(&CreateExcerptInput {
                 document_id: doc.id.clone(),
                 notebook_id: nb.id.clone(),
@@ -2039,6 +2105,38 @@ mod tests {
                 pos_y: 0.0,
             })
             .unwrap();
+        (db_path, db, nb.id, created.annotation.id)
+    }
+
+    fn assert_markdown_image_refs_valid(
+        export_dir: &Path,
+        md_path: &Path,
+        expected_rel: &str,
+        expected_bytes: &[u8],
+    ) {
+        let md = fs::read_to_string(md_path).unwrap();
+        let image_links: Vec<&str> = md
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix("![Captured excerpt](")
+                    .and_then(|rest| rest.strip_suffix(')'))
+            })
+            .collect();
+        assert_eq!(image_links, vec![expected_rel]);
+        for rel in image_links {
+            let referenced = export_dir.join(rel);
+            assert!(
+                referenced.is_file(),
+                "referenced PNG missing after concurrent rollback: {rel}"
+            );
+            assert_eq!(fs::read(&referenced).unwrap(), expected_bytes);
+        }
+    }
+
+    #[test]
+    fn failed_concurrent_export_rollback_cannot_delete_png_referenced_by_successful_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db_path, db_a, nb_id, annotation_id) = setup_single_capture_db(dir.path());
         let db_b = Database::open(&db_path).unwrap();
 
         let export_dir = tempfile::tempdir().unwrap();
@@ -2047,43 +2145,7 @@ mod tests {
         let (a_published_tx, a_published_rx) = std::sync::mpsc::channel::<()>();
         let (release_a_tx, release_a_rx) = std::sync::mpsc::channel::<()>();
 
-        struct PauseAfterPublishThenFailMd {
-            dest: PathBuf,
-            published_tx: Option<std::sync::mpsc::Sender<()>>,
-            release_rx: Option<std::sync::mpsc::Receiver<()>>,
-        }
-        impl ExportFsOps for PauseAfterPublishThenFailMd {
-            fn copy_capture(&mut self, src: &Path, dst: &Path) -> io::Result<()> {
-                fs::copy(src, dst).map(|_| ())
-            }
-            fn publish_asset_no_clobber(&mut self, staged: &Path, target: &Path) -> io::Result<()> {
-                RealExportFsOps.publish_asset_no_clobber(staged, target)?;
-                if let Some(tx) = self.published_tx.take() {
-                    let _ = tx.send(());
-                }
-                if let Some(rx) = self.release_rx.take() {
-                    let _ = rx.recv();
-                }
-                Ok(())
-            }
-            fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
-                if to == self.dest {
-                    return Err(io::Error::new(
-                        io::ErrorKind::ReadOnlyFilesystem,
-                        "simulated md publish failure",
-                    ));
-                }
-                fs::rename(from, to)
-            }
-            fn remove_file(&mut self, path: &Path) -> io::Result<()> {
-                fs::remove_file(path)
-            }
-            fn remove_dir(&mut self, path: &Path) -> io::Result<()> {
-                fs::remove_dir(path)
-            }
-        }
-
-        let nb_id_a = nb.id.clone();
+        let nb_id_a = nb_id.clone();
         let dest_a = dest.clone();
         let handle_a = std::thread::spawn(move || {
             let mut ops = PauseAfterPublishThenFailMd {
@@ -2101,7 +2163,7 @@ mod tests {
 
         // Start Export B to the exact same destination; serialization must hold B until
         // Export A finishes its failure rollback so A can never delete B's referenced PNG.
-        let nb_id_b = nb.id.clone();
+        let nb_id_b = nb_id.clone();
         let dest_b = dest.clone();
         let (b_done_tx, b_done_rx) = std::sync::mpsc::channel::<()>();
         let handle_b = std::thread::spawn(move || {
@@ -2121,35 +2183,197 @@ mod tests {
         // Release Export A so its Markdown publish fails and rolls back its PNG.
         release_a_tx.send(()).unwrap();
 
-        let res_a = handle_a.join().unwrap();
-        let err_a = res_a.unwrap_err();
+        let err_a = handle_a.join().unwrap().unwrap_err();
         assert_eq!(err_a.code(), "io");
 
         let summary_b = handle_b.join().unwrap().unwrap();
         assert_eq!(summary_b.capture_count, 1);
 
-        // Parse every image link from Export B's Markdown and verify the PNG exists
-        // on disk with the exact expected bytes (no dangling link).
-        let md = fs::read_to_string(&dest).unwrap();
-        let image_links: Vec<&str> = md
-            .lines()
-            .filter_map(|line| {
-                line.strip_prefix("![Captured excerpt](")
-                    .and_then(|rest| rest.strip_suffix(')'))
-            })
-            .collect();
-        assert_eq!(
-            image_links,
-            vec![format!("shared.assets/{}.png", created.annotation.id)]
+        assert_markdown_image_refs_valid(
+            export_dir.path(),
+            &dest,
+            &format!("shared.assets/{annotation_id}.png"),
+            TINY_PNG,
         );
-        for rel in image_links {
-            let referenced = export_dir.path().join(rel);
+    }
+
+    #[test]
+    fn failed_case_alias_export_rollback_cannot_delete_png_referenced_by_successful_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db_path, db_a, nb_id, annotation_id) = setup_single_capture_db(dir.path());
+        let db_b = Database::open(&db_path).unwrap();
+
+        let export_dir = tempfile::tempdir().unwrap();
+        // Probe whether the target filesystem treats case variants as aliases
+        // (true on default macOS APFS/HFS+ and Windows NTFS).
+        let probe_lower = export_dir.path().join("case-alias-probe");
+        let probe_upper = export_dir.path().join("CASE-ALIAS-PROBE");
+        fs::write(&probe_lower, b"probe").unwrap();
+        let fs_is_case_insensitive = probe_upper.exists();
+        fs::remove_file(&probe_lower).unwrap();
+
+        let dest_a = export_dir.path().join("shared.md");
+        let dest_b = export_dir.path().join("Shared.md");
+
+        let (a_published_tx, a_published_rx) = std::sync::mpsc::channel::<()>();
+        let (release_a_tx, release_a_rx) = std::sync::mpsc::channel::<()>();
+
+        let nb_id_a = nb_id.clone();
+        let dest_a_thread = dest_a.clone();
+        let handle_a = std::thread::spawn(move || {
+            let mut ops = PauseAfterPublishThenFailMd {
+                dest: dest_a_thread.clone(),
+                published_tx: Some(a_published_tx),
+                release_rx: Some(release_a_rx),
+            };
+            db_a.export_notebook_markdown_with_ops(&nb_id_a, &dest_a_thread, &mut ops)
+        });
+
+        a_published_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("Export A should publish PNG");
+
+        let nb_id_b = nb_id.clone();
+        let dest_b_thread = dest_b.clone();
+        let (b_done_tx, b_done_rx) = std::sync::mpsc::channel::<()>();
+        let handle_b = std::thread::spawn(move || {
+            let result = db_b.export_notebook_markdown(&nb_id_b, &dest_b_thread);
+            let _ = b_done_tx.send(());
+            result
+        });
+
+        if fs_is_case_insensitive {
             assert!(
-                referenced.is_file(),
-                "referenced PNG missing after concurrent rollback: {rel}"
+                b_done_rx
+                    .recv_timeout(std::time::Duration::from_millis(50))
+                    .is_err(),
+                "Export B (Shared.md) should serialize behind Export A (shared.md) on case-insensitive FS"
             );
-            assert_eq!(fs::read(&referenced).unwrap(), TINY_PNG);
         }
+
+        release_a_tx.send(()).unwrap();
+
+        let err_a = handle_a.join().unwrap().unwrap_err();
+        assert_eq!(err_a.code(), "io");
+
+        let summary_b = handle_b.join().unwrap().unwrap();
+        assert_eq!(summary_b.capture_count, 1);
+
+        assert_markdown_image_refs_valid(
+            export_dir.path(),
+            &dest_b,
+            &format!("Shared.assets/{annotation_id}.png"),
+            TINY_PNG,
+        );
+    }
+
+    const SUBPROCESS_DB_ENV: &str = "SYNAPSE_TEST_EXPORT_SUBPROCESS_DB";
+    const SUBPROCESS_NB_ENV: &str = "SYNAPSE_TEST_EXPORT_SUBPROCESS_NB";
+    const SUBPROCESS_DEST_ENV: &str = "SYNAPSE_TEST_EXPORT_SUBPROCESS_DEST";
+    const SUBPROCESS_READY_ENV: &str = "SYNAPSE_TEST_EXPORT_SUBPROCESS_READY";
+
+    #[test]
+    fn subprocess_export_helper() {
+        let Some(db_path) = std::env::var_os(SUBPROCESS_DB_ENV) else {
+            return;
+        };
+        let nb_id = std::env::var(SUBPROCESS_NB_ENV).expect("missing notebook id env");
+        let dest = PathBuf::from(std::env::var_os(SUBPROCESS_DEST_ENV).expect("missing dest env"));
+        let ready =
+            PathBuf::from(std::env::var_os(SUBPROCESS_READY_ENV).expect("missing ready env"));
+
+        let db = Database::open(Path::new(&db_path)).expect("open db in subprocess");
+        fs::write(&ready, b"ready").expect("write ready marker");
+        let summary = db
+            .export_notebook_markdown(&nb_id, &dest)
+            .expect("subprocess export should succeed");
+        assert_eq!(summary.capture_count, 1);
+    }
+
+    #[test]
+    fn failed_export_in_parent_process_cannot_delete_png_referenced_by_subprocess_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db_path, db_a, nb_id, annotation_id) = setup_single_capture_db(dir.path());
+
+        let export_dir = tempfile::tempdir().unwrap();
+        let dest = export_dir.path().join("shared.md");
+        let ready_marker = dir.path().join("subprocess-ready");
+
+        let (a_published_tx, a_published_rx) = std::sync::mpsc::channel::<()>();
+        let (release_a_tx, release_a_rx) = std::sync::mpsc::channel::<()>();
+
+        let nb_id_a = nb_id.clone();
+        let dest_a = dest.clone();
+        let handle_a = std::thread::spawn(move || {
+            let mut ops = PauseAfterPublishThenFailMd {
+                dest: dest_a.clone(),
+                published_tx: Some(a_published_tx),
+                release_rx: Some(release_a_rx),
+            };
+            db_a.export_notebook_markdown_with_ops(&nb_id_a, &dest_a, &mut ops)
+        });
+
+        a_published_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("Export A should publish PNG");
+
+        // Spawn a genuinely separate OS process exporting to the exact same destination.
+        let current_exe = std::env::current_exe().unwrap();
+        let mut child = std::process::Command::new(current_exe)
+            .args([
+                "--exact",
+                "export::tests::subprocess_export_helper",
+                "--nocapture",
+            ])
+            .env(SUBPROCESS_DB_ENV, &db_path)
+            .env(SUBPROCESS_NB_ENV, &nb_id)
+            .env(SUBPROCESS_DEST_ENV, &dest)
+            .env(SUBPROCESS_READY_ENV, &ready_marker)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn subprocess export");
+
+        // Wait until the subprocess has opened the DB and is about to acquire the lock.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ready_marker.exists() {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("subprocess exited before ready marker with status: {status}");
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for subprocess ready marker"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        // Subprocess B must stay blocked on the OS filesystem lock while Process A holds it.
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "subprocess Export B should serialize behind Process A via the OS lock file"
+        );
+
+        // Release Process A so its Markdown publish fails and rolls back its PNG.
+        release_a_tx.send(()).unwrap();
+
+        let err_a = handle_a.join().unwrap().unwrap_err();
+        assert_eq!(err_a.code(), "io");
+
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "subprocess export failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        assert_markdown_image_refs_valid(
+            export_dir.path(),
+            &dest,
+            &format!("shared.assets/{annotation_id}.png"),
+            TINY_PNG,
+        );
     }
 
     #[test]
