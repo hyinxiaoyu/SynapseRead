@@ -25,7 +25,7 @@ use crate::{CoreError, CoreResult};
 
 pub const UTF8_LABEL: &str = "utf-8";
 pub const DEFAULT_CHUNK_BYTES: usize = 64 * 1024;
-const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
+pub(crate) const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
 const MAX_PRE_CANCELLED_STREAMS: usize = 64;
 
 #[derive(Debug, Default)]
@@ -358,10 +358,39 @@ where
 /// Decodes `reader` into UTF-8 chunks while observing `cancelled` before every
 /// read and delivery step so closing a reader tab halts disk I/O immediately.
 pub fn stream_text_with_cancel<R, F>(
+    reader: R,
+    requested_encoding: Option<&str>,
+    registry: &DecoderRegistry,
+    chunk_bytes: usize,
+    cancelled: &AtomicBool,
+    sink: F,
+) -> CoreResult<u64>
+where
+    R: Read,
+    F: FnMut(TextChunk) -> CoreResult<()>,
+{
+    stream_text_from_offset(
+        reader,
+        requested_encoding,
+        registry,
+        chunk_bytes,
+        0,
+        0,
+        true,
+        cancelled,
+        sink,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stream_text_from_offset<R, F>(
     mut reader: R,
     requested_encoding: Option<&str>,
     registry: &DecoderRegistry,
     chunk_bytes: usize,
+    start_offset: u64,
+    start_line_index: u64,
+    strip_bom: bool,
     cancelled: &AtomicBool,
     mut sink: F,
 ) -> CoreResult<u64>
@@ -380,9 +409,9 @@ where
     let mut decoder = service.new_stream();
 
     let mut seq = 0_u64;
-    let mut offset = 0_u64;
-    let mut line_index = 0_u64;
-    let mut at_start = true;
+    let mut offset = start_offset;
+    let mut line_index = start_line_index;
+    let mut at_start = strip_bom;
 
     loop {
         if cancelled.load(Ordering::Acquire) {

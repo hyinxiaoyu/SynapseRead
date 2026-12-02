@@ -11,5 +11,6 @@ pub mod error;
 pub mod export;
 pub mod fs_reader;
 pub mod library;
+pub mod text_window;
 
 pub use error::{CoreError, CoreResult};

@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use synapse_core::CoreResult;
 use synapse_core::db::Database;
 use synapse_core::fs_reader::{DecoderRegistry, StreamCancellationRegistry};
+use synapse_core::text_window::TextWindowSessionRegistry;
 
 use crate::commands::lan::LanState;
 use crate::error::IpcError;
@@ -14,6 +15,8 @@ pub struct AppState {
     pub decoders: Arc<DecoderRegistry>,
     /// Shared registry for cancelling closed-tab TXT streams immediately.
     pub streams: Arc<StreamCancellationRegistry>,
+    /// Sparse-indexed sessions for multi-GB TXT files.
+    pub text_windows: Arc<TextWindowSessionRegistry>,
     /// Rust-owned LAN sync sharing/import runtime state (ADR 0008).
     pub lan: Arc<LanState>,
 }
@@ -28,6 +31,7 @@ impl AppState {
             database: Arc::new(Mutex::new(Database::open(database_path)?)),
             decoders: Arc::new(DecoderRegistry::default()),
             streams: Arc::new(StreamCancellationRegistry::default()),
+            text_windows: Arc::new(TextWindowSessionRegistry::default()),
             lan: Arc::new(lan),
         })
     }

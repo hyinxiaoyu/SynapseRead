@@ -10,6 +10,7 @@ import {
   type MemoryLanTestController,
 } from '@/lib/backend/memoryLanPeer';
 import { DEFAULT_CHUNK_BYTES, streamUtf8Lossy } from '@/lib/backend/memoryTextStream';
+import { TxtTextModel } from '@/features/reader/txt/textModel';
 import type { StudyBackend } from '@/lib/backend/types';
 
 export type {
@@ -61,8 +62,10 @@ import {
   type ReadingPreferences,
   type RestoredCard,
   type RestoredEdge,
+  type SourceSpan,
   type StudyDocument,
   type StudyNotebook,
+  type TextWindowRow,
   type WorkspacePaneLayout,
   type WorkspaceSession,
 } from '@/types/domain';
@@ -187,6 +190,8 @@ export interface MemoryBackendOptions {
   library?: Record<string, MemoryFile>;
   /** Text stream chunk size, so tests can vary where chunks split. */
   chunkBytes?: number;
+  /** Threshold above which `openTextWindowSession` activates windowed TXT mode. */
+  largeTextThresholdBytes?: number;
   /** Optional deterministic fake LAN peer configuration for tests and `pnpm dev:web`. */
   lanPeer?: MemoryLanPeerOptions;
   /**
@@ -262,6 +267,7 @@ export function createMemoryBackend(options: MemoryBackendOptions = {}): StudyBa
 export function createMemoryBackendWithPreview({
   library = PREVIEW_LIBRARY,
   chunkBytes = DEFAULT_CHUNK_BYTES,
+  largeTextThresholdBytes = 32 * 1024 * 1024,
   lanPeer,
   onExportMarkdown,
 }: MemoryBackendOptions = {}): MemoryBackendWithPreview {
@@ -274,6 +280,10 @@ export function createMemoryBackendWithPreview({
   const nodes = new Map<string, MindMapNode>();
   const edges = new Map<string, MindMapEdge>();
   const captures = new Map<string, string>();
+  const textWindowSessions = new Map<
+    string,
+    { model: TxtTextModel; totalBytes: number; hasBom: boolean }
+  >();
   /** Deleted this session, with the cards that cited them, until restored. */
   const deletedAnnotations = new Map<string, { annotation: Annotation; cardIds: string[] }>();
   /** Deleted cards this session, with nodes, edges, and re-rooted children, until restored. */
@@ -1595,6 +1605,192 @@ export function createMemoryBackendWithPreview({
       const bytes = await readFile(document.filePath);
       if (signal?.aborted) return 0;
       return streamUtf8Lossy(bytes, chunkBytes, onChunk, signal);
+    },
+
+    async openTextWindowSession(documentId, encoding, signal) {
+      const document = require(documents, documentId, 'document');
+      if (signal?.aborted) throw fail('stream_cancelled', 'stream cancelled by consumer');
+      const bytes = await readFile(document.filePath);
+      if (signal?.aborted) throw fail('stream_cancelled', 'stream cancelled by consumer');
+      if (bytes.length <= largeTextThresholdBytes) return null;
+      if (encoding !== null && !/^\s*utf-?8\s*$/i.test(encoding)) {
+        throw fail('unsupported_encoding', `unsupported text encoding: ${encoding}`);
+      }
+
+      const model = new TxtTextModel();
+      await streamUtf8Lossy(bytes, chunkBytes, (chunk) => model.append(chunk), signal);
+      if (signal?.aborted) throw fail('stream_cancelled', 'stream cancelled by consumer');
+
+      const hasBom =
+        bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
+      const sessionId = `mem-txt-win-${crypto.randomUUID()}`;
+      textWindowSessions.set(sessionId, { model, totalBytes: bytes.length, hasBom });
+
+      const lastRow = Math.max(model.rowCount - 1, 0);
+      const lastLine = model.cursorAnchorForRow(lastRow)?.lineIndex ?? 0;
+      return {
+        sessionId,
+        encoding: 'utf-8',
+        totalBytes: bytes.length,
+        totalRows: model.rowCount,
+        totalLines: lastLine + 1,
+        hadReplacements: model.hadReplacements,
+        headings: model.headings.map((h) => ({
+          row: h.row,
+          startByte: h.startByte,
+          label: h.label,
+          level: h.level,
+          joined: h.joined,
+        })),
+      };
+    },
+
+    async readTextWindow(sessionId, startRow, rowCount) {
+      const session = textWindowSessions.get(sessionId);
+      if (!session) throw fail('not_found', `text_window_session not found: ${sessionId}`);
+      const { model, hasBom } = session;
+      const clampedStart = Math.max(0, Math.min(startRow, model.rowCount));
+      const endRow = Math.min(clampedStart + Math.max(0, rowCount), model.rowCount);
+      const rows: TextWindowRow[] = [];
+      const encoder = new TextEncoder();
+
+      if (!model.hadReplacements) {
+        let curByte =
+          clampedStart === 0
+            ? hasBom
+              ? 3
+              : 0
+            : model.sourceOffsetAt(model.rowStart(clampedStart));
+        let curLine =
+          clampedStart === 0 ? 0 : (model.cursorAnchorForRow(clampedStart)?.lineIndex ?? 0);
+
+        for (let rowIndex = clampedStart; rowIndex < endRow; rowIndex += 1) {
+          const startUnit = model.rowStart(rowIndex);
+          const nextRowUnit = model.rowStart(rowIndex + 1);
+          const raw = model.slice(startUnit, nextRowUnit);
+          const hasNewline = raw.endsWith('\n');
+          const text = hasNewline ? raw.slice(0, raw.endsWith('\r\n') ? -2 : -1) : raw;
+          const rawUtf8Len = encoder.encode(raw).length;
+          const startByteOffset = rowIndex === 0 && hasBom ? 0 : curByte;
+          const endByteOffset = curByte + rawUtf8Len;
+          const lineIndex = nextRowUnit > startUnit ? curLine : Math.max(0, curLine - 1);
+          const sourceSpans: SourceSpan[] = [];
+          if (rowIndex === 0 && hasBom) {
+            sourceSpans.push({ textOffset: 0, textLen: 0, sourceLen: 3 });
+          }
+          rows.push({
+            rowIndex,
+            lineIndex,
+            startByteOffset,
+            endByteOffset,
+            text,
+            hadReplacements: false,
+            sourceSpans,
+          });
+          curByte = endByteOffset;
+          if (hasNewline) curLine += 1;
+        }
+        return { startRow: clampedStart, totalRows: model.rowCount, rows };
+      }
+
+      for (let rowIndex = clampedStart; rowIndex < endRow; rowIndex += 1) {
+        const startUnit = model.rowStart(rowIndex);
+        const nextRowUnit = model.rowStart(rowIndex + 1);
+        const text = model.rowText(rowIndex);
+        const startByteOffset = rowIndex === 0 && hasBom ? 0 : model.sourceOffsetAt(startUnit);
+        const endByteOffset = model.sourceOffsetAt(nextRowUnit);
+        const lineIndex =
+          model.cursorAnchorForRow(rowIndex)?.lineIndex ??
+          (rowIndex === 0 ? 0 : (rows[rows.length - 1]?.lineIndex ?? 0));
+        const sourceSpans: SourceSpan[] = [];
+        let rowHadReplacements = false;
+        if (rowIndex === 0 && hasBom) {
+          sourceSpans.push({ textOffset: 0, textLen: 0, sourceLen: 3 });
+        }
+        let utf8Offset = 0;
+        let unitPos = 0;
+        while (unitPos < text.length) {
+          const cp = text.codePointAt(unitPos) ?? 0;
+          const unitLen = cp > 0xffff ? 2 : 1;
+          const ch = text.slice(unitPos, unitPos + unitLen);
+          const chUtf8 = encoder.encode(ch).length;
+          const b0 = model.sourceOffsetAt(startUnit + unitPos);
+          const b1 = model.sourceOffsetAt(startUnit + unitPos + unitLen);
+          const srcLen = b1 - b0;
+          if (srcLen !== chUtf8) {
+            sourceSpans.push({ textOffset: utf8Offset, textLen: chUtf8, sourceLen: srcLen });
+            rowHadReplacements = true;
+          }
+          utf8Offset += chUtf8;
+          unitPos += unitLen;
+        }
+        rows.push({
+          rowIndex,
+          lineIndex,
+          startByteOffset,
+          endByteOffset,
+          text,
+          hadReplacements: rowHadReplacements,
+          sourceSpans,
+        });
+      }
+      return { startRow: clampedStart, totalRows: model.rowCount, rows };
+    },
+
+    async resolveTextWindowOffset(sessionId, byteOffset) {
+      const session = textWindowSessions.get(sessionId);
+      if (!session) throw fail('not_found', `text_window_session not found: ${sessionId}`);
+      const { model } = session;
+      const clamped = Math.max(0, Math.min(byteOffset, model.loadedBytes));
+      const unit = model.unitAtSourceOffset(clamped, 'down') ?? 0;
+      const rowIndex = model.rowAtUnit(unit);
+      const anchor = model.cursorAnchorForRow(rowIndex);
+      return {
+        rowIndex,
+        lineIndex: anchor?.lineIndex ?? 0,
+        startByteOffset: model.sourceOffsetAt(model.rowStart(rowIndex)),
+        endByteOffset: model.sourceOffsetAt(model.rowStart(rowIndex + 1)),
+      };
+    },
+
+    async readTextWindowSlice(sessionId, startByte, endByte) {
+      const session = textWindowSessions.get(sessionId);
+      if (!session) throw fail('not_found', `text_window_session not found: ${sessionId}`);
+      const { model } = session;
+      const startUnit = model.unitAtSourceOffset(startByte, 'down');
+      const endUnit = model.unitAtSourceOffset(endByte, 'up');
+      if (startUnit === null || endUnit === null || endUnit <= startUnit) return '';
+      return model.slice(startUnit, endUnit);
+    },
+
+    async searchTextWindow(sessionId, query, options, signal) {
+      const session = textWindowSessions.get(sessionId);
+      if (!session) throw fail('not_found', `text_window_session not found: ${sessionId}`);
+      if (signal?.aborted) return { matches: [], truncated: false };
+      const limit = options.maxMatches ?? 2000;
+      const all = session.model.search(query, {
+        caseSensitive: options.caseSensitive,
+        wholeWord: options.wholeWord,
+        matchDiacritics: true,
+      });
+      const truncated = all.length > limit;
+      return {
+        matches: all.slice(0, limit).map((m) => ({
+          id: m.id,
+          anchor: m.anchor,
+          rowIndex: m.rowIndex,
+          lineNumber: m.lineNumber,
+          locationLabel: m.locationLabel,
+          contextBefore: m.contextBefore,
+          matchText: m.matchText,
+          contextAfter: m.contextAfter,
+        })),
+        truncated,
+      };
+    },
+
+    async closeTextWindowSession(sessionId) {
+      return textWindowSessions.delete(sessionId);
     },
 
     ...lanAdapter,

@@ -1718,6 +1718,49 @@ export function createStudySyncStore(backend: StudyBackend) {
         loadDocumentSource: (document) => backend.loadDocumentSource(document),
         readTextStream: (documentId, encoding, onChunk, signal) =>
           backend.readTextStream(documentId, encoding, onChunk, signal),
+        ...(backend.openTextWindowSession
+          ? {
+              openTextWindowSession: (
+                documentId: string,
+                encoding: string | null,
+                signal?: AbortSignal,
+              ) => backend.openTextWindowSession!(documentId, encoding, signal),
+            }
+          : {}),
+        ...(backend.readTextWindow
+          ? {
+              readTextWindow: (sessionId: string, startRow: number, rowCount: number) =>
+                backend.readTextWindow!(sessionId, startRow, rowCount),
+            }
+          : {}),
+        ...(backend.resolveTextWindowOffset
+          ? {
+              resolveTextWindowOffset: (sessionId: string, byteOffset: number) =>
+                backend.resolveTextWindowOffset!(sessionId, byteOffset),
+            }
+          : {}),
+        ...(backend.readTextWindowSlice
+          ? {
+              readTextWindowSlice: (sessionId: string, startByte: number, endByte: number) =>
+                backend.readTextWindowSlice!(sessionId, startByte, endByte),
+            }
+          : {}),
+        ...(backend.searchTextWindow
+          ? {
+              searchTextWindow: (
+                sessionId: string,
+                query: string,
+                options: { caseSensitive: boolean; wholeWord: boolean; maxMatches?: number },
+                signal?: AbortSignal,
+              ) => backend.searchTextWindow!(sessionId, query, options, signal),
+            }
+          : {}),
+        ...(backend.closeTextWindowSession
+          ? {
+              closeTextWindowSession: (sessionId: string) =>
+                backend.closeTextWindowSession!(sessionId),
+            }
+          : {}),
       },
       documents: [],
       documentSourceStatuses: {},

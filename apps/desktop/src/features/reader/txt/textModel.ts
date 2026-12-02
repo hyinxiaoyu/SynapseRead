@@ -5,6 +5,7 @@ import {
   findSearchMatches,
 } from '@/features/reader/DocumentSearch';
 import { HeadingScanner, type HeadingLevel } from '@/features/reader/txt/headings';
+import type { TxtReaderModelBase } from '@/features/reader/txt/windowedTextModel';
 import type { SourceSpan, TextChunk, TxtAnchor } from '@/types/domain';
 
 /** A chapter heading found in the text (#52). */
@@ -78,7 +79,8 @@ function lastAtOrBefore<T>(items: readonly T[], value: number, key: (item: T) =>
  * which is what DOM selections report. This class is the only place units and
  * source bytes convert into each other: see `docs/adr/0002-txt-anchor-drift.md`.
  */
-export class TxtTextModel {
+export class TxtTextModel implements TxtReaderModelBase {
+  readonly kind = 'stream' as const;
   private readonly chunks: ModelChunk[] = [];
   private readonly rowStarts: number[] = [0];
   private units = 0;

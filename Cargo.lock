@@ -3138,7 +3138,7 @@ dependencies = [
 
 [[package]]
 name = "synapse-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.23.1",
  "rusqlite",
@@ -3152,7 +3152,7 @@ dependencies = [
 
 [[package]]
 name = "synapse-lan"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -3172,7 +3172,7 @@ dependencies = [
 
 [[package]]
 name = "synapseread-desktop"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "muda",
  "serde",

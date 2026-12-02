@@ -5,7 +5,7 @@ import {
 } from '@/features/reader/anchorVerification';
 import { findSearchMatches } from '@/features/reader/searchText';
 import { headingIndexAt } from '@/features/reader/txt/chapters';
-import type { TxtTextModel } from '@/features/reader/txt/textModel';
+import type { TxtReaderModel } from '@/features/reader/txt/windowedTextModel';
 import { formatLocationWithSuffix } from '@/lib/sourceAttribution';
 import type {
   AnchorVerificationStatus,
@@ -23,44 +23,49 @@ const asTxtAnchor = (anchor: { format: string } | null | undefined): TxtAnchor |
  * `sourceFileHash` differs from `documentFileHash` (#181).
  */
 export function verifyTxtAnnotation(
-  model: TxtTextModel,
+  model: TxtReaderModel,
   documentFileHash: string,
   annotation: Annotation,
+  offWindowText?: string,
 ): AnchorVerificationStatus {
   if (!needsHashVerification(annotation.sourceFileHash, documentFileHash)) {
     return 'matched';
   }
   const anchor = asTxtAnchor(annotation.anchor);
   if (!anchor) return 'needs_review';
-  const range = model.rangeFor(anchor);
-  if (!range) {
-    return model.complete ? 'needs_review' : 'checking';
-  }
   if (!annotation.excerptText || annotation.excerptText.trim() === '') {
     return 'needs_review';
+  }
+  const range = model.rangeFor(anchor);
+  if (!range) {
+    if (model.kind === 'windowed') {
+      if (anchor.endByteOffset > model.loadedBytes) return 'needs_review';
+      if (offWindowText === undefined) return 'checking';
+      return doesTxtExcerptMatch(offWindowText, annotation.excerptText)
+        ? 'matched'
+        : 'needs_review';
+    }
+    return model.complete ? 'needs_review' : 'checking';
   }
   const currentText = model.slice(range.startUnit, range.endUnit);
   return doesTxtExcerptMatch(currentText, annotation.excerptText) ? 'matched' : 'needs_review';
 }
 
 /**
- * Verifies a TXT bookmark against the loaded `TxtTextModel` when its
+ * Verifies a TXT bookmark against the loaded model when its
  * `sourceFileHash` differs from `documentFileHash` (#181).
  */
 export function verifyTxtBookmark(
-  model: TxtTextModel,
+  model: TxtReaderModel,
   documentFileHash: string,
   bookmark: Bookmark,
+  offWindowLineText?: string,
 ): AnchorVerificationStatus {
   if (!needsHashVerification(bookmark.sourceFileHash, documentFileHash)) {
     return 'matched';
   }
   const anchor = asTxtAnchor(bookmark.anchor);
   if (!anchor) return 'needs_review';
-  const range = model.rangeFor(anchor);
-  if (!range) {
-    return model.complete ? 'needs_review' : 'checking';
-  }
   const separatorIndex = bookmark.label.indexOf(' · ');
   if (separatorIndex === -1) {
     // Plain "Line N" bookmark carries no passage snippet to prove the line stayed the same.
@@ -68,7 +73,20 @@ export function verifyTxtBookmark(
   }
   const savedSnippet = bookmark.label.slice(separatorIndex + 3).trim();
   if (!savedSnippet) return 'needs_review';
-  const currentLine = model.rowText(model.rowAtUnit(range.startUnit)).trim();
+
+  const range = model.rangeFor(anchor);
+  let currentLine: string;
+  if (!range) {
+    if (model.kind === 'windowed') {
+      if (anchor.endByteOffset > model.loadedBytes) return 'needs_review';
+      if (offWindowLineText === undefined) return 'checking';
+      currentLine = offWindowLineText.trim();
+    } else {
+      return model.complete ? 'needs_review' : 'checking';
+    }
+  } else {
+    currentLine = model.rowText(model.rowAtUnit(range.startUnit)).trim();
+  }
   if (savedSnippet.endsWith('…')) {
     const prefix = savedSnippet.slice(0, -1);
     return prefix.length > 0 && currentLine.startsWith(prefix) ? 'matched' : 'needs_review';
@@ -82,11 +100,13 @@ export function verifyTxtBookmark(
  * offsets derived from `TxtTextModel` (ADR 0002, #181).
  */
 export function findTxtReanchorSuggestion(
-  model: TxtTextModel,
+  model: TxtReaderModel,
   anchor: TxtAnchor,
   excerptText: string | null,
 ): ReanchorSuggestion | null {
-  if (!model.complete || !excerptText || excerptText.trim() === '') return null;
+  if (model.kind === 'windowed' || !model.complete || !excerptText || excerptText.trim() === '') {
+    return null;
+  }
   const fullText = model.slice(0, model.rowStart(model.rowCount));
   if (fullText.length === 0) return null;
 

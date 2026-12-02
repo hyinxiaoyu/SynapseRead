@@ -304,6 +304,89 @@ fn cancel_text_stream_halts_closed_tab_stream_over_ipc() {
 }
 
 #[test]
+fn text_window_session_ipc_enforces_scope_encoding_cancellation_and_threshold() {
+    let h = Harness::new();
+    let doc = h.register("small.txt", "hello world");
+
+    // Small files return null so callers keep using the streaming path.
+    let small = h.ok(
+        "open_text_window_session",
+        json!({ "documentId": doc["id"], "encoding": null, "streamId": null }),
+    );
+    assert_eq!(small, json!(null));
+
+    // Unregistered paths are rejected (ADR 0001).
+    let secret = h.dir.path().join("unregistered.txt");
+    std::fs::write(&secret, "secret").unwrap();
+    let err = h
+        .call(
+            "open_text_window_session",
+            json!({ "documentId": secret, "encoding": null, "streamId": null }),
+        )
+        .unwrap_err();
+    assert_eq!(err["code"], "not_found");
+
+    // Unsupported encodings still error cleanly.
+    let enc_err = h
+        .call(
+            "open_text_window_session",
+            json!({ "documentId": doc["id"], "encoding": "gbk", "streamId": null }),
+        )
+        .unwrap_err();
+    assert_eq!(enc_err["code"], "unsupported_encoding");
+
+    // Pre-cancelled streamId cancels before indexing.
+    h.ok(
+        "cancel_text_stream",
+        json!({ "streamId": "win-cancelled-1" }),
+    );
+    let cancel_err = h
+        .call(
+            "open_text_window_session",
+            json!({ "documentId": doc["id"], "encoding": null, "streamId": "win-cancelled-1" }),
+        )
+        .unwrap_err();
+    assert_eq!(cancel_err["code"], "stream_cancelled");
+
+    // Unknown session id returns not_found on read/resolve/search/slice, and false on close.
+    for (cmd, args) in [
+        (
+            "read_text_window",
+            json!({ "sessionId": "missing", "startRow": 0, "rowCount": 10 }),
+        ),
+        (
+            "resolve_text_window_offset",
+            json!({ "sessionId": "missing", "byteOffset": 0 }),
+        ),
+        (
+            "read_text_window_slice",
+            json!({ "sessionId": "missing", "startByte": 0, "endByte": 5 }),
+        ),
+        (
+            "search_text_window",
+            json!({
+                "sessionId": "missing",
+                "query": "hello",
+                "caseSensitive": false,
+                "wholeWord": false,
+                "maxMatches": null,
+                "searchId": null
+            }),
+        ),
+    ] {
+        let missing_err = h.call(cmd, args).unwrap_err();
+        assert_eq!(missing_err["code"], "not_found", "{cmd}");
+    }
+    assert_eq!(
+        h.ok(
+            "close_text_window_session",
+            json!({ "sessionId": "missing" })
+        ),
+        json!(false)
+    );
+}
+
+#[test]
 fn the_webview_cannot_register_a_path() {
     let h = Harness::new();
     let secret = h.dir.path().join("secret.txt");

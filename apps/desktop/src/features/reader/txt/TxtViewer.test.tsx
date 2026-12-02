@@ -2847,4 +2847,58 @@ describe('TxtViewer', () => {
       view3.unmount();
     });
   });
+
+  describe('windowed multi-GB TXT mode', () => {
+    it('opens large files in windowed mode, jumps via Go To and Search across windows, and closes the session on unmount', async () => {
+      const lines: string[] = ['Chapter 1: Beginning'];
+      for (let i = 2; i <= 6000; i += 1) {
+        if (i === 5500) {
+          lines.push('Line 5500: distant needle-target inside second window');
+        } else {
+          lines.push(`Line ${i}: filler prose for windowed virtualization`);
+        }
+      }
+      const bytes = new TextEncoder().encode(lines.join('\n'));
+      const backend = createMemoryBackend({
+        library: { '/books/huge.txt': bytes },
+        largeTextThresholdBytes: 512,
+      });
+      const closeSpy = vi.spyOn(backend, 'closeTextWindowSession');
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      await store.getState().openDocument();
+      const documentId = store.getState().activeDocumentId as string;
+
+      const view = render(<Harness store={store} documentId={documentId} />);
+      await segmentWith('Chapter 1: Beginning');
+
+      const readout = await screen.findByTestId('reader-footer-readout');
+      await waitFor(() => expect(readout).toHaveTextContent('Line 1 of 6000'));
+
+      // Jump past TXT_WINDOW_SIZE (4000) via Go To.
+      const goToInput = screen.getByTestId('go-to-input');
+      fireEvent.change(goToInput, { target: { value: '5500' } });
+      fireEvent.keyDown(goToInput, { key: 'Enter', code: 'Enter' });
+
+      await waitFor(() => expect(readout).toHaveTextContent('Line 5500 of 6000'));
+      await segmentWith('distant needle-target');
+
+      // Back chip returns to window 0 (Line 1).
+      const backButton = await screen.findByTestId('reader-back-chip');
+      expect(backButton).toHaveTextContent('Back to line 1');
+      fireEvent.click(backButton);
+      await segmentWith('Chapter 1: Beginning');
+
+      // Search finds the distant line across the full session and jumps there.
+      const searchInput = screen.getByTestId('search-input');
+      fireEvent.change(searchInput, { target: { value: 'needle-target' } });
+      await waitFor(() => {
+        expect(screen.getByTestId('search-status')).toHaveTextContent('1 of 1');
+      });
+      await segmentWith('needle-target');
+
+      view.unmount();
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+    });
+  });
 });
