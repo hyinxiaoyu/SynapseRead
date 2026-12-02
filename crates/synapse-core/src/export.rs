@@ -11,13 +11,15 @@
 //! data (including user-added files or nested folders inside `<stem>.assets/`)
 //! on both successful overwrites and failed exports, we use a non-destructive
 //! staged commit sequence:
-//! 1. Acquire an exclusive OS file lock (`std::fs::File::lock`) on a stable lock
-//!    file resolved directly by the target filesystem (`<parent>/.<stem>.assets.synapse-lock`,
-//!    never unlinked on release so concurrent exporters never race across
-//!    unlinked/recreated inodes). Because the target filesystem resolves the lock
-//!    path, both separate processes and case-insensitive aliases (`shared.md` vs
-//!    `Shared.md` on APFS/NTFS) serialize on the same lock from pre-flight through
-//!    Markdown commit or rollback.
+//! 1. When capture PNGs will be exported, acquire an exclusive OS file lock
+//!    (`std::fs::File::lock`) on a single stable short lock file in the target
+//!    directory (`<parent>/.synapse-assets.lock`, never unlinked on release so
+//!    concurrent exporters never race across unlinked/recreated inodes). Using a
+//!    single fixed short filename on the target filesystem guarantees separate
+//!    processes, case-insensitive aliases (`shared.md` vs `Shared.md`), and
+//!    Unicode normalization aliases (NFC `é` vs NFD `e\u{0301}` of any length)
+//!    all serialize on the exact same lock from pre-flight through Markdown
+//!    commit or rollback. Exports without capture PNGs skip creating a lock file.
 //! 2. Pre-flight check `<stem>.assets/` via `symlink_metadata`: refuse symbolic
 //!    links or non-directory entries before writing anything.
 //! 3. Stage all referenced capture PNGs into a unique sibling directory
@@ -788,17 +790,11 @@ fn format_publish_error(
     }
 }
 
-const MAX_LOCK_FILE_NAME_BYTES: usize = 250;
-const FALLBACK_LOCK_FILE_NAME: &str = ".synapse-export.lock";
-
-fn assets_lock_file_path(parent: &Path, asset_dir_name: &str) -> PathBuf {
-    let candidate = format!(".{asset_dir_name}.synapse-lock");
-    if candidate.len() <= MAX_LOCK_FILE_NAME_BYTES {
-        parent.join(candidate)
-    } else {
-        parent.join(FALLBACK_LOCK_FILE_NAME)
-    }
-}
+/// Single uniform short lock filename in the target export directory.
+/// Avoiding per-stem length thresholds ensures case aliases and Unicode
+/// normalization aliases (e.g., NFC vs NFD near NAME_MAX) always map to the
+/// exact same lock file on the target filesystem.
+const ASSETS_LOCK_FILE_NAME: &str = ".synapse-assets.lock";
 
 /// Exclusive OS-level lock bound to a stable lock file on the target filesystem.
 /// The lock file is intentionally never unlinked on drop so concurrent exporters
@@ -813,8 +809,8 @@ impl Drop for AssetsDirLock {
     }
 }
 
-fn acquire_assets_dir_lock(parent: &Path, asset_dir_name: &str) -> io::Result<AssetsDirLock> {
-    let lock_path = assets_lock_file_path(parent, asset_dir_name);
+fn acquire_assets_dir_lock(parent: &Path) -> io::Result<AssetsDirLock> {
+    let lock_path = parent.join(ASSETS_LOCK_FILE_NAME);
     if let Ok(meta) = fs::symlink_metadata(&lock_path)
         && (meta.file_type().is_symlink() || !meta.file_type().is_file())
     {
@@ -877,18 +873,21 @@ impl Database {
             .unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent)?;
 
-        // Acquire a stable OS lock file resolved by the target filesystem before
-        // pre-flight and hold it through staging, asset publishing, Markdown commit,
-        // and any failure rollback. Both separate processes and case-insensitive
-        // aliases (e.g. `shared.md` vs `Shared.md` on APFS/NTFS) serialize on the
-        // exact same lock inode, preventing a failed rollback from deleting a PNG
-        // reused by a succeeding export.
-        let _assets_lock = acquire_assets_dir_lock(parent, &asset_dir_name).map_err(|err| {
-            crate::CoreError::Io(io::Error::new(
-                err.kind(),
-                format!("acquiring export lock failed ({:?})", err.kind()),
-            ))
-        })?;
+        let has_captures_to_export = !rendered.captures.is_empty() && self.captures.is_some();
+
+        // Only create/acquire the assets lock file when this export will actually
+        // pre-flight or publish capture PNGs, so text-only and missing-capture
+        // exports leave only the user's chosen Markdown file (#187).
+        let _assets_lock = if has_captures_to_export {
+            Some(acquire_assets_dir_lock(parent).map_err(|err| {
+                crate::CoreError::Io(io::Error::new(
+                    err.kind(),
+                    format!("acquiring export lock failed ({:?})", err.kind()),
+                ))
+            })?)
+        } else {
+            None
+        };
 
         let final_assets_dir = parent.join(&asset_dir_name);
         let mut assets_dir_existed = false;
@@ -900,9 +899,7 @@ impl Database {
         let _staged_assets_guard: Option<TempDirGuard>;
         let mut staged_assets: Vec<StagedAsset> = Vec::new();
 
-        if !rendered.captures.is_empty()
-            && let Some(store) = self.captures.as_ref()
-        {
+        if has_captures_to_export && let Some(store) = self.captures.as_ref() {
             assets_dir_existed = inspect_assets_dir(&final_assets_dir)?;
             let guard = create_unique_temp_dir(parent, "synapse-export-assets")?;
             for capture in &rendered.captures {
@@ -2373,6 +2370,204 @@ mod tests {
             &dest,
             &format!("shared.assets/{annotation_id}.png"),
             TINY_PNG,
+        );
+    }
+
+    fn percent_decode_utf8(input: &str) -> String {
+        let bytes = input.as_bytes();
+        let mut decoded = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap();
+                decoded.push(u8::from_str_radix(hex, 16).unwrap());
+                i += 3;
+            } else {
+                decoded.push(bytes[i]);
+                i += 1;
+            }
+        }
+        String::from_utf8(decoded).unwrap()
+    }
+
+    #[test]
+    fn failed_unicode_alias_export_rollback_cannot_delete_png_referenced_by_successful_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db_path, db_a, nb_id, annotation_id) = setup_single_capture_db(dir.path());
+        let db_b = Database::open(&db_path).unwrap();
+
+        let export_dir = tempfile::tempdir().unwrap();
+        // Precomposed (NFC) `é` vs decomposed (NFD) `e + U+0301` whose old
+        // per-stem lock candidates measured 247 vs 252 bytes across the 250-byte
+        // threshold. Both must serialize on the exact same short lock file.
+        let nfc_stem = format!("{}{}", "a".repeat(216), "\u{00E9}".repeat(5));
+        let nfd_stem = format!("{}{}", "a".repeat(216), "e\u{0301}".repeat(5));
+        assert_eq!(format!(".{nfc_stem}.assets.synapse-lock").len(), 247);
+        assert_eq!(format!(".{nfd_stem}.assets.synapse-lock").len(), 252);
+
+        let dest_a = export_dir.path().join(format!("{nfc_stem}.md"));
+        let dest_b = export_dir.path().join(format!("{nfd_stem}.md"));
+
+        let (a_published_tx, a_published_rx) = std::sync::mpsc::channel::<()>();
+        let (release_a_tx, release_a_rx) = std::sync::mpsc::channel::<()>();
+
+        let nb_id_a = nb_id.clone();
+        let dest_a_thread = dest_a.clone();
+        let handle_a = std::thread::spawn(move || {
+            let mut ops = PauseAfterPublishThenFailMd {
+                dest: dest_a_thread.clone(),
+                published_tx: Some(a_published_tx),
+                release_rx: Some(release_a_rx),
+            };
+            db_a.export_notebook_markdown_with_ops(&nb_id_a, &dest_a_thread, &mut ops)
+        });
+
+        a_published_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("Export A should publish PNG");
+
+        let nb_id_b = nb_id.clone();
+        let dest_b_thread = dest_b.clone();
+        let (b_done_tx, b_done_rx) = std::sync::mpsc::channel::<()>();
+        let handle_b = std::thread::spawn(move || {
+            let result = db_b.export_notebook_markdown(&nb_id_b, &dest_b_thread);
+            let _ = b_done_tx.send(());
+            result
+        });
+
+        assert!(
+            b_done_rx
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err(),
+            "Export B (NFD alias) should serialize behind Export A (NFC alias)"
+        );
+
+        release_a_tx.send(()).unwrap();
+
+        let err_a = handle_a.join().unwrap().unwrap_err();
+        assert_eq!(err_a.code(), "io");
+
+        let summary_b = handle_b.join().unwrap().unwrap();
+        assert_eq!(summary_b.capture_count, 1);
+
+        let md = fs::read_to_string(&dest_b).unwrap();
+        let encoded_links: Vec<&str> = md
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix("![Captured excerpt](")
+                    .and_then(|rest| rest.strip_suffix(')'))
+            })
+            .collect();
+        let expected_encoded = format!(
+            "{}/{}.png",
+            encode_uri_path_segment(&format!("{nfd_stem}.assets")),
+            encode_uri_path_segment(&annotation_id)
+        );
+        assert_eq!(encoded_links, vec![expected_encoded.as_str()]);
+
+        for encoded_rel in encoded_links {
+            let mut referenced = export_dir.path().to_path_buf();
+            for segment in encoded_rel.split('/') {
+                referenced.push(percent_decode_utf8(segment));
+            }
+            assert!(
+                referenced.is_file(),
+                "referenced PNG missing after NFC/NFD concurrent rollback"
+            );
+            assert_eq!(fs::read(&referenced).unwrap(), TINY_PNG);
+        }
+    }
+
+    #[test]
+    fn no_capture_and_missing_capture_exports_leave_only_markdown_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("synapse.db")).unwrap();
+        let book_path = dir.path().join("book.pdf");
+        fs::write(&book_path, b"%PDF-1.7\n").unwrap();
+        let doc = db.register_document(&book_path).unwrap();
+
+        // 1. Pure text notebook (cards + text excerpt, no captures).
+        let text_nb = db.create_notebook("Text Only Study").unwrap();
+        db.create_excerpt(&CreateExcerptInput {
+            document_id: doc.id.clone(),
+            notebook_id: text_nb.id.clone(),
+            anchor: AnchorLocation::Pdf {
+                page_index: 0,
+                rects: vec![NormalizedRect {
+                    x: 0.1,
+                    y: 0.1,
+                    width: 0.4,
+                    height: 0.05,
+                }],
+                page_spans: None,
+            },
+            excerpt_text: Some("Pure text excerpt.".to_owned()),
+            excerpt_image_png: None,
+            color: "#fde047".to_owned(),
+            location_label: Some("Page 1".to_owned()),
+            expected_file_hash: Some(doc.file_hash.clone()),
+            parent_node_id: None,
+            pos_x: 0.0,
+            pos_y: 0.0,
+        })
+        .unwrap();
+
+        let text_export_dir = tempfile::tempdir().unwrap();
+        let text_dest = text_export_dir.path().join("notes.md");
+        let text_summary = db
+            .export_notebook_markdown(&text_nb.id, &text_dest)
+            .unwrap();
+        assert_eq!(text_summary.capture_count, 0);
+        let text_entries: Vec<String> = fs::read_dir(text_export_dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(text_entries, vec!["notes.md"]);
+
+        // 2. Notebook whose only capture PNG is missing on disk (emits placeholder only).
+        let missing_nb = db.create_notebook("Missing Only Study").unwrap();
+        let created = db
+            .create_excerpt(&CreateExcerptInput {
+                document_id: doc.id.clone(),
+                notebook_id: missing_nb.id.clone(),
+                anchor: AnchorLocation::Pdf {
+                    page_index: 0,
+                    rects: vec![NormalizedRect {
+                        x: 0.1,
+                        y: 0.1,
+                        width: 0.3,
+                        height: 0.2,
+                    }],
+                    page_spans: None,
+                },
+                excerpt_text: None,
+                excerpt_image_png: Some(STANDARD.encode(TINY_PNG)),
+                color: "#fde047".to_owned(),
+                location_label: Some("Page 1".to_owned()),
+                expected_file_hash: Some(doc.file_hash.clone()),
+                parent_node_id: None,
+                pos_x: 0.0,
+                pos_y: 0.0,
+            })
+            .unwrap();
+        let capture_disk_path = db.capture_path(&created.annotation.id).unwrap().unwrap();
+        fs::remove_file(&capture_disk_path).unwrap();
+
+        let missing_export_dir = tempfile::tempdir().unwrap();
+        let missing_dest = missing_export_dir.path().join("missing.md");
+        let missing_summary = db
+            .export_notebook_markdown(&missing_nb.id, &missing_dest)
+            .unwrap();
+        assert_eq!(missing_summary.capture_count, 0);
+        let missing_entries: Vec<String> = fs::read_dir(missing_export_dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(missing_entries, vec!["missing.md"]);
+        assert!(
+            fs::read_to_string(&missing_dest)
+                .unwrap()
+                .contains("> *[Image excerpt missing]*")
         );
     }
 
