@@ -29,6 +29,7 @@ import type {
   LanShareEventPayload,
   LanShareSnapshot,
   LanShareStartInput,
+  MarkdownExportResult,
   MindMapEdge,
   NodeLayoutPatch,
   NoteCard,
@@ -128,6 +129,11 @@ export interface StudyBackend extends DocumentContentReader {
   listNotebooks(): Promise<StudyNotebook[]>;
   saveNotebookViewport(notebookId: string, viewport: Viewport): Promise<void>;
   loadNotebookGraph(notebookId: string): Promise<NotebookGraph>;
+  /**
+   * Shows the native save panel and writes the notebook as Markdown (plus any
+   * sibling capture PNGs); returns `null` if the user cancels (ADR 0001, #187).
+   */
+  exportNotebookMarkdown(notebookId: string): Promise<MarkdownExportResult | null>;
 
   createExcerpt(input: CreateExcerptInput): Promise<CreatedExcerpt>;
   createCard(input: CreateCardInput): Promise<CreatedCard>;

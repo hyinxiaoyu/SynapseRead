@@ -3110,3 +3110,83 @@ fn restore_bookmark_and_reanchor_excerpt_text_round_trip_over_ipc() {
     assert_eq!(reanchored["excerptText"], "Alpha");
     assert_eq!(reanchored["sourceFileHash"], new_hash);
 }
+
+#[test]
+fn export_notebook_markdown_command_handles_success_cancel_and_errors() {
+    let h = Harness::new();
+    let doc = h.register("notes.txt", "First quote in notes.");
+    let notebook = h.ok("create_notebook", json!({ "title": "Export: Test/1" }));
+    let notebook_id = notebook["id"].as_str().unwrap();
+    let created = h.excerpt(&doc, &notebook, None);
+    h.ok(
+        "update_card",
+        json!({
+            "cardId": created["card"]["id"],
+            "patch": {
+                "title": "Main Idea",
+                "markdownNotes": "    indented body  ",
+                "tags": ["export"],
+            }
+        }),
+    );
+
+    // 1. Real Tauri IPC dispatch rejects unknown notebookId with `not_found`
+    //    before opening any native save dialog.
+    let missing_err = h
+        .call(
+            "export_notebook_markdown",
+            json!({ "notebookId": "missing" }),
+        )
+        .unwrap_err();
+    assert_eq!(missing_err["code"], "not_found");
+
+    // 2. User cancels native save panel -> returns Ok(None) and writes nothing.
+    let export_dir = tempfile::tempdir().unwrap();
+    let mut suggested_name = String::new();
+    let cancelled = crate::commands::db::export_notebook_markdown_with_picker(
+        &h.app,
+        notebook_id,
+        |default_name| {
+            suggested_name = default_name.to_owned();
+            Ok(None)
+        },
+    )
+    .unwrap();
+    assert_eq!(suggested_name, "Export- Test-1.md");
+    assert_eq!(cancelled, None);
+    assert_eq!(std::fs::read_dir(export_dir.path()).unwrap().count(), 0);
+
+    // 3. Successful export writes the file and serializes camelCase summary.
+    let target = export_dir.path().join("export-test.md");
+    let summary =
+        crate::commands::db::export_notebook_markdown_with_picker(&h.app, notebook_id, |_| {
+            Ok(Some(target.clone()))
+        })
+        .unwrap()
+        .expect("expected export summary");
+    let wire = serde_json::to_value(&summary).unwrap();
+    assert_eq!(
+        wire,
+        json!({
+            "cardCount": 1,
+            "excerptCount": 1,
+            "captureCount": 0,
+        })
+    );
+    let written = std::fs::read_to_string(&target).unwrap();
+    assert!(written.contains("# Export: Test/1"));
+    assert!(written.contains("## Main Idea"));
+    assert!(written.contains("Tags: #export"));
+    assert!(written.contains("    indented body  "));
+
+    // 4. Write failure (target is a directory) surfaces `io` IpcError.
+    let blocked = export_dir.path().join("blocked.md");
+    std::fs::create_dir(&blocked).unwrap();
+    let io_err =
+        crate::commands::db::export_notebook_markdown_with_picker(&h.app, notebook_id, |_| {
+            Ok(Some(blocked.clone()))
+        })
+        .unwrap_err();
+    let io_wire = serde_json::to_value(&io_err).unwrap();
+    assert_eq!(io_wire["code"], "io");
+}

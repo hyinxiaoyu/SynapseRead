@@ -2433,6 +2433,7 @@ function PdfPages({
 
   const annotationsController = useAnnotationsController({
     documentId,
+    documentTitle: documentDisplayName(document),
     documentFileHash: sourceFileHash,
     selection: activeSelection,
     annotations,

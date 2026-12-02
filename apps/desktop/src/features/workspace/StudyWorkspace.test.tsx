@@ -13,7 +13,7 @@ import {
 import { INFO_NOTICE_MS, NOTICE_FADE_MS } from '@/features/reader/ReaderNotice';
 import { TOOLBAR_HEIGHT_PX } from '@/features/reader/ReaderToolbar';
 import { AUTO_HIDE_DELAY_MS } from '@/features/workspace/UnifiedToolbar';
-import { createMemoryBackendWithPreview } from '@/lib/backend/memoryBackend';
+import { createMemoryBackend, createMemoryBackendWithPreview } from '@/lib/backend/memoryBackend';
 import type { MenuItemState, StudyBackend } from '@/lib/backend/types';
 import { createStudySyncStore, useStudySyncStore } from '@/stores/useStudySyncStore';
 import {
@@ -3426,6 +3426,266 @@ describe('StudyWorkspace', () => {
       } finally {
         rendered.unmount();
         unbindRef.current?.();
+      }
+    });
+  });
+
+  describe('File ▸ Export Notebook as Markdown (#187)', () => {
+    it('registers file.exportMarkdown in the File menu, exports the notebook, and shows a notice', async () => {
+      const exported: string[] = [];
+      const backend = createMemoryBackend({
+        onExportMarkdown: (markdown) => {
+          exported.push(markdown);
+        },
+      });
+      const temp = createStudySyncStore(backend);
+      useStudySyncStore.setState(temp.getState(), true);
+      const unbind = temp.subscribe((next) => {
+        useStudySyncStore.setState(next);
+      });
+      const rendered = render(<StudyWorkspace />);
+      try {
+        await waitFor(() => expect(temp.getState().status).toBe('ready'));
+        await act(async () => {
+          await temp.getState().createOwnCard({ title: 'Exported Card' });
+        });
+
+        const fileMenu = MENUS.find((menu) => menu.id === 'file');
+        expect(fileMenu?.items).toContain('file.exportMarkdown');
+        expect(commandState('file.exportMarkdown').enabled).toBe(true);
+
+        await act(async () => {
+          expect(runCommand('file.exportMarkdown', 'menu')).toBe(true);
+        });
+
+        await waitFor(() => expect(exported).toHaveLength(1));
+        expect(exported[0]).toContain('## Exported Card');
+        expect(await screen.findByTestId('markdown-export-notice')).toHaveTextContent(
+          'Exported notebook as Markdown (1 card).',
+        );
+      } finally {
+        rendered.unmount();
+        unbind();
+      }
+    });
+
+    it('aborts export when Inspector draft persistence fails twice, keeps the draft, and exports latest edits after recovery (#187)', async () => {
+      const exported: string[] = [];
+      const backend = createMemoryBackend({
+        onExportMarkdown: (markdown) => {
+          exported.push(markdown);
+        },
+      });
+      const exportSpy = vi.spyOn(backend, 'exportNotebookMarkdown');
+      const realUpdateCard = backend.updateCard.bind(backend);
+      let failSavesRemaining = 2;
+      vi.spyOn(backend, 'updateCard').mockImplementation(async (cardId, patch) => {
+        if (failSavesRemaining > 0) {
+          failSavesRemaining -= 1;
+          throw new Error('disk busy');
+        }
+        return realUpdateCard(cardId, patch);
+      });
+
+      const temp = createStudySyncStore(backend);
+      useStudySyncStore.setState(temp.getState(), true);
+      const unbind = temp.subscribe((next) => {
+        useStudySyncStore.setState(next);
+      });
+      const rendered = render(<StudyWorkspace />);
+      try {
+        await waitFor(() => expect(temp.getState().status).toBe('ready'));
+        await act(async () => {
+          await temp.getState().createOwnCard({ title: 'Old Title' });
+        });
+        // Open Inspector so CardEditor mounts for the selected card.
+        act(() => {
+          expect(runCommand('window.inspector', 'menu')).toBe(true);
+        });
+        const titleInput = await screen.findByLabelText('Title');
+        const notesInput = screen.getByLabelText('Notes');
+        const tagsInput = screen.getByLabelText('Tags');
+
+        fireEvent.change(titleInput, { target: { value: 'Fresh Title' } });
+        fireEvent.change(notesInput, { target: { value: 'Fresh **notes** body' } });
+        fireEvent.change(tagsInput, { target: { value: 'revised, final' } });
+
+        // First export attempt: both initial save and retry fail -> export must abort.
+        await act(async () => {
+          expect(runCommand('file.exportMarkdown', 'menu')).toBe(true);
+        });
+        expect(await screen.findByTestId('markdown-export-error')).toHaveTextContent(
+          'Could not save pending card edits',
+        );
+        expect(screen.queryByTestId('markdown-export-notice')).toBeNull();
+        expect(exportSpy).not.toHaveBeenCalled();
+        expect(exported).toEqual([]);
+        // Draft stays intact in Inspector.
+        expect(titleInput).toHaveValue('Fresh Title');
+        expect(notesInput).toHaveValue('Fresh **notes** body');
+        expect(tagsInput).toHaveValue('revised, final');
+
+        // Retry after save recovers -> persists draft and exports latest title, tags, and notes.
+        await act(async () => {
+          expect(runCommand('file.exportMarkdown', 'menu')).toBe(true);
+        });
+        await waitFor(() => expect(exported).toHaveLength(1));
+        expect(screen.queryByTestId('markdown-export-error')).toBeNull();
+        expect(await screen.findByTestId('markdown-export-notice')).toHaveTextContent(
+          'Exported notebook as Markdown (1 card).',
+        );
+        expect(exported[0]).toContain('## Fresh Title');
+        expect(exported[0]).toContain('Tags: #revised, #final');
+        expect(exported[0]).toContain('Fresh **notes** body');
+        expect(exported[0]).not.toContain('## Old Title');
+      } finally {
+        rendered.unmount();
+        unbind();
+      }
+    });
+
+    it('waits for an in-flight unmount save after deselecting a card before exporting (#187)', async () => {
+      const exported: string[] = [];
+      const backend = createMemoryBackend({
+        onExportMarkdown: (markdown) => {
+          exported.push(markdown);
+        },
+      });
+      const exportSpy = vi.spyOn(backend, 'exportNotebookMarkdown');
+      const realUpdateCard = backend.updateCard.bind(backend);
+      let releaseSave!: () => void;
+      let markSaveStarted!: () => void;
+      const saveStarted = new Promise<void>((resolve) => {
+        markSaveStarted = resolve;
+      });
+      vi.spyOn(backend, 'updateCard').mockImplementationOnce(async (cardId, patch) => {
+        markSaveStarted();
+        await new Promise<void>((resolve) => {
+          releaseSave = resolve;
+        });
+        return realUpdateCard(cardId, patch);
+      });
+
+      const temp = createStudySyncStore(backend);
+      useStudySyncStore.setState(temp.getState(), true);
+      const unbind = temp.subscribe((next) => {
+        useStudySyncStore.setState(next);
+      });
+      const rendered = render(<StudyWorkspace />);
+      try {
+        await waitFor(() => expect(temp.getState().status).toBe('ready'));
+        await act(async () => {
+          await temp.getState().createOwnCard({ title: 'Stale Title' });
+        });
+        act(() => {
+          expect(runCommand('window.inspector', 'menu')).toBe(true);
+        });
+        const titleInput = await screen.findByLabelText('Title');
+        fireEvent.change(titleInput, { target: { value: 'Updated After Deselect' } });
+
+        // Deselect the card so CardEditor unmounts and triggers an in-flight save.
+        act(() => {
+          temp.getState().selectNode(null);
+        });
+        await saveStarted;
+
+        // Trigger File ▸ Export Markdown while the unmount save is still in flight.
+        act(() => {
+          expect(runCommand('file.exportMarkdown', 'menu')).toBe(true);
+        });
+        // Flush must wait for the in-flight save before calling the export backend.
+        await Promise.resolve();
+        expect(exportSpy).not.toHaveBeenCalled();
+
+        // Release the delayed save -> export proceeds with the updated title.
+        await act(async () => {
+          releaseSave();
+        });
+        await waitFor(() => expect(exported).toHaveLength(1));
+        expect(exported[0]).toContain('## Updated After Deselect');
+        expect(exported[0]).not.toContain('## Stale Title');
+        expect(await screen.findByTestId('markdown-export-notice')).toHaveTextContent(
+          'Exported notebook as Markdown (1 card).',
+        );
+      } finally {
+        rendered.unmount();
+        unbind();
+      }
+    });
+
+    it('aborts export when an unmount save fails after switching cards, keeps the draft, and exports after recovery (#187)', async () => {
+      const exported: string[] = [];
+      const backend = createMemoryBackend({
+        onExportMarkdown: (markdown) => {
+          exported.push(markdown);
+        },
+      });
+      const exportSpy = vi.spyOn(backend, 'exportNotebookMarkdown');
+      const realUpdateCard = backend.updateCard.bind(backend);
+      // Fail unmount commit + export flush initial try and retry (3 attempts); succeed on the 4th.
+      let failSavesRemaining = 3;
+      vi.spyOn(backend, 'updateCard').mockImplementation(async (cardId, patch) => {
+        if (failSavesRemaining > 0) {
+          failSavesRemaining -= 1;
+          throw new Error('storage locked');
+        }
+        return realUpdateCard(cardId, patch);
+      });
+
+      const temp = createStudySyncStore(backend);
+      useStudySyncStore.setState(temp.getState(), true);
+      const unbind = temp.subscribe((next) => {
+        useStudySyncStore.setState(next);
+      });
+      const rendered = render(<StudyWorkspace />);
+      try {
+        await waitFor(() => expect(temp.getState().status).toBe('ready'));
+        const firstCard = (await act(async () =>
+          temp.getState().createOwnCard({ title: 'First Old Title' }),
+        ))!;
+        const secondCard = (await act(async () =>
+          temp.getState().createOwnCard({ title: 'Second Card' }),
+        ))!;
+        act(() => {
+          temp.getState().selectNode(firstCard.node.id);
+          expect(runCommand('window.inspector', 'menu')).toBe(true);
+        });
+        const titleInput = await screen.findByLabelText('Title');
+        fireEvent.change(titleInput, { target: { value: 'First Revised Title' } });
+
+        // Switch to the second card so the first CardEditor unmounts and its save fails.
+        await act(async () => {
+          temp.getState().selectNode(secondCard.node.id);
+        });
+
+        // Trigger File ▸ Export Markdown while the switched-away card's retry also fails.
+        await act(async () => {
+          expect(runCommand('file.exportMarkdown', 'menu')).toBe(true);
+        });
+        expect(await screen.findByTestId('markdown-export-error')).toHaveTextContent(
+          'Could not save pending card edits',
+        );
+        expect(screen.queryByTestId('markdown-export-notice')).toBeNull();
+        expect(exportSpy).not.toHaveBeenCalled();
+        expect(exported).toEqual([]);
+
+        // Switching back to the first card still shows its retained unsaved draft.
+        act(() => {
+          temp.getState().selectNode(firstCard.node.id);
+        });
+        expect(await screen.findByLabelText('Title')).toHaveValue('First Revised Title');
+
+        // Retry export after persistence recovers -> exports the revised title.
+        await act(async () => {
+          expect(runCommand('file.exportMarkdown', 'menu')).toBe(true);
+        });
+        await waitFor(() => expect(exported).toHaveLength(1));
+        expect(screen.queryByTestId('markdown-export-error')).toBeNull();
+        expect(exported[0]).toContain('## First Revised Title');
+        expect(exported[0]).not.toContain('## First Old Title');
+      } finally {
+        rendered.unmount();
+        unbind();
       }
     });
   });

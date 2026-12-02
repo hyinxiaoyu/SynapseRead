@@ -1879,6 +1879,591 @@ describe('EpubViewer', () => {
     });
   });
 
+  describe('bookmarking during page turns, scrubs, and mode switches (#121)', () => {
+    const chapterOnePageOne: EpubLocation = {
+      cfi: CFI,
+      href: 'OEBPS/chapter1.xhtml',
+      page: 1,
+      totalPages: 2,
+      chapterIndex: 0,
+      totalChapters: 2,
+      bookProgress: 25,
+    };
+    const chapterOnePageTwo: EpubLocation = {
+      cfi: 'epubcfi(/6/2!/4/8,/1:0,/1:12)',
+      href: 'OEBPS/chapter1.xhtml',
+      page: 2,
+      totalPages: 2,
+      chapterIndex: 0,
+      totalChapters: 2,
+      bookProgress: 50,
+    };
+    const chapterTwoPageOne: EpubLocation = {
+      cfi: FAR_CFI,
+      href: 'OEBPS/chapter2.xhtml',
+      page: 1,
+      totalPages: 2,
+      chapterIndex: 1,
+      totalChapters: 2,
+      bookProgress: 75,
+    };
+
+    const pressShortcut = () =>
+      act(() =>
+        engine.emitKeyDown(
+          new KeyboardEvent('keydown', { key: 'd', metaKey: true, cancelable: true }),
+        ),
+      );
+
+    const openAtPageOne = async () => {
+      const opened_ = await setup();
+      render(<Harness store={opened_.store} documentId={opened_.documentId} />);
+      await opened();
+      act(() => engine.emitLocation(chapterOnePageOne));
+      return opened_;
+    };
+
+    it('defers a bookmark toggle during an in-flight page turn until the turn settles', async () => {
+      const { store } = await openAtPageOne();
+      let releaseTurn = () => undefined as void;
+      engine.turnPage.mockImplementationOnce(
+        () =>
+          new Promise<boolean>((resolve) => {
+            releaseTurn = () => {
+              engine.emitLocation(chapterOnePageTwo);
+              resolve(true);
+            };
+          }),
+      );
+
+      fireEvent.click(screen.getByTestId('page-turn-next'));
+      pressShortcut();
+      await act(async () => undefined);
+      expect(store.getState().bookmarks).toEqual([]);
+
+      await act(async () => {
+        releaseTurn();
+        await Promise.resolve();
+      });
+
+      await waitFor(() => expect(store.getState().bookmarks).toHaveLength(1));
+      expect(store.getState().bookmarks[0]?.anchor).toEqual({
+        format: 'epub',
+        cfiRange: chapterOnePageTwo.cfi,
+        chapterHref: 'OEBPS/chapter1.xhtml',
+      });
+      expect(store.getState().bookmarks[0]?.label).toBe('One · Page 2');
+    });
+
+    it('defers a bookmark toggle during a committed scrub until the scrub settles', async () => {
+      const { store } = await openAtPageOne();
+      let releaseScrub = () => undefined as void;
+      engine.next.mockImplementationOnce(
+        () =>
+          new Promise<undefined>((resolve) => {
+            releaseScrub = () => {
+              engine.emitLocation(chapterOnePageTwo);
+              resolve(undefined);
+            };
+          }),
+      );
+
+      act(() => {
+        for (let event = 0; event < 8; event += 1) {
+          engine.emitWheel({ deltaX: 30, deltaY: 2, ctrlKey: false });
+        }
+      });
+      await waitFor(() => expect(engine.scrubEnds).toEqual([1]), { timeout: 1000 });
+
+      pressShortcut();
+      await act(async () => undefined);
+      expect(store.getState().bookmarks).toEqual([]);
+
+      await act(async () => {
+        releaseScrub();
+        await Promise.resolve();
+      });
+
+      await waitFor(() => expect(store.getState().bookmarks).toHaveLength(1));
+      expect(store.getState().bookmarks[0]?.anchor).toEqual({
+        format: 'epub',
+        cfiRange: chapterOnePageTwo.cfi,
+        chapterHref: 'OEBPS/chapter1.xhtml',
+      });
+    });
+
+    it('does not flush a queued bookmark early when a page turn supersedes an in-flight display() jump', async () => {
+      const { store } = await openAtPageOne();
+      let releaseJump = () => undefined as void;
+      engine.gate = new Promise<void>((resolve) => {
+        releaseJump = resolve;
+      });
+      act(() => engine.emitInternalLink('OEBPS/chapter2.xhtml'));
+      await waitFor(() => expect(engine.displayed.at(-1)).toBe('OEBPS/chapter2.xhtml'));
+
+      pressShortcut();
+      await act(async () => undefined);
+      expect(store.getState().bookmarks).toEqual([]);
+
+      let releaseTurn = () => undefined as void;
+      engine.turnPage.mockImplementationOnce(
+        () =>
+          new Promise<boolean>((resolve) => {
+            releaseTurn = () => {
+              engine.emitLocation(chapterOnePageTwo);
+              resolve(true);
+            };
+          }),
+      );
+      fireEvent.click(screen.getByTestId('page-turn-next'));
+
+      // The superseded display() jump resolves early while the page turn is still in flight.
+      engine.gate = null;
+      await act(async () => {
+        releaseJump();
+        await Promise.resolve();
+      });
+      expect(store.getState().bookmarks).toEqual([]);
+
+      // Only after the superseding page turn settles is the bookmark recorded at its landing page.
+      await act(async () => {
+        releaseTurn();
+        await Promise.resolve();
+      });
+      await waitFor(() => expect(store.getState().bookmarks).toHaveLength(1));
+      expect(store.getState().bookmarks[0]?.anchor).toEqual({
+        format: 'epub',
+        cfiRange: chapterOnePageTwo.cfi,
+        chapterHref: 'OEBPS/chapter1.xhtml',
+      });
+    });
+
+    it('does not flush a queued bookmark early when a reading-mode switch supersedes an in-flight display() jump', async () => {
+      const { store } = await openAtPageOne();
+      let releaseJump = () => undefined as void;
+      engine.gate = new Promise<void>((resolve) => {
+        releaseJump = resolve;
+      });
+      act(() => engine.emitInternalLink('OEBPS/chapter2.xhtml'));
+      await waitFor(() => expect(engine.displayed.at(-1)).toBe('OEBPS/chapter2.xhtml'));
+
+      pressShortcut();
+      await act(async () => undefined);
+      expect(store.getState().bookmarks).toEqual([]);
+
+      let releaseMode = () => undefined as void;
+      engine.setReadingMode.mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            releaseMode = () => {
+              engine.emitLocation(chapterTwoPageOne);
+              resolve();
+            };
+          }),
+      );
+      fireEvent.click(screen.getByRole('radio', { name: 'Scroll' }));
+
+      // Superseded display() resolves early; bookmark must wait for setReadingMode to settle.
+      engine.gate = null;
+      await act(async () => {
+        releaseJump();
+        await Promise.resolve();
+      });
+      expect(store.getState().bookmarks).toEqual([]);
+
+      await act(async () => {
+        releaseMode();
+        await Promise.resolve();
+      });
+      await waitFor(() => expect(store.getState().bookmarks).toHaveLength(1));
+      expect(store.getState().bookmarks[0]?.anchor).toEqual({
+        format: 'epub',
+        cfiRange: chapterTwoPageOne.cfi,
+        chapterHref: 'OEBPS/chapter2.xhtml',
+      });
+    });
+
+    it('defers a bookmark toggle during a cross-chapter seam turn until Chapter Two lands', async () => {
+      const { store } = await openAtPageOne();
+      let releaseSeam = () => undefined as void;
+      engine.turnPage.mockImplementationOnce(
+        () =>
+          new Promise<boolean>((resolve) => {
+            releaseSeam = () => {
+              engine.emitLocation(chapterTwoPageOne);
+              resolve(true);
+            };
+          }),
+      );
+
+      fireEvent.click(screen.getByTestId('page-turn-next'));
+      pressShortcut();
+      await act(async () => undefined);
+      expect(store.getState().bookmarks).toEqual([]);
+
+      await act(async () => {
+        releaseSeam();
+        await Promise.resolve();
+      });
+
+      await waitFor(() => expect(store.getState().bookmarks).toHaveLength(1));
+      expect(store.getState().bookmarks[0]?.anchor).toEqual({
+        format: 'epub',
+        cfiRange: chapterTwoPageOne.cfi,
+        chapterHref: 'OEBPS/chapter2.xhtml',
+      });
+      expect(store.getState().bookmarks[0]?.label).toBe('Two · Page 1');
+    });
+
+    it('holds a queued bookmark across scrub start and cancelled spring-back when scrub supersedes display()', async () => {
+      const { store } = await openAtPageOne();
+      let releaseJump = () => undefined as void;
+      engine.gate = new Promise<void>((resolve) => {
+        releaseJump = resolve;
+      });
+      act(() => engine.emitInternalLink('OEBPS/chapter2.xhtml'));
+      await waitFor(() => expect(engine.displayed.at(-1)).toBe('OEBPS/chapter2.xhtml'));
+
+      pressShortcut();
+      await act(async () => undefined);
+      expect(store.getState().bookmarks).toEqual([]);
+
+      // Start an uncommitted backward scrub at the book's start (rubber-bands and springs back to null).
+      engine.inPlace = false;
+      act(() => {
+        for (let event = 0; event < 8; event += 1) {
+          engine.emitWheel({ deltaX: -30, deltaY: 2, ctrlKey: false });
+        }
+      });
+      expect(engine.scrubs.length).toBeGreaterThan(0);
+
+      // The superseded display() settles while the scrub is still active; bookmark must wait.
+      engine.gate = null;
+      await act(async () => {
+        releaseJump();
+        await Promise.resolve();
+      });
+      expect(store.getState().bookmarks).toEqual([]);
+
+      // Once the idle wheel gesture ends with `null` (spring-back), the bookmark lands on page 1.
+      await waitFor(() => expect(engine.scrubEnds).toEqual([null]), { timeout: 1000 });
+      await waitFor(() => expect(store.getState().bookmarks).toHaveLength(1));
+      expect(store.getState().bookmarks[0]?.anchor).toEqual({
+        format: 'epub',
+        cfiRange: chapterOnePageOne.cfi,
+        chapterHref: 'OEBPS/chapter1.xhtml',
+      });
+    });
+
+    it('does not flush a queued bookmark early when display() supersedes an in-flight page turn', async () => {
+      const { store } = await openAtPageOne();
+      let releaseTurn = () => undefined as void;
+      engine.turnPage.mockImplementationOnce(
+        () =>
+          new Promise<boolean>((resolve) => {
+            releaseTurn = () => resolve(false);
+          }),
+      );
+      fireEvent.click(screen.getByTestId('page-turn-next'));
+      pressShortcut();
+
+      let releaseJump = () => undefined as void;
+      engine.gate = new Promise<void>((resolve) => {
+        releaseJump = resolve;
+      });
+      act(() => engine.emitInternalLink('OEBPS/chapter2.xhtml'));
+      await waitFor(() => expect(engine.displayed.at(-1)).toBe('OEBPS/chapter2.xhtml'));
+
+      // Superseded page turn resolves early while display() is still in flight.
+      await act(async () => {
+        releaseTurn();
+        await Promise.resolve();
+      });
+      expect(store.getState().bookmarks).toEqual([]);
+
+      // Only once display() reports Chapter Two and settles is the bookmark created.
+      act(() => engine.emitLocation(chapterTwoPageOne));
+      engine.gate = null;
+      await act(async () => {
+        releaseJump();
+        await Promise.resolve();
+      });
+      await waitFor(() => expect(store.getState().bookmarks).toHaveLength(1));
+      expect(store.getState().bookmarks[0]?.anchor).toEqual({
+        format: 'epub',
+        cfiRange: chapterTwoPageOne.cfi,
+        chapterHref: 'OEBPS/chapter2.xhtml',
+      });
+    });
+
+    it('applies a queued bookmark on the resting page when a turn rejects or is a boundary no-op', async () => {
+      const { store } = await openAtPageOne();
+
+      // 1. Rejected turn still decrements navigationsInFlight and bookmarks the resting page.
+      let rejectTurn: (reason?: unknown) => void = () => undefined;
+      engine.turnPage.mockImplementationOnce(
+        () =>
+          new Promise<boolean>((_resolve, reject) => {
+            rejectTurn = reject;
+          }),
+      );
+      fireEvent.click(screen.getByTestId('page-turn-next'));
+      pressShortcut();
+      expect(store.getState().bookmarks).toEqual([]);
+
+      await act(async () => {
+        rejectTurn(new Error('chapter load failed'));
+        await Promise.resolve();
+      });
+      await waitFor(() => expect(store.getState().bookmarks).toHaveLength(1));
+      expect(store.getState().bookmarks[0]?.anchor).toEqual({
+        format: 'epub',
+        cfiRange: chapterOnePageOne.cfi,
+        chapterHref: 'OEBPS/chapter1.xhtml',
+      });
+
+      // 2. Boundary no-op turn (returns false, no location change) toggles off cleanly.
+      let releaseNoop = () => undefined as void;
+      engine.turnPage.mockImplementationOnce(
+        () =>
+          new Promise<boolean>((resolve) => {
+            releaseNoop = () => resolve(false);
+          }),
+      );
+      fireEvent.click(screen.getByTestId('page-turn-previous'));
+      pressShortcut();
+      await act(async () => {
+        releaseNoop();
+        await Promise.resolve();
+      });
+      await waitFor(() => expect(store.getState().bookmarks).toEqual([]));
+    });
+
+    it('drops a queued bookmark on unmount and does not leak it when a stale turn resolves later', async () => {
+      const opened_ = await setup();
+      const { unmount } = render(<Harness store={opened_.store} documentId={opened_.documentId} />);
+      await opened();
+      act(() => engine.emitLocation(chapterOnePageOne));
+
+      let releaseTurn = () => undefined as void;
+      engine.turnPage.mockImplementationOnce(
+        () =>
+          new Promise<boolean>((resolve) => {
+            releaseTurn = () => resolve(true);
+          }),
+      );
+      fireEvent.click(screen.getByTestId('page-turn-next'));
+      pressShortcut();
+
+      unmount();
+      await act(async () => {
+        releaseTurn();
+        await Promise.resolve();
+      });
+      expect(opened_.store.getState().bookmarks).toEqual([]);
+    });
+
+    it('clears a queued bookmark on document switch so a stale turn cannot bookmark the new document', async () => {
+      const backend = createMemoryBackend({
+        library: {
+          '/books/first.epub': new Uint8Array([1, 2, 3]),
+          '/books/second.epub': new Uint8Array([4, 5, 6]),
+        },
+      });
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      await store.getState().openDocument();
+      const firstId = store.getState().activeDocumentId!;
+      await store.getState().openDocument();
+      const secondId = store.getState().activeDocumentId!;
+      expect(secondId).not.toBe(firstId);
+
+      const { rerender } = render(<Harness store={store} documentId={firstId} />);
+      await opened();
+      act(() => engine.emitLocation(chapterOnePageOne));
+
+      let releaseOldTurn = () => undefined as void;
+      engine.turnPage.mockImplementationOnce(
+        () =>
+          new Promise<boolean>((resolve) => {
+            releaseOldTurn = () => resolve(true);
+          }),
+      );
+      fireEvent.click(screen.getByTestId('page-turn-next'));
+      pressShortcut();
+      expect(store.getState().bookmarks).toEqual([]);
+
+      // Switch to second document before the first document's turn settles.
+      rerender(<Harness store={store} documentId={secondId} />);
+      await waitFor(() => expect(engine.destroyed).toBeGreaterThanOrEqual(1));
+      act(() => engine.emitLocation(chapterTwoPageOne));
+
+      await act(async () => {
+        releaseOldTurn();
+        await Promise.resolve();
+      });
+      expect(store.getState().bookmarks).toEqual([]);
+    });
+
+    it('defers a bookmark toggled mid-scrub (after beginScrub/scrubTo, before endScrub) until commit lands (#121)', async () => {
+      const { store } = await openAtPageOne();
+      const area = screen.getByTestId('epub-host').parentElement?.parentElement;
+      const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
+        x: 0,
+        y: 0,
+        width: 800,
+        height: 600,
+        top: 0,
+        right: 800,
+        bottom: 600,
+        left: 0,
+        toJSON: () => ({}),
+      });
+      expect(area).toBeTruthy();
+      try {
+        let releaseCommit = () => undefined as void;
+        engine.next.mockImplementationOnce(
+          () =>
+            new Promise<undefined>((resolve) => {
+              releaseCommit = () => {
+                engine.emitLocation(chapterOnePageTwo);
+                resolve(undefined);
+              };
+            }),
+        );
+
+        // Start scrubbing and move (240px < 800px surfaceWidth), before idle endScrub fires.
+        act(() => {
+          for (let event = 0; event < 8; event += 1) {
+            engine.emitWheel({ deltaX: 30, deltaY: 2, ctrlKey: false });
+          }
+        });
+        expect(engine.scrubs.length).toBeGreaterThan(0);
+        expect(engine.scrubEnds).toEqual([]);
+
+        // Toggle bookmark mid-scrub (before endScrub is even called).
+        pressShortcut();
+        await act(async () => undefined);
+        expect(store.getState().bookmarks).toEqual([]);
+
+        // Wait for gesture idle -> endScrub(1) starts -> still waiting for releaseCommit.
+        await waitFor(() => expect(engine.scrubEnds).toEqual([1]), { timeout: 1000 });
+        expect(store.getState().bookmarks).toEqual([]);
+
+        await act(async () => {
+          releaseCommit();
+          await Promise.resolve();
+        });
+        await waitFor(() => expect(store.getState().bookmarks).toHaveLength(1));
+        expect(store.getState().bookmarks[0]?.anchor).toEqual({
+          format: 'epub',
+          cfiRange: chapterOnePageTwo.cfi,
+          chapterHref: 'OEBPS/chapter1.xhtml',
+        });
+      } finally {
+        rectSpy.mockRestore();
+      }
+    });
+
+    it('releases scrub tracking cleanly when switching to scroll mode mid-scrub (#121)', async () => {
+      const { store } = await openAtPageOne();
+      const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
+        x: 0,
+        y: 0,
+        width: 800,
+        height: 600,
+        top: 0,
+        right: 800,
+        bottom: 600,
+        left: 0,
+        toJSON: () => ({}),
+      });
+      try {
+        act(() => {
+          for (let event = 0; event < 8; event += 1) {
+            engine.emitWheel({ deltaX: 30, deltaY: 2, ctrlKey: false });
+          }
+        });
+        expect(engine.scrubs.length).toBeGreaterThan(0);
+        expect(engine.scrubEnds).toEqual([]);
+
+        pressShortcut();
+        // Switching to Scroll disables paged gestures mid-scrub; tracking must settle to 0.
+        fireEvent.click(screen.getByRole('radio', { name: 'Scroll' }));
+        await waitFor(() => expect(store.getState().bookmarks).toHaveLength(1));
+        expect(store.getState().bookmarks[0]?.anchor).toEqual({
+          format: 'epub',
+          cfiRange: chapterOnePageOne.cfi,
+          chapterHref: 'OEBPS/chapter1.xhtml',
+        });
+      } finally {
+        rectSpy.mockRestore();
+      }
+    });
+
+    it.each([
+      ['target page has no bookmark', false],
+      ['target page already has a bookmark', true],
+    ])(
+      'cancels a queued bookmark when a second toggle fires after navigation settles but before the flush effect runs (%s) (#121)',
+      async (_label, targetAlreadyBookmarked) => {
+        const { store, documentId } = await openAtPageOne();
+        if (targetAlreadyBookmarked) {
+          await store.getState().toggleBookmark(
+            documentId,
+            {
+              format: 'epub',
+              cfiRange: chapterTwoPageOne.cfi,
+              chapterHref: chapterTwoPageOne.href,
+            },
+            'Two · Page 1',
+          );
+          await waitFor(() => expect(store.getState().bookmarks).toHaveLength(1));
+        }
+
+        let releaseTurn = () => undefined as void;
+        engine.turnPage.mockImplementationOnce(
+          () =>
+            new Promise<boolean>((resolve) => {
+              releaseTurn = () => {
+                engine.emitLocation(chapterTwoPageOne);
+                resolve(true);
+              };
+            }),
+        );
+
+        fireEvent.click(screen.getByTestId('page-turn-next'));
+        // 1. First toggle while navigation is in flight -> queues bookmarkToggleQueued.
+        pressShortcut();
+        expect(store.getState().bookmarks).toHaveLength(targetAlreadyBookmarked ? 1 : 0);
+
+        // 2. Navigation Promise resolves (navigationsInFlight -> 0), then BEFORE React runs
+        //    the flush effect, a second toggle fires in the same microtask turn.
+        await act(async () => {
+          releaseTurn();
+          await Promise.resolve();
+          await Promise.resolve();
+          engine.emitKeyDown(
+            new KeyboardEvent('keydown', { key: 'd', metaKey: true, cancelable: true }),
+          );
+        });
+        await act(async () => undefined);
+
+        // 3. Both toggles must cancel out cleanly in both initial states.
+        if (targetAlreadyBookmarked) {
+          expect(store.getState().bookmarks).toHaveLength(1);
+          expect(store.getState().bookmarks[0]?.anchor).toEqual({
+            format: 'epub',
+            cfiRange: chapterTwoPageOne.cfi,
+            chapterHref: chapterTwoPageOne.href,
+          });
+        } else {
+          expect(store.getState().bookmarks).toEqual([]);
+        }
+      },
+    );
+  });
+
   it('creates, lists, jumps to, edits, deletes, and undoes independent highlights and notes without creating MindMap cards', async () => {
     const { store, documentId } = await setup();
     render(<Harness store={store} documentId={documentId} />);

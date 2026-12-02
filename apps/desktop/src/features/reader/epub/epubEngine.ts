@@ -237,9 +237,9 @@ export interface EpubHandle {
    * How many pages Two pages shows. The viewer decides from the reading measure;
    * other modes always show one.
    */
-  setColumns(columns: 1 | 2): void;
+  setColumns(columns: 1 | 2): Promise<void> | void;
   /** `theme` must already be resolved: `auto` renders as Light. */
-  setPreferences(preferences: ReadingPreferences): void;
+  setPreferences(preferences: ReadingPreferences): Promise<void> | void;
   /**
    * Marks a range; an underline draws only a line under the text. A mark with
    * `hasNote` also draws a dot where it ends, so a note shows on the page.
@@ -879,6 +879,9 @@ export async function openEpubDocument(
   let currentMode: EpubReadingMode = initialMode;
   let currentColumns: 1 | 2 = initialColumns;
   let currentCfi: string | undefined;
+  /** Last location confirmed as visible; never seeded with an unconfirmed jump target. */
+  let confirmedCfi: string | undefined;
+  let confirmedLocation: Location | undefined;
 
   const rendition = book.renderTo(element, {
     flow: MODE_FLOW[currentMode],
@@ -1510,7 +1513,7 @@ export async function openEpubDocument(
     }
     reportSelection({ cfiRange, text, range, document: contents.document ?? null }, false);
   });
-  rendition.on('relocated', (location: Location) => {
+  const emitRelocated = (location: Location) => {
     clearCodeBlockHover();
     for (const contents of contentsList()) {
       syncCodeBlockTabStops(contents);
@@ -1519,6 +1522,8 @@ export async function openEpubDocument(
     // keep the reported location on the resting page until the turn settles.
     if (scrubbing || settlingSpringBack) return;
     currentCfi = location.start.cfi;
+    confirmedCfi = location.start.cfi;
+    confirmedLocation = location;
     const displayed = location.start.displayed;
     const totalChapters = Math.max(spineItems.length, 1);
     const rawIndex =
@@ -1538,7 +1543,7 @@ export async function openEpubDocument(
         : 0;
     locationListener({
       cfi: location.start.cfi,
-      endCfi: location.end.cfi,
+      ...(location.end?.cfi !== undefined ? { endCfi: location.end.cfi } : {}),
       href: location.start.href,
       chapterIndex,
       totalChapters,
@@ -1548,7 +1553,9 @@ export async function openEpubDocument(
       chapterEnd: chapterFraction,
       ...(displayed ? { page: displayed.page, totalPages: displayed.total } : {}),
     });
-  });
+  };
+
+  rendition.on('relocated', emitRelocated);
 
   const contentsList = () => rendition.getContents() as unknown as Contents[];
 
@@ -1620,6 +1627,8 @@ export async function openEpubDocument(
     settleSlide();
     clearCurlStage();
     const resolved = resolveTarget(target);
+    const previousCfi = currentCfi;
+    const previousLocation = renditionState().location;
     const epoch = beginNavigation();
     if (resolved !== undefined) currentCfi = resolved;
     const wanted = resolved === undefined ? undefined : book.spine.get(resolved)?.href;
@@ -1655,6 +1664,13 @@ export async function openEpubDocument(
         await (rendition.display(resolved) as unknown as Promise<void>);
         if (await landed()) return;
       }
+    } catch (err) {
+      // Never retain an unconfirmed target CFI after a failed display (#121).
+      if (epoch === navigation) {
+        currentCfi = previousCfi;
+        Reflect.set(rendition, 'location', previousLocation);
+      }
+      throw err;
     } finally {
       if (epoch === navigation) pendingTarget = undefined;
     }
@@ -1751,24 +1767,48 @@ export async function openEpubDocument(
     if (current) current.container.style.visibility = hidden ? 'hidden' : '';
   };
 
-  const syncCurrentCfiFromScroll = () => {
+  const isReportedLocation = (value: unknown): value is Location => {
+    if (!value || typeof value !== 'object') return false;
+    const start = (value as { start?: { cfi?: unknown; href?: unknown } }).start;
+    return typeof start?.cfi === 'string' && typeof start.href === 'string';
+  };
+
+  const readVisibleLocation = (): Location | undefined => {
     try {
       const located = (
         rendition as unknown as { currentLocation?: () => Location | undefined }
       ).currentLocation?.();
-      if (located?.start?.cfi) {
-        currentCfi = located.start.cfi;
-        Reflect.set(rendition, 'location', located);
-      }
+      return isReportedLocation(located) ? located : undefined;
     } catch {
       // Fake or unmounted renditions may not implement `currentLocation()`.
+      return undefined;
+    }
+  };
+
+  const syncCurrentCfiFromScroll = () => {
+    const located = readVisibleLocation();
+    if (located) {
+      currentCfi = located.start.cfi;
+      Reflect.set(rendition, 'location', located);
+      emitRelocated(located);
     }
     reportLocation();
   };
 
   const restoreScrubBaseLocation = (baseCfi: string | undefined, baseLocation: unknown) => {
-    if (baseCfi !== undefined) currentCfi = baseCfi;
-    if (baseLocation !== undefined) Reflect.set(rendition, 'location', baseLocation);
+    // Prefer the actually visible location after spring-back; fall back to the
+    // confirmed location captured before the scrub (never an unconfirmed jump target).
+    const visible = readVisibleLocation();
+    const resolvedLocation =
+      visible ?? (isReportedLocation(baseLocation) ? baseLocation : confirmedLocation);
+    const resolvedCfi = resolvedLocation?.start.cfi ?? baseCfi ?? confirmedCfi;
+    if (resolvedCfi !== undefined) currentCfi = resolvedCfi;
+    if (resolvedLocation !== undefined) {
+      Reflect.set(rendition, 'location', resolvedLocation);
+      emitRelocated(resolvedLocation);
+    } else if (baseLocation !== undefined) {
+      Reflect.set(rendition, 'location', baseLocation);
+    }
     reportLocation();
   };
 
@@ -2591,6 +2631,9 @@ export async function openEpubDocument(
           captured,
           token,
         });
+        if (completed && epoch === navigation && !destroyed) {
+          syncCurrentCfiFromScroll();
+        }
         return completed && epoch === navigation && !destroyed;
       }
       clearCurlStage();
@@ -2787,7 +2830,7 @@ export async function openEpubDocument(
       setStripHidden(false);
       const token = Symbol('curl');
       curlRunToken = token;
-      await runCurlAnimation({
+      const completed = await runCurlAnimation({
         from: activeCurl.progress,
         to: 1,
         duration,
@@ -2796,6 +2839,9 @@ export async function openEpubDocument(
         captured: activeCurl.captured,
         token,
       });
+      if (completed && epoch === navigation && !destroyed && !scrubbing) {
+        syncCurrentCfiFromScroll();
+      }
       return;
     }
 
@@ -2823,9 +2869,10 @@ export async function openEpubDocument(
         return;
       }
       if (!stage.seam) {
+        const epoch = navigation;
         stage.landing = base + stage.direction * current.stride;
         await animateSlideStage(-stage.direction * stage.paneWidth, PAGE_SLIDE_MS);
-        if (slideStage !== stage) return;
+        if (epoch !== navigation || slideStage !== stage || destroyed) return;
         endSlideStage();
         syncCurrentCfiFromScroll();
         return;
@@ -3047,8 +3094,9 @@ export async function openEpubDocument(
       scrubMoved = false;
       settlingSpringBack = false;
       scrubBase = strip()?.container.scrollLeft ?? 0;
-      scrubBaseCfi = currentCfi;
-      scrubBaseLocation = renditionState().location;
+      const visible = readVisibleLocation();
+      scrubBaseCfi = visible?.start.cfi ?? confirmedCfi;
+      scrubBaseLocation = visible ?? confirmedLocation;
       scrubTransition = options?.transition;
       scrubSpread = options?.spread ?? false;
       if (
@@ -3188,6 +3236,10 @@ export async function openEpubDocument(
         await (rendition.display(target) as unknown as Promise<void>).catch(
           () => rendition.display() as unknown as Promise<void>,
         );
+        if (epoch === navigation && !destroyed) {
+          syncCurrentCfiFromScroll();
+          await settled();
+        }
       } finally {
         if (epoch === navigation) pendingTarget = undefined;
       }
@@ -3214,12 +3266,16 @@ export async function openEpubDocument(
       if (target) {
         const epoch = beginNavigation();
         pendingTarget = target;
-        void (rendition.display(target) as unknown as Promise<void>)
+        return (rendition.display(target) as unknown as Promise<void>)
+          .then(async () => {
+            if (epoch === navigation && !destroyed) await settled();
+          })
           .catch(() => undefined)
           .finally(() => {
             if (epoch === navigation) pendingTarget = undefined;
           });
       }
+      return undefined;
     },
 
     setPreferences(preferences) {
@@ -3269,7 +3325,10 @@ export async function openEpubDocument(
           if (target && currentMode !== 'scroll') {
             const epoch = beginNavigation();
             pendingTarget = target;
-            void (rendition.display(target) as unknown as Promise<void>)
+            return (rendition.display(target) as unknown as Promise<void>)
+              .then(async () => {
+                if (epoch === navigation && !destroyed) await settled();
+              })
               .catch(() => undefined)
               .finally(() => {
                 if (epoch === navigation) pendingTarget = undefined;
@@ -3277,6 +3336,7 @@ export async function openEpubDocument(
           }
         }
       }
+      return undefined;
     },
 
     highlight(annotationId, cfiRange, color, style = 'highlight', options = {}) {

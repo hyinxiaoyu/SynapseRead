@@ -1176,4 +1176,57 @@ describe('AnnotationsList card sources', () => {
       graphAfterRetry.cards.find((card) => card.annotationIds.includes(annA.id))?.markdownNotes,
     ).toBe('Note A2');
   });
+
+  it('Copy All copies only the highlights matching active colour and note filters (#187)', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+
+    const controller = controllerFor([
+      annotation('a', {
+        excerptText: 'Yellow quote without note',
+        color: YELLOW,
+        locationLabel: 'Page 2',
+      }),
+      annotation('b', {
+        excerptText: 'Green quote with note',
+        color: GREEN,
+        note: 'Important nuance',
+        locationLabel: 'Page 5',
+      }),
+      annotation('c', {
+        excerptText: 'Green quote without note',
+        color: GREEN,
+        locationLabel: 'Page 8',
+      }),
+    ]);
+    controller.documentTitle = 'Sample Book';
+
+    render(<AnnotationsList controller={controller} filter="" />);
+
+    // Filter to Green + Has Note so only annotation 'b' is visible.
+    fireEvent.click(screen.getByTestId('annotation-filter-color-green'));
+    fireEvent.click(screen.getByTestId('annotation-filter-has-note'));
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('copy-all-annotations-button'));
+    });
+
+    expect(writeText).toHaveBeenCalledWith(
+      [
+        '# Sample Book',
+        '> Green quote with note\n>\n> — Sample Book, Page 5',
+        'Important nuance',
+      ].join('\n\n'),
+    );
+
+    // Clipboard rejection surfaces failure feedback on the Copy All button.
+    writeText.mockRejectedValueOnce(new Error('denied'));
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('copy-all-annotations-button'));
+    });
+    expect(screen.getByTestId('copy-all-annotations-button')).toHaveTextContent('Copy failed');
+  });
 });

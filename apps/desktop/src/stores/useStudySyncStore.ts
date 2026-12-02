@@ -40,6 +40,7 @@ import {
   type LanShareEventPayload,
   type LanShareSnapshot,
   type LanShareStartInput,
+  type MarkdownExportResult,
   type MindMapEdge,
   type MindMapNode,
   type NoteCard,
@@ -426,6 +427,8 @@ export interface StudySyncState {
     expectedFileHash?: string,
   ): Promise<void>;
   jumpToBookmark(bookmarkId: string): void;
+  /** Exports the active notebook as Markdown via the native save panel (#187). */
+  exportNotebookMarkdown(): Promise<MarkdownExportResult | null>;
 
   // ---- LAN Book Sync actions (ADR 0008, #144) -----------------------------
   loadLanInterfaces(): Promise<LanInterface[]>;
@@ -4049,6 +4052,16 @@ export function createStudySyncStore(backend: StudyBackend) {
         if (!notebook) return;
         set({ notebook: { ...notebook, viewport } });
         await guarded(() => backend.saveNotebookViewport(notebook.id, viewport));
+      },
+
+      async exportNotebookMarkdown() {
+        const { notebook } = get();
+        if (!notebook) return null;
+        let summary: MarkdownExportResult | null = null;
+        await guarded(async () => {
+          summary = await backend.exportNotebookMarkdown(notebook.id);
+        });
+        return summary;
       },
 
       async updateReadingPreferences(patch) {

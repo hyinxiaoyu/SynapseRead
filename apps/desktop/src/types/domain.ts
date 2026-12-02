@@ -289,6 +289,12 @@ export interface NotebookGraph {
   edges: MindMapEdge[];
 }
 
+export interface MarkdownExportResult {
+  cardCount: number;
+  excerptCount: number;
+  captureCount: number;
+}
+
 export interface CreateExcerptInput {
   documentId: string;
   notebookId: string;

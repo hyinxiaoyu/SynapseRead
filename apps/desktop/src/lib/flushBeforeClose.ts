@@ -28,3 +28,13 @@ export function hasPendingBeforeCloseFlush(): boolean {
 export async function flushBeforeClose(): Promise<void> {
   await Promise.allSettled([...flushers].map((flusher) => flusher.flush()));
 }
+
+/**
+ * Flushes all registered pending edits and reports whether every flusher
+ * persisted cleanly with no remaining unsaved draft (#187).
+ */
+export async function flushPendingEdits(): Promise<boolean> {
+  const results = await Promise.allSettled([...flushers].map((flusher) => flusher.flush()));
+  if (results.some((result) => result.status === 'rejected')) return false;
+  return !hasPendingBeforeCloseFlush();
+}
