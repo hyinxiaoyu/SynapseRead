@@ -1,4 +1,3 @@
-import type { TxtTextModel } from '@/features/reader/txt/textModel';
 import type { AnnotationStyle, ReaderHighlight, TxtAnchor } from '@/types/domain';
 
 export interface PaintedRange {
@@ -75,7 +74,11 @@ export function segmentRow(
   return segments;
 }
 
-type RowSource = Pick<TxtTextModel, 'rowAtUnit' | 'rowStart' | 'rowText'>;
+export type RowSource = {
+  rowAtUnit(unit: number): number;
+  rowStart(row: number): number;
+  rowText(row: number): string;
+};
 
 /**
  * The end of the last row with text inside `[startUnit, endUnit)`. A drag across a
@@ -96,7 +99,10 @@ export const asTxtAnchor = (anchor: { format: string } | null | undefined): TxtA
   anchor?.format === 'txt' ? (anchor as TxtAnchor) : null;
 
 /** The highlights that fall in the loaded text, in units, ready for {@link segmentRow}. */
-export function paint(model: TxtTextModel, highlights: readonly ReaderHighlight[]): PaintedRange[] {
+export function paint(
+  model: RowSource & { rangeFor(anchor: TxtAnchor): { startUnit: number; endUnit: number } | null },
+  highlights: readonly ReaderHighlight[],
+): PaintedRange[] {
   const ranges: PaintedRange[] = [];
   for (const { annotationId, anchor, color, style = 'highlight', hasNote } of highlights) {
     const txtAnchor = asTxtAnchor(anchor);

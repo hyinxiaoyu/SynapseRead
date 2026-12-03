@@ -2600,14 +2600,22 @@ function PdfPages({
       signal: AbortSignal,
       onProgress: (matchesSoFar: readonly PdfSearchMatch[]) => void,
     ): Promise<readonly PdfSearchMatch[]> => {
-      if (!engine.getPageText) return [];
+      if (!engine.getPageText && !engine.getPageSearchText) return [];
+      const readSearchText = engine.getPageSearchText ?? engine.getPageText!;
       const matches: PdfSearchMatch[] = [];
       for (let pageIndex = 0; pageIndex < engine.pageCount; pageIndex += 1) {
         if (signal.aborted) return [];
-        const pageText = await engine.getPageText(pageIndex);
+        const scanText = await readSearchText(pageIndex);
         if (signal.aborted) return [];
-        const pageMatches = searchPdfPage(pageText, query, options);
-        if (pageMatches.length > 0) {
+        const candidateMatches = searchPdfPage(scanText, query, options);
+        if (candidateMatches.length > 0) {
+          let pageMatches = candidateMatches;
+          if (engine.getPageSearchText && engine.getPageText) {
+            const fullText = await engine.getPageText(pageIndex);
+            if (signal.aborted) return [];
+            const refined = searchPdfPage(fullText, query, options);
+            if (refined.length > 0) pageMatches = refined;
+          }
           matches.push(...pageMatches);
           onProgress([...matches]);
         }

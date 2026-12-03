@@ -246,4 +246,20 @@ describe('useDocumentSearch', () => {
     expect(result.current.activeMatch).toBeNull();
     expect(searchStatusLabel(result.current)).toBe('');
   });
+
+  it('tracks and formats truncated search results', async () => {
+    const { result } = renderHook(() =>
+      useDocumentSearch({
+        isActive: true,
+        runSearch: () => ({ matches: [match('1'), match('2')], truncated: true }),
+        onNavigateToMatch: vi.fn(),
+        debounceMs: 0,
+      }),
+    );
+
+    act(() => result.current.setQuery('fox'));
+    await waitFor(() => expect(result.current.status).toBe('done'));
+    expect(result.current.truncated).toBe(true);
+    expect(searchStatusLabel(result.current)).toBe('1 of 2+');
+  });
 });

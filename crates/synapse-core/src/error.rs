@@ -58,6 +58,12 @@ pub enum CoreError {
 
     #[error("LAN payload too large: {0}")]
     LanPayloadTooLarge(String),
+
+    #[error("source file changed since session was indexed: {0}")]
+    SourceChanged(String),
+
+    #[error("requested text slice ({requested} bytes) exceeds maximum ({max} bytes)")]
+    TextSliceLimitExceeded { requested: u64, max: u64 },
 }
 
 impl CoreError {
@@ -82,6 +88,8 @@ impl CoreError {
             Self::LanSizeMismatch(_) => "lan_size_mismatch",
             Self::LanHashMismatch(_) => "lan_hash_mismatch",
             Self::LanPayloadTooLarge(_) => "lan_payload_too_large",
+            Self::SourceChanged(_) => "source_changed",
+            Self::TextSliceLimitExceeded { .. } => "text_slice_limit_exceeded",
         }
     }
 }

@@ -70,12 +70,15 @@ export interface SearchMatchOptions {
   matchDiacritics: boolean;
 }
 
+export type DocumentSearchOutcome<TMatch> =
+  readonly TMatch[] | { matches: readonly TMatch[]; truncated: boolean };
+
 export type RunDocumentSearch<TMatch> = (
   query: string,
   options: SearchMatchOptions,
   signal: AbortSignal,
   onProgress: (matchesSoFar: readonly TMatch[]) => void,
-) => Promise<readonly TMatch[]> | readonly TMatch[];
+) => Promise<DocumentSearchOutcome<TMatch>> | DocumentSearchOutcome<TMatch>;
 
 export interface UseDocumentSearchOptions<TMatch extends DocumentSearchResultItem> {
   isActive: boolean;
@@ -108,6 +111,7 @@ export interface DocumentSearchController<TMatch extends DocumentSearchResultIte
   matchDiacritics: boolean;
   status: DocumentSearchStatus;
   results: readonly TMatch[];
+  truncated: boolean;
   activeIndex: number;
   activeMatch: TMatch | null;
   focusSearch: () => void;
@@ -140,6 +144,7 @@ export function useDocumentSearch<TMatch extends DocumentSearchResultItem>({
   const [matchDiacritics, setMatchDiacriticsState] = useState(false);
   const [status, setStatus] = useState<DocumentSearchStatus>('idle');
   const [results, setResults] = useState<readonly TMatch[]>([]);
+  const [truncated, setTruncated] = useState(false);
   const [activeIndex, setActiveIndex] = useState(-1);
 
   const abortRef = useRef<AbortController | null>(null);
@@ -209,6 +214,7 @@ export function useDocumentSearch<TMatch extends DocumentSearchResultItem>({
       if (nextQuery.trim() === '') {
         setStatus('idle');
         setResults([]);
+        setTruncated(false);
         setActiveIndex(-1);
         return;
       }
@@ -219,6 +225,7 @@ export function useDocumentSearch<TMatch extends DocumentSearchResultItem>({
       abortRef.current = controller;
       setStatus('searching');
       setResults([]);
+      setTruncated(false);
       setActiveIndex(-1);
 
       const isCurrent = () => !controller.signal.aborted && runIdRef.current === runId;
@@ -243,9 +250,12 @@ export function useDocumentSearch<TMatch extends DocumentSearchResultItem>({
             if (isCurrent()) show(soFar, false);
           }),
         )
-        .then((matches) => {
+        .then((outcome) => {
           if (!isCurrent()) return;
           abortRef.current = null;
+          const matches = 'matches' in outcome ? outcome.matches : outcome;
+          const isTruncated = 'matches' in outcome && outcome.truncated;
+          setTruncated(isTruncated);
           show(matches, true);
           if (matches.length === 0) setActiveIndex(-1);
           setStatus('done');
@@ -254,6 +264,7 @@ export function useDocumentSearch<TMatch extends DocumentSearchResultItem>({
           if (!isCurrent()) return;
           abortRef.current = null;
           setResults([]);
+          setTruncated(false);
           setActiveIndex(-1);
           setStatus('done');
         });
@@ -288,6 +299,7 @@ export function useDocumentSearch<TMatch extends DocumentSearchResultItem>({
       abortRef.current = null;
       setStatus('searching');
       setResults([]);
+      setTruncated(false);
       setActiveIndex(-1);
       debounceRef.current = window.setTimeout(() => {
         debounceRef.current = null;
@@ -429,6 +441,7 @@ export function useDocumentSearch<TMatch extends DocumentSearchResultItem>({
     matchDiacritics,
     status,
     results,
+    truncated,
     activeIndex,
     activeMatch,
     focusSearch,
@@ -450,7 +463,7 @@ export function searchStatusLabel(
   search: Pick<
     DocumentSearchController<DocumentSearchResultItem>,
     'active' | 'status' | 'results' | 'activeIndex'
-  >,
+  > & { truncated?: boolean },
 ): string {
   if (!search.active) return '';
   const count = search.results.length;
@@ -463,7 +476,8 @@ export function searchStatusLabel(
     case 'cancelled':
       return count > 0 ? `Search cancelled · ${count} found` : 'Search cancelled';
     default:
-      return count > 0 ? position : 'No matches';
+      if (count === 0) return 'No matches';
+      return search.truncated ? `${position}+` : position;
   }
 }
 
@@ -697,7 +711,9 @@ export function SearchResultsList<TMatch extends DocumentSearchResultItem>({
   const searching = search.status === 'searching';
   const count = search.results.length;
 
-  let summary = `${count} ${count === 1 ? 'match' : 'matches'}`;
+  let summary = search.truncated
+    ? `${count}+ matches`
+    : `${count} ${count === 1 ? 'match' : 'matches'}`;
   if (searching) summary = count > 0 ? `${count} so far…` : 'Searching…';
   else if (search.status === 'cancelled') summary = `Cancelled · ${summary}`;
 
@@ -738,59 +754,69 @@ export function SearchResultsList<TMatch extends DocumentSearchResultItem>({
           the search field’s menu.
         </p>
       ) : (
-        <ol
-          {...roving.listProps}
-          aria-label="Search results"
-          data-testid="search-results"
-          data-arrow-keys=""
-          className="min-h-0 flex-1 overflow-y-auto py-1"
-        >
-          {rows.map(({ item, index, groupStart }) => {
-            const active = index === search.activeIndex;
-            return (
-              <li key={item.id}>
-                {groupStart && (
-                  <div
-                    data-testid="search-result-location"
-                    className="sticky top-0 z-10 truncate bg-background/95 px-3 pt-2 pb-1 text-[11px] font-semibold text-muted-foreground backdrop-blur-sm"
-                  >
-                    {item.locationLabel}
-                  </div>
-                )}
-                <button
-                  type="button"
-                  data-roving-row=""
-                  data-testid="search-result-item"
-                  tabIndex={roving.tabIndexFor(index)}
-                  aria-current={active ? 'location' : undefined}
-                  onFocus={() => roving.onRowFocus(index)}
-                  onKeyDown={(event) => roving.onRowKeyDown(event, index)}
-                  onClick={() => search.selectMatch(index)}
-                  className={cn(
-                    'flex w-full flex-col gap-0.5 rounded-md px-3 py-1.5 text-left text-[13px] leading-snug outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset',
-                    active ? 'bg-accent text-accent-foreground' : 'hover:bg-accent/60',
-                  )}
-                >
-                  {!grouped && (
-                    <span
+        <>
+          {search.truncated && !searching && (
+            <p
+              data-testid="search-results-truncated"
+              className="border-b bg-muted/40 px-3 py-1.5 text-[11px] text-muted-foreground"
+            >
+              Showing the first {count} matches. Refine your query to see more.
+            </p>
+          )}
+          <ol
+            {...roving.listProps}
+            aria-label="Search results"
+            data-testid="search-results"
+            data-arrow-keys=""
+            className="min-h-0 flex-1 overflow-y-auto py-1"
+          >
+            {rows.map(({ item, index, groupStart }) => {
+              const active = index === search.activeIndex;
+              return (
+                <li key={item.id}>
+                  {groupStart && (
+                    <div
                       data-testid="search-result-location"
-                      className="text-[11px] text-muted-foreground tabular-nums"
+                      className="sticky top-0 z-10 truncate bg-background/95 px-3 pt-2 pb-1 text-[11px] font-semibold text-muted-foreground backdrop-blur-sm"
                     >
                       {item.locationLabel}
-                    </span>
+                    </div>
                   )}
-                  <span data-testid="search-result-snippet" className="line-clamp-2 break-words">
-                    {item.contextBefore}
-                    <mark className="bg-transparent font-bold text-foreground">
-                      {item.matchText}
-                    </mark>
-                    {item.contextAfter}
-                  </span>
-                </button>
-              </li>
-            );
-          })}
-        </ol>
+                  <button
+                    type="button"
+                    data-roving-row=""
+                    data-testid="search-result-item"
+                    tabIndex={roving.tabIndexFor(index)}
+                    aria-current={active ? 'location' : undefined}
+                    onFocus={() => roving.onRowFocus(index)}
+                    onKeyDown={(event) => roving.onRowKeyDown(event, index)}
+                    onClick={() => search.selectMatch(index)}
+                    className={cn(
+                      'flex w-full flex-col gap-0.5 rounded-md px-3 py-1.5 text-left text-[13px] leading-snug outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset',
+                      active ? 'bg-accent text-accent-foreground' : 'hover:bg-accent/60',
+                    )}
+                  >
+                    {!grouped && (
+                      <span
+                        data-testid="search-result-location"
+                        className="text-[11px] text-muted-foreground tabular-nums"
+                      >
+                        {item.locationLabel}
+                      </span>
+                    )}
+                    <span data-testid="search-result-snippet" className="line-clamp-2 break-words">
+                      {item.contextBefore}
+                      <mark className="bg-transparent font-bold text-foreground">
+                        {item.matchText}
+                      </mark>
+                      {item.contextAfter}
+                    </span>
+                  </button>
+                </li>
+              );
+            })}
+          </ol>
+        </>
       )}
     </div>
   );

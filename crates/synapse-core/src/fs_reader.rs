@@ -25,7 +25,7 @@ use crate::{CoreError, CoreResult};
 
 pub const UTF8_LABEL: &str = "utf-8";
 pub const DEFAULT_CHUNK_BYTES: usize = 64 * 1024;
-const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
+pub(crate) const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
 const MAX_PRE_CANCELLED_STREAMS: usize = 64;
 
 #[derive(Debug, Default)]
@@ -216,6 +216,27 @@ struct Utf8LossyStream {
 
 impl StreamDecoder for Utf8LossyStream {
     fn decode(&mut self, input: &[u8], is_last: bool) -> DecodedText {
+        if self.pending.is_empty() {
+            let valid_len = if is_last {
+                input.len()
+            } else {
+                incomplete_tail_start(input)
+            };
+            if valid_len < input.len() {
+                self.pending.extend_from_slice(&input[valid_len..]);
+            }
+            let slice = &input[..valid_len];
+            if let Ok(valid) = std::str::from_utf8(slice) {
+                return DecodedText {
+                    text: valid.to_owned(),
+                    consumed_bytes: slice.len(),
+                    had_replacements: false,
+                    source_spans: Vec::new(),
+                };
+            }
+            return decode_lossy_slice(slice);
+        }
+
         let mut bytes = std::mem::take(&mut self.pending);
         bytes.extend_from_slice(input);
 
@@ -224,27 +245,40 @@ impl StreamDecoder for Utf8LossyStream {
             self.pending = bytes.split_off(held_from);
         }
 
-        // Equivalent to `String::from_utf8_lossy`, which walks the same chunks,
-        // but this keeps what each replacement stood for.
-        let mut text = String::with_capacity(bytes.len());
-        let mut source_spans = Vec::new();
-        for chunk in bytes.utf8_chunks() {
-            text.push_str(chunk.valid());
-            if !chunk.invalid().is_empty() {
-                source_spans.push(SourceSpan {
-                    text_offset: text.len(),
-                    text_len: char::REPLACEMENT_CHARACTER.len_utf8(),
-                    source_len: chunk.invalid().len(),
-                });
-                text.push(char::REPLACEMENT_CHARACTER);
-            }
+        let consumed_bytes = bytes.len();
+        match String::from_utf8(bytes) {
+            Ok(text) => DecodedText {
+                text,
+                consumed_bytes,
+                had_replacements: false,
+                source_spans: Vec::new(),
+            },
+            Err(err) => decode_lossy_slice(err.as_bytes()),
         }
-        DecodedText {
-            text,
-            consumed_bytes: bytes.len(),
-            had_replacements: !source_spans.is_empty(),
-            source_spans,
+    }
+}
+
+fn decode_lossy_slice(bytes: &[u8]) -> DecodedText {
+    // Equivalent to `String::from_utf8_lossy`, which walks the same chunks,
+    // but this keeps what each replacement stood for.
+    let mut text = String::with_capacity(bytes.len());
+    let mut source_spans = Vec::new();
+    for chunk in bytes.utf8_chunks() {
+        text.push_str(chunk.valid());
+        if !chunk.invalid().is_empty() {
+            source_spans.push(SourceSpan {
+                text_offset: text.len(),
+                text_len: char::REPLACEMENT_CHARACTER.len_utf8(),
+                source_len: chunk.invalid().len(),
+            });
+            text.push(char::REPLACEMENT_CHARACTER);
         }
+    }
+    DecodedText {
+        text,
+        consumed_bytes: bytes.len(),
+        had_replacements: !source_spans.is_empty(),
+        source_spans,
     }
 }
 
@@ -358,10 +392,39 @@ where
 /// Decodes `reader` into UTF-8 chunks while observing `cancelled` before every
 /// read and delivery step so closing a reader tab halts disk I/O immediately.
 pub fn stream_text_with_cancel<R, F>(
+    reader: R,
+    requested_encoding: Option<&str>,
+    registry: &DecoderRegistry,
+    chunk_bytes: usize,
+    cancelled: &AtomicBool,
+    sink: F,
+) -> CoreResult<u64>
+where
+    R: Read,
+    F: FnMut(TextChunk) -> CoreResult<()>,
+{
+    stream_text_from_offset(
+        reader,
+        requested_encoding,
+        registry,
+        chunk_bytes,
+        0,
+        0,
+        true,
+        cancelled,
+        sink,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stream_text_from_offset<R, F>(
     mut reader: R,
     requested_encoding: Option<&str>,
     registry: &DecoderRegistry,
     chunk_bytes: usize,
+    start_offset: u64,
+    start_line_index: u64,
+    strip_bom: bool,
     cancelled: &AtomicBool,
     mut sink: F,
 ) -> CoreResult<u64>
@@ -374,15 +437,16 @@ where
     }
     let chunk_bytes = chunk_bytes.max(4);
     let mut buffer = vec![0_u8; chunk_bytes];
+    let mut next = vec![0_u8; chunk_bytes];
     let mut filled = read_full(&mut reader, &mut buffer)?;
     let service = registry.resolve(requested_encoding, &buffer[..filled])?;
     let encoding = service.label();
     let mut decoder = service.new_stream();
 
     let mut seq = 0_u64;
-    let mut offset = 0_u64;
-    let mut line_index = 0_u64;
-    let mut at_start = true;
+    let mut offset = start_offset;
+    let mut line_index = start_line_index;
+    let mut at_start = strip_bom;
 
     loop {
         if cancelled.load(Ordering::Acquire) {
@@ -390,7 +454,6 @@ where
         }
         // The chunk is the last one only once a further read comes back empty,
         // so read ahead rather than guessing from a short read.
-        let mut next = vec![0_u8; chunk_bytes];
         let next_filled = if filled == chunk_bytes {
             read_full(&mut reader, &mut next)?
         } else {
@@ -452,7 +515,7 @@ where
         if is_last || cancelled.load(Ordering::Acquire) {
             return Ok(seq);
         }
-        buffer = next;
+        std::mem::swap(&mut buffer, &mut next);
         filled = next_filled;
     }
 }

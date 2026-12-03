@@ -105,6 +105,7 @@ import { documentDisplayName } from '@/lib/documentTitles';
 import { formatLocationWithSuffix } from '@/lib/sourceAttribution';
 import { cn, describeError } from '@/lib/utils';
 import {
+  type AnchorVerificationStatus,
   type Annotation,
   type Bookmark,
   DEFAULT_READING_PREFERENCES,
@@ -112,10 +113,20 @@ import {
   type DocumentViewerProps,
   type ReaderSelection,
   type ReadingPreferences,
+  type TextWindowSearchMatch,
+  type TextWindowSessionInfo,
+  type TxtAnchor,
 } from '@/types/domain';
 
 import { UNIT_ATTRIBUTE, unitAtBoundary } from './selectionMapping';
 import { type TxtSearchMatch, TxtTextModel } from './textModel';
+import {
+  TXT_WINDOW_EDGE_MARGIN,
+  TXT_WINDOW_SIZE,
+  TXT_WINDOW_STEP,
+  type TxtReaderModel,
+  WindowedTxtModel,
+} from './windowedTextModel';
 
 export const ROW_ESTIMATE_PX = 26;
 /** Without headings, Page Up and Page Down on the scrubber move a tenth. */
@@ -125,62 +136,240 @@ const CURSOR_DEBOUNCE_MS = 400;
 /** A long file should fill in steadily, not re-render for every 64 KiB chunk. */
 const PUBLISH_INTERVAL_MS = 100;
 
+type TxtViewerSearchMatch = TxtSearchMatch | TextWindowSearchMatch;
+
+function isSourceChangedError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    (error as { code?: unknown }).code === 'source_changed'
+  );
+}
+
 interface LoadState {
-  model: TxtTextModel;
+  model: TxtReaderModel;
   rowCount: number;
   complete: boolean;
   hadReplacements: boolean;
   error: string | null;
+  windowStartRow: number;
+  windowLength: number;
+  sessionInfo: TextWindowSessionInfo | null;
+  invalidated: boolean;
 }
 
-function useTextStream(content: DocumentContentReader, documentId: string, encoding: string) {
+function useTextDocument(
+  content: DocumentContentReader,
+  documentId: string,
+  encoding: string,
+  initialCursor: TxtAnchor | null,
+  navSeqRef: React.MutableRefObject<number>,
+  onWindowLoadError: (seq: number) => void,
+  onSourceInvalidated: () => void,
+) {
   const [state, setState] = useState<LoadState>(() => ({
     model: new TxtTextModel(),
     rowCount: 1,
     complete: false,
     hadReplacements: false,
     error: null,
+    windowStartRow: 0,
+    windowLength: 1,
+    sessionInfo: null,
+    invalidated: false,
   }));
+  const sessionRef = useRef<TextWindowSessionInfo | null>(null);
+  const windowLoadingRef = useRef(false);
+  const initialCursorRef = useRef(initialCursor);
+  const onWindowLoadErrorRef = useRef(onWindowLoadError);
+  const onSourceInvalidatedRef = useRef(onSourceInvalidated);
+  useEffect(() => {
+    onWindowLoadErrorRef.current = onWindowLoadError;
+    onSourceInvalidatedRef.current = onSourceInvalidated;
+  }, [onWindowLoadError, onSourceInvalidated]);
+
+  const invalidateSession = useCallback(() => {
+    sessionRef.current = null;
+    windowLoadingRef.current = false;
+    navSeqRef.current += 1;
+    setState((prev) => (prev.invalidated ? prev : { ...prev, invalidated: true }));
+    onSourceInvalidatedRef.current();
+  }, [navSeqRef]);
 
   useEffect(() => {
-    const model = new TxtTextModel();
+    const streamModel = new TxtTextModel();
     const controller = new AbortController();
     let cancelled = false;
+    let activeSessionId: string | null = null;
+    sessionRef.current = null;
+    windowLoadingRef.current = false;
+    navSeqRef.current += 1;
+
     let lastPublish = -Infinity;
-    const publish = (error: string | null) =>
+    const publishStream = (error: string | null, invalidated = false) =>
       setState({
-        model,
-        rowCount: model.rowCount,
-        complete: model.complete,
-        hadReplacements: model.hadReplacements,
+        model: streamModel,
+        rowCount: streamModel.rowCount,
+        complete: streamModel.complete,
+        hadReplacements: streamModel.hadReplacements,
         error,
+        windowStartRow: 0,
+        windowLength: streamModel.rowCount,
+        sessionInfo: null,
+        invalidated,
       });
 
-    content
-      .readTextStream(
-        documentId,
-        encoding,
-        (chunk) => {
-          if (cancelled || controller.signal.aborted) return;
-          model.append(chunk);
-          const now = performance.now();
-          if (chunk.isLast || now - lastPublish >= PUBLISH_INTERVAL_MS) {
-            lastPublish = now;
-            publish(null);
+    const startStream = () =>
+      content
+        .readTextStream(
+          documentId,
+          encoding,
+          (chunk) => {
+            if (cancelled || controller.signal.aborted) return;
+            streamModel.append(chunk);
+            const now = performance.now();
+            if (chunk.isLast || now - lastPublish >= PUBLISH_INTERVAL_MS) {
+              lastPublish = now;
+              publishStream(null);
+            }
+          },
+          controller.signal,
+        )
+        .catch((error: unknown) => {
+          if (!cancelled && !controller.signal.aborted) publishStream(describeError(error));
+        });
+
+    const load = async () => {
+      if (content.openTextWindowSession && content.readTextWindow) {
+        const info = await content.openTextWindowSession(documentId, encoding, controller.signal);
+        if (cancelled || controller.signal.aborted) {
+          if (info) void content.closeTextWindowSession?.(info.sessionId);
+          return;
+        }
+        if (info) {
+          activeSessionId = info.sessionId;
+          sessionRef.current = info;
+          let targetRow = 0;
+          const cursor = initialCursorRef.current;
+          if (
+            cursor &&
+            cursor.startByteOffset <= info.totalBytes &&
+            content.resolveTextWindowOffset
+          ) {
+            const pos = await content.resolveTextWindowOffset(
+              info.sessionId,
+              cursor.startByteOffset,
+            );
+            if (cancelled || controller.signal.aborted) return;
+            targetRow = pos.rowIndex;
           }
-        },
-        controller.signal,
-      )
-      .catch((error: unknown) => {
-        if (!cancelled && !controller.signal.aborted) publish(describeError(error));
-      });
+          const startRow = Math.max(
+            0,
+            Math.min(
+              targetRow - Math.floor(TXT_WINDOW_SIZE / 2),
+              Math.max(0, info.totalRows - TXT_WINDOW_SIZE),
+            ),
+          );
+          const slice = await content.readTextWindow(info.sessionId, startRow, TXT_WINDOW_SIZE);
+          if (cancelled || controller.signal.aborted) return;
+          const windowed = new WindowedTxtModel(info, slice.startRow, slice.rows);
+          setState({
+            model: windowed,
+            rowCount: info.totalRows,
+            complete: true,
+            hadReplacements: info.hadReplacements,
+            error: null,
+            windowStartRow: slice.startRow,
+            windowLength: slice.rows.length,
+            sessionInfo: info,
+            invalidated: false,
+          });
+          return;
+        }
+      }
+      await startStream();
+    };
+
+    load().catch((error: unknown) => {
+      if (cancelled || controller.signal.aborted) return;
+      if (isSourceChangedError(error)) {
+        sessionRef.current = null;
+        publishStream(describeError(error), true);
+        onSourceInvalidatedRef.current();
+        return;
+      }
+      publishStream(describeError(error));
+    });
+
     return () => {
       cancelled = true;
       controller.abort();
+      navSeqRef.current += 1;
+      windowLoadingRef.current = false;
+      sessionRef.current = null;
+      if (activeSessionId) {
+        void content.closeTextWindowSession?.(activeSessionId);
+      }
     };
-  }, [content, documentId, encoding]);
+  }, [content, documentId, encoding, navSeqRef]);
 
-  return state;
+  const cancelWindowLoad = useCallback(() => {
+    windowLoadingRef.current = false;
+  }, []);
+
+  const loadWindow = useCallback(
+    async (requestedStartRow: number, seq: number): Promise<WindowedTxtModel | null> => {
+      const info = sessionRef.current;
+      if (!info || !content.readTextWindow) {
+        onWindowLoadErrorRef.current(seq);
+        return null;
+      }
+      if (seq !== navSeqRef.current) {
+        return null;
+      }
+      const maxStart = Math.max(0, info.totalRows - TXT_WINDOW_SIZE);
+      const startRow = Math.max(0, Math.min(requestedStartRow, maxStart));
+      windowLoadingRef.current = true;
+      try {
+        const slice = await content.readTextWindow(info.sessionId, startRow, TXT_WINDOW_SIZE);
+        if (seq !== navSeqRef.current || sessionRef.current?.sessionId !== info.sessionId) {
+          return null;
+        }
+        const windowed = new WindowedTxtModel(info, slice.startRow, slice.rows);
+        setState((prev) =>
+          prev.sessionInfo?.sessionId === info.sessionId && !prev.invalidated
+            ? {
+                ...prev,
+                model: windowed,
+                windowStartRow: slice.startRow,
+                windowLength: slice.rows.length,
+              }
+            : prev,
+        );
+        return windowed;
+      } catch (error) {
+        if (isSourceChangedError(error)) {
+          invalidateSession();
+        }
+        onWindowLoadErrorRef.current(seq);
+        return null;
+      } finally {
+        if (seq === navSeqRef.current) {
+          windowLoadingRef.current = false;
+        }
+      }
+    },
+    [content, invalidateSession, navSeqRef],
+  );
+
+  return {
+    ...state,
+    loadWindow,
+    cancelWindowLoad,
+    invalidateSession,
+    isWindowLoading: () => windowLoadingRef.current,
+  };
 }
 
 const TxtRow = memo(function TxtRow({
@@ -271,9 +460,50 @@ export function TxtViewer({
   onClearExcerptTarget,
   onAnchorVerificationChange,
   onReanchorAnnotation,
+  onSourceInvalidated,
 }: DocumentViewerProps<'txt'>) {
-  const load = useTextStream(content, document.id, document.encoding);
-  const { model, rowCount, complete } = load;
+  const [initialCursor] = useState(() => asTxtAnchor(document.lastCursorAnchor));
+  const navSeqRef = useRef(0);
+  const pendingWindowScrollRef = useRef<
+    | {
+        kind: 'jump';
+        navSeq: number;
+        globalRow: number;
+        align: 'start' | 'center' | 'end';
+        pin: boolean;
+      }
+    | { kind: 'preserve'; navSeq: number; globalRow: number; offsetDelta: number }
+    | null
+  >(null);
+  const onWindowLoadError = useCallback((failedSeq: number) => {
+    if (pendingWindowScrollRef.current?.navSeq === failedSeq) {
+      pendingWindowScrollRef.current = null;
+    }
+  }, []);
+  const handleSourceInvalidated = useCallback(() => {
+    onSourceInvalidated?.();
+  }, [onSourceInvalidated]);
+  const load = useTextDocument(
+    content,
+    document.id,
+    document.encoding,
+    initialCursor,
+    navSeqRef,
+    onWindowLoadError,
+    handleSourceInvalidated,
+  );
+  const {
+    model,
+    rowCount,
+    complete,
+    windowStartRow,
+    windowLength,
+    loadWindow,
+    cancelWindowLoad,
+    invalidateSession,
+    isWindowLoading,
+    invalidated: sessionInvalidated,
+  } = load;
   const documentId = document.id;
   // Snapshot the source hash this text stream was opened from (#125).
   const [sourceFileHash] = useState(document.fileHash);
@@ -309,7 +539,7 @@ export function TxtViewer({
   // another encoding is a new decode, and its malformed bytes deserve a new warning.
   const loadKey = `${document.id}\u0000${document.encoding}`;
   const [replacementsClosedFor, setReplacementsClosedFor] = useState<string | null>(null);
-  const history = useJumpHistory<number>();
+  const history = useJumpHistory<{ scrollTop: number; row: number }>();
   const pushHistory = history.push;
   const searchTrip = useSearchTrip(pushHistory);
   const backChip = useBackChip(history.canGoBack);
@@ -336,16 +566,108 @@ export function TxtViewer({
 
   // eslint-disable-next-line react-hooks/incompatible-library -- used only in this component, never memoized across renders.
   const virtualizer = useVirtualizer({
-    count: rowCount,
+    count: windowLength,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => ROW_ESTIMATE_PX,
     overscan: OVERSCAN_ROWS,
     rangeExtractor: (range) => {
       const rows = new Set(defaultRangeExtractor(range));
-      for (const row of pinnedRows) if (row < range.count) rows.add(row);
+      for (const row of pinnedRows) {
+        const local = row - windowStartRow;
+        if (local >= 0 && local < range.count) rows.add(local);
+      }
       return [...rows].sort((a, b) => a - b);
     },
   });
+
+  const beginNavigation = useCallback(() => {
+    navSeqRef.current += 1;
+    pendingWindowScrollRef.current = null;
+    cancelWindowLoad();
+    return navSeqRef.current;
+  }, [cancelWindowLoad]);
+
+  useLayoutEffect(() => {
+    const pending = pendingWindowScrollRef.current;
+    if (!pending) return;
+    if (pending.navSeq !== navSeqRef.current) {
+      pendingWindowScrollRef.current = null;
+      return;
+    }
+    if (pending.globalRow < windowStartRow || pending.globalRow >= windowStartRow + windowLength) {
+      return;
+    }
+    pendingWindowScrollRef.current = null;
+    const localIndex = pending.globalRow - windowStartRow;
+    if (pending.kind === 'jump') {
+      if (pending.pin) pinnedRow.current = pending.globalRow;
+      setCurrentRow(pending.globalRow);
+      setAtEnd(false);
+      virtualizer.scrollToIndex(localIndex, { align: pending.align });
+    } else {
+      virtualizer.scrollToIndex(localIndex, { align: 'start' });
+      const scroller = scrollRef.current;
+      if (scroller && pending.offsetDelta !== 0) {
+        scroller.scrollTop += pending.offsetDelta;
+      }
+    }
+  }, [windowStartRow, windowLength, virtualizer]);
+
+  const scrollToGlobalRow = useCallback(
+    (
+      globalRow: number,
+      align: 'start' | 'center' | 'end' = 'start',
+      { pin = false, seq }: { pin?: boolean; seq?: number } = {},
+    ) => {
+      if (sessionInvalidated) return;
+      if (seq !== undefined && seq !== navSeqRef.current) return;
+      const target = Math.max(0, Math.min(globalRow, Math.max(0, rowCount - 1)));
+      cancelTurnAnimation();
+      const inLoadedWindow =
+        model.kind === 'stream' ||
+        (target >= windowStartRow + (windowStartRow > 0 ? 50 : 0) &&
+          target <
+            windowStartRow + windowLength - (windowStartRow + windowLength < rowCount ? 50 : 0));
+      if (inLoadedWindow) {
+        if (seq === undefined) {
+          beginNavigation();
+        } else {
+          pendingWindowScrollRef.current = null;
+          cancelWindowLoad();
+        }
+        if (pin) pinnedRow.current = target;
+        setCurrentRow(target);
+        setAtEnd(false);
+        virtualizer.scrollToIndex(target - windowStartRow, { align });
+        return;
+      }
+      const activeSeq = seq ?? beginNavigation();
+      pendingWindowScrollRef.current = {
+        kind: 'jump',
+        navSeq: activeSeq,
+        globalRow: target,
+        align,
+        pin,
+      };
+      const desiredStart = Math.max(
+        0,
+        Math.min(target - Math.floor(TXT_WINDOW_SIZE / 2), Math.max(0, rowCount - TXT_WINDOW_SIZE)),
+      );
+      void loadWindow(desiredStart, activeSeq);
+    },
+    [
+      sessionInvalidated,
+      rowCount,
+      cancelTurnAnimation,
+      model.kind,
+      windowStartRow,
+      windowLength,
+      beginNavigation,
+      cancelWindowLoad,
+      virtualizer,
+      loadWindow,
+    ],
+  );
 
   // ---- Selection -----------------------------------------------------------
 
@@ -358,7 +680,7 @@ export function TxtViewer({
     const view = root.ownerDocument;
     const selection = view.getSelection();
 
-    if (!isActive) {
+    if (!isActive || sessionInvalidated) {
       // The store drops the selection on a tab switch; keep the DOM in step.
       if (selection?.anchorNode && root.contains(selection.anchorNode)) selection.removeAllRanges();
       hasSelection.current = false;
@@ -419,13 +741,12 @@ export function TxtViewer({
       view.removeEventListener('selectionchange', onChange);
       view.removeEventListener('mouseup', onChange);
     };
-  }, [isActive, model, documentId, sourceFileHash, onSelectionChange]);
+  }, [isActive, sessionInvalidated, model, documentId, sourceFileHash, onSelectionChange]);
 
   // ---- Reopen at the last reading position ---------------------------------
 
   // Taken once: the store feeds every cursor report back through this prop, and
   // treating those as new targets would fight the user's scrolling.
-  const [initialCursor] = useState(() => asTxtAnchor(document.lastCursorAnchor));
   const [initialJump] = useState(jumpRequest);
   const restored = useRef(initialCursor === null || initialJump !== null);
   const lastReportedByte = useRef(initialCursor?.startByteOffset ?? null);
@@ -434,12 +755,14 @@ export function TxtViewer({
     if (restored.current || !initialCursor) return;
     const range = model.rangeFor(initialCursor);
     if (range) {
-      virtualizer.scrollToIndex(model.rowAtUnit(range.startUnit), { align: 'start' });
+      const targetRow = model.rowAtUnit(range.startUnit);
+      setCurrentRow(targetRow);
+      virtualizer.scrollToIndex(targetRow - windowStartRow, { align: 'start' });
       restored.current = true;
     } else if (complete) {
       restored.current = true;
     }
-  }, [model, rowCount, complete, initialCursor, virtualizer]);
+  }, [model, rowCount, complete, initialCursor, virtualizer, windowStartRow]);
 
   // ---- Reporting the reading position --------------------------------------
 
@@ -490,15 +813,18 @@ export function TxtViewer({
     virtualizer,
   ]);
   const reportCursor = useCallback(() => {
-    if (!restored.current) return;
-    const row = virtualizer.getVirtualItemForOffset(lastScrollTop.current)?.index ?? 0;
-    const anchor = model.cursorAnchorForRow(row);
+    if (!restored.current || sessionInvalidated) return;
+    if (pendingWindowScrollRef.current?.kind === 'jump') return;
+    const localRow = virtualizer.getVirtualItemForOffset(lastScrollTop.current)?.index ?? 0;
+    const globalRow = windowStartRow + localRow;
+    const anchor = model.cursorAnchorForRow(globalRow);
     if (!anchor || anchor.startByteOffset === lastReportedByte.current) return;
     lastReportedByte.current = anchor.startByteOffset;
     onCursorChange(anchor);
-  }, [virtualizer, model, onCursorChange]);
+  }, [virtualizer, windowStartRow, model, onCursorChange, sessionInvalidated]);
 
   const pendingCursor = useRef<number | null>(null);
+  const pendingCursorSeqRef = useRef<number | null>(null);
   const reportCursorRef = useRef(reportCursor);
   useEffect(() => {
     reportCursorRef.current = reportCursor;
@@ -507,21 +833,65 @@ export function TxtViewer({
   /** Reads where the reader is from the scroller: a jump's row while pinned, else the top row. */
   const readPosition = (scroller: HTMLElement) => {
     lastScrollTop.current = scroller.scrollTop;
-    const row = virtualizer.getVirtualItemForOffset(lastScrollTop.current)?.index ?? 0;
+    const topItem = virtualizer.getVirtualItemForOffset(lastScrollTop.current);
+    const localRow = topItem?.index ?? 0;
+    const row = windowStartRow + localRow;
     const pinned = pinnedRow.current;
-    const bottomRow =
+    const bottomLocal =
       virtualizer.getVirtualItemForOffset(scroller.scrollTop + scroller.clientHeight - 1)?.index ??
-      row;
+      localRow;
+    const bottomRow = windowStartRow + bottomLocal;
     if (pinned !== null && pinned >= row && pinned <= bottomRow) {
       setCurrentRow(pinned);
       setAtEnd(false);
     } else {
       pinnedRow.current = null;
       setCurrentRow(row);
-      setAtEnd(
+      const atWindowBottom =
         scroller.scrollTop > 0 &&
-          scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2,
-      );
+        scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2;
+      setAtEnd(atWindowBottom && windowStartRow + windowLength >= rowCount);
+    }
+
+    if (
+      model.kind === 'windowed' &&
+      !sessionInvalidated &&
+      !hasSelection.current &&
+      !isWindowLoading() &&
+      pendingWindowScrollRef.current === null
+    ) {
+      const offsetDelta = topItem ? scroller.scrollTop - topItem.start : 0;
+      if (
+        localRow > windowLength - TXT_WINDOW_EDGE_MARGIN &&
+        windowStartRow + windowLength < rowCount
+      ) {
+        const nextStart = Math.min(
+          windowStartRow + TXT_WINDOW_STEP,
+          Math.max(0, rowCount - TXT_WINDOW_SIZE),
+        );
+        if (nextStart !== windowStartRow) {
+          const seq = ++navSeqRef.current;
+          pendingWindowScrollRef.current = {
+            kind: 'preserve',
+            navSeq: seq,
+            globalRow: row,
+            offsetDelta,
+          };
+          void loadWindow(nextStart, seq);
+        }
+      } else if (localRow < TXT_WINDOW_EDGE_MARGIN && windowStartRow > 0) {
+        const nextStart = Math.max(0, windowStartRow - TXT_WINDOW_STEP);
+        if (nextStart !== windowStartRow) {
+          const seq = ++navSeqRef.current;
+          pendingWindowScrollRef.current = {
+            kind: 'preserve',
+            navSeq: seq,
+            globalRow: row,
+            offsetDelta,
+          };
+          void loadWindow(nextStart, seq);
+        }
+      }
     }
   };
 
@@ -541,9 +911,12 @@ export function TxtViewer({
 
   const onScroll = (event: UIEvent<HTMLDivElement>) => {
     readPosition(event.currentTarget);
+    const scrollNavSeq = navSeqRef.current;
+    pendingCursorSeqRef.current = scrollNavSeq;
     if (pendingCursor.current !== null) window.clearTimeout(pendingCursor.current);
     pendingCursor.current = window.setTimeout(() => {
       pendingCursor.current = null;
+      if (pendingCursorSeqRef.current !== navSeqRef.current) return;
       reportCursor();
     }, CURSOR_DEBOUNCE_MS);
   };
@@ -566,25 +939,180 @@ export function TxtViewer({
   } | null>(null);
   const [reviewNoticeDismissedKey, setReviewNoticeDismissedKey] = useState<string | null>(null);
 
-  const annotationVerification = useMemo(() => {
-    const map = new Map<string, ReturnType<typeof verifyTxtAnnotation>>();
+  type SliceOutcome = { kind: 'text'; text: string } | { kind: 'unavailable' };
+  const [offWindowSlices, setOffWindowSlices] = useState<Record<string, SliceOutcome>>({});
+  const verifiedStatusCacheRef = useRef<Map<string, AnchorVerificationStatus>>(new Map());
+
+  const sliceCacheKey = useCallback(
+    (sessionId: string, startByteOffset: number, endByteOffset: number) =>
+      `${sessionId}:${sourceFileHash}:${startByteOffset}:${endByteOffset}`,
+    [sourceFileHash],
+  );
+
+  const annotationVerifyCacheKey = useCallback(
+    (annotation: Annotation, sessionId: string) => {
+      const anchor = asTxtAnchor(annotation.anchor);
+      return `a:${sessionId}:${sourceFileHash}:${annotation.id}:${anchor?.startByteOffset ?? -1}:${anchor?.endByteOffset ?? -1}:${annotation.excerptText ?? ''}`;
+    },
+    [sourceFileHash],
+  );
+
+  const bookmarkVerifyCacheKey = useCallback(
+    (bookmark: Bookmark, sessionId: string) => {
+      const anchor = asTxtAnchor(bookmark.anchor);
+      return `b:${sessionId}:${sourceFileHash}:${bookmark.id}:${anchor?.startByteOffset ?? -1}:${anchor?.endByteOffset ?? -1}:${bookmark.label}`;
+    },
+    [sourceFileHash],
+  );
+
+  useEffect(() => {
+    if (model.kind !== 'windowed' || sessionInvalidated || !content.readTextWindowSlice) return;
+    const sessionId = model.sessionId;
+    const seenKeys = new Set<string>();
+    const needed: Array<{ key: string; startByte: number; endByte: number }> = [];
     for (const annotation of annotations ?? []) {
-      map.set(annotation.id, verifyTxtAnnotation(model, sourceFileHash, annotation));
+      if (!needsHashVerification(annotation.sourceFileHash, sourceFileHash)) continue;
+      if (verifiedStatusCacheRef.current.has(annotationVerifyCacheKey(annotation, sessionId))) {
+        continue;
+      }
+      const anchor = asTxtAnchor(annotation.anchor);
+      if (!anchor || anchor.endByteOffset > model.loadedBytes || model.coversAnchor(anchor)) {
+        continue;
+      }
+      const key = sliceCacheKey(sessionId, anchor.startByteOffset, anchor.endByteOffset);
+      if (offWindowSlices[key] === undefined && !seenKeys.has(key)) {
+        seenKeys.add(key);
+        needed.push({ key, startByte: anchor.startByteOffset, endByte: anchor.endByteOffset });
+      }
+    }
+    for (const bookmark of bookmarks ?? []) {
+      if (!needsHashVerification(bookmark.sourceFileHash, sourceFileHash)) continue;
+      if (verifiedStatusCacheRef.current.has(bookmarkVerifyCacheKey(bookmark, sessionId))) {
+        continue;
+      }
+      const anchor = asTxtAnchor(bookmark.anchor);
+      if (!anchor || anchor.endByteOffset > model.loadedBytes || model.coversAnchor(anchor)) {
+        continue;
+      }
+      const key = sliceCacheKey(sessionId, anchor.startByteOffset, anchor.endByteOffset);
+      if (offWindowSlices[key] === undefined && !seenKeys.has(key)) {
+        seenKeys.add(key);
+        needed.push({ key, startByte: anchor.startByteOffset, endByte: anchor.endByteOffset });
+      }
+    }
+    if (needed.length === 0) return;
+    let cancelled = false;
+    void Promise.all(
+      needed.map(async (item): Promise<readonly [string, SliceOutcome] | null> => {
+        try {
+          const text = await content.readTextWindowSlice!(sessionId, item.startByte, item.endByte);
+          return [item.key, { kind: 'text', text }];
+        } catch (error) {
+          if (isSourceChangedError(error)) {
+            invalidateSession();
+            return null;
+          }
+          return [item.key, { kind: 'unavailable' }];
+        }
+      }),
+    ).then((entries) => {
+      if (cancelled) return;
+      const valid = entries.filter(
+        (entry): entry is readonly [string, SliceOutcome] => entry !== null,
+      );
+      if (valid.length === 0) return;
+      setOffWindowSlices((prev) => {
+        const next = { ...prev };
+        for (const [k, v] of valid) next[k] = v;
+        return next;
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    model,
+    sessionInvalidated,
+    annotations,
+    bookmarks,
+    sourceFileHash,
+    content,
+    offWindowSlices,
+    invalidateSession,
+    sliceCacheKey,
+    annotationVerifyCacheKey,
+    bookmarkVerifyCacheKey,
+  ]);
+
+  const annotationVerification = useMemo(() => {
+    const map = new Map<string, AnchorVerificationStatus>();
+    const sessionId = model.kind === 'windowed' ? model.sessionId : 'stream';
+    for (const annotation of annotations ?? []) {
+      const cacheKey = annotationVerifyCacheKey(annotation, sessionId);
+      const cached = verifiedStatusCacheRef.current.get(cacheKey);
+      if (cached !== undefined) {
+        map.set(annotation.id, cached);
+        continue;
+      }
+      const anchor = asTxtAnchor(annotation.anchor);
+      const outcome =
+        model.kind === 'windowed' && anchor
+          ? offWindowSlices[sliceCacheKey(sessionId, anchor.startByteOffset, anchor.endByteOffset)]
+          : undefined;
+      if (outcome?.kind === 'unavailable') {
+        map.set(annotation.id, 'checking');
+        continue;
+      }
+      const status = verifyTxtAnnotation(
+        model,
+        sourceFileHash,
+        annotation,
+        outcome?.kind === 'text' ? outcome.text : undefined,
+      );
+      if (status !== 'checking') {
+        verifiedStatusCacheRef.current.set(cacheKey, status);
+      }
+      map.set(annotation.id, status);
     }
     return map;
     // `rowCount` and `complete` stand in for the mutable model's loaded length.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [model, rowCount, complete, sourceFileHash, annotations]);
+  }, [model, rowCount, complete, sourceFileHash, annotations, offWindowSlices]);
 
   const bookmarkVerification = useMemo(() => {
-    const map = new Map<string, ReturnType<typeof verifyTxtBookmark>>();
+    const map = new Map<string, AnchorVerificationStatus>();
+    const sessionId = model.kind === 'windowed' ? model.sessionId : 'stream';
     for (const bookmark of bookmarks ?? []) {
-      map.set(bookmark.id, verifyTxtBookmark(model, sourceFileHash, bookmark));
+      const cacheKey = bookmarkVerifyCacheKey(bookmark, sessionId);
+      const cached = verifiedStatusCacheRef.current.get(cacheKey);
+      if (cached !== undefined) {
+        map.set(bookmark.id, cached);
+        continue;
+      }
+      const anchor = asTxtAnchor(bookmark.anchor);
+      const outcome =
+        model.kind === 'windowed' && anchor
+          ? offWindowSlices[sliceCacheKey(sessionId, anchor.startByteOffset, anchor.endByteOffset)]
+          : undefined;
+      if (outcome?.kind === 'unavailable') {
+        map.set(bookmark.id, 'checking');
+        continue;
+      }
+      const status = verifyTxtBookmark(
+        model,
+        sourceFileHash,
+        bookmark,
+        outcome?.kind === 'text' ? outcome.text : undefined,
+      );
+      if (status !== 'checking') {
+        verifiedStatusCacheRef.current.set(cacheKey, status);
+      }
+      map.set(bookmark.id, status);
     }
     return map;
     // `rowCount` and `complete` stand in for the mutable model's loaded length.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [model, rowCount, complete, sourceFileHash, bookmarks]);
+  }, [model, rowCount, complete, sourceFileHash, bookmarks, offWindowSlices]);
 
   const verificationCounts = useMemo(() => {
     const mismatchedAnnotationIds: string[] = [];
@@ -680,55 +1208,61 @@ export function TxtViewer({
         : 'matched'
     : 'matched';
   const jumpRange = jumpStatus === 'matched' && jumpAnchor ? model.rangeFor(jumpAnchor) : null;
+  const jumpStartInWindow =
+    jumpAnchor !== null &&
+    (model.kind !== 'windowed' ||
+      (jumpAnchor.startByteOffset >= model.windowStartByte &&
+        jumpAnchor.startByteOffset < model.windowEndByte));
   const jumpNonce = jumpRequest?.nonce ?? null;
-  const jumpResolved = jumpStatus === 'matched' && jumpRange !== null;
-  const jumpRow = jumpRange ? model.rowAtUnit(jumpRange.startUnit) : null;
+  const jumpResolved = jumpStatus === 'matched' && jumpRange !== null && jumpStartInWindow;
+  const jumpRow = jumpResolved && jumpRange ? model.rowAtUnit(jumpRange.startUnit) : null;
   const jumpIsBookmark = jumpBookmark !== undefined;
   const lastHandledJumpNonce = useRef<number | null>(null);
   const [searchPulsing, setSearchPulsing] = useState(false);
   const searchPulseTimerRef = useRef<number | null>(null);
 
-  /** The row at the top of the viewport, which is where the reader is. */
+  /** The global row at the top of the viewport, which is where the reader is. */
   const readingRow = useCallback(
-    () => virtualizer.getVirtualItemForOffset(lastScrollTop.current)?.index ?? currentRow,
-    [virtualizer, currentRow],
+    () => windowStartRow + (virtualizer.getVirtualItemForOffset(lastScrollTop.current)?.index ?? 0),
+    [virtualizer, windowStartRow],
   );
 
   /** A search starts at the first match at or after the reading position. */
   const findSearchStart = useCallback(
-    (matches: readonly TxtSearchMatch[]): number => {
+    (matches: readonly TxtViewerSearchMatch[]): number => {
       const here = readingRow();
       return matches.findIndex((match) => match.rowIndex >= here);
     },
     [readingRow],
   );
 
-  /** Whether a row is wholly inside the viewport, so a match there needs no move. */
-  const isRowOnScreen = useCallback((row: number): boolean => {
-    const scroller = scrollRef.current;
-    if (!scroller) return false;
-    const element = scroller.querySelector(`[data-index="${row}"]`);
-    if (!element) return false;
-    const box = element.getBoundingClientRect();
-    const viewport = scroller.getBoundingClientRect();
-    return box.top >= viewport.top && box.bottom <= viewport.bottom;
-  }, []);
+  /** Whether a global row is wholly inside the viewport, so a match there needs no move. */
+  const isRowOnScreen = useCallback(
+    (row: number): boolean => {
+      const scroller = scrollRef.current;
+      if (!scroller) return false;
+      const local = row - windowStartRow;
+      if (local < 0 || local >= windowLength) return false;
+      const element = scroller.querySelector(`[data-index="${local}"]`);
+      if (!element) return false;
+      const box = element.getBoundingClientRect();
+      const viewport = scroller.getBoundingClientRect();
+      return box.top >= viewport.top && box.bottom <= viewport.bottom;
+    },
+    [windowStartRow, windowLength],
+  );
 
   const navigateToSearchMatch = useCallback(
-    (match: TxtSearchMatch, _index: number, trip: number) => {
-      const range = model.rangeFor(match.anchor);
-      if (!range) return;
+    (match: TxtViewerSearchMatch, _index: number, trip: number) => {
       if (!isRowOnScreen(match.rowIndex)) {
         cancelTurnAnimation();
         const previousTop = scrollRef.current?.scrollTop ?? lastScrollTop.current;
+        const origin = readingRow();
         // One history entry per search, not one per match.
-        if (searchTrip(trip, previousTop)) {
-          const origin = (virtualizer.getVirtualItemForOffset(previousTop)?.index ?? 0) + 1;
-          offerBackChip(`Back to line ${origin}`);
+        if (searchTrip(trip, { scrollTop: previousTop, row: origin })) {
+          offerBackChip(`Back to line ${origin + 1}`);
         }
-        const targetRow = model.rowAtUnit(range.startUnit);
-        setCurrentRow(targetRow);
-        virtualizer.scrollToIndex(targetRow, { align: 'center' });
+        scrollToGlobalRow(match.rowIndex, 'center');
       }
       if (searchPulseTimerRef.current !== null) window.clearTimeout(searchPulseTimerRef.current);
       setSearchPulsing(true);
@@ -737,7 +1271,7 @@ export function TxtViewer({
         setSearchPulsing(false);
       }, PULSE_MS);
     },
-    [cancelTurnAnimation, isRowOnScreen, offerBackChip, searchTrip, model, virtualizer],
+    [cancelTurnAnimation, isRowOnScreen, offerBackChip, searchTrip, readingRow, scrollToGlobalRow],
   );
 
   useEffect(
@@ -756,16 +1290,41 @@ export function TxtViewer({
   const focusPage = useFocusPageOnActivate(scrollRef, isActive);
   const showSidebar = navigator.open && !chromeHidden;
 
-  const search = useDocumentSearch<TxtSearchMatch>({
+  const search = useDocumentSearch<TxtViewerSearchMatch>({
     isActive,
-    runSearch: (query, options) => model.search(query, options),
+    runSearch: async (query, options, signal) => {
+      if (model.kind === 'windowed' && content.searchTextWindow) {
+        if (sessionInvalidated) return { matches: [], truncated: false };
+        try {
+          const result = await content.searchTextWindow(
+            model.sessionId,
+            query,
+            {
+              caseSensitive: options.caseSensitive,
+              wholeWord: options.wholeWord,
+              matchDiacritics: options.matchDiacritics,
+            },
+            signal,
+          );
+          return { matches: result.matches, truncated: result.truncated };
+        } catch (error) {
+          if (isSourceChangedError(error)) {
+            invalidateSession();
+            return { matches: [], truncated: false };
+          }
+          throw error;
+        }
+      }
+      return (model as TxtTextModel).search(query, options);
+    },
     onNavigateToMatch: navigateToSearchMatch,
     findSearchStart,
     searchRevision: `${rowCount}:${complete}`,
   });
 
   const getCurrentLocation = useCallback(() => {
-    const row = virtualizer.getVirtualItemForOffset(lastScrollTop.current)?.index ?? currentRow;
+    const localRow = virtualizer.getVirtualItemForOffset(lastScrollTop.current)?.index ?? 0;
+    const row = model.kind === 'windowed' ? windowStartRow + localRow : currentRow;
     const anchor = model.cursorAnchorForRow(row);
     if (!anchor) return null;
     const snippet = model.rowText(row).trim();
@@ -773,7 +1332,7 @@ export function TxtViewer({
       ? `Line ${row + 1} · ${snippet.length > 48 ? `${snippet.slice(0, 48)}…` : snippet}`
       : `Line ${row + 1}`;
     return { anchor, label };
-  }, [virtualizer, currentRow, model]);
+  }, [virtualizer, windowStartRow, currentRow, model]);
 
   const isActiveBookmark = useCallback(
     (bookmark: Bookmark) => {
@@ -781,10 +1340,11 @@ export function TxtViewer({
       if (!txtAnchor) return false;
       const range = model.rangeFor(txtAnchor);
       if (!range) return false;
-      const row = virtualizer.getVirtualItemForOffset(lastScrollTop.current)?.index ?? currentRow;
+      const localRow = virtualizer.getVirtualItemForOffset(lastScrollTop.current)?.index ?? 0;
+      const row = model.kind === 'windowed' ? windowStartRow + localRow : currentRow;
       return model.rowAtUnit(range.startUnit) === row;
     },
-    [model, virtualizer, currentRow],
+    [model, virtualizer, windowStartRow, currentRow],
   );
 
   const isStaleBookmark = useCallback(
@@ -792,7 +1352,11 @@ export function TxtViewer({
       if (bookmarkVerification.get(bookmark.id) === 'needs_review') return false;
       if (!complete) return false;
       const txtAnchor = asTxtAnchor(bookmark.anchor);
-      return !txtAnchor || model.rangeFor(txtAnchor) === null;
+      if (!txtAnchor) return true;
+      if (model.kind === 'windowed') {
+        return txtAnchor.endByteOffset > model.loadedBytes;
+      }
+      return model.rangeFor(txtAnchor) === null;
     },
     [bookmarkVerification, complete, model],
   );
@@ -811,21 +1375,62 @@ export function TxtViewer({
         return;
       }
       const txtAnchor = asTxtAnchor(bookmark.anchor);
-      const range = txtAnchor ? model.rangeFor(txtAnchor) : null;
-      if (!range) {
+      if (!txtAnchor) {
         if (complete) setMissedJump(true);
         return;
       }
-      setMissedJump(false);
-      setPassageChangedNotice(null);
-      cancelTurnAnimation();
-      const previousTop = scrollRef.current?.scrollTop ?? lastScrollTop.current;
-      pushHistory(previousTop);
-      const targetRow = model.rowAtUnit(range.startUnit);
-      setCurrentRow(targetRow);
-      virtualizer.scrollToIndex(targetRow, { align: 'start' });
+      const range = model.rangeFor(txtAnchor);
+      const startInWindow =
+        model.kind !== 'windowed' ||
+        (txtAnchor.startByteOffset >= model.windowStartByte &&
+          txtAnchor.startByteOffset < model.windowEndByte);
+      if (range && startInWindow) {
+        setMissedJump(false);
+        setPassageChangedNotice(null);
+        cancelTurnAnimation();
+        const previousTop = scrollRef.current?.scrollTop ?? lastScrollTop.current;
+        pushHistory({ scrollTop: previousTop, row: currentRow });
+        scrollToGlobalRow(model.rowAtUnit(range.startUnit), 'start', { pin: true });
+        return;
+      }
+      if (
+        model.kind === 'windowed' &&
+        !sessionInvalidated &&
+        txtAnchor.endByteOffset <= model.loadedBytes &&
+        content.resolveTextWindowOffset
+      ) {
+        setMissedJump(false);
+        setPassageChangedNotice(null);
+        const previousTop = scrollRef.current?.scrollTop ?? lastScrollTop.current;
+        const originRow = currentRow;
+        const seq = beginNavigation();
+        void content
+          .resolveTextWindowOffset(model.sessionId, txtAnchor.startByteOffset)
+          .then((pos) => {
+            if (seq !== navSeqRef.current) return;
+            pushHistory({ scrollTop: previousTop, row: originRow });
+            scrollToGlobalRow(pos.rowIndex, 'start', { pin: true, seq });
+          })
+          .catch((error) => {
+            if (isSourceChangedError(error)) invalidateSession();
+          });
+        return;
+      }
+      if (complete) setMissedJump(true);
     },
-    [bookmarkVerification, cancelTurnAnimation, pushHistory, model, complete, virtualizer],
+    [
+      bookmarkVerification,
+      cancelTurnAnimation,
+      pushHistory,
+      currentRow,
+      model,
+      sessionInvalidated,
+      complete,
+      content,
+      beginNavigation,
+      scrollToGlobalRow,
+      invalidateSession,
+    ],
   );
 
   const bookmarksController = useBookmarksController<'txt'>({
@@ -851,28 +1456,73 @@ export function TxtViewer({
         return;
       }
       const txtAnchor = asTxtAnchor(annotation.anchor);
-      const range = txtAnchor ? model.rangeFor(txtAnchor) : null;
-      if (!range) {
+      if (!txtAnchor) {
         if (complete) setMissedJump(true);
         return;
       }
-      setMissedJump(false);
-      setPassageChangedNotice(null);
-      cancelTurnAnimation();
-      const previousTop = scrollRef.current?.scrollTop ?? lastScrollTop.current;
-      pushHistory(previousTop);
-      const targetRow = model.rowAtUnit(range.startUnit);
-      setCurrentRow(targetRow);
-      virtualizer.scrollToIndex(targetRow, { align: 'center' });
-      if (annotationPulseTimerRef.current !== null)
-        window.clearTimeout(annotationPulseTimerRef.current);
-      setAnnotationPulsingId(annotation.id);
-      annotationPulseTimerRef.current = window.setTimeout(() => {
-        annotationPulseTimerRef.current = null;
-        setAnnotationPulsingId(null);
-      }, PULSE_MS);
+      const pulse = () => {
+        if (annotationPulseTimerRef.current !== null)
+          window.clearTimeout(annotationPulseTimerRef.current);
+        setAnnotationPulsingId(annotation.id);
+        annotationPulseTimerRef.current = window.setTimeout(() => {
+          annotationPulseTimerRef.current = null;
+          setAnnotationPulsingId(null);
+        }, PULSE_MS);
+      };
+      const range = model.rangeFor(txtAnchor);
+      const startInWindow =
+        model.kind !== 'windowed' ||
+        (txtAnchor.startByteOffset >= model.windowStartByte &&
+          txtAnchor.startByteOffset < model.windowEndByte);
+      if (range && startInWindow) {
+        setMissedJump(false);
+        setPassageChangedNotice(null);
+        cancelTurnAnimation();
+        const previousTop = scrollRef.current?.scrollTop ?? lastScrollTop.current;
+        pushHistory({ scrollTop: previousTop, row: currentRow });
+        scrollToGlobalRow(model.rowAtUnit(range.startUnit), 'center');
+        pulse();
+        return;
+      }
+      if (
+        model.kind === 'windowed' &&
+        !sessionInvalidated &&
+        txtAnchor.endByteOffset <= model.loadedBytes &&
+        content.resolveTextWindowOffset
+      ) {
+        setMissedJump(false);
+        setPassageChangedNotice(null);
+        const previousTop = scrollRef.current?.scrollTop ?? lastScrollTop.current;
+        const originRow = currentRow;
+        const seq = beginNavigation();
+        void content
+          .resolveTextWindowOffset(model.sessionId, txtAnchor.startByteOffset)
+          .then((pos) => {
+            if (seq !== navSeqRef.current) return;
+            pushHistory({ scrollTop: previousTop, row: originRow });
+            scrollToGlobalRow(pos.rowIndex, 'center', { seq });
+            pulse();
+          })
+          .catch((error) => {
+            if (isSourceChangedError(error)) invalidateSession();
+          });
+        return;
+      }
+      if (complete) setMissedJump(true);
     },
-    [annotationVerification, cancelTurnAnimation, pushHistory, model, complete, virtualizer],
+    [
+      annotationVerification,
+      cancelTurnAnimation,
+      pushHistory,
+      currentRow,
+      model,
+      sessionInvalidated,
+      complete,
+      content,
+      beginNavigation,
+      scrollToGlobalRow,
+      invalidateSession,
+    ],
   );
 
   const clearSelectionAfterAnnotate = useCallback(() => {
@@ -916,7 +1566,11 @@ export function TxtViewer({
       if (annotationVerification.get(annotation.id) === 'needs_review') return false;
       if (!complete) return false;
       const txtAnchor = asTxtAnchor(annotation.anchor);
-      return !txtAnchor || model.rangeFor(txtAnchor) === null;
+      if (!txtAnchor) return true;
+      if (model.kind === 'windowed') {
+        return txtAnchor.endByteOffset > model.loadedBytes;
+      }
+      return model.rangeFor(txtAnchor) === null;
     },
     isNeedsReviewAnnotation: (annotation) =>
       annotationVerification.get(annotation.id) === 'needs_review',
@@ -1002,31 +1656,84 @@ export function TxtViewer({
     if (jumpRow === null || jumpNonce === null) return;
     if (lastHandledJumpNonce.current !== jumpNonce) {
       lastHandledJumpNonce.current = jumpNonce;
+      beginNavigation();
       const previousTop = scrollRef.current?.scrollTop ?? lastScrollTop.current;
-      pushHistory(previousTop);
+      pushHistory({ scrollTop: previousTop, row: currentRow });
     }
-    scrollUnpinned(() => virtualizer.scrollToIndex(jumpRow, { align: 'center' }));
+    scrollUnpinned(() => virtualizer.scrollToIndex(jumpRow - windowStartRow, { align: 'center' }));
     // `scrollUnpinned` reads only refs and the virtualizer; re-running on its identity
     // would repeat the jump on every render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pushHistory, jumpNonce, jumpRow, virtualizer]);
+  }, [pushHistory, jumpNonce, jumpRow, windowStartRow, virtualizer]);
+
+  useEffect(() => {
+    if (
+      jumpNonce === null ||
+      jumpRow !== null ||
+      jumpStatus !== 'matched' ||
+      !jumpAnchor ||
+      model.kind !== 'windowed' ||
+      sessionInvalidated ||
+      jumpAnchor.endByteOffset > model.loadedBytes ||
+      !content.resolveTextWindowOffset
+    ) {
+      return;
+    }
+    const seq = beginNavigation();
+    const previousTop = scrollRef.current?.scrollTop ?? lastScrollTop.current;
+    const originRow = currentRow;
+    let cancelled = false;
+    void content
+      .resolveTextWindowOffset(model.sessionId, jumpAnchor.startByteOffset)
+      .then((pos) => {
+        if (cancelled || seq !== navSeqRef.current) return;
+        if (lastHandledJumpNonce.current !== jumpNonce) {
+          lastHandledJumpNonce.current = jumpNonce;
+          pushHistory({ scrollTop: previousTop, row: originRow });
+        }
+        scrollToGlobalRow(pos.rowIndex, 'center', { seq });
+      })
+      .catch((error) => {
+        if (isSourceChangedError(error)) invalidateSession();
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [jumpNonce, jumpRow, jumpStatus, jumpAnchor, model, sessionInvalidated, content]);
 
   const handleReturnBack = () => {
     backChip.dismiss();
-    const targetTop = history.goBack(scrollRef.current?.scrollTop ?? lastScrollTop.current);
+    const target = history.goBack({
+      scrollTop: scrollRef.current?.scrollTop ?? lastScrollTop.current,
+      row: currentRow,
+    });
     // Through the virtualizer, not the element: a search jump leaves an unfinished
     // `scrollToIndex` behind, and a raw `scrollTop` write would let its reconcile loop
     // snap the view back to the match the reader is returning from (#41).
-    if (targetTop !== undefined) {
-      scrollUnpinned(() => virtualizer.scrollToOffset(targetTop, { align: 'start' }));
+    if (target !== undefined) {
+      if (model.kind === 'windowed') {
+        scrollToGlobalRow(target.row, 'start');
+      } else {
+        beginNavigation();
+        scrollUnpinned(() => virtualizer.scrollToOffset(target.scrollTop, { align: 'start' }));
+      }
     }
   };
 
   const handleForward = () => {
     backChip.dismiss();
-    const targetTop = history.goForward(scrollRef.current?.scrollTop ?? lastScrollTop.current);
-    if (targetTop !== undefined) {
-      scrollUnpinned(() => virtualizer.scrollToOffset(targetTop, { align: 'start' }));
+    const target = history.goForward({
+      scrollTop: scrollRef.current?.scrollTop ?? lastScrollTop.current,
+      row: currentRow,
+    });
+    if (target !== undefined) {
+      if (model.kind === 'windowed') {
+        scrollToGlobalRow(target.row, 'start');
+      } else {
+        beginNavigation();
+        scrollUnpinned(() => virtualizer.scrollToOffset(target.scrollTop, { align: 'start' }));
+      }
     }
   };
 
@@ -1051,6 +1758,7 @@ export function TxtViewer({
     const maxScrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
     const targetTop = Math.min(Math.max(nextTop, 0), maxScrollTop);
     if (targetTop === scroller.scrollTop) return;
+    beginNavigation();
     unpin();
     backChip.dismiss();
     cancelTurnAnimation();
@@ -1072,6 +1780,11 @@ export function TxtViewer({
     unpin();
     backChip.dismiss();
     cancelTurnAnimation();
+    if (model.kind === 'windowed') {
+      scrollToGlobalRow(edge === 'start' ? 0 : Math.max(0, rowCount - 1), edge);
+      return;
+    }
+    beginNavigation();
     scroller.scrollTo({ top: edge === 'start' ? 0 : scroller.scrollHeight });
   };
 
@@ -1094,20 +1807,44 @@ export function TxtViewer({
   const chapterIndex = chapterAt(chapterStarts, chapterRow);
 
   /** A jump the reader may want to undo: remembered, with a chip leading back. */
-  const jumpToRow = (row: number) => {
+  const jumpToRow = (row: number, seq?: number) => {
+    if (seq !== undefined && seq !== navSeqRef.current) return;
     // Already there: nothing to go back to, as in the other readers.
     if (row === currentRow) {
-      showRow(row);
+      showRow(row, seq);
       return;
     }
     const origin = currentRow + 1;
     backChip.dismiss();
-    pushHistory(scrollRef.current?.scrollTop ?? lastScrollTop.current);
-    showRow(row);
+    pushHistory({
+      scrollTop: scrollRef.current?.scrollTop ?? lastScrollTop.current,
+      row: currentRow,
+    });
+    showRow(row, seq);
     offerBackChip(`Back to line ${origin}`);
   };
 
   const handleHeadingSelect = (startByte: number) => {
+    if (model.kind === 'windowed') {
+      const match = headings.find((h) => h.startByte === startByte);
+      if (match) {
+        jumpToRow(match.row);
+        return;
+      }
+      if (!sessionInvalidated && content.resolveTextWindowOffset) {
+        const seq = beginNavigation();
+        void content
+          .resolveTextWindowOffset(model.sessionId, startByte)
+          .then((pos) => {
+            if (seq !== navSeqRef.current) return;
+            jumpToRow(pos.rowIndex, seq);
+          })
+          .catch((error) => {
+            if (isSourceChangedError(error)) invalidateSession();
+          });
+      }
+      return;
+    }
     const row = model.rowAtSourceOffset(startByte);
     if (row !== null) jumpToRow(row);
   };
@@ -1129,7 +1866,7 @@ export function TxtViewer({
     backChip.dismiss();
     cancelTurnAnimation();
     const last = Math.max(next - 1, chapterStarts[chapterIndex] ?? 0);
-    virtualizer.scrollToIndex(last, { align: 'end' });
+    scrollToGlobalRow(last, 'end');
   };
 
   // ---- Progress: by source byte, so it does not depend on row heights ----------
@@ -1144,15 +1881,48 @@ export function TxtViewer({
   const fraction = loadedBytes > 0 ? Math.min(currentByte / loadedBytes, 1) : 0;
   const percent = Math.round(fraction * 100);
   const rowAtFraction = (at: number) => {
-    const byte = Math.floor(Math.min(Math.max(at, 0), 1) * loadedBytes);
+    const clamped = Math.min(Math.max(at, 0), 1);
+    if (model.kind === 'windowed') {
+      return Math.round(clamped * Math.max(rowCount - 1, 0));
+    }
+    const byte = Math.floor(clamped * loadedBytes);
     return model.rowAtUnit(model.unitAtSourceOffset(byte, 'down') ?? 0);
   };
-  function showRow(row: number) {
-    cancelTurnAnimation();
-    pinnedRow.current = row;
-    setCurrentRow(row);
-    setAtEnd(false);
-    virtualizer.scrollToIndex(row, { align: 'start' });
+  const jumpToFraction = (at: number, recordHistory: boolean) => {
+    const clamped = Math.min(Math.max(at, 0), 1);
+    const origin = currentRow + 1;
+    if (model.kind === 'windowed' && !sessionInvalidated && content.resolveTextWindowOffset) {
+      const byte = Math.floor(clamped * loadedBytes);
+      const originRow = currentRow;
+      const previousTop = scrollRef.current?.scrollTop ?? lastScrollTop.current;
+      const seq = beginNavigation();
+      void content
+        .resolveTextWindowOffset(model.sessionId, byte)
+        .then((pos) => {
+          if (seq !== navSeqRef.current) return;
+          if (recordHistory) {
+            pushHistory({ scrollTop: previousTop, row: originRow });
+          } else {
+            backChip.dismiss();
+          }
+          scrollToGlobalRow(pos.rowIndex, 'start', { pin: true, seq });
+          if (recordHistory) offerBackChip(`Back to line ${origin}`);
+        })
+        .catch((error) => {
+          if (isSourceChangedError(error)) invalidateSession();
+        });
+      return;
+    }
+    const targetRow = rowAtFraction(clamped);
+    if (recordHistory) {
+      jumpToRow(targetRow);
+    } else {
+      backChip.dismiss();
+      showRow(targetRow);
+    }
+  };
+  function showRow(row: number, seq?: number) {
+    scrollToGlobalRow(row, 'start', seq === undefined ? { pin: true } : { pin: true, seq });
   }
   const describeRow = (row: number) => {
     const heading = headings[headingIndexAt(headings, row)];
@@ -1169,7 +1939,7 @@ export function TxtViewer({
       if (target.line > rowCount) return false;
       jumpToRow(target.line - 1);
     } else {
-      jumpToRow(rowAtFraction(target.percent / 100));
+      jumpToFraction(target.percent / 100, true);
     }
     return true;
   };
@@ -1189,20 +1959,14 @@ export function TxtViewer({
             search.results.map((match) => (match.lineNumber - 1) / Math.max(rowCount, 1)),
           ),
           describe: (at) => `${describeRow(rowAtFraction(at))} · ${Math.round(at * 100)}%`,
-          onCommit: (at) => {
-            const origin = currentRow + 1;
-            pushHistory(lastScrollTop.current);
-            showRow(rowAtFraction(at));
-            offerBackChip(`Back to line ${origin}`);
-          },
+          onCommit: (at) => jumpToFraction(at, true),
           onStepPage: turnPage,
           onStepChapter: (direction) => {
             if (hasChapters) {
               goToChapter(chapterIndex + direction);
               return;
             }
-            backChip.dismiss();
-            showRow(rowAtFraction(fraction + direction * SCRUB_STEP));
+            jumpToFraction(fraction + direction * SCRUB_STEP, false);
           },
         }
       : null;
@@ -1541,31 +2305,34 @@ export function TxtViewer({
                       : effectivePreferences.lineSpacing,
                 }}
               >
-                {virtualizer.getVirtualItems().map((item) => (
-                  <div
-                    key={item.key}
-                    data-index={item.index}
-                    ref={virtualizer.measureElement}
-                    className="absolute top-0 left-0 min-h-[1lh] w-full break-words whitespace-pre-wrap"
-                    style={{
-                      transform: `translateY(${item.start}px)`,
-                      paddingInline: page.sidePadding,
-                      ...(effectivePreferences.justify
-                        ? { textAlign: 'justify', hyphens: 'auto' }
-                        : { textAlign: 'start', hyphens: 'manual' }),
-                    }}
-                  >
-                    <TxtRow
-                      segments={segmentRow(
-                        model.rowStart(item.index),
-                        model.rowStart(item.index + 1),
-                        model.rowText(item.index),
-                        ranges,
-                      )}
-                      pulsingAnnotationId={pulsingAnnotationId}
-                    />
-                  </div>
-                ))}
+                {virtualizer.getVirtualItems().map((item) => {
+                  const globalRow = windowStartRow + item.index;
+                  return (
+                    <div
+                      key={item.key}
+                      data-index={item.index}
+                      ref={virtualizer.measureElement}
+                      className="absolute top-0 left-0 min-h-[1lh] w-full break-words whitespace-pre-wrap"
+                      style={{
+                        transform: `translateY(${item.start}px)`,
+                        paddingInline: page.sidePadding,
+                        ...(effectivePreferences.justify
+                          ? { textAlign: 'justify', hyphens: 'auto' }
+                          : { textAlign: 'start', hyphens: 'manual' }),
+                      }}
+                    >
+                      <TxtRow
+                        segments={segmentRow(
+                          model.rowStart(globalRow),
+                          model.rowStart(globalRow + 1),
+                          model.rowText(globalRow),
+                          ranges,
+                        )}
+                        pulsingAnnotationId={pulsingAnnotationId}
+                      />
+                    </div>
+                  );
+                })}
               </div>
             </div>
             <PageTurnChevrons onPrevious={() => turnPage(-1)} onNext={() => turnPage(1)} />

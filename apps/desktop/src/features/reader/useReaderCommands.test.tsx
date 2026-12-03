@@ -31,6 +31,7 @@ function stubSearch(): DocumentSearchController<DocumentSearchResultItem> {
     matchDiacritics: false,
     status: 'idle',
     results: [],
+    truncated: false,
     activeIndex: -1,
     activeMatch: null,
     focusSearch: noop,

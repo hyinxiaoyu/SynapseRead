@@ -121,12 +121,32 @@ for task IDs, acceptance evidence, and measurements.
 
 ## M4: V1.0 release (macOS)
 
-- Performance targets with large fixtures (multi-GB TXT, 1000+ page PDF).
-- Universal build, code signing, and notarization; release workflow. Developer ID
-  signing is optional ([ADR 0008](adr/0008-lan-book-sync.md) `OD-2 Rev 2`); local
-  self-signed / ad hoc builds via `scripts/macos-build-signed.sh`.
-- Error reporting and recovery (missing or moved source files).
-- Accessibility and keyboard navigation pass.
+- [x] **Performance targets with large fixtures (`2.1 GiB` TXT, `1,200`-page PDF):**
+  - **Multi-GB TXT (`> 32 MiB` sparse line-indexed windowed mode):** `crates/synapse-core/src/text_window.rs`
+    indexes row checkpoints (`TEXT_WINDOW_CHECKPOINT_STRIDE = 1024`) while preserving exact source-byte
+    offsets, `SourceSpan`s, and Rust `HeadingScanner` navigation without materializing the full file in RAM.
+    Release `synapse-core` (`2,255,468,586` bytes, `28,550,270` lines): `open_session` `2,318 ms`,
+    `4,000`-row `read_window` at start/middle/EOF `1 ms`, `resolve_offset` `< 1 ms`, full-file search `3,358 ms`,
+    peak RSS `15.89 MiB`. Native macOS `WKWebView` (`macOS 15.6.1`, `arm64`): open `3,379 ms`,
+    `28` DOM rows rendered, `Go To` line `28,000,000` `46 ms`, full `2.1 GiB` search `3,983 ms`, app RSS `~90 MiB`.
+  - **1,000+ page PDF (`1,200` pages, `2.8 MiB`):** Chromium stress probe (`openMs: 249`, `jumpMs: 69`,
+    `4` canvases, `16 MiB` JS heap) and native macOS `WKWebView` (`macOS 15.6.1`, `arm64`, legacy PDF.js worker):
+    first paint `234 ms`, `Go To` page `1200` `87 ms`, `Two pages` + lazy thumbnails (`7` thumbnail canvases),
+    lightweight `getPageSearchText` scanning all `1,200` pages in `4,993 ms`, app RSS `~98 MiB`.
+- [x] **Universal macOS build & signing verification:** Developer ID signing/notarization is optional
+      ([ADR 0008](adr/0008-lan-book-sync.md) `OD-2 Rev 2`); local `--adhoc-sign` universal bundle
+      (`SynapseRead.app` + `SynapseRead_1.0.0_universal.dmg`) built and verified via
+      `scripts/macos-build-signed.sh` + `scripts/verify-macos-bundle.sh`.
+- [x] **Error reporting and recovery:** missing/moved/changed source detection (`verify_document_source`)
+      and relink flow (`relink_document`) verified in Vitest, IPC tests, and native `WKWebView` (moving a file
+      on disk, inspecting preserved highlight/card summary in `source-recovery-dialog`, and relinking with
+      highlights preserved).
+- [x] **Accessibility, keyboard navigation & native `WKWebView` acceptance (`#101`, `#106`, `#107`):**
+      roving `tablist` focus, `Escape` dismissal, `Slide`/`Curl` EPUB page turns across `Standard`/`Wide`/`Full width`,
+      paginated vertical mouse-wheel turns + zoomed PDF scroll priority (`#106`), and consecutive blank-area click /
+      double-click isolation (`#107`) verified on `macOS 15.6.1` (`arm64`, `WKWebView`, `tauri://localhost`)
+      with zero CSP violations and zero runtime errors. Physical trackpad/mouse hardware feel and non-macOS
+      WebViews remain outside direct test hardware scope.
 
 ## LAN Book Sync (V1)
 
@@ -170,4 +190,6 @@ instances on the same private IPv4 LAN, with zero SQLite schema migrations.
   registered in `DecoderRegistry`, with no pipeline changes.
 - Markdown reader using the reserved `MarkdownAnchor`. Markdown files open as text
   until then; ADR 0007 covers migrating their TXT anchors.
+- Whole-page `Slide` and `Curl` page-turn transitions for paginated PDF (`#102`;
+  deferred from V1.0 to V1.1).
 - Windows release: `tauri.conf.json` bundle targets, WebView2 checks, signing.

@@ -50,7 +50,7 @@ openssl base64 -A -in DeveloperIDApplication.p12 | gh secret set APPLE_CERTIFICA
 
 ### Triggering Builds
 
-- **Tag push (`v*`):** Push a tag matching `tauri.conf.json` `version` (for example `v0.1.0`) to build, sign, notarize, verify, and attach assets to a draft GitHub Release bound to that commit.
+- **Tag push (`v*`):** Push a tag matching `tauri.conf.json` `version` (for example `v1.0.0`) to build, sign, notarize, verify, and attach assets to a draft GitHub Release bound to that commit.
 - **`workflow_dispatch` (signed test build for `#147`):** Run **Release** manually from GitHub Actions with `create_release=false` (whether dispatched from a branch or a `v*` tag) to download a signed, notarized `SynapseRead-<version>-macos-universal` workflow artifact without creating or modifying any GitHub Release. Setting `create_release=true` creates or updates a draft Release only when the built commit matches any existing remote tag/draft and no published Release exists for that tag.
 - **`workflow_dispatch` (unsigned CI smoke test):** Set `allow_unsigned=true` (requires `create_release=false`) when Apple secrets are not configured yet. Unsigned artifacts are labeled `-unsigned` and are not valid for `#147`.
 
@@ -137,7 +137,7 @@ In `--local-sign` and `--adhoc-sign` modes, `scripts/macos-build-signed.sh`:
 
 ```sh
 APP="/Applications/SynapseRead.app"
-DMG="target/aarch64-apple-darwin/release/bundle/dmg/SynapseRead_0.1.0_aarch64.dmg"
+DMG="target/aarch64-apple-darwin/release/bundle/dmg/SynapseRead_1.0.0_aarch64.dmg"
 
 codesign -dv --verbose=4 "$APP"
 # Local self-signed expects: Authority=SynapseRead Local Signing, Info.plist entries=<n>, flags=0x10000(runtime)
@@ -173,7 +173,7 @@ scripts/macos-build-signed.sh --target universal-apple-darwin --allow-unsigned -
 To notarize and staple an already-signed `.dmg` separately (since Tauri notarizes and staples `.app` only):
 
 ```sh
-scripts/macos-notarize-dmg.sh target/universal-apple-darwin/release/bundle/dmg/SynapseRead_0.1.0_universal.dmg
+scripts/macos-notarize-dmg.sh target/universal-apple-darwin/release/bundle/dmg/SynapseRead_1.0.0_universal.dmg
 ```
 
 ## Verification Commands
@@ -182,7 +182,7 @@ scripts/macos-notarize-dmg.sh target/universal-apple-darwin/release/bundle/dmg/S
 
 ```sh
 APP="target/universal-apple-darwin/release/bundle/macos/SynapseRead.app"
-DMG="target/universal-apple-darwin/release/bundle/dmg/SynapseRead_0.1.0_universal.dmg"
+DMG="target/universal-apple-darwin/release/bundle/dmg/SynapseRead_1.0.0_universal.dmg"
 
 lipo -archs "$APP/Contents/MacOS/synapseread-desktop"
 plutil -p "$APP/Contents/Info.plist"

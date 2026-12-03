@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 
+import { createMemoryBackend } from '@/lib/backend/memoryBackend';
 import { streamUtf8Lossy } from '@/lib/backend/memoryTextStream';
 import type { TextChunk } from '@/types/domain';
 
 import cases from '../../../../../../fixtures/contract/text-chunks.json';
+import searchCases from '../../../../../../fixtures/contract/txt-search.json';
 import { MAX_ROW_UNITS, TxtTextModel } from './textModel';
 
 const fromHex = (hex: string) =>
@@ -284,6 +286,53 @@ describe('TxtTextModel', () => {
         lineIndex: 0,
       }),
     ).toBeNull();
+  });
+});
+
+describe.each(searchCases)('txt-search contract shared with Rust: $name', (testCase) => {
+  const source = fromHex(testCase.sourceHex);
+
+  it('matches exact lineIndex and source byte offsets below and above the large-TXT threshold', async () => {
+    const model = modelOf(source);
+    const backend = createMemoryBackend({
+      library: { [`/books/${testCase.name}.txt`]: source },
+      largeTextThresholdBytes: 1,
+    });
+    const doc = (await backend.pickDocument())!;
+    const session = await backend.openTextWindowSession!(doc.id, null);
+    expect(session).not.toBeNull();
+
+    for (const q of testCase.queries) {
+      const below = model.search(q.query, {
+        caseSensitive: q.caseSensitive,
+        wholeWord: q.wholeWord,
+        matchDiacritics: q.matchDiacritics,
+      });
+      const belowAnchors = below.map((m) => ({
+        lineIndex: m.anchor.lineIndex,
+        startByteOffset: m.anchor.startByteOffset,
+        endByteOffset: m.anchor.endByteOffset,
+      }));
+      expect(belowAnchors, `below threshold: ${q.query}`).toEqual(q.expected);
+
+      const above = await backend.searchTextWindow!(session!.sessionId, q.query, {
+        caseSensitive: q.caseSensitive,
+        wholeWord: q.wholeWord,
+        matchDiacritics: q.matchDiacritics,
+        maxMatches: 100,
+      });
+      const aboveAnchors = above.matches.map((m) => {
+        if (m.anchor.format !== 'txt') throw new Error('expected txt anchor');
+        return {
+          lineIndex: m.anchor.lineIndex,
+          startByteOffset: m.anchor.startByteOffset,
+          endByteOffset: m.anchor.endByteOffset,
+        };
+      });
+      expect(aboveAnchors, `above threshold: ${q.query}`).toEqual(q.expected);
+    }
+
+    await backend.closeTextWindowSession!(session!.sessionId);
   });
 });
 

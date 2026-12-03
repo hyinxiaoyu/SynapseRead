@@ -567,6 +567,63 @@ export interface TextChunk {
   isLast: boolean;
 }
 
+export interface TextWindowHeading {
+  row: number;
+  startByte: number;
+  label: string;
+  level: 0 | 1;
+  joined: boolean;
+}
+
+export interface TextWindowSessionInfo {
+  sessionId: string;
+  encoding: string;
+  totalBytes: number;
+  totalRows: number;
+  totalLines: number;
+  hadReplacements: boolean;
+  headings: TextWindowHeading[];
+}
+
+export interface TextWindowRow {
+  rowIndex: number;
+  lineIndex: number;
+  startByteOffset: number;
+  endByteOffset: number;
+  text: string;
+  hadReplacements: boolean;
+  sourceSpans: SourceSpan[];
+}
+
+export interface TextWindowSlice {
+  startRow: number;
+  totalRows: number;
+  rows: TextWindowRow[];
+}
+
+export interface ResolvedTextPosition {
+  rowIndex: number;
+  lineIndex: number;
+  startByteOffset: number;
+  endByteOffset: number;
+}
+
+export interface TextWindowSearchMatch {
+  id: string;
+  anchor: TxtAnchor;
+  rowIndex: number;
+  lineNumber: number;
+  locationLabel: string;
+  contextBefore: string;
+  matchText: string;
+  contextAfter: string;
+}
+
+export interface TextWindowSearchResult {
+  matches: TextWindowSearchMatch[];
+  truncated: boolean;
+}
+
 /** How a reader gets a document's raw bytes. */
 export type DocumentSource = { kind: 'url'; url: string } | { kind: 'bytes'; bytes: Uint8Array };
 
@@ -579,6 +636,26 @@ export interface DocumentContentReader {
     onChunk: (chunk: TextChunk) => void,
     signal?: AbortSignal,
   ): Promise<number>;
+  openTextWindowSession?(
+    documentId: string,
+    encoding: string | null,
+    signal?: AbortSignal,
+  ): Promise<TextWindowSessionInfo | null>;
+  readTextWindow?(sessionId: string, startRow: number, rowCount: number): Promise<TextWindowSlice>;
+  resolveTextWindowOffset?(sessionId: string, byteOffset: number): Promise<ResolvedTextPosition>;
+  readTextWindowSlice?(sessionId: string, startByte: number, endByte: number): Promise<string>;
+  searchTextWindow?(
+    sessionId: string,
+    query: string,
+    options: {
+      caseSensitive: boolean;
+      wholeWord: boolean;
+      matchDiacritics: boolean;
+      maxMatches?: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<TextWindowSearchResult>;
+  closeTextWindowSession?(sessionId: string): Promise<boolean>;
 }
 
 /** Rejection shape of every Tauri command. */
@@ -732,6 +809,11 @@ export interface DocumentViewerProps<F extends DocumentFormat = DocumentFormat> 
     expectedFileHash: string,
     excerptText?: string | null,
   ) => void | Promise<boolean>;
+  /**
+   * Notifies the host that the opened source file changed or disappeared on disk
+   * mid-session so source recovery can run immediately.
+   */
+  onSourceInvalidated?: () => void;
 }
 
 const isFiniteNumber = (value: unknown): value is number =>

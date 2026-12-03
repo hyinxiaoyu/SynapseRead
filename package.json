@@ -1,7 +1,7 @@
 {
   "name": "synapseread",
   "private": true,
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Local-first reading and knowledge-synthesis desktop app.",
   "packageManager": "pnpm@12.16.1",
   "engines": {

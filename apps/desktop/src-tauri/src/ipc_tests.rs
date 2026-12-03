@@ -304,6 +304,207 @@ fn cancel_text_stream_halts_closed_tab_stream_over_ipc() {
 }
 
 #[test]
+fn text_window_session_ipc_enforces_scope_encoding_cancellation_and_threshold() {
+    let h = Harness::new();
+    let doc = h.register("small.txt", "hello world");
+
+    // Small files return null so callers keep using the streaming path.
+    let small = h.ok(
+        "open_text_window_session",
+        json!({ "documentId": doc["id"], "encoding": null, "streamId": null }),
+    );
+    assert_eq!(small, json!(null));
+
+    // Unregistered paths are rejected (ADR 0001).
+    let secret = h.dir.path().join("unregistered.txt");
+    std::fs::write(&secret, "secret").unwrap();
+    let err = h
+        .call(
+            "open_text_window_session",
+            json!({ "documentId": secret, "encoding": null, "streamId": null }),
+        )
+        .unwrap_err();
+    assert_eq!(err["code"], "not_found");
+
+    // Unsupported encodings still error cleanly.
+    let enc_err = h
+        .call(
+            "open_text_window_session",
+            json!({ "documentId": doc["id"], "encoding": "gbk", "streamId": null }),
+        )
+        .unwrap_err();
+    assert_eq!(enc_err["code"], "unsupported_encoding");
+
+    // Pre-cancelled streamId cancels before indexing.
+    h.ok(
+        "cancel_text_stream",
+        json!({ "streamId": "win-cancelled-1" }),
+    );
+    let cancel_err = h
+        .call(
+            "open_text_window_session",
+            json!({ "documentId": doc["id"], "encoding": null, "streamId": "win-cancelled-1" }),
+        )
+        .unwrap_err();
+    assert_eq!(cancel_err["code"], "stream_cancelled");
+
+    // Unknown session id returns not_found on read/resolve/search/slice, and false on close.
+    for (cmd, args) in [
+        (
+            "read_text_window",
+            json!({ "sessionId": "missing", "startRow": 0, "rowCount": 10 }),
+        ),
+        (
+            "resolve_text_window_offset",
+            json!({ "sessionId": "missing", "byteOffset": 0 }),
+        ),
+        (
+            "read_text_window_slice",
+            json!({ "sessionId": "missing", "startByte": 0, "endByte": 5 }),
+        ),
+        (
+            "search_text_window",
+            json!({
+                "sessionId": "missing",
+                "query": "hello",
+                "caseSensitive": false,
+                "wholeWord": false,
+                "matchDiacritics": false,
+                "maxMatches": null,
+                "searchId": null
+            }),
+        ),
+    ] {
+        let missing_err = h.call(cmd, args).unwrap_err();
+        assert_eq!(missing_err["code"], "not_found", "{cmd}");
+    }
+    assert_eq!(
+        h.ok(
+            "close_text_window_session",
+            json!({ "sessionId": "missing" })
+        ),
+        json!(false)
+    );
+}
+
+#[test]
+fn text_window_ipc_handles_byte_slice_diacritics_and_source_replacement() {
+    let h = Harness::new();
+    let path = h.dir.path().join("huge.txt");
+    let mut bytes = Vec::new();
+    bytes.push(0xFF);
+    bytes.extend_from_slice("ABC\nA café and inter-\nnational.\n".as_bytes());
+    bytes.resize(33 * 1024 * 1024, b'x');
+    std::fs::write(&path, &bytes).unwrap();
+    let doc = serde_json::to_value(register_and_grant(h.app.handle(), &path).unwrap()).unwrap();
+
+    let session = h.ok(
+        "open_text_window_session",
+        json!({ "documentId": doc["id"], "encoding": null, "streamId": null }),
+    );
+    let session_id = session["sessionId"].as_str().unwrap().to_owned();
+
+    // SourceSpan-mapped byte slice skips 0xFF at byte 0.
+    assert_eq!(
+        h.ok(
+            "read_text_window_slice",
+            json!({ "sessionId": &session_id, "startByte": 1, "endByte": 4 }),
+        ),
+        json!("ABC")
+    );
+
+    // Search respects matchDiacritics and cross-line hyphenation.
+    let folded_cafe = h.ok(
+        "search_text_window",
+        json!({
+            "sessionId": &session_id,
+            "query": "cafe",
+            "caseSensitive": false,
+            "wholeWord": true,
+            "matchDiacritics": false,
+            "maxMatches": null,
+            "searchId": null
+        }),
+    );
+    assert_eq!(folded_cafe["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(folded_cafe["matches"][0]["matchText"], "café");
+
+    let strict_cafe = h.ok(
+        "search_text_window",
+        json!({
+            "sessionId": &session_id,
+            "query": "cafe",
+            "caseSensitive": false,
+            "wholeWord": true,
+            "matchDiacritics": true,
+            "maxMatches": null,
+            "searchId": null
+        }),
+    );
+    assert_eq!(strict_cafe["matches"].as_array().unwrap().len(), 0);
+
+    let intl = h.ok(
+        "search_text_window",
+        json!({
+            "sessionId": &session_id,
+            "query": "international",
+            "caseSensitive": false,
+            "wholeWord": true,
+            "matchDiacritics": false,
+            "maxMatches": null,
+            "searchId": null
+        }),
+    );
+    assert_eq!(intl["matches"].as_array().unwrap().len(), 1);
+
+    // Atomic rename replaces the file on disk -> old session rejects all operations with source_changed.
+    let replacement = h.dir.path().join("replacement.txt");
+    let mut next_bytes = b"REPLACED CONTENT\n".to_vec();
+    next_bytes.resize(33 * 1024 * 1024, b'y');
+    std::fs::write(&replacement, &next_bytes).unwrap();
+    std::fs::rename(&replacement, &path).unwrap();
+
+    for (cmd, args) in [
+        (
+            "read_text_window",
+            json!({ "sessionId": &session_id, "startRow": 0, "rowCount": 5 }),
+        ),
+        (
+            "resolve_text_window_offset",
+            json!({ "sessionId": &session_id, "byteOffset": 4 }),
+        ),
+        (
+            "read_text_window_slice",
+            json!({ "sessionId": &session_id, "startByte": 1, "endByte": 4 }),
+        ),
+        (
+            "search_text_window",
+            json!({
+                "sessionId": &session_id,
+                "query": "REPLACED",
+                "caseSensitive": false,
+                "wholeWord": false,
+                "matchDiacritics": false,
+                "maxMatches": null,
+                "searchId": null
+            }),
+        ),
+    ] {
+        let err = h.call(cmd, args).unwrap_err();
+        assert_eq!(err["code"], "source_changed", "{cmd}");
+    }
+
+    // Opening a new session before relinking also rejects with source_changed.
+    let reopen_err = h
+        .call(
+            "open_text_window_session",
+            json!({ "documentId": doc["id"], "encoding": null, "streamId": null }),
+        )
+        .unwrap_err();
+    assert_eq!(reopen_err["code"], "source_changed");
+}
+
+#[test]
 fn the_webview_cannot_register_a_path() {
     let h = Harness::new();
     let secret = h.dir.path().join("secret.txt");

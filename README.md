@@ -5,12 +5,8 @@ Read on one side, and excerpts become connected cards on an
 infinite mind map on the other. Every card links back to the exact passage it came
 from.
 
-> **Status: Reader experience milestone (R01–R12) complete; V1 LAN Book Sync complete (`#132`, `#147`).**
-> PDF, EPUB, and TXT documents support full local reading, search, bookmarks, independent
-> highlights and notes, session restoration, source recovery, and excerpting to the
-> MindMap, verified on macOS (`arm64`, `WKWebView`), alongside session-scoped LAN book sync
-> verified across two physical Apple Silicon Macs (`macOS 15.6.1` ↔ `macOS 14.7.6`) using
-> `--adhoc-sign` Finder-launched builds per `OD-2 Rev 2`. See the [roadmap](docs/ROADMAP.md),
+> **Status: V1.0.0 ready (macOS Universal) — Reader experience (R01–R12), M4 large-file & native `WKWebView` acceptance, and V1 LAN Book Sync (`#132`, `#147`) complete.**
+> PDF (verified through `1,200` pages), EPUB, and TXT (streaming UTF-8 plus sparse line-indexed windowed mode above `32 MiB`, verified at `2.1 GiB` / `28.55M` lines) support local reading, search, bookmarks, independent highlights and notes, session restoration, source recovery, and excerpting to the MindMap, verified on `macOS 15.6.1` (`arm64`, `WKWebView`), alongside session-scoped LAN book sync verified across two physical Apple Silicon Macs (`macOS 15.6.1` ↔ `macOS 14.7.6`) using `--adhoc-sign` Finder-launched builds per `OD-2 Rev 2`. See the [roadmap](docs/ROADMAP.md),
 > [reader implementation plan](docs/READER_PLAN.md), and
 > [ADR 0008](docs/adr/0008-lan-book-sync.md).
 

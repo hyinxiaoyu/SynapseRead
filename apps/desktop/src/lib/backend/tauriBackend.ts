@@ -25,12 +25,16 @@ import {
   type PdfLayout,
   type ReadingPreferences,
   type RelinkDocumentResult,
+  type ResolvedTextPosition,
   type RestoredAnnotation,
   type RestoredCard,
   type RestoredEdge,
   type StudyDocument,
   type StudyNotebook,
   type TextChunk,
+  type TextWindowSearchResult,
+  type TextWindowSessionInfo,
+  type TextWindowSlice,
   type WorkspaceSession,
   isCatalogBookClassification,
   isLanImportExecutionReport,
@@ -253,6 +257,58 @@ export function createTauriBackend(): StudyBackend {
         signal?.removeEventListener('abort', onAbort);
       });
     },
+
+    openTextWindowSession(documentId, encoding, signal) {
+      const streamId = crypto.randomUUID();
+      if (signal?.aborted) {
+        return Promise.resolve(null);
+      }
+      const onAbort = () => {
+        void invoke<boolean>('cancel_text_stream', { streamId });
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      return invoke<TextWindowSessionInfo | null>('open_text_window_session', {
+        documentId,
+        encoding,
+        streamId,
+      }).finally(() => {
+        signal?.removeEventListener('abort', onAbort);
+      });
+    },
+
+    readTextWindow: (sessionId, startRow, rowCount) =>
+      invoke<TextWindowSlice>('read_text_window', { sessionId, startRow, rowCount }),
+
+    resolveTextWindowOffset: (sessionId, byteOffset) =>
+      invoke<ResolvedTextPosition>('resolve_text_window_offset', { sessionId, byteOffset }),
+
+    readTextWindowSlice: (sessionId, startByte, endByte) =>
+      invoke<string>('read_text_window_slice', { sessionId, startByte, endByte }),
+
+    searchTextWindow(sessionId, query, options, signal) {
+      const searchId = crypto.randomUUID();
+      if (signal?.aborted) {
+        return Promise.resolve({ matches: [], truncated: false });
+      }
+      const onAbort = () => {
+        void invoke<boolean>('cancel_text_stream', { streamId: searchId });
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      return invoke<TextWindowSearchResult>('search_text_window', {
+        sessionId,
+        query,
+        caseSensitive: options.caseSensitive,
+        wholeWord: options.wholeWord,
+        matchDiacritics: options.matchDiacritics,
+        maxMatches: options.maxMatches ?? null,
+        searchId,
+      }).finally(() => {
+        signal?.removeEventListener('abort', onAbort);
+      });
+    },
+
+    closeTextWindowSession: (sessionId) =>
+      invoke<boolean>('close_text_window_session', { sessionId }),
 
     // ---- LAN Book Sync (1:1 audited against `apps/desktop/src-tauri/src/ipc_tests.rs`) ----
 

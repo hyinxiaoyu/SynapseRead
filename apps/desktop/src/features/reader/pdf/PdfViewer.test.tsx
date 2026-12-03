@@ -39,6 +39,8 @@ const engineState = vi.hoisted(() => ({
   outline: [] as PdfOutlineItem[],
   pageTextGate: null as (() => Promise<void>) | null,
   pageTextCalls: 0,
+  pageSearchTextCalls: 0,
+  useFastSearchText: false,
   pageAnnotations: new Map<number, PdfPageAnnotations>(),
   /** Holds back one page's annotations until the test resolves it. */
   pageAnnotationsGate: new Map<number, Promise<void>>(),
@@ -135,6 +137,31 @@ vi.mock('./pdfEngine', () => ({
       },
       pageSize: async (index: number) =>
         index === 3 ? { width: 306, height: 400 } : { width: 612, height: 800 },
+      ...(engineState.useFastSearchText
+        ? {
+            getPageSearchText: async (pageIndex: number): Promise<PdfPageText> => {
+              engineState.pageSearchTextCalls += 1;
+              return {
+                pageIndex,
+                hasGlyphGeometry: false,
+                runs: [
+                  {
+                    text: `First line of page ${pageIndex}`,
+                    rect: { x: 0.1, y: 0.2, width: 0.5, height: 0.03 },
+                    hasEOL: true,
+                  },
+                  {
+                    text:
+                      pageIndex === 4
+                        ? `Second line of page ${pageIndex} with 汉字 and Fox`
+                        : `Second line of page ${pageIndex}`,
+                    rect: { x: 0.1, y: 0.4, width: 0.6, height: 0.03 },
+                  },
+                ],
+              };
+            },
+          }
+        : {}),
       renderPage: done,
       renderTextLayer(pageIndex: number, container: HTMLElement) {
         container.replaceChildren();
@@ -287,6 +314,8 @@ describe('PdfViewer', () => {
     engineState.destroyed = 0;
     engineState.pageTextGate = null;
     engineState.pageTextCalls = 0;
+    engineState.pageSearchTextCalls = 0;
+    engineState.useFastSearchText = false;
     engineState.pageAnnotations = new Map();
     engineState.pageAnnotationsGate = new Map();
     engineState.pageLabels = null;
@@ -4140,5 +4169,24 @@ describe('PdfViewer', () => {
       });
       viewer.unmount();
     });
+  });
+
+  it('scans PDF search pages with getPageSearchText and only measures matching pages with getPageText', async () => {
+    engineState.useFastSearchText = true;
+    const { store, documentId } = await setup();
+    const viewer = render(<Harness store={store} documentId={documentId} />);
+    await pageElement(0);
+
+    engineState.pageTextCalls = 0;
+    engineState.pageSearchTextCalls = 0;
+
+    fireEvent.keyDown(window, { key: 'f', metaKey: true });
+    const searchInput = await screen.findByTestId('search-input');
+    fireEvent.change(searchInput, { target: { value: '汉字' } });
+
+    await waitFor(() => expect(screen.getByTestId('search-status')).toHaveTextContent('1 of 1'));
+    expect(engineState.pageSearchTextCalls).toBe(5);
+    expect(engineState.pageTextCalls).toBe(1);
+    viewer.unmount();
   });
 });

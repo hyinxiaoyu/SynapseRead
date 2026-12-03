@@ -1698,6 +1698,21 @@ export function createStudySyncStore(backend: StudyBackend) {
     let lanImportCatalogSeq = 0;
     let activeImportSessionId: string | null = null;
     let activeDisconnectPromise: Promise<void> | null = null;
+    const textWindowSessionDocumentIds = new Map<string, string>();
+
+    const isSourceChangedError = (error: unknown): boolean =>
+      typeof error === 'object' &&
+      error !== null &&
+      'code' in error &&
+      (error as { code?: unknown }).code === 'source_changed';
+
+    const handleTextWindowSessionError = (sessionId: string, error: unknown) => {
+      if (!isSourceChangedError(error)) return;
+      const docId = textWindowSessionDocumentIds.get(sessionId);
+      if (docId) {
+        void checkDocumentSource(docId);
+      }
+    };
 
     backend.onLanShareEvent((payload: LanShareEventPayload) => {
       if (!isLanShareSnapshot(payload.snapshot)) return;
@@ -1718,6 +1733,96 @@ export function createStudySyncStore(backend: StudyBackend) {
         loadDocumentSource: (document) => backend.loadDocumentSource(document),
         readTextStream: (documentId, encoding, onChunk, signal) =>
           backend.readTextStream(documentId, encoding, onChunk, signal),
+        ...(backend.openTextWindowSession
+          ? {
+              openTextWindowSession: async (
+                documentId: string,
+                encoding: string | null,
+                signal?: AbortSignal,
+              ) => {
+                try {
+                  const info = await backend.openTextWindowSession!(documentId, encoding, signal);
+                  if (info) textWindowSessionDocumentIds.set(info.sessionId, documentId);
+                  return info;
+                } catch (error) {
+                  if (isSourceChangedError(error)) {
+                    void checkDocumentSource(documentId);
+                  }
+                  throw error;
+                }
+              },
+            }
+          : {}),
+        ...(backend.readTextWindow
+          ? {
+              readTextWindow: async (sessionId: string, startRow: number, rowCount: number) => {
+                try {
+                  return await backend.readTextWindow!(sessionId, startRow, rowCount);
+                } catch (error) {
+                  handleTextWindowSessionError(sessionId, error);
+                  throw error;
+                }
+              },
+            }
+          : {}),
+        ...(backend.resolveTextWindowOffset
+          ? {
+              resolveTextWindowOffset: async (sessionId: string, byteOffset: number) => {
+                try {
+                  return await backend.resolveTextWindowOffset!(sessionId, byteOffset);
+                } catch (error) {
+                  handleTextWindowSessionError(sessionId, error);
+                  throw error;
+                }
+              },
+            }
+          : {}),
+        ...(backend.readTextWindowSlice
+          ? {
+              readTextWindowSlice: async (
+                sessionId: string,
+                startByte: number,
+                endByte: number,
+              ) => {
+                try {
+                  return await backend.readTextWindowSlice!(sessionId, startByte, endByte);
+                } catch (error) {
+                  handleTextWindowSessionError(sessionId, error);
+                  throw error;
+                }
+              },
+            }
+          : {}),
+        ...(backend.searchTextWindow
+          ? {
+              searchTextWindow: async (
+                sessionId: string,
+                query: string,
+                options: {
+                  caseSensitive: boolean;
+                  wholeWord: boolean;
+                  matchDiacritics: boolean;
+                  maxMatches?: number;
+                },
+                signal?: AbortSignal,
+              ) => {
+                try {
+                  return await backend.searchTextWindow!(sessionId, query, options, signal);
+                } catch (error) {
+                  handleTextWindowSessionError(sessionId, error);
+                  throw error;
+                }
+              },
+            }
+          : {}),
+        ...(backend.closeTextWindowSession
+          ? {
+              closeTextWindowSession: (sessionId: string) => {
+                textWindowSessionDocumentIds.delete(sessionId);
+                return backend.closeTextWindowSession!(sessionId);
+              },
+            }
+          : {}),
       },
       documents: [],
       documentSourceStatuses: {},
