@@ -647,7 +647,12 @@ export interface DocumentContentReader {
   searchTextWindow?(
     sessionId: string,
     query: string,
-    options: { caseSensitive: boolean; wholeWord: boolean; maxMatches?: number },
+    options: {
+      caseSensitive: boolean;
+      wholeWord: boolean;
+      matchDiacritics: boolean;
+      maxMatches?: number;
+    },
     signal?: AbortSignal,
   ): Promise<TextWindowSearchResult>;
   closeTextWindowSession?(sessionId: string): Promise<boolean>;
@@ -804,6 +809,11 @@ export interface DocumentViewerProps<F extends DocumentFormat = DocumentFormat> 
     expectedFileHash: string,
     excerptText?: string | null,
   ) => void | Promise<boolean>;
+  /**
+   * Notifies the host that the opened source file changed or disappeared on disk
+   * mid-session so source recovery can run immediately.
+   */
+  onSourceInvalidated?: () => void;
 }
 
 const isFiniteNumber = (value: unknown): value is number =>

@@ -6,19 +6,25 @@
 //! then read and searched in bounded windows without retaining the file in JS memory.
 //! All anchors remain source-file byte offsets (`docs/adr/0002-txt-anchor-drift.md`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::domain::AnchorLocation;
 use crate::fs_reader::{
     DEFAULT_CHUNK_BYTES, DecoderRegistry, SourceSpan, TextChunk, stream_text_from_offset,
+};
+use crate::text_search_unicode::{
+    is_case_ignorable, is_cased, is_combining_mark, is_search_word_char, nfc_normalize,
+    strip_latin_accent,
 };
 use crate::{CoreError, CoreResult};
 
@@ -29,11 +35,12 @@ pub const TEXT_WINDOW_CHECKPOINT_STRIDE: u64 = 1024;
 /// Must match `MAX_ROW_UNITS` in `apps/desktop/src/features/reader/txt/textModel.ts`.
 pub const MAX_ROW_UNITS: usize = 4096;
 const INDEX_CHUNK_BYTES: usize = 256 * 1024;
+const SEARCH_CHUNK_BYTES: usize = INDEX_CHUNK_BYTES;
 const MAX_HEADINGS: usize = 10_000;
 const MAX_HEADING_CHARS: usize = 72;
 const MAX_CAPS_HEADING_CHARS: usize = 48;
 pub const DEFAULT_MAX_SEARCH_MATCHES: usize = 2_000;
-const MAX_READ_SLICE_BYTES: u64 = 64 * 1024;
+pub const MAX_READ_SLICE_BYTES: u64 = 64 * 1024;
 const SNIPPET_RADIUS_CHARS: usize = 36;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -104,6 +111,7 @@ pub struct TextWindowSearchMatch {
 pub struct TextWindowSearchOptions {
     pub case_sensitive: bool,
     pub whole_word: bool,
+    pub match_diacritics: bool,
     pub max_matches: usize,
 }
 
@@ -112,6 +120,143 @@ pub struct TextWindowSearchOptions {
 pub struct TextWindowSearchResult {
     pub matches: Vec<TextWindowSearchMatch>,
     pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileVersion {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(windows)]
+    creation_time: u64,
+    #[cfg(windows)]
+    last_write_time: u64,
+}
+
+impl FileVersion {
+    fn from_metadata(meta: &std::fs::Metadata) -> CoreResult<Self> {
+        if !meta.is_file() {
+            return Err(CoreError::SourceChanged(
+                "source path is no longer a regular file".into(),
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Ok(Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+                ctime: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+            })
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            Ok(Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                creation_time: meta.creation_time(),
+                last_write_time: meta.last_write_time(),
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Ok(Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            })
+        }
+    }
+
+    fn from_file(file: &File) -> CoreResult<Self> {
+        let meta = file.metadata().map_err(map_missing_as_source_changed)?;
+        Self::from_metadata(&meta)
+    }
+
+    fn from_path(path: &Path) -> CoreResult<Self> {
+        let meta = std::fs::metadata(path).map_err(map_missing_as_source_changed)?;
+        Self::from_metadata(&meta)
+    }
+}
+
+fn map_missing_as_source_changed(err: std::io::Error) -> CoreError {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        CoreError::SourceChanged("source file is missing or was replaced".into())
+    } else {
+        CoreError::Io(err)
+    }
+}
+
+fn open_verified_session_file(path: &Path, expected: &FileVersion) -> CoreResult<File> {
+    let file = File::open(path).map_err(map_missing_as_source_changed)?;
+    verify_session_file_unchanged(&file, path, expected)?;
+    Ok(file)
+}
+
+fn verify_session_file_unchanged(
+    file: &File,
+    path: &Path,
+    expected: &FileVersion,
+) -> CoreResult<()> {
+    let fd_version = FileVersion::from_file(file)?;
+    if &fd_version != expected {
+        return Err(CoreError::SourceChanged(
+            "source file was modified since session was indexed".into(),
+        ));
+    }
+    let path_version = FileVersion::from_path(path)?;
+    if &path_version != expected {
+        return Err(CoreError::SourceChanged(
+            "source file at path was replaced since session was indexed".into(),
+        ));
+    }
+    Ok(())
+}
+
+struct HashingReader<R> {
+    inner: R,
+    hasher: Sha256,
+}
+
+impl<R> HashingReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+        }
+    }
+
+    fn finalize(self) -> [u8; 32] {
+        self.hasher.finalize().into()
+    }
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+        }
+        Ok(n)
+    }
+}
+
+fn format_sha256_hex(digest: &[u8; 32]) -> String {
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    hex
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -124,6 +269,8 @@ struct RowCheckpoint {
 struct IndexedTextSession {
     path: PathBuf,
     requested_encoding: Option<String>,
+    version: FileVersion,
+    content_sha256: [u8; 32],
     total_bytes: u64,
     total_rows: u64,
     checkpoints: Vec<RowCheckpoint>,
@@ -150,23 +297,67 @@ impl TextWindowSessionRegistry {
         threshold_bytes: u64,
         cancelled: &AtomicBool,
     ) -> CoreResult<Option<TextWindowSessionInfo>> {
+        self.open_session_with_expected_hash(
+            path,
+            requested_encoding,
+            None,
+            decoders,
+            threshold_bytes,
+            cancelled,
+        )
+    }
+
+    /// Same as [`Self::open_session`], optionally verifying the indexed file's
+    /// SHA-256 against `expected_file_hash` before returning the session.
+    pub fn open_session_with_expected_hash(
+        &self,
+        path: &Path,
+        requested_encoding: Option<&str>,
+        expected_file_hash: Option<&str>,
+        decoders: &DecoderRegistry,
+        threshold_bytes: u64,
+        cancelled: &AtomicBool,
+    ) -> CoreResult<Option<TextWindowSessionInfo>> {
         if cancelled.load(Ordering::Acquire) {
             return Err(CoreError::StreamCancelled);
         }
-        let meta = std::fs::metadata(path)?;
+        let mut file = File::open(path)?;
+        let pre_version = FileVersion::from_file(&file)?;
         let mut head = [0_u8; 4096];
-        let head_len = {
-            let mut f = File::open(path)?;
-            f.read(&mut head)?
-        };
+        let mut head_len = 0_usize;
+        while head_len < head.len() {
+            match file.read(&mut head[head_len..]) {
+                Ok(0) => break,
+                Ok(n) => head_len += n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
         // Always validate the requested encoding even for small files.
         let _ = decoders.resolve(requested_encoding, &head[..head_len])?;
 
-        if meta.len() <= threshold_bytes {
+        if pre_version.len <= threshold_bytes {
             return Ok(None);
         }
 
-        let indexed = index_text_file(path, requested_encoding, decoders, cancelled)?;
+        file.seek(SeekFrom::Start(0))?;
+        let indexed = index_text_file(
+            path,
+            &mut file,
+            pre_version.clone(),
+            requested_encoding,
+            decoders,
+            cancelled,
+        )?;
+        verify_session_file_unchanged(&file, path, &pre_version)?;
+        if let Some(expected) = expected_file_hash
+            && format_sha256_hex(&indexed.session.content_sha256) != expected
+        {
+            return Err(CoreError::SourceChanged(
+                "source file hash does not match registered document".into(),
+            ));
+        }
+
         let session_id = Uuid::new_v4().to_string();
         let info = TextWindowSessionInfo {
             session_id: session_id.clone(),
@@ -265,11 +456,13 @@ struct IndexedOutput {
 
 fn index_text_file(
     path: &Path,
+    file: &mut File,
+    version: FileVersion,
     requested_encoding: Option<&str>,
     decoders: &DecoderRegistry,
     cancelled: &AtomicBool,
 ) -> CoreResult<IndexedOutput> {
-    let file = File::open(path)?;
+    let mut reader = HashingReader::new(file);
     let mut checkpoints = vec![RowCheckpoint {
         byte_offset: 0,
         line_index: 0,
@@ -340,7 +533,7 @@ fn index_text_file(
     };
 
     stream_text_from_offset(
-        file,
+        &mut reader,
         requested_encoding,
         decoders,
         INDEX_CHUNK_BYTES,
@@ -478,6 +671,7 @@ fn index_text_file(
         return Err(CoreError::StreamCancelled);
     }
 
+    let content_sha256 = reader.finalize();
     scanner.finish();
     let total_rows = row_index + 1;
     let total_lines = line_index + 1;
@@ -486,6 +680,8 @@ fn index_text_file(
         session: IndexedTextSession {
             path: path.to_path_buf(),
             requested_encoding: requested_encoding.map(str::to_owned),
+            version,
+            content_sha256,
             total_bytes,
             total_rows,
             checkpoints,
@@ -507,7 +703,9 @@ fn read_session_window(
     start_row: u64,
     row_count: usize,
 ) -> CoreResult<TextWindowSlice> {
+    let mut file = open_verified_session_file(&session.path, &session.version)?;
     if session.total_rows == 0 || row_count == 0 || start_row >= session.total_rows {
+        verify_session_file_unchanged(&file, &session.path, &session.version)?;
         return Ok(TextWindowSlice {
             start_row,
             total_rows: session.total_rows,
@@ -524,7 +722,6 @@ fn read_session_window(
             byte_offset: 0,
             line_index: 0,
         });
-    let mut file = File::open(&session.path)?;
     file.seek(SeekFrom::Start(cp.byte_offset))?;
 
     let target_end_row = start_row
@@ -542,8 +739,8 @@ fn read_session_window(
     let mut row_had_replacements = false;
     let mut bom_pending = cp.byte_offset == 0;
 
-    stream_text_from_offset(
-        file,
+    let stream_res = stream_text_from_offset(
+        &file,
         session.requested_encoding.as_deref(),
         decoders,
         DEFAULT_CHUNK_BYTES,
@@ -652,7 +849,10 @@ fn read_session_window(
             }
             Ok(())
         },
-    )?;
+    );
+
+    verify_session_file_unchanged(&file, &session.path, &session.version)?;
+    stream_res?;
 
     Ok(TextWindowSlice {
         start_row,
@@ -712,41 +912,1628 @@ fn resolve_session_offset(
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rounding {
+    Down,
+    Up,
+}
+
+fn chunk_utf8_offset_for_byte(chunk: &TextChunk, target_byte: u64, rounding: Rounding) -> usize {
+    let mut cursor = SpanCursor::new(chunk);
+    let mut previous = 0_usize;
+    for (utf8_off, _) in chunk.text.char_indices() {
+        let offset = cursor.source_offset_before(utf8_off);
+        if offset == target_byte {
+            return utf8_off;
+        }
+        if offset > target_byte {
+            return match rounding {
+                Rounding::Down => previous,
+                Rounding::Up => utf8_off,
+            };
+        }
+        previous = utf8_off;
+    }
+    let end_offset = cursor.source_offset_before(chunk.text.len());
+    if target_byte < end_offset {
+        match rounding {
+            Rounding::Down => previous,
+            Rounding::Up => chunk.text.len(),
+        }
+    } else {
+        chunk.text.len()
+    }
+}
+
 fn read_session_byte_slice(
     session: &IndexedTextSession,
     decoders: &DecoderRegistry,
     start_byte: u64,
     end_byte: u64,
 ) -> CoreResult<String> {
-    let start = start_byte.min(session.total_bytes);
-    let end = end_byte.min(session.total_bytes);
-    if end <= start {
+    let mut file = open_verified_session_file(&session.path, &session.version)?;
+    if start_byte > end_byte || end_byte > session.total_bytes {
+        return Err(CoreError::InvalidAnchor(format!(
+            "byte slice {start_byte}..{end_byte} is out of bounds (total {})",
+            session.total_bytes
+        )));
+    }
+    let requested = end_byte - start_byte;
+    if requested > MAX_READ_SLICE_BYTES {
+        return Err(CoreError::TextSliceLimitExceeded {
+            requested,
+            max: MAX_READ_SLICE_BYTES,
+        });
+    }
+    if requested == 0 {
+        verify_session_file_unchanged(&file, &session.path, &session.version)?;
         return Ok(String::new());
     }
-    let pos = resolve_session_offset(session, decoders, start)?;
-    let read_start = pos.start_byte_offset;
-    let max_end = end.min(read_start.saturating_add(MAX_READ_SLICE_BYTES));
-    let mut file = File::open(&session.path)?;
-    file.seek(SeekFrom::Start(read_start))?;
-    let mut raw = vec![0_u8; (max_end - read_start) as usize];
-    let n = file.read(&mut raw)?;
-    raw.truncate(n);
 
-    let service = decoders.resolve(session.requested_encoding.as_deref(), &raw)?;
-    let mut decoder = service.new_stream();
-    let mut decoded = decoder.decode(&raw, true);
-    let mut skip_bytes = (start - read_start) as usize;
-    if read_start == 0 && service.label() == "utf-8" && raw.starts_with(crate::fs_reader::UTF8_BOM)
-    {
-        let bom_len = "\u{FEFF}".len();
-        if decoded.text.len() >= bom_len {
-            decoded.text.drain(..bom_len);
-        }
-        skip_bytes = skip_bytes.saturating_sub(3);
+    let cp_idx = session
+        .checkpoints
+        .partition_point(|cp| cp.byte_offset <= start_byte)
+        .saturating_sub(1);
+    let cp = session
+        .checkpoints
+        .get(cp_idx)
+        .copied()
+        .unwrap_or(RowCheckpoint {
+            byte_offset: 0,
+            line_index: 0,
+        });
+    file.seek(SeekFrom::Start(cp.byte_offset))?;
+
+    let never_cancelled = AtomicBool::new(false);
+    let mut out = String::new();
+    let stream_res = stream_text_from_offset(
+        &file,
+        session.requested_encoding.as_deref(),
+        decoders,
+        DEFAULT_CHUNK_BYTES,
+        cp.byte_offset,
+        cp.line_index,
+        cp.byte_offset == 0,
+        &never_cancelled,
+        |chunk| {
+            if chunk.end_byte_offset <= start_byte && !chunk.is_last {
+                return Ok(());
+            }
+            let from = if start_byte <= chunk.start_byte_offset {
+                0
+            } else {
+                chunk_utf8_offset_for_byte(&chunk, start_byte, Rounding::Down)
+            };
+            let to = if end_byte >= chunk.end_byte_offset {
+                chunk.text.len()
+            } else {
+                chunk_utf8_offset_for_byte(&chunk, end_byte, Rounding::Up)
+            };
+            if to > from {
+                out.push_str(&chunk.text[from..to]);
+            }
+            if chunk.end_byte_offset >= end_byte {
+                return Err(CoreError::StreamCancelled);
+            }
+            Ok(())
+        },
+    );
+
+    verify_session_file_unchanged(&file, &session.path, &session.version)?;
+    stream_res?;
+    Ok(out)
+}
+
+fn search_session(
+    session: &IndexedTextSession,
+    decoders: &DecoderRegistry,
+    query: &str,
+    options: TextWindowSearchOptions,
+    cancelled: &AtomicBool,
+) -> CoreResult<TextWindowSearchResult> {
+    let file = open_verified_session_file(&session.path, &session.version)?;
+    let TextWindowSearchOptions {
+        case_sensitive,
+        whole_word,
+        match_diacritics,
+        max_matches,
+    } = options;
+    let trimmed_query = trim_search_whitespace(query);
+    if trimmed_query.is_empty() || max_matches == 0 {
+        verify_session_file_unchanged(&file, &session.path, &session.version)?;
+        return Ok(TextWindowSearchResult {
+            matches: Vec::new(),
+            truncated: false,
+        });
     }
-    // Map byte offset from `read_start` within decoded UTF-8.
-    let start_in_text = utf8_char_floor(&decoded.text, skip_bytes);
-    Ok(decoded.text[start_in_text..].to_owned())
+    if cancelled.load(Ordering::Acquire) {
+        return Err(CoreError::StreamCancelled);
+    }
+
+    let folded_query = fold_query_text(trimmed_query, case_sensitive, match_diacritics);
+    let folded_query = trim_search_whitespace(&folded_query);
+    if folded_query.is_empty() {
+        verify_session_file_unchanged(&file, &session.path, &session.version)?;
+        return Ok(TextWindowSearchResult {
+            matches: Vec::new(),
+            truncated: false,
+        });
+    }
+
+    let mut searcher = StreamingSearcher::new(
+        folded_query.to_owned(),
+        case_sensitive,
+        whole_word,
+        match_diacritics,
+        max_matches,
+    );
+    let mut reader = HashingReader::new(&file);
+    let mut row_index = 0_u64;
+    let mut line_index = 0_u64;
+    let mut row_units = 0_usize;
+
+    let stream_res = stream_text_from_offset(
+        &mut reader,
+        session.requested_encoding.as_deref(),
+        decoders,
+        SEARCH_CHUNK_BYTES,
+        0,
+        0,
+        true,
+        cancelled,
+        |chunk| {
+            if searcher.truncated {
+                return Err(CoreError::StreamCancelled);
+            }
+            if searcher.try_fast_skip_ascii_chunk(
+                &chunk,
+                &mut row_index,
+                &mut line_index,
+                &mut row_units,
+            ) {
+                return Ok(());
+            }
+            let mut cursor = SpanCursor::new(&chunk);
+            for (utf8_off, ch) in chunk.text.char_indices() {
+                let ch_start = cursor.source_offset_before(utf8_off);
+                let ch_end = cursor.source_offset_after(utf8_off, ch.len_utf8());
+                let ch_row = row_index;
+                let ch_line = line_index;
+
+                if ch == '\n' {
+                    searcher.push_char(ch, ch_start, ch_end, ch_row, ch_line);
+                    row_index += 1;
+                    line_index += 1;
+                    row_units = 0;
+                } else {
+                    let ch_units = ch.len_utf16();
+                    if row_units + ch_units > MAX_ROW_UNITS {
+                        row_index += 1;
+                        row_units = 0;
+                    }
+                    searcher.push_char(ch, ch_start, ch_end, row_index, line_index);
+                    row_units += ch_units;
+                }
+
+                if searcher.should_flush() {
+                    searcher.flush_matches(false);
+                    if searcher.truncated {
+                        return Err(CoreError::StreamCancelled);
+                    }
+                }
+            }
+            searcher.flush_matches(false);
+            if searcher.truncated {
+                return Err(CoreError::StreamCancelled);
+            }
+            Ok(())
+        },
+    );
+
+    verify_session_file_unchanged(&file, &session.path, &session.version)?;
+    stream_res?;
+
+    if cancelled.load(Ordering::Acquire) {
+        return Err(CoreError::StreamCancelled);
+    }
+
+    if !searcher.truncated {
+        let actual_sha256 = reader.finalize();
+        if actual_sha256 != session.content_sha256 {
+            return Err(CoreError::SourceChanged(
+                "source file content changed during search".into(),
+            ));
+        }
+        searcher.finish();
+    }
+
+    Ok(TextWindowSearchResult {
+        matches: searcher.matches,
+        truncated: searcher.truncated,
+    })
+}
+
+const SOFT_HYPHEN: char = '\u{00AD}';
+
+fn normalize_search_punctuation(ch: char) -> char {
+    match ch {
+        '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' | '\u{2032}' | '\u{02BC}'
+        | '\u{FF07}' | '\u{00B4}' => '\'',
+        '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' | '\u{2033}' => '"',
+        '\u{2010}'..='\u{2015}' | '\u{2212}' | '\u{FE58}' | '\u{FE63}' | '\u{FF0D}' => '-',
+        _ => ch,
+    }
+}
+
+fn is_search_line_break(ch: char) -> bool {
+    matches!(ch, '\r' | '\n' | '\u{2028}' | '\u{2029}')
+}
+
+/// Matches ECMAScript RegExp `\s` / `String.prototype.trim()` so Rust windowed
+/// search agrees with `apps/desktop/src/features/reader/searchText.ts` (notably
+/// `U+FEFF` is whitespace in JS but not in Rust `char::is_whitespace`, whereas
+/// `U+0085` is whitespace in Rust but not in JS).
+#[inline]
+fn is_search_whitespace(ch: char) -> bool {
+    matches!(
+        ch,
+        '\t' | '\n' | '\u{000B}' | '\u{000C}' | '\r' | ' ' | '\u{00A0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200A}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202F}'
+                | '\u{205F}'
+                | '\u{3000}'
+                | '\u{FEFF}'
+    )
+}
+
+#[inline]
+fn trim_search_whitespace(text: &str) -> &str {
+    text.trim_matches(is_search_whitespace)
+}
+
+const MAX_PENDING_MARKS: usize = 64;
+const MAX_PENDING_SIGMA_TAIL: usize = 64;
+const MAX_ORIG_WS_RUN_BYTES: usize = 64;
+const MAX_ORIG_SOFT_HYPHEN_RUN_BYTES: usize = 16;
+const MAX_UNCOMMITTED_ORIG_BYTES: usize = 256;
+const STREAM_BUFFER_FLUSH_BYTES: usize = 128 * 1024;
+
+fn fold_grapheme(
+    base: char,
+    marks: &[PendingMark],
+    case_sensitive: bool,
+    match_diacritics: bool,
+    scratch_cased: &mut String,
+    scratch_trailing: &mut Vec<char>,
+    out: &mut String,
+) {
+    out.clear();
+    scratch_cased.clear();
+    let push_cased = |ch: char, dst: &mut String| {
+        if case_sensitive {
+            dst.push(normalize_search_punctuation(ch));
+        } else {
+            for lc in ch.to_lowercase() {
+                dst.push(normalize_search_punctuation(lc));
+            }
+        }
+    };
+    push_cased(base, scratch_cased);
+    for m in marks {
+        push_cased(m.ch, scratch_cased);
+    }
+
+    if !match_diacritics {
+        for ch in scratch_cased.chars() {
+            if !is_combining_mark(ch) {
+                out.push(strip_latin_accent(ch));
+            }
+        }
+        return;
+    }
+
+    nfc_normalize(scratch_cased, scratch_trailing, out);
+}
+
+fn fold_query_text(query: &str, case_sensitive: bool, match_diacritics: bool) -> String {
+    let mut searcher =
+        StreamingSearcher::new(String::new(), case_sensitive, false, match_diacritics, 0);
+    for (idx, ch) in query.char_indices() {
+        let end = idx + ch.len_utf8();
+        searcher.push_char(ch, idx as u64, end as u64, 0, 0);
+    }
+    searcher.finish_folding();
+    searcher.folded
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FoldedUnit {
+    folded_start: u64,
+    folded_end: u64,
+    orig_start: u64,
+    orig_end: u64,
+    source_start: u64,
+    source_end: u64,
+    row_index: u64,
+    line_index: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct QueuedChar {
+    ch: char,
+    source_start: u64,
+    source_end: u64,
+    row_index: u64,
+    line_index: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingMark {
+    ch: char,
+    orig_start: u64,
+    orig_end: u64,
+    source_start: u64,
+    source_end: u64,
+    row_index: u64,
+    line_index: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingGrapheme {
+    base: char,
+    orig_start: u64,
+    orig_end: u64,
+    group_orig_end: u64,
+    source_start: u64,
+    source_end: u64,
+    group_source_end: u64,
+    marks_truncated: bool,
+    row_index: u64,
+    line_index: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingWhitespace {
+    orig_start: u64,
+    orig_end: u64,
+    source_start: u64,
+    source_end: u64,
+    row_index: u64,
+    line_index: u64,
+    saw_line_break: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingHyphen {
+    is_dash: bool,
+    orig_start: u64,
+    orig_end: u64,
+    source_start: u64,
+    source_end: u64,
+    row_index: u64,
+    line_index: u64,
+    ws: Option<PendingWhitespace>,
+}
+
+struct StreamingSearcher {
+    folded_query: String,
+    case_sensitive: bool,
+    whole_word: bool,
+    match_diacritics: bool,
+    max_matches: usize,
+    query_first_word: usize,
+    trailing_non_word: usize,
+    has_word: bool,
+
+    orig: String,
+    orig_base: u64,
+    trimmed_orig_before: bool,
+    ws_orig_run_bytes: usize,
+    soft_hyphen_orig_run_bytes: usize,
+    uncommitted_orig_bytes: usize,
+
+    folded: String,
+    folded_base: u64,
+    units: VecDeque<FoldedUnit>,
+    search_cursor: u64,
+
+    before_cased: bool,
+    pending_sigma: Option<QueuedChar>,
+    pending_sigma_tail: Vec<QueuedChar>,
+    pending_grapheme: Option<PendingGrapheme>,
+    pending_marks: Vec<PendingMark>,
+    pending_hyphen: Option<PendingHyphen>,
+    pending_ws: Option<PendingWhitespace>,
+    last_folded_was_word: bool,
+    scratch_fold: String,
+    scratch_cased: String,
+    scratch_trailing: Vec<char>,
+    scratch_fast_bytes: Vec<u8>,
+
+    matches: Vec<TextWindowSearchMatch>,
+    truncated: bool,
+}
+
+impl StreamingSearcher {
+    fn new(
+        folded_query: String,
+        case_sensitive: bool,
+        whole_word: bool,
+        match_diacritics: bool,
+        max_matches: usize,
+    ) -> Self {
+        let query_first_word = folded_query
+            .char_indices()
+            .find(|(_, ch)| is_search_word_char(*ch))
+            .map_or(folded_query.len(), |(idx, _)| idx);
+        let query_end = folded_query
+            .char_indices()
+            .rfind(|(_, ch)| is_search_word_char(*ch))
+            .map_or(query_first_word, |(idx, ch)| idx + ch.len_utf8());
+        let has_word = query_first_word < query_end;
+        let trailing_non_word = folded_query.len().saturating_sub(query_end);
+
+        Self {
+            folded_query,
+            case_sensitive,
+            whole_word,
+            match_diacritics,
+            max_matches,
+            query_first_word,
+            trailing_non_word,
+            has_word,
+            orig: String::new(),
+            orig_base: 0,
+            trimmed_orig_before: false,
+            ws_orig_run_bytes: 0,
+            soft_hyphen_orig_run_bytes: 0,
+            uncommitted_orig_bytes: 0,
+            folded: String::new(),
+            folded_base: 0,
+            units: VecDeque::new(),
+            search_cursor: 0,
+            before_cased: false,
+            pending_sigma: None,
+            pending_sigma_tail: Vec::new(),
+            pending_grapheme: None,
+            pending_marks: Vec::new(),
+            pending_hyphen: None,
+            pending_ws: None,
+            last_folded_was_word: false,
+            scratch_fold: String::new(),
+            scratch_cased: String::new(),
+            scratch_trailing: Vec::new(),
+            scratch_fast_bytes: Vec::with_capacity(SEARCH_CHUNK_BYTES + 1024),
+            matches: Vec::new(),
+            truncated: false,
+        }
+    }
+
+    fn push_char(
+        &mut self,
+        ch: char,
+        source_start: u64,
+        source_end: u64,
+        row_index: u64,
+        line_index: u64,
+    ) {
+        if self.case_sensitive {
+            self.push_resolved_char(ch, ch, source_start, source_end, row_index, line_index);
+            return;
+        }
+
+        let cased = is_cased(ch);
+        let ignorable = !cased && is_case_ignorable(ch);
+
+        if self.pending_sigma.is_some() {
+            if ignorable && self.pending_sigma_tail.len() < MAX_PENDING_SIGMA_TAIL {
+                self.pending_sigma_tail.push(QueuedChar {
+                    ch,
+                    source_start,
+                    source_end,
+                    row_index,
+                    line_index,
+                });
+                return;
+            }
+            self.flush_pending_sigma(cased);
+        }
+
+        if ch == 'Σ' && self.before_cased {
+            self.pending_sigma = Some(QueuedChar {
+                ch,
+                source_start,
+                source_end,
+                row_index,
+                line_index,
+            });
+            return;
+        }
+
+        if cased {
+            self.before_cased = true;
+        } else if !ignorable {
+            self.before_cased = false;
+        }
+
+        let resolved = if ch == 'Σ' { 'σ' } else { ch };
+        self.push_resolved_char(
+            ch,
+            resolved,
+            source_start,
+            source_end,
+            row_index,
+            line_index,
+        );
+    }
+
+    fn flush_pending_sigma(&mut self, after_cased: bool) {
+        let Some(sigma) = self.pending_sigma.take() else {
+            return;
+        };
+        let resolved = if after_cased { 'σ' } else { 'ς' };
+        self.push_resolved_char(
+            sigma.ch,
+            resolved,
+            sigma.source_start,
+            sigma.source_end,
+            sigma.row_index,
+            sigma.line_index,
+        );
+        let tail = std::mem::take(&mut self.pending_sigma_tail);
+        for item in &tail {
+            self.push_resolved_char(
+                item.ch,
+                item.ch,
+                item.source_start,
+                item.source_end,
+                item.row_index,
+                item.line_index,
+            );
+        }
+        self.pending_sigma_tail = tail;
+        self.pending_sigma_tail.clear();
+        // `Σ` is Cased and every buffered tail char is Case_Ignorable.
+        self.before_cased = true;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_resolved_char(
+        &mut self,
+        orig_ch: char,
+        cased_ch: char,
+        source_start: u64,
+        source_end: u64,
+        row_index: u64,
+        line_index: u64,
+    ) {
+        let mark = is_combining_mark(cased_ch);
+        let orig_start = self.orig_base + self.orig.len() as u64;
+
+        let push_to_orig = if is_search_whitespace(orig_ch) {
+            self.soft_hyphen_orig_run_bytes = 0;
+            if self.ws_orig_run_bytes < MAX_ORIG_WS_RUN_BYTES
+                && self.uncommitted_orig_bytes < MAX_UNCOMMITTED_ORIG_BYTES
+            {
+                self.ws_orig_run_bytes += orig_ch.len_utf8();
+                true
+            } else {
+                false
+            }
+        } else if orig_ch == SOFT_HYPHEN {
+            self.ws_orig_run_bytes = 0;
+            if self.soft_hyphen_orig_run_bytes < MAX_ORIG_SOFT_HYPHEN_RUN_BYTES
+                && self.uncommitted_orig_bytes < MAX_UNCOMMITTED_ORIG_BYTES
+            {
+                self.soft_hyphen_orig_run_bytes += orig_ch.len_utf8();
+                true
+            } else {
+                false
+            }
+        } else if mark && self.pending_grapheme.is_some() {
+            self.ws_orig_run_bytes = 0;
+            self.soft_hyphen_orig_run_bytes = 0;
+            self.pending_marks.len() < MAX_PENDING_MARKS
+                && self.uncommitted_orig_bytes < MAX_UNCOMMITTED_ORIG_BYTES
+        } else {
+            self.ws_orig_run_bytes = 0;
+            self.soft_hyphen_orig_run_bytes = 0;
+            true
+        };
+
+        if push_to_orig {
+            self.orig.push(orig_ch);
+            self.uncommitted_orig_bytes += orig_ch.len_utf8();
+        }
+        let orig_end = self.orig_base + self.orig.len() as u64;
+
+        if mark && let Some(ref mut g) = self.pending_grapheme {
+            g.group_orig_end = orig_end;
+            g.group_source_end = source_end;
+            if self.pending_marks.len() < MAX_PENDING_MARKS {
+                self.pending_marks.push(PendingMark {
+                    ch: cased_ch,
+                    orig_start,
+                    orig_end,
+                    source_start,
+                    source_end,
+                    row_index,
+                    line_index,
+                });
+            } else {
+                g.marks_truncated = true;
+            }
+            return;
+        }
+
+        if let Some(g) = self.pending_grapheme.take() {
+            let marks = std::mem::take(&mut self.pending_marks);
+            self.commit_grapheme(g, &marks);
+            self.pending_marks = marks;
+            self.pending_marks.clear();
+        }
+        self.pending_grapheme = Some(PendingGrapheme {
+            base: cased_ch,
+            orig_start,
+            orig_end,
+            group_orig_end: orig_end,
+            source_start,
+            source_end,
+            group_source_end: source_end,
+            marks_truncated: false,
+            row_index,
+            line_index,
+        });
+    }
+
+    fn commit_grapheme(&mut self, g: PendingGrapheme, marks: &[PendingMark]) {
+        if g.base == SOFT_HYPHEN && marks.is_empty() {
+            self.flush_pending_controls();
+            self.pending_hyphen = Some(PendingHyphen {
+                is_dash: false,
+                orig_start: g.orig_start,
+                orig_end: g.orig_end,
+                source_start: g.source_start,
+                source_end: g.source_end,
+                row_index: g.row_index,
+                line_index: g.line_index,
+                ws: None,
+            });
+            return;
+        }
+
+        if is_search_whitespace(g.base) && marks.is_empty() {
+            let line_break = is_search_line_break(g.base);
+            if let Some(ref mut hyph) = self.pending_hyphen {
+                match hyph.ws {
+                    Some(ref mut ws) => {
+                        ws.orig_end = g.orig_end;
+                        ws.source_end = g.source_end;
+                        ws.saw_line_break |= line_break;
+                    }
+                    None => {
+                        hyph.ws = Some(PendingWhitespace {
+                            orig_start: g.orig_start,
+                            orig_end: g.orig_end,
+                            source_start: g.source_start,
+                            source_end: g.source_end,
+                            row_index: g.row_index,
+                            line_index: g.line_index,
+                            saw_line_break: line_break,
+                        });
+                    }
+                }
+                return;
+            }
+            match self.pending_ws {
+                Some(ref mut ws) => {
+                    ws.orig_end = g.orig_end;
+                    ws.source_end = g.source_end;
+                    ws.saw_line_break |= line_break;
+                }
+                None => {
+                    self.pending_ws = Some(PendingWhitespace {
+                        orig_start: g.orig_start,
+                        orig_end: g.orig_end,
+                        source_start: g.source_start,
+                        source_end: g.source_end,
+                        row_index: g.row_index,
+                        line_index: g.line_index,
+                        saw_line_break: line_break,
+                    });
+                }
+            }
+            return;
+        }
+
+        let mut folded_unit = String::new();
+        std::mem::swap(&mut folded_unit, &mut self.scratch_fold);
+        fold_grapheme(
+            g.base,
+            marks,
+            self.case_sensitive,
+            self.match_diacritics,
+            &mut self.scratch_cased,
+            &mut self.scratch_trailing,
+            &mut folded_unit,
+        );
+
+        if folded_unit.is_empty() {
+            std::mem::swap(&mut folded_unit, &mut self.scratch_fold);
+            return;
+        }
+
+        if folded_unit == "-" {
+            self.flush_pending_controls();
+            self.pending_hyphen = Some(PendingHyphen {
+                is_dash: true,
+                orig_start: g.orig_start,
+                orig_end: g.group_orig_end,
+                source_start: g.source_start,
+                source_end: g.group_source_end,
+                row_index: g.row_index,
+                line_index: g.line_index,
+                ws: None,
+            });
+            std::mem::swap(&mut folded_unit, &mut self.scratch_fold);
+            return;
+        }
+
+        let starts_with_word = folded_unit.chars().next().is_some_and(is_search_word_char);
+        if let Some(hyph) = self.pending_hyphen.take() {
+            let joins_word = hyph.ws.as_ref().is_some_and(|ws| {
+                ws.saw_line_break && self.last_folded_was_word && starts_with_word
+            });
+            if !joins_word {
+                if hyph.is_dash {
+                    self.emit_folded_unit(
+                        "-",
+                        hyph.orig_start,
+                        hyph.orig_end,
+                        hyph.source_start,
+                        hyph.source_end,
+                        hyph.row_index,
+                        hyph.line_index,
+                    );
+                }
+                if let Some(ws) = hyph.ws {
+                    self.emit_ws(ws);
+                }
+            }
+        } else if let Some(ws) = self.pending_ws.take() {
+            self.emit_ws(ws);
+        }
+
+        // Preserve 1:1 per-character offset mapping when a base + trailing marks
+        // stayed uncomposed (e.g. `x\u0301` or `ב\u05B0` with Match Diacritics),
+        // while mapping composed/stripped graphemes (`e\u0301` -> `é` or `e`) atomically.
+        let linear_grapheme = !marks.is_empty()
+            && !g.marks_truncated
+            && folded_unit.chars().count() == 1 + marks.len()
+            && folded_unit
+                .chars()
+                .zip(
+                    std::iter::once(g.base.len_utf16())
+                        .chain(marks.iter().map(|m| m.ch.len_utf16())),
+                )
+                .all(|(fc, orig_u16)| fc.len_utf16() == orig_u16);
+
+        if linear_grapheme {
+            let mut ch_buf = [0_u8; 4];
+            let mut chars = folded_unit.chars();
+            if let Some(base_fc) = chars.next() {
+                let s = base_fc.encode_utf8(&mut ch_buf);
+                self.emit_folded_unit(
+                    s,
+                    g.orig_start,
+                    g.orig_end,
+                    g.source_start,
+                    g.source_end,
+                    g.row_index,
+                    g.line_index,
+                );
+            }
+            for (mark_fc, mark) in chars.zip(marks.iter()) {
+                let s = mark_fc.encode_utf8(&mut ch_buf);
+                self.emit_folded_unit(
+                    s,
+                    mark.orig_start,
+                    mark.orig_end,
+                    mark.source_start,
+                    mark.source_end,
+                    mark.row_index,
+                    mark.line_index,
+                );
+            }
+        } else {
+            self.emit_folded_unit(
+                &folded_unit,
+                g.orig_start,
+                g.group_orig_end,
+                g.source_start,
+                g.group_source_end,
+                g.row_index,
+                g.line_index,
+            );
+        }
+        self.last_folded_was_word = folded_unit.chars().last().is_some_and(is_search_word_char);
+        std::mem::swap(&mut folded_unit, &mut self.scratch_fold);
+    }
+
+    fn flush_pending_controls(&mut self) {
+        if let Some(hyph) = self.pending_hyphen.take() {
+            if hyph.is_dash {
+                self.emit_folded_unit(
+                    "-",
+                    hyph.orig_start,
+                    hyph.orig_end,
+                    hyph.source_start,
+                    hyph.source_end,
+                    hyph.row_index,
+                    hyph.line_index,
+                );
+            }
+            if let Some(ws) = hyph.ws {
+                self.emit_ws(ws);
+            }
+        }
+        if let Some(ws) = self.pending_ws.take() {
+            self.emit_ws(ws);
+        }
+    }
+
+    fn emit_ws(&mut self, ws: PendingWhitespace) {
+        self.emit_folded_unit(
+            " ",
+            ws.orig_start,
+            ws.orig_end,
+            ws.source_start,
+            ws.source_end,
+            ws.row_index,
+            ws.line_index,
+        );
+        self.last_folded_was_word = false;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_folded_unit(
+        &mut self,
+        text: &str,
+        orig_start: u64,
+        orig_end: u64,
+        source_start: u64,
+        source_end: u64,
+        row_index: u64,
+        line_index: u64,
+    ) {
+        self.uncommitted_orig_bytes = 0;
+        let folded_start = self.folded_base + self.folded.len() as u64;
+        self.folded.push_str(text);
+        let folded_end = self.folded_base + self.folded.len() as u64;
+        self.units.push_back(FoldedUnit {
+            folded_start,
+            folded_end,
+            orig_start,
+            orig_end,
+            source_start,
+            source_end,
+            row_index,
+            line_index,
+        });
+    }
+
+    fn finish_folding(&mut self) {
+        self.flush_pending_sigma(false);
+        if let Some(g) = self.pending_grapheme.take() {
+            let marks = std::mem::take(&mut self.pending_marks);
+            self.commit_grapheme(g, &marks);
+            self.pending_marks = marks;
+            self.pending_marks.clear();
+        }
+        self.flush_pending_controls();
+    }
+
+    fn should_flush(&self) -> bool {
+        self.folded.len() >= STREAM_BUFFER_FLUSH_BYTES
+            || self.orig.len() >= STREAM_BUFFER_FLUSH_BYTES
+    }
+
+    fn flush_matches(&mut self, is_eof: bool) {
+        if self.folded_query.is_empty() {
+            return;
+        }
+        let qlen = self.folded_query.len() as u64;
+        let mut search_local = utf8_char_floor(
+            &self.folded,
+            self.search_cursor.saturating_sub(self.folded_base) as usize,
+        );
+
+        while search_local <= self.folded.len() {
+            let Some(rel) = self.folded[search_local..].find(&self.folded_query) else {
+                // Keep at least `qlen - 1` tail bytes aligned backward to a UTF-8 char
+                // boundary so cross-chunk matches remain valid and slicing never splits a code point.
+                let tail_keep = (self.folded.len() as u64).min(qlen.saturating_sub(1));
+                let desired_local = self.folded.len() - tail_keep as usize;
+                let aligned_local = utf8_char_floor(&self.folded, desired_local);
+                let next_cursor = self.folded_base + aligned_local as u64;
+                self.search_cursor = self.search_cursor.max(next_cursor);
+                break;
+            };
+            let found_local = search_local + rel;
+            let end_local = found_local + self.folded_query.len();
+            let found_global = self.folded_base + found_local as u64;
+            let end_global = self.folded_base + end_local as u64;
+
+            let (first_unit, last_unit) = match self.map_folded_range(found_global, end_global) {
+                Some(pair) => pair,
+                None => break,
+            };
+
+            if !is_eof {
+                if end_local >= self.folded.len() {
+                    break;
+                }
+                let orig_end_local = (last_unit.orig_end - self.orig_base) as usize;
+                if self.orig[orig_end_local..]
+                    .chars()
+                    .take(SNIPPET_RADIUS_CHARS + 1)
+                    .count()
+                    <= SNIPPET_RADIUS_CHARS
+                {
+                    break;
+                }
+            }
+
+            let whole_word_ok = !self.whole_word
+                || !self.has_word
+                || (!is_word_char_before(&self.folded, found_local + self.query_first_word)
+                    && !is_word_char_at(&self.folded, end_local - self.trailing_non_word));
+
+            if whole_word_ok {
+                if self.matches.len() >= self.max_matches {
+                    self.truncated = true;
+                    return;
+                }
+                let orig_start_local = (first_unit.orig_start - self.orig_base) as usize;
+                let orig_end_local = (last_unit.orig_end - self.orig_base) as usize;
+                let (context_before, match_text, context_after) = build_folded_snippet(
+                    &self.orig,
+                    orig_start_local,
+                    orig_end_local,
+                    self.trimmed_orig_before,
+                    !is_eof,
+                );
+                let line_number = first_unit.line_index + 1;
+                let idx = self.matches.len();
+                self.matches.push(TextWindowSearchMatch {
+                    id: format!(
+                        "txt-{}-{}-{idx}",
+                        first_unit.source_start, last_unit.source_end
+                    ),
+                    anchor: AnchorLocation::Txt {
+                        start_byte_offset: first_unit.source_start,
+                        end_byte_offset: last_unit.source_end,
+                        line_index: first_unit.line_index,
+                    },
+                    row_index: first_unit.row_index,
+                    line_number,
+                    location_label: format!("Line {line_number}"),
+                    context_before,
+                    match_text,
+                    context_after,
+                });
+            }
+
+            self.search_cursor = end_global;
+            search_local = end_local;
+        }
+
+        if !is_eof {
+            self.drain_consumed();
+        }
+    }
+
+    fn finish(&mut self) {
+        self.finish_folding();
+        self.flush_matches(true);
+    }
+
+    fn map_folded_range(&self, found: u64, end: u64) -> Option<(FoldedUnit, FoldedUnit)> {
+        let first_idx = self.units.partition_point(|u| u.folded_end <= found);
+        let last_idx = self
+            .units
+            .partition_point(|u| u.folded_start < end)
+            .checked_sub(1)?;
+        let first = *self.units.get(first_idx)?;
+        let last = *self.units.get(last_idx)?;
+        Some((first, last))
+    }
+
+    fn drain_consumed(&mut self) {
+        let keep_folded_global = self.search_cursor.saturating_sub(4);
+        let keep_folded_local = utf8_char_floor(
+            &self.folded,
+            keep_folded_global.saturating_sub(self.folded_base) as usize,
+        );
+        if keep_folded_local == 0 {
+            if self.units.is_empty() && self.orig.len() >= STREAM_BUFFER_FLUSH_BYTES {
+                self.trim_orig_when_units_empty();
+            }
+            return;
+        }
+        let aligned_folded_global = self.folded_base + keep_folded_local as u64;
+        let first_kept_idx = self
+            .units
+            .partition_point(|u| u.folded_end <= aligned_folded_global);
+        let Some(first_kept_unit) = self.units.get(first_kept_idx).copied() else {
+            return;
+        };
+
+        let unit_orig_local = (first_kept_unit.orig_start - self.orig_base) as usize;
+        let mut snippet_keep_local = unit_orig_local;
+        for (count, (idx, _)) in self.orig[..unit_orig_local]
+            .char_indices()
+            .rev()
+            .enumerate()
+        {
+            snippet_keep_local = idx;
+            if count + 1 >= SNIPPET_RADIUS_CHARS {
+                break;
+            }
+        }
+
+        self.folded.drain(..keep_folded_local);
+        self.folded_base = aligned_folded_global;
+
+        if snippet_keep_local > 0 {
+            self.orig.drain(..snippet_keep_local);
+            self.orig_base += snippet_keep_local as u64;
+            self.trimmed_orig_before = true;
+        }
+
+        while let Some(front) = self.units.front() {
+            if front.folded_end <= self.folded_base && front.orig_end <= self.orig_base {
+                self.units.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn trim_orig_when_units_empty(&mut self) {
+        let mut keep_start = self.orig.len();
+        let mut kept_units = 0_usize;
+        for (idx, ch) in self.orig.char_indices().rev() {
+            keep_start = idx;
+            kept_units += ch.len_utf16();
+            if kept_units >= SNIPPET_RADIUS_CHARS {
+                break;
+            }
+        }
+        if keep_start == 0 {
+            return;
+        }
+        self.orig.drain(..keep_start);
+        self.orig_base += keep_start as u64;
+        self.trimmed_orig_before = true;
+        if let Some(ref mut g) = self.pending_grapheme {
+            g.orig_start = g.orig_start.max(self.orig_base);
+            g.orig_end = g.orig_end.max(self.orig_base);
+            g.group_orig_end = g.group_orig_end.max(self.orig_base);
+        }
+        for mark in &mut self.pending_marks {
+            mark.orig_start = mark.orig_start.max(self.orig_base);
+            mark.orig_end = mark.orig_end.max(self.orig_base);
+        }
+        if let Some(ref mut h) = self.pending_hyphen {
+            h.orig_start = h.orig_start.max(self.orig_base);
+            h.orig_end = h.orig_end.max(self.orig_base);
+            if let Some(ref mut ws) = h.ws {
+                ws.orig_start = ws.orig_start.max(self.orig_base);
+                ws.orig_end = ws.orig_end.max(self.orig_base);
+            }
+        }
+        if let Some(ref mut ws) = self.pending_ws {
+            ws.orig_start = ws.orig_start.max(self.orig_base);
+            ws.orig_end = ws.orig_end.max(self.orig_base);
+        }
+    }
+
+    fn try_fast_skip_ascii_chunk(
+        &mut self,
+        chunk: &TextChunk,
+        row_index: &mut u64,
+        line_index: &mut u64,
+        row_units: &mut usize,
+    ) -> bool {
+        if !chunk.text.is_ascii()
+            || chunk.text.len() < 256
+            || self.folded_query.is_empty()
+            || self.pending_sigma.is_some()
+            || !self.pending_marks.is_empty()
+            || self
+                .pending_grapheme
+                .as_ref()
+                .is_some_and(|g| !g.base.is_ascii())
+        {
+            return false;
+        }
+
+        let bytes = chunk.text.as_bytes();
+        let scan_bytes = if chunk.is_last {
+            bytes
+        } else {
+            &bytes[..bytes.len() - 1]
+        };
+
+        let search_local = utf8_char_floor(
+            &self.folded,
+            self.search_cursor.saturating_sub(self.folded_base) as usize,
+        );
+        let tail_slice = &self.folded[search_local..];
+
+        // If `folded_query` contains a non-whitespace, non-hyphen ASCII byte that
+        // is completely absent from the pending tail and this chunk, skip folding.
+        let mut probe_hit = true;
+        if let Some(probe) = ascii_fast_probe_byte(&self.folded_query) {
+            let tail_has = tail_slice.as_bytes().contains(&probe);
+            let pending_has = self.pending_grapheme.is_some_and(|g| {
+                let gb = g.base as u8;
+                if self.case_sensitive {
+                    gb == probe
+                } else {
+                    gb.to_ascii_lowercase() == probe
+                }
+            });
+            if !tail_has && !pending_has {
+                let chunk_has = if self.case_sensitive || !probe.is_ascii_lowercase() {
+                    scan_bytes.contains(&probe)
+                } else {
+                    scan_bytes.iter().any(|&b| (b | 0x20) == probe)
+                };
+                if !chunk_has {
+                    probe_hit = false;
+                }
+            }
+        }
+
+        if probe_hit {
+            let max_out = tail_slice.len() + scan_bytes.len() + 6;
+            if self.scratch_fast_bytes.len() < max_out {
+                self.scratch_fast_bytes.resize(max_out, 0);
+            }
+            let out = &mut self.scratch_fast_bytes[..max_out];
+            out[..tail_slice.len()].copy_from_slice(tail_slice.as_bytes());
+            let mut w = tail_slice.len();
+
+            let mut hyph = self.pending_hyphen.as_ref().map(|h| {
+                (
+                    h.is_dash,
+                    h.ws.is_some(),
+                    h.ws.as_ref().is_some_and(|ws| ws.saw_line_break),
+                )
+            });
+            let mut ws_pending = self.pending_ws.is_some();
+            let mut last_word = self.last_folded_was_word;
+            let case_sensitive = self.case_sensitive;
+
+            if let Some(g) = self.pending_grapheme {
+                w = fast_step_ascii_byte_slice(
+                    g.base as u8,
+                    case_sensitive,
+                    &mut hyph,
+                    &mut ws_pending,
+                    &mut last_word,
+                    out,
+                    w,
+                );
+            }
+
+            w = if case_sensitive {
+                fast_fold_ascii::<true>(
+                    scan_bytes,
+                    out,
+                    w,
+                    &mut hyph,
+                    &mut ws_pending,
+                    &mut last_word,
+                )
+            } else {
+                fast_fold_ascii::<false>(
+                    scan_bytes,
+                    out,
+                    w,
+                    &mut hyph,
+                    &mut ws_pending,
+                    &mut last_word,
+                )
+            };
+
+            if chunk.is_last
+                && let Some((is_dash, has_ws, _)) = hyph.take()
+            {
+                if is_dash {
+                    out[w] = b'-';
+                    w += 1;
+                }
+                if has_ws {
+                    out[w] = b' ';
+                    w += 1;
+                }
+            }
+
+            let Ok(hay) = std::str::from_utf8(&out[..w]) else {
+                return false;
+            };
+            if !self.whole_word || !self.has_word {
+                if hay.contains(&self.folded_query) {
+                    return false;
+                }
+            } else {
+                let qlen = self.folded_query.len();
+                let query_first_word = self.query_first_word;
+                let trailing_non_word = self.trailing_non_word;
+                for (found, _) in hay.match_indices(&self.folded_query) {
+                    let left_is_word = if found + query_first_word > 0 {
+                        is_word_char_before_fast(hay, found + query_first_word)
+                    } else if search_local > 0 {
+                        is_word_char_before_fast(&self.folded, search_local)
+                    } else {
+                        false
+                    };
+                    if left_is_word {
+                        continue;
+                    }
+                    let word_end = found + qlen - trailing_non_word;
+                    if word_end < hay.len() {
+                        if !is_word_char_at_fast(hay, word_end) {
+                            return false;
+                        }
+                    } else if chunk.is_last || hyph.is_some() || found < tail_slice.len() {
+                        return false;
+                    }
+                    // `word_end == hay.len()` on a non-last chunk with no trailing
+                    // delimiter yet: keep the tail via `bytes[cut - 1..]` so the next
+                    // chunk supplies right-side word-boundary context before deciding.
+                }
+            }
+        }
+
+        if chunk.is_last {
+            advance_ascii_lines_and_rows(bytes, row_index, line_index, row_units);
+            self.folded_base += (self.folded.len() as u64).max(bytes.len() as u64);
+            self.search_cursor = self.folded_base;
+            self.folded.clear();
+            self.orig.clear();
+            self.units.clear();
+            self.pending_grapheme = None;
+            self.pending_marks.clear();
+            self.pending_hyphen = None;
+            self.pending_ws = None;
+            self.trimmed_orig_before = true;
+            self.ws_orig_run_bytes = 0;
+            self.soft_hyphen_orig_run_bytes = 0;
+            self.uncommitted_orig_bytes = 0;
+            return true;
+        }
+
+        let need = self.folded_query.len() + SNIPPET_RADIUS_CHARS + 16;
+        let mut plain = 0_usize;
+        let mut cut_byte = None;
+        for pos in (1..bytes.len() - 1).rev() {
+            let b = bytes[pos];
+            if b > b' ' && b != b'-' && b != 0x7F {
+                plain += 1;
+                if plain >= need {
+                    let prev = bytes[pos - 1];
+                    if prev > b' ' && prev != b'-' && prev != 0x7F {
+                        cut_byte = Some(pos);
+                        break;
+                    }
+                }
+            }
+        }
+        let Some(cut) = cut_byte else {
+            return false;
+        };
+
+        // Start feeding one plain byte earlier (`cut - 1`) with `search_cursor`
+        // placed at `folded_base + 1`, so `self.folded[0]` preserves the exact
+        // left-neighbor character for whole-word boundary checks at `cut`.
+        let feed_start = cut - 1;
+        advance_ascii_lines_and_rows(&bytes[..feed_start], row_index, line_index, row_units);
+        self.folded_base += self.folded.len() as u64 + feed_start as u64;
+        self.search_cursor = self.folded_base + 1;
+        self.folded.clear();
+        self.orig.clear();
+        self.units.clear();
+        self.pending_grapheme = None;
+        self.pending_marks.clear();
+        self.pending_hyphen = None;
+        self.pending_ws = None;
+        self.last_folded_was_word = feed_start > 0 && bytes[feed_start - 1].is_ascii_alphanumeric();
+        let mut before_cased = false;
+        let mut k = feed_start;
+        while k > 0 {
+            k -= 1;
+            let ch = bytes[k] as char;
+            if is_cased(ch) {
+                before_cased = true;
+                break;
+            }
+            if !is_case_ignorable(ch) {
+                break;
+            }
+        }
+        self.before_cased = before_cased;
+        self.trimmed_orig_before = true;
+        self.ws_orig_run_bytes = 0;
+        self.soft_hyphen_orig_run_bytes = 0;
+        self.uncommitted_orig_bytes = 0;
+
+        let mut cursor = SpanCursor::new(chunk);
+        cursor.advance_to(feed_start);
+        for (rel, &b) in bytes[feed_start..].iter().enumerate() {
+            let utf8_off = feed_start + rel;
+            let ch = b as char;
+            let ch_start = cursor.source_offset_before(utf8_off);
+            let ch_end = cursor.source_offset_after(utf8_off, 1);
+            if b == b'\n' {
+                self.push_char('\n', ch_start, ch_end, *row_index, *line_index);
+                *row_index += 1;
+                *line_index += 1;
+                *row_units = 0;
+            } else {
+                if *row_units + 1 > MAX_ROW_UNITS {
+                    *row_index += 1;
+                    *row_units = 0;
+                }
+                self.push_char(ch, ch_start, ch_end, *row_index, *line_index);
+                *row_units += 1;
+            }
+        }
+        self.flush_matches(false);
+        true
+    }
+}
+
+#[inline]
+fn ascii_fast_probe_byte(folded_query: &str) -> Option<u8> {
+    let mut best: Option<(u8, u8)> = None;
+    for &b in folded_query.as_bytes() {
+        if b <= b' ' || b == b'-' || b >= 0x7F {
+            continue;
+        }
+        // Score rarity lightly so common vowels aren't chosen ahead of rare letters/symbols.
+        let score = match b {
+            b'z' | b'q' | b'x' | b'j' | b'k' | b'v' => 3,
+            b'0'..=b'9' => 2,
+            b'a' | b'e' | b'i' | b'o' | b'u' | b's' | b't' | b'r' | b'n' | b'l' => 0,
+            _ => 1,
+        };
+        if best.is_none_or(|(_, s)| score > s) {
+            best = Some((b, score));
+            if score == 3 {
+                break;
+            }
+        }
+    }
+    best.map(|(b, _)| b)
+}
+
+#[inline]
+fn is_ascii_ws_byte(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r')
+}
+
+#[inline]
+fn fast_step_ascii_byte_slice(
+    b: u8,
+    case_sensitive: bool,
+    hyph: &mut Option<(bool, bool, bool)>,
+    ws_pending: &mut bool,
+    last_word: &mut bool,
+    out: &mut [u8],
+    mut w: usize,
+) -> usize {
+    if is_ascii_ws_byte(b) {
+        let lb = b == b'\n' || b == b'\r';
+        if let Some((_, has_ws, saw_lb)) = hyph {
+            *has_ws = true;
+            *saw_lb |= lb;
+        } else {
+            *ws_pending = true;
+        }
+        return w;
+    }
+
+    if b == b'-' {
+        if let Some((is_dash, has_ws, _)) = hyph.take() {
+            if is_dash {
+                out[w] = b'-';
+                w += 1;
+            }
+            if has_ws {
+                out[w] = b' ';
+                w += 1;
+            }
+            *last_word = false;
+        } else if *ws_pending {
+            *ws_pending = false;
+            out[w] = b' ';
+            w += 1;
+            *last_word = false;
+        }
+        *hyph = Some((true, false, false));
+        return w;
+    }
+
+    let fb = if !case_sensitive && b.is_ascii_uppercase() {
+        b + 32
+    } else {
+        b
+    };
+    let is_word = fb.is_ascii_alphanumeric();
+    if let Some((is_dash, has_ws, saw_lb)) = hyph.take() {
+        let joins_word = has_ws && saw_lb && *last_word && is_word;
+        if !joins_word {
+            if is_dash {
+                out[w] = b'-';
+                w += 1;
+            }
+            if has_ws {
+                out[w] = b' ';
+                w += 1;
+            }
+        }
+    } else if *ws_pending {
+        *ws_pending = false;
+        out[w] = b' ';
+        w += 1;
+    }
+    out[w] = fb;
+    w += 1;
+    *last_word = is_word;
+    w
+}
+
+#[inline]
+fn fast_fold_ascii<const CASE_SENSITIVE: bool>(
+    scan_bytes: &[u8],
+    out: &mut [u8],
+    mut w: usize,
+    hyph: &mut Option<(bool, bool, bool)>,
+    ws_pending: &mut bool,
+    last_word: &mut bool,
+) -> usize {
+    let initial_w = w;
+    if *ws_pending && hyph.is_none() {
+        out[w] = b' ';
+        w += 1;
+    }
+    for &b in scan_bytes {
+        if hyph.is_none() {
+            if b > b' ' {
+                if b != b'-' {
+                    *ws_pending = false;
+                    out[w] = if !CASE_SENSITIVE && b.is_ascii_uppercase() {
+                        b + 32
+                    } else {
+                        b
+                    };
+                    w += 1;
+                } else {
+                    *last_word = if *ws_pending {
+                        false
+                    } else if w > initial_w {
+                        out[w - 1].is_ascii_alphanumeric()
+                    } else {
+                        *last_word
+                    };
+                    *ws_pending = false;
+                    *hyph = Some((true, false, false));
+                }
+            } else if is_ascii_ws_byte(b) {
+                if !*ws_pending {
+                    out[w] = b' ';
+                    w += 1;
+                    *ws_pending = true;
+                }
+            } else {
+                *ws_pending = false;
+                out[w] = b;
+                w += 1;
+            }
+            continue;
+        }
+
+        if is_ascii_ws_byte(b) {
+            let lb = b == b'\n' || b == b'\r';
+            if let Some((_, has_ws, saw_lb)) = hyph {
+                *has_ws = true;
+                *saw_lb |= lb;
+            }
+        } else if b == b'-' {
+            if let Some((is_dash, has_ws, _)) = hyph.take() {
+                if is_dash {
+                    out[w] = b'-';
+                    w += 1;
+                }
+                if has_ws {
+                    out[w] = b' ';
+                    w += 1;
+                }
+            }
+            *last_word = false;
+            *hyph = Some((true, false, false));
+        } else {
+            let fb = if !CASE_SENSITIVE && b.is_ascii_uppercase() {
+                b + 32
+            } else {
+                b
+            };
+            let is_word = fb.is_ascii_alphanumeric();
+            if let Some((is_dash, has_ws, saw_lb)) = hyph.take() {
+                let joins_word = has_ws && saw_lb && *last_word && is_word;
+                if !joins_word {
+                    if is_dash {
+                        out[w] = b'-';
+                        w += 1;
+                    }
+                    if has_ws {
+                        out[w] = b' ';
+                        w += 1;
+                    }
+                }
+            }
+            out[w] = fb;
+            w += 1;
+            *last_word = is_word;
+        }
+    }
+    w
+}
+
+fn advance_ascii_lines_and_rows(
+    bytes: &[u8],
+    row_index: &mut u64,
+    line_index: &mut u64,
+    row_units: &mut usize,
+) {
+    let mut pos = 0_usize;
+    while pos < bytes.len() {
+        if let Some(rel) = bytes[pos..].iter().position(|&b| b == b'\n') {
+            let seg_len = rel;
+            if *row_units + seg_len <= MAX_ROW_UNITS {
+                *row_index += 1;
+            } else {
+                let rem = seg_len - (MAX_ROW_UNITS - *row_units);
+                let wraps = 1 + (rem - 1) / MAX_ROW_UNITS;
+                *row_index += wraps as u64 + 1;
+            }
+            *line_index += 1;
+            *row_units = 0;
+            pos += rel + 1;
+        } else {
+            let seg_len = bytes.len() - pos;
+            if *row_units + seg_len <= MAX_ROW_UNITS {
+                *row_units += seg_len;
+            } else {
+                let rem = seg_len - (MAX_ROW_UNITS - *row_units);
+                let wraps = 1 + (rem - 1) / MAX_ROW_UNITS;
+                *row_index += wraps as u64;
+                let last_fill = rem % MAX_ROW_UNITS;
+                *row_units = if last_fill == 0 {
+                    MAX_ROW_UNITS
+                } else {
+                    last_fill
+                };
+            }
+            break;
+        }
+    }
 }
 
 fn utf8_char_floor(text: &str, byte_index: usize) -> usize {
@@ -757,399 +2544,106 @@ fn utf8_char_floor(text: &str, byte_index: usize) -> usize {
     idx
 }
 
-fn search_session(
-    session: &IndexedTextSession,
-    decoders: &DecoderRegistry,
-    query: &str,
-    options: TextWindowSearchOptions,
-    cancelled: &AtomicBool,
-) -> CoreResult<TextWindowSearchResult> {
-    let TextWindowSearchOptions {
-        case_sensitive,
-        whole_word,
-        max_matches,
-    } = options;
-    let trimmed = query.trim();
-    if trimmed.is_empty() || max_matches == 0 {
-        return Ok(TextWindowSearchResult {
-            matches: Vec::new(),
-            truncated: false,
-        });
+#[inline]
+fn is_word_char_before_fast(text: &str, idx: usize) -> bool {
+    let bytes = text.as_bytes();
+    if idx == 0 {
+        return false;
     }
-    if cancelled.load(Ordering::Acquire) {
-        return Err(CoreError::StreamCancelled);
-    }
-
-    let needle_owned = if case_sensitive {
-        trimmed.to_owned()
+    let prev = bytes[idx - 1];
+    if prev < 0x80 {
+        prev.is_ascii_alphanumeric()
     } else {
-        trimmed.to_lowercase()
-    };
-    let ascii_needle = needle_owned.is_ascii();
-    let needle_bytes = needle_owned.as_bytes();
-
-    let file = File::open(&session.path)?;
-    let mut matches = Vec::new();
-    let mut truncated = false;
-
-    let mut row_index = 0_u64;
-    let mut line_index = 0_u64;
-    let mut row_start_byte = 0_u64;
-    let mut row_text = String::new();
-    let mut row_units = 0_usize;
-    let mut row_spans: Vec<SourceSpan> = Vec::new();
-    let mut bom_pending = true;
-
-    let search_row = |matches: &mut Vec<TextWindowSearchMatch>,
-                      truncated: &mut bool,
-                      row_idx: u64,
-                      line_idx: u64,
-                      row_start: u64,
-                      text: &str,
-                      spans: &[SourceSpan]| {
-        if *truncated {
-            return;
-        }
-        let found_ranges = find_in_row(
-            text,
-            &needle_owned,
-            needle_bytes,
-            ascii_needle,
-            case_sensitive,
-            whole_word,
-        );
-        for (start_off, end_off) in found_ranges {
-            if matches.len() >= max_matches {
-                *truncated = true;
-                return;
-            }
-            let start_byte = row_start + source_byte_in_row(spans, start_off);
-            let end_byte = row_start + source_byte_in_row(spans, end_off);
-            let (context_before, match_text, context_after) =
-                build_snippet(text, start_off, end_off);
-            let line_number = line_idx + 1;
-            let idx = matches.len();
-            matches.push(TextWindowSearchMatch {
-                id: format!("txt-{start_byte}-{end_byte}-{idx}"),
-                anchor: AnchorLocation::Txt {
-                    start_byte_offset: start_byte,
-                    end_byte_offset: end_byte,
-                    line_index: line_idx,
-                },
-                row_index: row_idx,
-                line_number,
-                location_label: format!("Line {line_number}"),
-                context_before,
-                match_text,
-                context_after,
-            });
-        }
-    };
-
-    stream_text_from_offset(
-        file,
-        session.requested_encoding.as_deref(),
-        decoders,
-        INDEX_CHUNK_BYTES,
-        0,
-        0,
-        true,
-        cancelled,
-        |chunk| {
-            if truncated {
-                return Err(CoreError::StreamCancelled);
-            }
-            // Fast path: pure ASCII chunk with no spans and a single-row line buffer.
-            if !bom_pending
-                && chunk.source_spans.is_empty()
-                && chunk.text.is_ascii()
-                && row_spans.is_empty()
-            {
-                let bytes = chunk.text.as_bytes();
-                let mut pos = 0_usize;
-                while pos < bytes.len() {
-                    let next_nl = bytes[pos..].iter().position(|&b| b == b'\n');
-                    let seg_end = match next_nl {
-                        Some(rel) => pos + rel,
-                        None => bytes.len(),
-                    };
-                    let seg_len = seg_end - pos;
-                    if row_units + seg_len <= MAX_ROW_UNITS {
-                        row_text.push_str(&chunk.text[pos..seg_end]);
-                        row_units += seg_len;
-                        if next_nl.is_some() {
-                            let clean = row_text.strip_suffix('\r').unwrap_or(&row_text);
-                            search_row(
-                                &mut matches,
-                                &mut truncated,
-                                row_index,
-                                line_index,
-                                row_start_byte,
-                                clean,
-                                &row_spans,
-                            );
-                            row_text.clear();
-                            row_spans.clear();
-                            row_index += 1;
-                            line_index += 1;
-                            row_start_byte = chunk.start_byte_offset + (seg_end as u64) + 1;
-                            row_units = 0;
-                            if truncated {
-                                return Err(CoreError::StreamCancelled);
-                            }
-                            pos = seg_end + 1;
-                        } else {
-                            pos = seg_end;
-                        }
-                    } else {
-                        let take = MAX_ROW_UNITS - row_units;
-                        row_text.push_str(&chunk.text[pos..pos + take]);
-                        search_row(
-                            &mut matches,
-                            &mut truncated,
-                            row_index,
-                            line_index,
-                            row_start_byte,
-                            &row_text,
-                            &row_spans,
-                        );
-                        row_text.clear();
-                        row_spans.clear();
-                        row_index += 1;
-                        row_start_byte = chunk.start_byte_offset + (pos + take) as u64;
-                        row_units = 0;
-                        if truncated {
-                            return Err(CoreError::StreamCancelled);
-                        }
-                        pos += take;
-                    }
-                }
-                if chunk.is_last && !truncated {
-                    let clean = row_text.strip_suffix('\r').unwrap_or(&row_text);
-                    search_row(
-                        &mut matches,
-                        &mut truncated,
-                        row_index,
-                        line_index,
-                        row_start_byte,
-                        clean,
-                        &row_spans,
-                    );
-                }
-                return Ok(());
-            }
-
-            let mut cursor = SpanCursor::new(&chunk);
-            if bom_pending {
-                bom_pending = false;
-                if let Some(span) = cursor.take_zero_len_span_at(0) {
-                    row_spans.push(span);
-                }
-            }
-            for (utf8_off, ch) in chunk.text.char_indices() {
-                let ch_byte = cursor.source_offset_before(utf8_off);
-                if ch == '\n' {
-                    let next_byte = cursor.source_offset_after(utf8_off, ch.len_utf8());
-                    let clean = row_text.strip_suffix('\r').unwrap_or(&row_text);
-                    search_row(
-                        &mut matches,
-                        &mut truncated,
-                        row_index,
-                        line_index,
-                        row_start_byte,
-                        clean,
-                        &row_spans,
-                    );
-                    row_text.clear();
-                    row_spans.clear();
-                    row_index += 1;
-                    line_index += 1;
-                    row_start_byte = next_byte;
-                    row_units = 0;
-                    if truncated {
-                        return Err(CoreError::StreamCancelled);
-                    }
-                    continue;
-                }
-                let ch_units = ch.len_utf16();
-                if row_units + ch_units > MAX_ROW_UNITS {
-                    search_row(
-                        &mut matches,
-                        &mut truncated,
-                        row_index,
-                        line_index,
-                        row_start_byte,
-                        &row_text,
-                        &row_spans,
-                    );
-                    row_text.clear();
-                    row_spans.clear();
-                    row_index += 1;
-                    row_start_byte = ch_byte;
-                    row_units = 0;
-                    if truncated {
-                        return Err(CoreError::StreamCancelled);
-                    }
-                }
-                if let Some(span) = cursor.take_span_at(utf8_off) {
-                    row_spans.push(SourceSpan {
-                        text_offset: row_text.len(),
-                        text_len: span.text_len,
-                        source_len: span.source_len,
-                    });
-                }
-                row_text.push(ch);
-                row_units += ch_units;
-            }
-            if chunk.is_last && !truncated {
-                let clean = row_text.strip_suffix('\r').unwrap_or(&row_text);
-                search_row(
-                    &mut matches,
-                    &mut truncated,
-                    row_index,
-                    line_index,
-                    row_start_byte,
-                    clean,
-                    &row_spans,
-                );
-            }
-            Ok(())
-        },
-    )?;
-
-    if cancelled.load(Ordering::Acquire) {
-        return Err(CoreError::StreamCancelled);
+        is_word_char_before(text, idx)
     }
-
-    Ok(TextWindowSearchResult { matches, truncated })
 }
 
-fn find_in_row(
-    text: &str,
-    needle: &str,
-    needle_bytes: &[u8],
-    ascii_needle: bool,
-    case_sensitive: bool,
-    whole_word: bool,
-) -> Vec<(usize, usize)> {
-    let mut results = Vec::new();
-    if text.is_empty() || needle.is_empty() {
-        return results;
+#[inline]
+fn is_word_char_at_fast(text: &str, idx: usize) -> bool {
+    let bytes = text.as_bytes();
+    if idx >= bytes.len() {
+        return false;
     }
-    if case_sensitive {
-        let mut from = 0;
-        while let Some(rel) = text[from..].find(needle) {
-            let start = from + rel;
-            let end = start + needle.len();
-            if !whole_word || is_whole_word_match(text, start, end) {
-                results.push((start, end));
-            }
-            from = start + next_char_len(text, start);
-        }
-        return results;
+    let cur = bytes[idx];
+    if cur < 0x80 {
+        cur.is_ascii_alphanumeric()
+    } else {
+        is_word_char_at(text, idx)
     }
-    if ascii_needle && text.is_ascii() {
-        let hay = text.as_bytes();
-        let nlen = needle_bytes.len();
-        if hay.len() < nlen {
-            return results;
-        }
-        let mut i = 0;
-        while i + nlen <= hay.len() {
-            if hay[i..i + nlen].eq_ignore_ascii_case(needle_bytes) {
-                let end = i + nlen;
-                if !whole_word || is_whole_word_match(text, i, end) {
-                    results.push((i, end));
-                }
-                i += 1;
-            } else {
-                i += 1;
-            }
-        }
-        return results;
-    }
-    // General Unicode case-insensitive fallback (map lowered byte offsets back via char indices).
-    let mut lowered = String::with_capacity(text.len());
-    let mut map: Vec<(usize, usize)> = Vec::new();
-    for (orig_start, ch) in text.char_indices() {
-        let orig_end = orig_start + ch.len_utf8();
-        for lc in ch.to_lowercase() {
-            let l_start = lowered.len();
-            lowered.push(lc);
-            for _ in l_start..lowered.len() {
-                map.push((orig_start, orig_end));
-            }
-        }
-    }
-    let mut from = 0;
-    while let Some(rel) = lowered[from..].find(needle) {
-        let l_start = from + rel;
-        let l_end = l_start + needle.len();
-        if let (Some(&(orig_start, _)), Some(&(_, orig_end))) =
-            (map.get(l_start), map.get(l_end.saturating_sub(1)))
-            && (!whole_word || is_whole_word_match(text, orig_start, orig_end))
-        {
-            results.push((orig_start, orig_end));
-        }
-        from = l_start + next_char_len(&lowered, l_start);
-    }
-    results
 }
 
-fn next_char_len(text: &str, idx: usize) -> usize {
-    text[idx..].chars().next().map_or(1, char::len_utf8)
-}
-
-fn is_whole_word_match(text: &str, start: usize, end: usize) -> bool {
-    let before_ok = text[..start]
+fn is_word_char_before(text: &str, idx: usize) -> bool {
+    let safe_idx = utf8_char_floor(text, idx);
+    text[..safe_idx]
         .chars()
         .next_back()
-        .is_none_or(|ch| !ch.is_alphanumeric());
-    let after_ok = text[end..]
+        .is_some_and(is_search_word_char)
+}
+
+fn is_word_char_at(text: &str, idx: usize) -> bool {
+    let safe_idx = utf8_char_floor(text, idx);
+    text[safe_idx..]
         .chars()
         .next()
-        .is_none_or(|ch| !ch.is_alphanumeric());
-    before_ok && after_ok
+        .is_some_and(is_search_word_char)
 }
 
-fn source_byte_in_row(spans: &[SourceSpan], decoded_utf8_offset: usize) -> u64 {
-    let mut adj = 0_i64;
-    for span in spans {
-        if span.text_offset + span.text_len > decoded_utf8_offset {
+fn collapse_snippet_whitespace(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_ws = false;
+    for ch in text.chars() {
+        if is_search_whitespace(ch) {
+            if !in_ws {
+                out.push(' ');
+                in_ws = true;
+            }
+        } else {
+            out.push(ch);
+            in_ws = false;
+        }
+    }
+    out
+}
+
+fn build_folded_snippet(
+    orig: &str,
+    start: usize,
+    end: usize,
+    has_trimmed_before: bool,
+    has_more_after: bool,
+) -> (String, String, String) {
+    let mut before_start = start;
+    let mut before_count = 0_usize;
+    for (idx, ch) in orig[..start].char_indices().rev() {
+        before_start = idx;
+        before_count += ch.len_utf16();
+        if before_count >= SNIPPET_RADIUS_CHARS {
             break;
         }
-        adj += span.source_len as i64 - span.text_len as i64;
     }
-    (decoded_utf8_offset as i64 + adj).max(0) as u64
-}
+    let has_earlier = has_trimmed_before || before_start > 0;
 
-fn build_snippet(text: &str, start: usize, end: usize) -> (String, String, String) {
-    let before_chars: Vec<char> = text[..start].chars().collect();
-    let skip_before = before_chars.len().saturating_sub(SNIPPET_RADIUS_CHARS);
-    let raw_before: String = before_chars[skip_before..].iter().collect();
-    let trimmed_before = raw_before.trim_start();
+    let mut after_end = end;
+    let mut after_count = 0_usize;
+    for (rel, ch) in orig[end..].char_indices() {
+        after_end = end + rel + ch.len_utf8();
+        after_count += ch.len_utf16();
+        if after_count >= SNIPPET_RADIUS_CHARS {
+            break;
+        }
+    }
+    let has_later = has_more_after || after_end < orig.len();
 
-    let after_chars: Vec<char> = text[end..].chars().collect();
-    let take_after = after_chars.len().min(SNIPPET_RADIUS_CHARS);
-    let raw_after: String = after_chars[..take_after].iter().collect();
-    let trimmed_after = raw_after.trim_end();
+    let raw_before = collapse_snippet_whitespace(&orig[before_start..start]);
+    let trimmed_before = raw_before.trim_start_matches(is_search_whitespace);
+    let match_text = collapse_snippet_whitespace(&orig[start..end]);
+    let raw_after = collapse_snippet_whitespace(&orig[end..after_end]);
+    let trimmed_after = raw_after.trim_end_matches(is_search_whitespace);
 
     (
-        format!(
-            "{}{}",
-            if skip_before > 0 { "…" } else { "" },
-            trimmed_before
-        ),
-        text[start..end].to_owned(),
-        format!(
-            "{}{}",
-            trimmed_after,
-            if take_after < after_chars.len() {
-                "…"
-            } else {
-                ""
-            }
-        ),
+        format!("{}{}", if has_earlier { "…" } else { "" }, trimmed_before),
+        match_text,
+        format!("{}{}", trimmed_after, if has_later { "…" } else { "" }),
     )
 }
 
@@ -1662,6 +3156,7 @@ mod tests {
                 TextWindowSearchOptions {
                     case_sensitive: false,
                     whole_word: true,
+                    match_diacritics: false,
                     max_matches: 10,
                 },
                 &never,
@@ -1720,5 +3215,1065 @@ mod tests {
                 source_len: 1
             }]
         );
+    }
+
+    #[test]
+    fn rejects_reads_resolves_slices_and_searches_after_atomic_replace_or_inplace_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("versioned.txt");
+        let v1 = "Alpha line 1\nBeta line 2\nGamma needle line 3\n";
+        std::fs::write(&path, v1.as_bytes()).unwrap();
+
+        let registry = TextWindowSessionRegistry::new();
+        let decoders = DecoderRegistry::default();
+        let never = AtomicBool::new(false);
+
+        // 1. Atomic rename replacement onto the same path.
+        let info1 = registry
+            .open_session(&path, None, &decoders, 10, &never)
+            .unwrap()
+            .unwrap();
+        let staged = dir.path().join("staged.txt");
+        std::fs::write(
+            &staged,
+            "REPLACED line 1\nREPLACED line 2\nREPLACED needle line 3\n",
+        )
+        .unwrap();
+        std::fs::rename(&staged, &path).unwrap();
+
+        assert!(matches!(
+            registry.read_window(&info1.session_id, &decoders, 0, 10),
+            Err(CoreError::SourceChanged(_))
+        ));
+        assert!(matches!(
+            registry.resolve_offset(&info1.session_id, &decoders, 5),
+            Err(CoreError::SourceChanged(_))
+        ));
+        assert!(matches!(
+            registry.read_byte_slice(&info1.session_id, &decoders, 0, 10),
+            Err(CoreError::SourceChanged(_))
+        ));
+        assert!(matches!(
+            registry.search(
+                &info1.session_id,
+                &decoders,
+                "needle",
+                TextWindowSearchOptions {
+                    case_sensitive: false,
+                    whole_word: false,
+                    match_diacritics: false,
+                    max_matches: 10,
+                },
+                &never,
+            ),
+            Err(CoreError::SourceChanged(_))
+        ));
+        registry.close_session(&info1.session_id);
+
+        // 2. Same-length in-place overwrite (without changing inode).
+        let info2 = registry
+            .open_session(&path, None, &decoders, 10, &never)
+            .unwrap()
+            .unwrap();
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            f.seek(SeekFrom::Start(0)).unwrap();
+            f.write_all(b"MODIFIED").unwrap();
+            f.sync_all().unwrap();
+        }
+        assert!(matches!(
+            registry.read_window(&info2.session_id, &decoders, 0, 10),
+            Err(CoreError::SourceChanged(_))
+        ));
+        assert!(matches!(
+            registry.resolve_offset(&info2.session_id, &decoders, 5),
+            Err(CoreError::SourceChanged(_))
+        ));
+        assert!(matches!(
+            registry.read_byte_slice(&info2.session_id, &decoders, 0, 10),
+            Err(CoreError::SourceChanged(_))
+        ));
+        assert!(matches!(
+            registry.search(
+                &info2.session_id,
+                &decoders,
+                "REPLACED",
+                TextWindowSearchOptions {
+                    case_sensitive: false,
+                    whole_word: false,
+                    match_diacritics: false,
+                    max_matches: 10,
+                },
+                &never,
+            ),
+            Err(CoreError::SourceChanged(_))
+        ));
+        registry.close_session(&info2.session_id);
+
+        // 3. Expected hash mismatch on open_session_with_expected_hash rejects stale file.
+        assert!(matches!(
+            registry.open_session_with_expected_hash(
+                &path,
+                None,
+                Some("0000000000000000000000000000000000000000000000000000000000000000"),
+                &decoders,
+                10,
+                &never,
+            ),
+            Err(CoreError::SourceChanged(_))
+        ));
+    }
+
+    #[test]
+    fn byte_slice_maps_source_spans_bom_crlf_and_rejects_out_of_bounds_or_oversized() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("slice.txt");
+        // BOM (3 bytes) + \xFF (1 byte -> U+FFFD, 3 UTF-8 bytes) + "ABC\r\n" + "world\n" + 70 KiB tail
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"\xEF\xBB\xBF");
+        bytes.push(0xFF);
+        bytes.extend_from_slice(b"ABC\r\nworld\n");
+        bytes.extend_from_slice(&vec![b'x'; 70 * 1024]);
+        std::fs::write(&path, &bytes).unwrap();
+
+        let registry = TextWindowSessionRegistry::new();
+        let decoders = DecoderRegistry::default();
+        let never = AtomicBool::new(false);
+        let info = registry
+            .open_session(&path, None, &decoders, 10, &never)
+            .unwrap()
+            .unwrap();
+
+        // "ABC" starts at byte 4 (after 3-byte BOM + 1-byte 0xFF) and ends at byte 7.
+        assert_eq!(
+            registry
+                .read_byte_slice(&info.session_id, &decoders, 4, 7)
+                .unwrap(),
+            "ABC"
+        );
+        // Including the invalid byte returns "\u{FFFD}ABC".
+        assert_eq!(
+            registry
+                .read_byte_slice(&info.session_id, &decoders, 3, 7)
+                .unwrap(),
+            "\u{FFFD}ABC"
+        );
+        // Starting at byte 0 covers the BOM cleanly and returns "\u{FFFD}ABC\r\nworld".
+        assert_eq!(
+            registry
+                .read_byte_slice(&info.session_id, &decoders, 0, 14)
+                .unwrap(),
+            "\u{FFFD}ABC\r\nworld"
+        );
+        // Out-of-bounds returns explicit InvalidAnchor.
+        assert!(matches!(
+            registry.read_byte_slice(&info.session_id, &decoders, 0, info.total_bytes + 1),
+            Err(CoreError::InvalidAnchor(_))
+        ));
+        // Exceeding MAX_READ_SLICE_BYTES returns explicit TextSliceLimitExceeded.
+        assert!(matches!(
+            registry.read_byte_slice(&info.session_id, &decoders, 0, MAX_READ_SLICE_BYTES + 1),
+            Err(CoreError::TextSliceLimitExceeded { .. })
+        ));
+    }
+
+    #[test]
+    fn folded_search_matches_diacritics_hyphens_newlines_virtual_splits_and_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("search-semantics.txt");
+        let mut body = String::new();
+        body.push_str("A café and a cafe\u{0301} and inter-\nnational and co\u{00AD}\noperate.\n");
+        body.push_str("She said “curly” — dog.\n\n  Pack my box.\n");
+        // Cross a 4,096-unit virtual row boundary inside a single long line.
+        body.push_str(&"z".repeat(4092));
+        body.push_str(" splitword tail\n");
+        for i in 0..2005 {
+            body.push_str(&format!("hit-{i} repeatedtoken\n"));
+        }
+        std::fs::write(&path, body.as_bytes()).unwrap();
+
+        let registry = TextWindowSessionRegistry::new();
+        let decoders = DecoderRegistry::default();
+        let never = AtomicBool::new(false);
+        let info = registry
+            .open_session(&path, None, &decoders, 10, &never)
+            .unwrap()
+            .unwrap();
+
+        // Diacritics off: "cafe" matches both "café" and decomposed "cafe\u{0301}".
+        let folded_cafe = registry
+            .search(
+                &info.session_id,
+                &decoders,
+                "cafe",
+                TextWindowSearchOptions {
+                    case_sensitive: false,
+                    whole_word: true,
+                    match_diacritics: false,
+                    max_matches: 100,
+                },
+                &never,
+            )
+            .unwrap();
+        assert_eq!(folded_cafe.matches.len(), 2);
+        for m in &folded_cafe.matches {
+            if let AnchorLocation::Txt {
+                start_byte_offset,
+                end_byte_offset,
+                ..
+            } = m.anchor
+            {
+                let slice = &body[start_byte_offset as usize..end_byte_offset as usize];
+                assert!(slice == "café" || slice == "cafe\u{0301}", "got {slice:?}");
+            }
+        }
+
+        // Diacritics on: "cafe" matches 0; "café" matches both NFC "café" and NFD "cafe\u{0301}".
+        let strict_cafe = registry
+            .search(
+                &info.session_id,
+                &decoders,
+                "cafe",
+                TextWindowSearchOptions {
+                    case_sensitive: false,
+                    whole_word: true,
+                    match_diacritics: true,
+                    max_matches: 100,
+                },
+                &never,
+            )
+            .unwrap();
+        assert_eq!(strict_cafe.matches.len(), 0);
+        let strict_accented = registry
+            .search(
+                &info.session_id,
+                &decoders,
+                "café",
+                TextWindowSearchOptions {
+                    case_sensitive: false,
+                    whole_word: true,
+                    match_diacritics: true,
+                    max_matches: 100,
+                },
+                &never,
+            )
+            .unwrap();
+        assert_eq!(strict_accented.matches.len(), 2);
+
+        // Cross-line hyphenation & soft-hyphen joining.
+        let intl = registry
+            .search(
+                &info.session_id,
+                &decoders,
+                "international",
+                TextWindowSearchOptions {
+                    case_sensitive: false,
+                    whole_word: true,
+                    match_diacritics: false,
+                    max_matches: 10,
+                },
+                &never,
+            )
+            .unwrap();
+        assert_eq!(intl.matches.len(), 1);
+        if let AnchorLocation::Txt {
+            start_byte_offset,
+            end_byte_offset,
+            ..
+        } = intl.matches[0].anchor
+        {
+            assert_eq!(
+                &body[start_byte_offset as usize..end_byte_offset as usize],
+                "inter-\nnational"
+            );
+        }
+
+        let coop = registry
+            .search(
+                &info.session_id,
+                &decoders,
+                "cooperate",
+                TextWindowSearchOptions {
+                    case_sensitive: false,
+                    whole_word: true,
+                    match_diacritics: false,
+                    max_matches: 10,
+                },
+                &never,
+            )
+            .unwrap();
+        assert_eq!(coop.matches.len(), 1);
+
+        // Quotes, dashes, and blank-line phrase wrapping.
+        let phrase = registry
+            .search(
+                &info.session_id,
+                &decoders,
+                "\"curly\" - dog. Pack",
+                TextWindowSearchOptions {
+                    case_sensitive: false,
+                    whole_word: false,
+                    match_diacritics: false,
+                    max_matches: 10,
+                },
+                &never,
+            )
+            .unwrap();
+        assert_eq!(phrase.matches.len(), 1);
+        if let AnchorLocation::Txt {
+            start_byte_offset,
+            end_byte_offset,
+            ..
+        } = phrase.matches[0].anchor
+        {
+            assert_eq!(
+                &body[start_byte_offset as usize..end_byte_offset as usize],
+                "“curly” — dog.\n\n  Pack"
+            );
+        }
+
+        // Cross-4096-unit virtual split match.
+        let split = registry
+            .search(
+                &info.session_id,
+                &decoders,
+                "splitword",
+                TextWindowSearchOptions {
+                    case_sensitive: false,
+                    whole_word: true,
+                    match_diacritics: false,
+                    max_matches: 10,
+                },
+                &never,
+            )
+            .unwrap();
+        assert_eq!(split.matches.len(), 1);
+        assert_eq!(split.matches[0].match_text, "splitword");
+
+        // > 2,000 hits reports truncated: true at DEFAULT_MAX_SEARCH_MATCHES.
+        let many = registry
+            .search(
+                &info.session_id,
+                &decoders,
+                "repeatedtoken",
+                TextWindowSearchOptions {
+                    case_sensitive: false,
+                    whole_word: true,
+                    match_diacritics: false,
+                    max_matches: DEFAULT_MAX_SEARCH_MATCHES,
+                },
+                &never,
+            )
+            .unwrap();
+        assert!(many.truncated);
+        assert_eq!(many.matches.len(), DEFAULT_MAX_SEARCH_MATCHES);
+    }
+
+    #[test]
+    fn cjk_multibyte_streaming_search_never_slices_across_utf8_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cjk-repeat.txt");
+        // Exceeds STREAM_BUFFER_FLUSH_BYTES and SEARCH_CHUNK_BYTES with 3-byte UTF-8 chars.
+        let mut body = "中".repeat(400_000);
+        body.push_str("tailMarker");
+        std::fs::write(&path, body.as_bytes()).unwrap();
+
+        let registry = TextWindowSessionRegistry::new();
+        let decoders = DecoderRegistry::default();
+        let never = AtomicBool::new(false);
+        let info = registry
+            .open_session(&path, None, &decoders, 10, &never)
+            .unwrap()
+            .unwrap();
+
+        // `qlen = 2` -> tail_keep = 1 inside 3-byte '中'; must not panic.
+        let miss = registry
+            .search(
+                &info.session_id,
+                &decoders,
+                "zz",
+                TextWindowSearchOptions {
+                    case_sensitive: false,
+                    whole_word: false,
+                    match_diacritics: false,
+                    max_matches: 100,
+                },
+                &never,
+            )
+            .unwrap();
+        assert!(miss.matches.is_empty());
+
+        let hit = registry
+            .search(
+                &info.session_id,
+                &decoders,
+                "中tailmarker",
+                TextWindowSearchOptions {
+                    case_sensitive: false,
+                    whole_word: false,
+                    match_diacritics: false,
+                    max_matches: 100,
+                },
+                &never,
+            )
+            .unwrap();
+        assert_eq!(hit.matches.len(), 1);
+    }
+
+    #[test]
+    fn soft_hyphen_and_mark_runs_keep_searcher_buffers_strictly_bounded() {
+        let mut searcher = StreamingSearcher::new("ab".into(), false, false, false, 10);
+        // 1 MiB of soft hyphens, combining marks, and whitespace without flushing folded text.
+        for i in 0..400_000_u64 {
+            searcher.push_char(SOFT_HYPHEN, i * 2, i * 2 + 2, 0, 0);
+        }
+        assert!(
+            searcher.orig.len() < 4096,
+            "orig grew unexpectedly: {}",
+            searcher.orig.len()
+        );
+
+        searcher.push_char('a', 800_000, 800_001, 0, 0);
+        for i in 0..100_000_u64 {
+            searcher.push_char('\u{0301}', 800_001 + i * 2, 800_003 + i * 2, 0, 0);
+        }
+        assert!(searcher.pending_marks.len() <= MAX_PENDING_MARKS);
+        assert!(searcher.orig.len() < 4096);
+
+        for i in 0..100_000_u64 {
+            let base = 1_000_001 + i * 2;
+            searcher.push_char(SOFT_HYPHEN, base, base + 2, 0, 0);
+        }
+        searcher.push_char('b', 1_200_001, 1_200_002, 0, 0);
+        searcher.finish();
+
+        assert_eq!(searcher.matches.len(), 1);
+        assert!(searcher.orig.len() < 4096);
+    }
+
+    #[test]
+    fn ascii_fast_skip_matches_cross_chunk_boundaries_identically_to_slow_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ascii-chunk-boundary.txt");
+        let mut body = String::new();
+        // Put plain prose in chunk 0, then place `inter-\nnational` across the 256 KiB boundary.
+        let line = "The quick brown fox jumps over the lazy dog 0123456789.\n";
+        while body.len() + 6 < SEARCH_CHUNK_BYTES {
+            body.push_str(line);
+        }
+        while body.len() + "inter-\n".len() < SEARCH_CHUNK_BYTES {
+            body.push('x');
+        }
+        body.push_str("inter-\nnational ");
+        // Also place a cross-4096-unit split inside a second 256 KiB chunk.
+        body.push_str(&"a".repeat(SEARCH_CHUNK_BYTES));
+        body.push_str(&"z".repeat(4092));
+        body.push_str(" splitword tail\n");
+        std::fs::write(&path, body.as_bytes()).unwrap();
+
+        let registry = TextWindowSessionRegistry::new();
+        let decoders = DecoderRegistry::default();
+        let never = AtomicBool::new(false);
+        let info = registry
+            .open_session(&path, None, &decoders, 10, &never)
+            .unwrap()
+            .unwrap();
+
+        let miss = registry
+            .search(
+                &info.session_id,
+                &decoders,
+                "qqqqqqqq",
+                TextWindowSearchOptions {
+                    case_sensitive: false,
+                    whole_word: false,
+                    match_diacritics: false,
+                    max_matches: 10,
+                },
+                &never,
+            )
+            .unwrap();
+        assert!(miss.matches.is_empty());
+
+        let cross_boundary = registry
+            .search(
+                &info.session_id,
+                &decoders,
+                "international",
+                TextWindowSearchOptions {
+                    case_sensitive: false,
+                    whole_word: true,
+                    match_diacritics: false,
+                    max_matches: 10,
+                },
+                &never,
+            )
+            .unwrap();
+        assert_eq!(cross_boundary.matches.len(), 1);
+        if let AnchorLocation::Txt {
+            start_byte_offset,
+            end_byte_offset,
+            ..
+        } = cross_boundary.matches[0].anchor
+        {
+            assert_eq!(
+                &body[start_byte_offset as usize..end_byte_offset as usize],
+                "inter-\nnational"
+            );
+        }
+
+        let split = registry
+            .search(
+                &info.session_id,
+                &decoders,
+                "splitword",
+                TextWindowSearchOptions {
+                    case_sensitive: false,
+                    whole_word: true,
+                    match_diacritics: false,
+                    max_matches: 10,
+                },
+                &never,
+            )
+            .unwrap();
+        assert_eq!(split.matches.len(), 1);
+        assert_eq!(split.matches[0].match_text, "splitword");
+    }
+
+    #[test]
+    fn whole_word_ascii_fast_path_filters_in_word_false_hits_cross_chunk_and_punctuation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("whole-word-boundaries.txt");
+        let mut body = String::new();
+        // Chunk 0: dense in-word false hits (`weather`, `feathers`, `eathers`), including
+        // `weather` covering the entire fast-skip `cut_byte` tail zone so any mid-word
+        // split (`w|eather`) is verified not to trigger a false whole-word hit, plus
+        // exact chunk-end right-context deferral (`eather` ending at `SEARCH_CHUNK_BYTES - 1`
+        // followed by `s` across chunk 1 -> rejected as `eathers`).
+        let line = "The weather brings feathers and eathers every morning.\n";
+        while body.len() + line.len() + 96 < SEARCH_CHUNK_BYTES {
+            body.push_str(line);
+        }
+        while body.len() + "weather ".len() + " eather".len() + 1 < SEARCH_CHUNK_BYTES {
+            body.push_str("weather ");
+        }
+        while body.len() + " eather".len() + 1 < SEARCH_CHUNK_BYTES {
+            body.push('x');
+        }
+        body.push_str(" eather");
+        // Byte at `SEARCH_CHUNK_BYTES - 1` is 's' (turns `eather` into `eathers` -> must NOT match).
+        body.push('s');
+        body.push_str(" after-false-boundary.\n");
+
+        // Chunk 1: dense `weather`, plus exact chunk-end true match deferred across chunk 2
+        // (` eather` ending right at `2 * SEARCH_CHUNK_BYTES - 1`, followed by `,` at start of chunk 2).
+        while body.len() + line.len() + 32 < 2 * SEARCH_CHUNK_BYTES {
+            body.push_str(line);
+        }
+        while body.len() + " eather".len() + 1 < 2 * SEARCH_CHUNK_BYTES {
+            body.push('y');
+        }
+        let cross_hit_start = body.len() + 1;
+        body.push_str(" eather");
+        let cross_hit_end = body.len();
+        // Byte at `2 * SEARCH_CHUNK_BYTES - 1` is ',' (punctuation right boundary -> MUST match).
+        body.push(',');
+        body.push_str(" next chunk prose.\n");
+
+        // Chunk 2: punctuation boundaries `(eather)` and `foo-eather.` plus near-EOF hit.
+        while body.len() + line.len() + 64 < 3 * SEARCH_CHUNK_BYTES {
+            body.push_str(line);
+        }
+        let paren_hit_start = body.len() + 1;
+        body.push_str("(eather) ");
+        let paren_hit_end = paren_hit_start + "eather".len();
+        let dash_hit_start = body.len() + "foo-".len();
+        body.push_str("foo-eather.\n");
+        let dash_hit_end = dash_hit_start + "eather".len();
+        body.push_str("weather near eof ");
+        let eof_hit_start = body.len();
+        body.push_str("eather");
+        let eof_hit_end = body.len();
+
+        std::fs::write(&path, body.as_bytes()).unwrap();
+
+        let registry = TextWindowSessionRegistry::new();
+        let decoders = DecoderRegistry::default();
+        let never = AtomicBool::new(false);
+        let info = registry
+            .open_session(&path, None, &decoders, 10, &never)
+            .unwrap()
+            .unwrap();
+
+        // Ordinary no-match on the same large file.
+        let plain_miss = registry
+            .search(
+                &info.session_id,
+                &decoders,
+                "absenttoken",
+                TextWindowSearchOptions {
+                    case_sensitive: false,
+                    whole_word: false,
+                    match_diacritics: false,
+                    max_matches: 100,
+                },
+                &never,
+            )
+            .unwrap();
+        assert!(plain_miss.matches.is_empty());
+
+        // Whole-word search for `eather`: rejects all `weather`/`feathers`/`eathers`
+        // including the chunk-0/1 split `eather|s`, and returns the 4 true boundary hits.
+        let ww = registry
+            .search(
+                &info.session_id,
+                &decoders,
+                "eather",
+                TextWindowSearchOptions {
+                    case_sensitive: false,
+                    whole_word: true,
+                    match_diacritics: false,
+                    max_matches: 100,
+                },
+                &never,
+            )
+            .unwrap();
+        let got: Vec<(u64, u64)> = ww
+            .matches
+            .iter()
+            .map(|m| match m.anchor {
+                AnchorLocation::Txt {
+                    start_byte_offset,
+                    end_byte_offset,
+                    ..
+                } => (start_byte_offset, end_byte_offset),
+                _ => panic!("expected txt anchor"),
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (cross_hit_start as u64, cross_hit_end as u64),
+                (paren_hit_start as u64, paren_hit_end as u64),
+                (dash_hit_start as u64, dash_hit_end as u64),
+                (eof_hit_start as u64, eof_hit_end as u64),
+            ]
+        );
+
+        // Whole-word no-match (`other` inside `weather`? Use `eath` inside `weather`/`feathers`/`eather`).
+        let ww_miss = registry
+            .search(
+                &info.session_id,
+                &decoders,
+                "eath",
+                TextWindowSearchOptions {
+                    case_sensitive: false,
+                    whole_word: true,
+                    match_diacritics: false,
+                    max_matches: 100,
+                },
+                &never,
+            )
+            .unwrap();
+        assert!(ww_miss.matches.is_empty());
+    }
+
+    #[test]
+    fn txt_search_contract_matches_expected_lines_and_source_bytes() {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ExpectedAnchor {
+            line_index: u64,
+            start_byte_offset: u64,
+            end_byte_offset: u64,
+        }
+
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ContractQuery {
+            query: String,
+            case_sensitive: bool,
+            whole_word: bool,
+            match_diacritics: bool,
+            expected: Vec<ExpectedAnchor>,
+        }
+
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ContractCase {
+            name: String,
+            source_hex: String,
+            queries: Vec<ContractQuery>,
+        }
+
+        let cases: Vec<ContractCase> =
+            serde_json::from_str(include_str!("../../../fixtures/contract/txt-search.json"))
+                .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let registry = TextWindowSessionRegistry::new();
+        let decoders = DecoderRegistry::default();
+        let never = AtomicBool::new(false);
+
+        for case in cases {
+            let bytes: Vec<u8> = case
+                .source_hex
+                .as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect();
+            let path = dir.path().join(format!("{}.txt", case.name));
+            std::fs::write(&path, &bytes).unwrap();
+            let info = registry
+                .open_session(&path, None, &decoders, 1, &never)
+                .unwrap()
+                .unwrap();
+
+            for q in case.queries {
+                let res = registry
+                    .search(
+                        &info.session_id,
+                        &decoders,
+                        &q.query,
+                        TextWindowSearchOptions {
+                            case_sensitive: q.case_sensitive,
+                            whole_word: q.whole_word,
+                            match_diacritics: q.match_diacritics,
+                            max_matches: 100,
+                        },
+                        &never,
+                    )
+                    .unwrap();
+                let actual: Vec<(u64, u64, u64)> = res
+                    .matches
+                    .iter()
+                    .map(|m| match m.anchor {
+                        AnchorLocation::Txt {
+                            line_index,
+                            start_byte_offset,
+                            end_byte_offset,
+                        } => (line_index, start_byte_offset, end_byte_offset),
+                        _ => panic!("expected txt anchor"),
+                    })
+                    .collect();
+                let expected: Vec<(u64, u64, u64)> = q
+                    .expected
+                    .iter()
+                    .map(|a| (a.line_index, a.start_byte_offset, a.end_byte_offset))
+                    .collect();
+                assert_eq!(
+                    actual, expected,
+                    "contract case `{}` query {:?}",
+                    case.name, q.query
+                );
+            }
+            registry.close_session(&info.session_id);
+        }
+    }
+
+    #[test]
+    fn greek_final_sigma_resolves_across_chunk_boundaries_and_punctuation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("greek-cross-chunk.txt");
+        let mut body = String::new();
+
+        // Chunk 0 -> Chunk 1 boundary: `ΚΌΣΜΟΣ` ends right at `SEARCH_CHUNK_BYTES`,
+        // followed by `\n` at start of Chunk 1 -> final `ς` (matches `κόσμος`).
+        let word = "ΚΌΣΜΟΣ";
+        while body.len() + word.len() < SEARCH_CHUNK_BYTES {
+            body.push('x');
+        }
+        body.truncate(SEARCH_CHUNK_BYTES - word.len());
+        let hit1_start = body.len();
+        body.push_str(word);
+        let hit1_end = body.len();
+        body.push('\n');
+
+        // Chunk 1 -> Chunk 2 boundary: `ΚΌΣΜΟΣ.` ends right at `2 * SEARCH_CHUNK_BYTES`,
+        // followed by ` ` at start of Chunk 2 -> period is Case_Ignorable followed by non-Cased -> final `ς`.
+        let word_dot = "ΚΌΣΜΟΣ.";
+        while body.len() + word_dot.len() < 2 * SEARCH_CHUNK_BYTES {
+            body.push('y');
+        }
+        body.truncate(2 * SEARCH_CHUNK_BYTES - word_dot.len());
+        let hit2_start = body.len();
+        body.push_str(word);
+        let hit2_end = body.len();
+        body.push('.');
+        body.push_str(" tail\n");
+
+        // Chunk 2 -> Chunk 3 boundary: `ΚΌΣΜΟΣ.` ends right at `3 * SEARCH_CHUNK_BYTES`,
+        // followed by `Α` at start of Chunk 3 -> period followed by Cased -> medial `σ` (must NOT match `κόσμος`).
+        while body.len() + word_dot.len() < 3 * SEARCH_CHUNK_BYTES {
+            body.push('z');
+        }
+        body.truncate(3 * SEARCH_CHUNK_BYTES - word_dot.len());
+        let medial_start = body.len();
+        body.push_str("ΚΌΣΜΟΣ.");
+        body.push('Α');
+        let medial_end = body.len();
+        body.push('\n');
+
+        std::fs::write(&path, body.as_bytes()).unwrap();
+
+        let registry = TextWindowSessionRegistry::new();
+        let decoders = DecoderRegistry::default();
+        let never = AtomicBool::new(false);
+        let info = registry
+            .open_session(&path, None, &decoders, 10, &never)
+            .unwrap()
+            .unwrap();
+
+        let final_hits = registry
+            .search(
+                &info.session_id,
+                &decoders,
+                "κόσμος",
+                TextWindowSearchOptions {
+                    case_sensitive: false,
+                    whole_word: false,
+                    match_diacritics: false,
+                    max_matches: 100,
+                },
+                &never,
+            )
+            .unwrap();
+        let got: Vec<(u64, u64)> = final_hits
+            .matches
+            .iter()
+            .map(|m| match m.anchor {
+                AnchorLocation::Txt {
+                    start_byte_offset,
+                    end_byte_offset,
+                    ..
+                } => (start_byte_offset, end_byte_offset),
+                _ => panic!("expected txt anchor"),
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (hit1_start as u64, hit1_end as u64),
+                (hit2_start as u64, hit2_end as u64),
+            ]
+        );
+
+        let medial_hits = registry
+            .search(
+                &info.session_id,
+                &decoders,
+                "κόσμοσ.α",
+                TextWindowSearchOptions {
+                    case_sensitive: false,
+                    whole_word: false,
+                    match_diacritics: false,
+                    max_matches: 100,
+                },
+                &never,
+            )
+            .unwrap();
+        assert_eq!(medial_hits.matches.len(), 1);
+        assert_eq!(
+            medial_hits.matches[0].anchor,
+            AnchorLocation::Txt {
+                start_byte_offset: medial_start as u64,
+                end_byte_offset: medial_end as u64,
+                line_index: 2,
+            }
+        );
+    }
+
+    #[test]
+    #[ignore = "large-file perf/memory verification"]
+    fn large_file_search_repro_perf_and_memory() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let decoders = DecoderRegistry::default();
+        let registry = TextWindowSessionRegistry::new();
+        let never = AtomicBool::new(false);
+
+        let write_repeated = |path: &Path, pattern: &[u8], repeats: usize| {
+            let mut w = std::io::BufWriter::with_capacity(64 * 1024, File::create(path).unwrap());
+            let mut block = Vec::with_capacity(64 * 1024);
+            let per_block = (64 * 1024 / pattern.len()).max(1);
+            for _ in 0..per_block {
+                block.extend_from_slice(pattern);
+            }
+            let mut left = repeats;
+            while left >= per_block {
+                w.write_all(&block).unwrap();
+                left -= per_block;
+            }
+            for _ in 0..left {
+                w.write_all(pattern).unwrap();
+            }
+            w.flush().unwrap();
+        };
+
+        // 1. ~32.2 MiB repeating CJK '中', searching "zz".
+        let cjk_path = dir.path().join("cjk32m.txt");
+        write_repeated(&cjk_path, "中".as_bytes(), 11_250_000);
+        let cjk_info = registry
+            .open_session(&cjk_path, None, &decoders, 10, &never)
+            .unwrap()
+            .unwrap();
+        let t_cjk = std::time::Instant::now();
+        let cjk_res = registry
+            .search(
+                &cjk_info.session_id,
+                &decoders,
+                "zz",
+                TextWindowSearchOptions {
+                    case_sensitive: false,
+                    whole_word: false,
+                    match_diacritics: false,
+                    max_matches: DEFAULT_MAX_SEARCH_MATCHES,
+                },
+                &never,
+            )
+            .unwrap();
+        assert!(cjk_res.matches.is_empty());
+        eprintln!("cjk32m elapsed: {:?}", t_cjk.elapsed());
+        registry.close_session(&cjk_info.session_id);
+
+        // 2. 128 MiB soft-hyphen sample, searching "zz".
+        let shy_path = dir.path().join("shy128m.txt");
+        write_repeated(&shy_path, "\u{00AD}".as_bytes(), 64 * 1024 * 1024);
+        let shy_info = registry
+            .open_session(&shy_path, None, &decoders, 10, &never)
+            .unwrap()
+            .unwrap();
+        let t_shy = std::time::Instant::now();
+        let shy_res = registry
+            .search(
+                &shy_info.session_id,
+                &decoders,
+                "zz",
+                TextWindowSearchOptions {
+                    case_sensitive: false,
+                    whole_word: false,
+                    match_diacritics: false,
+                    max_matches: DEFAULT_MAX_SEARCH_MATCHES,
+                },
+                &never,
+            )
+            .unwrap();
+        assert!(shy_res.matches.is_empty());
+        eprintln!("shy128m elapsed: {:?}", t_shy.elapsed());
+        registry.close_session(&shy_info.session_id);
+
+        // 3. ~131 MiB ASCII file with repeated `weather` + near-EOF hit:
+        // measure raw SHA-256, ordinary no-match, whole-word no-match (`eather`), and near-EOF hit.
+        let ascii_path = dir.path().join("ascii131m.txt");
+        {
+            let mut w =
+                std::io::BufWriter::with_capacity(64 * 1024, File::create(&ascii_path).unwrap());
+            let pattern = b"The weather brings mild weather and clear weather 01234.\n";
+            let mut block = Vec::with_capacity(64 * 1024);
+            let per_block = (64 * 1024 / pattern.len()).max(1);
+            for _ in 0..per_block {
+                block.extend_from_slice(pattern);
+            }
+            let mut left = 2_350_000_usize;
+            while left >= per_block {
+                w.write_all(&block).unwrap();
+                left -= per_block;
+            }
+            for _ in 0..left {
+                w.write_all(pattern).unwrap();
+            }
+            w.write_all(b"tail neareofmarker\n").unwrap();
+            w.flush().unwrap();
+        }
+        let t_hash = std::time::Instant::now();
+        let _ = crate::fs_reader::hash_file(&ascii_path).unwrap();
+        eprintln!("ascii131m hash_file only: {:?}", t_hash.elapsed());
+
+        let ascii_info = registry
+            .open_session(&ascii_path, None, &decoders, 10, &never)
+            .unwrap()
+            .unwrap();
+        let t_ascii_miss = std::time::Instant::now();
+        let ascii_miss = registry
+            .search(
+                &ascii_info.session_id,
+                &decoders,
+                "zzzzzzzz",
+                TextWindowSearchOptions {
+                    case_sensitive: false,
+                    whole_word: false,
+                    match_diacritics: false,
+                    max_matches: DEFAULT_MAX_SEARCH_MATCHES,
+                },
+                &never,
+            )
+            .unwrap();
+        assert!(ascii_miss.matches.is_empty());
+        eprintln!(
+            "ascii131m plain no-match (rare probe): {:?}",
+            t_ascii_miss.elapsed()
+        );
+
+        let t_ascii_common_miss = std::time::Instant::now();
+        let ascii_common_miss = registry
+            .search(
+                &ascii_info.session_id,
+                &decoders,
+                "mildclear",
+                TextWindowSearchOptions {
+                    case_sensitive: false,
+                    whole_word: false,
+                    match_diacritics: false,
+                    max_matches: DEFAULT_MAX_SEARCH_MATCHES,
+                },
+                &never,
+            )
+            .unwrap();
+        assert!(ascii_common_miss.matches.is_empty());
+        eprintln!(
+            "ascii131m plain no-match (common letters): {:?}",
+            t_ascii_common_miss.elapsed()
+        );
+
+        let t_ascii_ww = std::time::Instant::now();
+        let ascii_ww = registry
+            .search(
+                &ascii_info.session_id,
+                &decoders,
+                "eather",
+                TextWindowSearchOptions {
+                    case_sensitive: false,
+                    whole_word: true,
+                    match_diacritics: false,
+                    max_matches: DEFAULT_MAX_SEARCH_MATCHES,
+                },
+                &never,
+            )
+            .unwrap();
+        assert!(ascii_ww.matches.is_empty());
+        eprintln!(
+            "ascii131m whole-word eather in weather: {:?}",
+            t_ascii_ww.elapsed()
+        );
+
+        let t_ascii_eof = std::time::Instant::now();
+        let ascii_eof = registry
+            .search(
+                &ascii_info.session_id,
+                &decoders,
+                "neareofmarker",
+                TextWindowSearchOptions {
+                    case_sensitive: false,
+                    whole_word: true,
+                    match_diacritics: false,
+                    max_matches: DEFAULT_MAX_SEARCH_MATCHES,
+                },
+                &never,
+            )
+            .unwrap();
+        assert_eq!(ascii_eof.matches.len(), 1);
+        eprintln!("ascii131m near-EOF hit: {:?}", t_ascii_eof.elapsed());
     }
 }

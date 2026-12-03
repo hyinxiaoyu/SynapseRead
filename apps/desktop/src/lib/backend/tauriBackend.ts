@@ -299,6 +299,7 @@ export function createTauriBackend(): StudyBackend {
         query,
         caseSensitive: options.caseSensitive,
         wholeWord: options.wholeWord,
+        matchDiacritics: options.matchDiacritics,
         maxMatches: options.maxMatches ?? null,
         searchId,
       }).finally(() => {

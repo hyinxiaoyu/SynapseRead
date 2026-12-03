@@ -105,6 +105,7 @@ import { documentDisplayName } from '@/lib/documentTitles';
 import { formatLocationWithSuffix } from '@/lib/sourceAttribution';
 import { cn, describeError } from '@/lib/utils';
 import {
+  type AnchorVerificationStatus,
   type Annotation,
   type Bookmark,
   DEFAULT_READING_PREFERENCES,
@@ -137,6 +138,15 @@ const PUBLISH_INTERVAL_MS = 100;
 
 type TxtViewerSearchMatch = TxtSearchMatch | TextWindowSearchMatch;
 
+function isSourceChangedError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    (error as { code?: unknown }).code === 'source_changed'
+  );
+}
+
 interface LoadState {
   model: TxtReaderModel;
   rowCount: number;
@@ -146,6 +156,7 @@ interface LoadState {
   windowStartRow: number;
   windowLength: number;
   sessionInfo: TextWindowSessionInfo | null;
+  invalidated: boolean;
 }
 
 function useTextDocument(
@@ -153,6 +164,9 @@ function useTextDocument(
   documentId: string,
   encoding: string,
   initialCursor: TxtAnchor | null,
+  navSeqRef: React.MutableRefObject<number>,
+  onWindowLoadError: (seq: number) => void,
+  onSourceInvalidated: () => void,
 ) {
   const [state, setState] = useState<LoadState>(() => ({
     model: new TxtTextModel(),
@@ -163,11 +177,25 @@ function useTextDocument(
     windowStartRow: 0,
     windowLength: 1,
     sessionInfo: null,
+    invalidated: false,
   }));
   const sessionRef = useRef<TextWindowSessionInfo | null>(null);
-  const windowFetchSeqRef = useRef(0);
   const windowLoadingRef = useRef(false);
   const initialCursorRef = useRef(initialCursor);
+  const onWindowLoadErrorRef = useRef(onWindowLoadError);
+  const onSourceInvalidatedRef = useRef(onSourceInvalidated);
+  useEffect(() => {
+    onWindowLoadErrorRef.current = onWindowLoadError;
+    onSourceInvalidatedRef.current = onSourceInvalidated;
+  }, [onWindowLoadError, onSourceInvalidated]);
+
+  const invalidateSession = useCallback(() => {
+    sessionRef.current = null;
+    windowLoadingRef.current = false;
+    navSeqRef.current += 1;
+    setState((prev) => (prev.invalidated ? prev : { ...prev, invalidated: true }));
+    onSourceInvalidatedRef.current();
+  }, [navSeqRef]);
 
   useEffect(() => {
     const streamModel = new TxtTextModel();
@@ -176,10 +204,10 @@ function useTextDocument(
     let activeSessionId: string | null = null;
     sessionRef.current = null;
     windowLoadingRef.current = false;
-    windowFetchSeqRef.current += 1;
+    navSeqRef.current += 1;
 
     let lastPublish = -Infinity;
-    const publishStream = (error: string | null) =>
+    const publishStream = (error: string | null, invalidated = false) =>
       setState({
         model: streamModel,
         rowCount: streamModel.rowCount,
@@ -189,6 +217,7 @@ function useTextDocument(
         windowStartRow: 0,
         windowLength: streamModel.rowCount,
         sessionInfo: null,
+        invalidated,
       });
 
     const startStream = () =>
@@ -254,6 +283,7 @@ function useTextDocument(
             windowStartRow: slice.startRow,
             windowLength: slice.rows.length,
             sessionInfo: info,
+            invalidated: false,
           });
           return;
         }
@@ -262,36 +292,53 @@ function useTextDocument(
     };
 
     load().catch((error: unknown) => {
-      if (!cancelled && !controller.signal.aborted) publishStream(describeError(error));
+      if (cancelled || controller.signal.aborted) return;
+      if (isSourceChangedError(error)) {
+        sessionRef.current = null;
+        publishStream(describeError(error), true);
+        onSourceInvalidatedRef.current();
+        return;
+      }
+      publishStream(describeError(error));
     });
 
     return () => {
       cancelled = true;
       controller.abort();
-      windowFetchSeqRef.current += 1;
+      navSeqRef.current += 1;
+      windowLoadingRef.current = false;
       sessionRef.current = null;
       if (activeSessionId) {
         void content.closeTextWindowSession?.(activeSessionId);
       }
     };
-  }, [content, documentId, encoding]);
+  }, [content, documentId, encoding, navSeqRef]);
+
+  const cancelWindowLoad = useCallback(() => {
+    windowLoadingRef.current = false;
+  }, []);
 
   const loadWindow = useCallback(
-    async (requestedStartRow: number): Promise<WindowedTxtModel | null> => {
+    async (requestedStartRow: number, seq: number): Promise<WindowedTxtModel | null> => {
       const info = sessionRef.current;
-      if (!info || !content.readTextWindow) return null;
+      if (!info || !content.readTextWindow) {
+        onWindowLoadErrorRef.current(seq);
+        return null;
+      }
+      if (seq !== navSeqRef.current) {
+        return null;
+      }
       const maxStart = Math.max(0, info.totalRows - TXT_WINDOW_SIZE);
       const startRow = Math.max(0, Math.min(requestedStartRow, maxStart));
-      const seq = ++windowFetchSeqRef.current;
       windowLoadingRef.current = true;
       try {
         const slice = await content.readTextWindow(info.sessionId, startRow, TXT_WINDOW_SIZE);
-        if (seq !== windowFetchSeqRef.current || sessionRef.current?.sessionId !== info.sessionId) {
+        if (seq !== navSeqRef.current || sessionRef.current?.sessionId !== info.sessionId) {
           return null;
         }
         const windowed = new WindowedTxtModel(info, slice.startRow, slice.rows);
         setState((prev) =>
-          prev.sessionInfo?.sessionId === info.sessionId
+          prev.sessionInfo?.sessionId === info.sessionId && !prev.invalidated
             ? {
                 ...prev,
                 model: windowed,
@@ -301,16 +348,28 @@ function useTextDocument(
             : prev,
         );
         return windowed;
+      } catch (error) {
+        if (isSourceChangedError(error)) {
+          invalidateSession();
+        }
+        onWindowLoadErrorRef.current(seq);
+        return null;
       } finally {
-        if (seq === windowFetchSeqRef.current) {
+        if (seq === navSeqRef.current) {
           windowLoadingRef.current = false;
         }
       }
     },
-    [content],
+    [content, invalidateSession, navSeqRef],
   );
 
-  return { ...state, loadWindow, isWindowLoading: () => windowLoadingRef.current };
+  return {
+    ...state,
+    loadWindow,
+    cancelWindowLoad,
+    invalidateSession,
+    isWindowLoading: () => windowLoadingRef.current,
+  };
 }
 
 const TxtRow = memo(function TxtRow({
@@ -401,11 +460,50 @@ export function TxtViewer({
   onClearExcerptTarget,
   onAnchorVerificationChange,
   onReanchorAnnotation,
+  onSourceInvalidated,
 }: DocumentViewerProps<'txt'>) {
   const [initialCursor] = useState(() => asTxtAnchor(document.lastCursorAnchor));
-  const load = useTextDocument(content, document.id, document.encoding, initialCursor);
-  const { model, rowCount, complete, windowStartRow, windowLength, loadWindow, isWindowLoading } =
-    load;
+  const navSeqRef = useRef(0);
+  const pendingWindowScrollRef = useRef<
+    | {
+        kind: 'jump';
+        navSeq: number;
+        globalRow: number;
+        align: 'start' | 'center' | 'end';
+        pin: boolean;
+      }
+    | { kind: 'preserve'; navSeq: number; globalRow: number; offsetDelta: number }
+    | null
+  >(null);
+  const onWindowLoadError = useCallback((failedSeq: number) => {
+    if (pendingWindowScrollRef.current?.navSeq === failedSeq) {
+      pendingWindowScrollRef.current = null;
+    }
+  }, []);
+  const handleSourceInvalidated = useCallback(() => {
+    onSourceInvalidated?.();
+  }, [onSourceInvalidated]);
+  const load = useTextDocument(
+    content,
+    document.id,
+    document.encoding,
+    initialCursor,
+    navSeqRef,
+    onWindowLoadError,
+    handleSourceInvalidated,
+  );
+  const {
+    model,
+    rowCount,
+    complete,
+    windowStartRow,
+    windowLength,
+    loadWindow,
+    cancelWindowLoad,
+    invalidateSession,
+    isWindowLoading,
+    invalidated: sessionInvalidated,
+  } = load;
   const documentId = document.id;
   // Snapshot the source hash this text stream was opened from (#125).
   const [sourceFileHash] = useState(document.fileHash);
@@ -482,15 +580,20 @@ export function TxtViewer({
     },
   });
 
-  const pendingWindowScrollRef = useRef<
-    | { kind: 'jump'; globalRow: number; align: 'start' | 'center' | 'end'; pin: boolean }
-    | { kind: 'preserve'; globalRow: number; offsetDelta: number }
-    | null
-  >(null);
+  const beginNavigation = useCallback(() => {
+    navSeqRef.current += 1;
+    pendingWindowScrollRef.current = null;
+    cancelWindowLoad();
+    return navSeqRef.current;
+  }, [cancelWindowLoad]);
 
   useLayoutEffect(() => {
     const pending = pendingWindowScrollRef.current;
     if (!pending) return;
+    if (pending.navSeq !== navSeqRef.current) {
+      pendingWindowScrollRef.current = null;
+      return;
+    }
     if (pending.globalRow < windowStartRow || pending.globalRow >= windowStartRow + windowLength) {
       return;
     }
@@ -514,8 +617,10 @@ export function TxtViewer({
     (
       globalRow: number,
       align: 'start' | 'center' | 'end' = 'start',
-      { pin = false }: { pin?: boolean } = {},
+      { pin = false, seq }: { pin?: boolean; seq?: number } = {},
     ) => {
+      if (sessionInvalidated) return;
+      if (seq !== undefined && seq !== navSeqRef.current) return;
       const target = Math.max(0, Math.min(globalRow, Math.max(0, rowCount - 1)));
       cancelTurnAnimation();
       const inLoadedWindow =
@@ -524,25 +629,41 @@ export function TxtViewer({
           target <
             windowStartRow + windowLength - (windowStartRow + windowLength < rowCount ? 50 : 0));
       if (inLoadedWindow) {
+        if (seq === undefined) {
+          beginNavigation();
+        } else {
+          pendingWindowScrollRef.current = null;
+          cancelWindowLoad();
+        }
         if (pin) pinnedRow.current = target;
         setCurrentRow(target);
         setAtEnd(false);
         virtualizer.scrollToIndex(target - windowStartRow, { align });
         return;
       }
-      pendingWindowScrollRef.current = { kind: 'jump', globalRow: target, align, pin };
+      const activeSeq = seq ?? beginNavigation();
+      pendingWindowScrollRef.current = {
+        kind: 'jump',
+        navSeq: activeSeq,
+        globalRow: target,
+        align,
+        pin,
+      };
       const desiredStart = Math.max(
         0,
         Math.min(target - Math.floor(TXT_WINDOW_SIZE / 2), Math.max(0, rowCount - TXT_WINDOW_SIZE)),
       );
-      void loadWindow(desiredStart);
+      void loadWindow(desiredStart, activeSeq);
     },
     [
+      sessionInvalidated,
       rowCount,
       cancelTurnAnimation,
       model.kind,
       windowStartRow,
       windowLength,
+      beginNavigation,
+      cancelWindowLoad,
       virtualizer,
       loadWindow,
     ],
@@ -559,7 +680,7 @@ export function TxtViewer({
     const view = root.ownerDocument;
     const selection = view.getSelection();
 
-    if (!isActive) {
+    if (!isActive || sessionInvalidated) {
       // The store drops the selection on a tab switch; keep the DOM in step.
       if (selection?.anchorNode && root.contains(selection.anchorNode)) selection.removeAllRanges();
       hasSelection.current = false;
@@ -620,7 +741,7 @@ export function TxtViewer({
       view.removeEventListener('selectionchange', onChange);
       view.removeEventListener('mouseup', onChange);
     };
-  }, [isActive, model, documentId, sourceFileHash, onSelectionChange]);
+  }, [isActive, sessionInvalidated, model, documentId, sourceFileHash, onSelectionChange]);
 
   // ---- Reopen at the last reading position ---------------------------------
 
@@ -692,16 +813,18 @@ export function TxtViewer({
     virtualizer,
   ]);
   const reportCursor = useCallback(() => {
-    if (!restored.current) return;
+    if (!restored.current || sessionInvalidated) return;
+    if (pendingWindowScrollRef.current?.kind === 'jump') return;
     const localRow = virtualizer.getVirtualItemForOffset(lastScrollTop.current)?.index ?? 0;
     const globalRow = windowStartRow + localRow;
     const anchor = model.cursorAnchorForRow(globalRow);
     if (!anchor || anchor.startByteOffset === lastReportedByte.current) return;
     lastReportedByte.current = anchor.startByteOffset;
     onCursorChange(anchor);
-  }, [virtualizer, windowStartRow, model, onCursorChange]);
+  }, [virtualizer, windowStartRow, model, onCursorChange, sessionInvalidated]);
 
   const pendingCursor = useRef<number | null>(null);
+  const pendingCursorSeqRef = useRef<number | null>(null);
   const reportCursorRef = useRef(reportCursor);
   useEffect(() => {
     reportCursorRef.current = reportCursor;
@@ -732,6 +855,7 @@ export function TxtViewer({
 
     if (
       model.kind === 'windowed' &&
+      !sessionInvalidated &&
       !hasSelection.current &&
       !isWindowLoading() &&
       pendingWindowScrollRef.current === null
@@ -746,14 +870,26 @@ export function TxtViewer({
           Math.max(0, rowCount - TXT_WINDOW_SIZE),
         );
         if (nextStart !== windowStartRow) {
-          pendingWindowScrollRef.current = { kind: 'preserve', globalRow: row, offsetDelta };
-          void loadWindow(nextStart);
+          const seq = ++navSeqRef.current;
+          pendingWindowScrollRef.current = {
+            kind: 'preserve',
+            navSeq: seq,
+            globalRow: row,
+            offsetDelta,
+          };
+          void loadWindow(nextStart, seq);
         }
       } else if (localRow < TXT_WINDOW_EDGE_MARGIN && windowStartRow > 0) {
         const nextStart = Math.max(0, windowStartRow - TXT_WINDOW_STEP);
         if (nextStart !== windowStartRow) {
-          pendingWindowScrollRef.current = { kind: 'preserve', globalRow: row, offsetDelta };
-          void loadWindow(nextStart);
+          const seq = ++navSeqRef.current;
+          pendingWindowScrollRef.current = {
+            kind: 'preserve',
+            navSeq: seq,
+            globalRow: row,
+            offsetDelta,
+          };
+          void loadWindow(nextStart, seq);
         }
       }
     }
@@ -775,9 +911,12 @@ export function TxtViewer({
 
   const onScroll = (event: UIEvent<HTMLDivElement>) => {
     readPosition(event.currentTarget);
+    const scrollNavSeq = navSeqRef.current;
+    pendingCursorSeqRef.current = scrollNavSeq;
     if (pendingCursor.current !== null) window.clearTimeout(pendingCursor.current);
     pendingCursor.current = window.setTimeout(() => {
       pendingCursor.current = null;
+      if (pendingCursorSeqRef.current !== navSeqRef.current) return;
       reportCursor();
     }, CURSOR_DEBOUNCE_MS);
   };
@@ -800,59 +939,140 @@ export function TxtViewer({
   } | null>(null);
   const [reviewNoticeDismissedKey, setReviewNoticeDismissedKey] = useState<string | null>(null);
 
-  const [offWindowSlices, setOffWindowSlices] = useState<Record<string, string>>({});
+  type SliceOutcome = { kind: 'text'; text: string } | { kind: 'unavailable' };
+  const [offWindowSlices, setOffWindowSlices] = useState<Record<string, SliceOutcome>>({});
+  const verifiedStatusCacheRef = useRef<Map<string, AnchorVerificationStatus>>(new Map());
+
+  const sliceCacheKey = useCallback(
+    (sessionId: string, startByteOffset: number, endByteOffset: number) =>
+      `${sessionId}:${sourceFileHash}:${startByteOffset}:${endByteOffset}`,
+    [sourceFileHash],
+  );
+
+  const annotationVerifyCacheKey = useCallback(
+    (annotation: Annotation, sessionId: string) => {
+      const anchor = asTxtAnchor(annotation.anchor);
+      return `a:${sessionId}:${sourceFileHash}:${annotation.id}:${anchor?.startByteOffset ?? -1}:${anchor?.endByteOffset ?? -1}:${annotation.excerptText ?? ''}`;
+    },
+    [sourceFileHash],
+  );
+
+  const bookmarkVerifyCacheKey = useCallback(
+    (bookmark: Bookmark, sessionId: string) => {
+      const anchor = asTxtAnchor(bookmark.anchor);
+      return `b:${sessionId}:${sourceFileHash}:${bookmark.id}:${anchor?.startByteOffset ?? -1}:${anchor?.endByteOffset ?? -1}:${bookmark.label}`;
+    },
+    [sourceFileHash],
+  );
 
   useEffect(() => {
-    if (model.kind !== 'windowed' || !content.readTextWindowSlice) return;
+    if (model.kind !== 'windowed' || sessionInvalidated || !content.readTextWindowSlice) return;
     const sessionId = model.sessionId;
+    const seenKeys = new Set<string>();
     const needed: Array<{ key: string; startByte: number; endByte: number }> = [];
     for (const annotation of annotations ?? []) {
       if (!needsHashVerification(annotation.sourceFileHash, sourceFileHash)) continue;
+      if (verifiedStatusCacheRef.current.has(annotationVerifyCacheKey(annotation, sessionId))) {
+        continue;
+      }
       const anchor = asTxtAnchor(annotation.anchor);
-      if (!anchor || anchor.endByteOffset > model.loadedBytes || model.rangeFor(anchor)) continue;
-      const key = `a:${annotation.id}:${sourceFileHash}`;
-      if (offWindowSlices[key] === undefined) {
+      if (!anchor || anchor.endByteOffset > model.loadedBytes || model.coversAnchor(anchor)) {
+        continue;
+      }
+      const key = sliceCacheKey(sessionId, anchor.startByteOffset, anchor.endByteOffset);
+      if (offWindowSlices[key] === undefined && !seenKeys.has(key)) {
+        seenKeys.add(key);
         needed.push({ key, startByte: anchor.startByteOffset, endByte: anchor.endByteOffset });
       }
     }
     for (const bookmark of bookmarks ?? []) {
       if (!needsHashVerification(bookmark.sourceFileHash, sourceFileHash)) continue;
+      if (verifiedStatusCacheRef.current.has(bookmarkVerifyCacheKey(bookmark, sessionId))) {
+        continue;
+      }
       const anchor = asTxtAnchor(bookmark.anchor);
-      if (!anchor || anchor.endByteOffset > model.loadedBytes || model.rangeFor(anchor)) continue;
-      const key = `b:${bookmark.id}:${sourceFileHash}`;
-      if (offWindowSlices[key] === undefined) {
+      if (!anchor || anchor.endByteOffset > model.loadedBytes || model.coversAnchor(anchor)) {
+        continue;
+      }
+      const key = sliceCacheKey(sessionId, anchor.startByteOffset, anchor.endByteOffset);
+      if (offWindowSlices[key] === undefined && !seenKeys.has(key)) {
+        seenKeys.add(key);
         needed.push({ key, startByte: anchor.startByteOffset, endByte: anchor.endByteOffset });
       }
     }
     if (needed.length === 0) return;
     let cancelled = false;
     void Promise.all(
-      needed.map(async (item) => {
+      needed.map(async (item): Promise<readonly [string, SliceOutcome] | null> => {
         try {
           const text = await content.readTextWindowSlice!(sessionId, item.startByte, item.endByte);
-          return [item.key, text] as const;
-        } catch {
-          return [item.key, ''] as const;
+          return [item.key, { kind: 'text', text }];
+        } catch (error) {
+          if (isSourceChangedError(error)) {
+            invalidateSession();
+            return null;
+          }
+          return [item.key, { kind: 'unavailable' }];
         }
       }),
     ).then((entries) => {
       if (cancelled) return;
+      const valid = entries.filter(
+        (entry): entry is readonly [string, SliceOutcome] => entry !== null,
+      );
+      if (valid.length === 0) return;
       setOffWindowSlices((prev) => {
         const next = { ...prev };
-        for (const [k, v] of entries) next[k] = v;
+        for (const [k, v] of valid) next[k] = v;
         return next;
       });
     });
     return () => {
       cancelled = true;
     };
-  }, [model, annotations, bookmarks, sourceFileHash, content, offWindowSlices]);
+  }, [
+    model,
+    sessionInvalidated,
+    annotations,
+    bookmarks,
+    sourceFileHash,
+    content,
+    offWindowSlices,
+    invalidateSession,
+    sliceCacheKey,
+    annotationVerifyCacheKey,
+    bookmarkVerifyCacheKey,
+  ]);
 
   const annotationVerification = useMemo(() => {
-    const map = new Map<string, ReturnType<typeof verifyTxtAnnotation>>();
+    const map = new Map<string, AnchorVerificationStatus>();
+    const sessionId = model.kind === 'windowed' ? model.sessionId : 'stream';
     for (const annotation of annotations ?? []) {
-      const slice = offWindowSlices[`a:${annotation.id}:${sourceFileHash}`];
-      map.set(annotation.id, verifyTxtAnnotation(model, sourceFileHash, annotation, slice));
+      const cacheKey = annotationVerifyCacheKey(annotation, sessionId);
+      const cached = verifiedStatusCacheRef.current.get(cacheKey);
+      if (cached !== undefined) {
+        map.set(annotation.id, cached);
+        continue;
+      }
+      const anchor = asTxtAnchor(annotation.anchor);
+      const outcome =
+        model.kind === 'windowed' && anchor
+          ? offWindowSlices[sliceCacheKey(sessionId, anchor.startByteOffset, anchor.endByteOffset)]
+          : undefined;
+      if (outcome?.kind === 'unavailable') {
+        map.set(annotation.id, 'checking');
+        continue;
+      }
+      const status = verifyTxtAnnotation(
+        model,
+        sourceFileHash,
+        annotation,
+        outcome?.kind === 'text' ? outcome.text : undefined,
+      );
+      if (status !== 'checking') {
+        verifiedStatusCacheRef.current.set(cacheKey, status);
+      }
+      map.set(annotation.id, status);
     }
     return map;
     // `rowCount` and `complete` stand in for the mutable model's loaded length.
@@ -860,10 +1080,34 @@ export function TxtViewer({
   }, [model, rowCount, complete, sourceFileHash, annotations, offWindowSlices]);
 
   const bookmarkVerification = useMemo(() => {
-    const map = new Map<string, ReturnType<typeof verifyTxtBookmark>>();
+    const map = new Map<string, AnchorVerificationStatus>();
+    const sessionId = model.kind === 'windowed' ? model.sessionId : 'stream';
     for (const bookmark of bookmarks ?? []) {
-      const slice = offWindowSlices[`b:${bookmark.id}:${sourceFileHash}`];
-      map.set(bookmark.id, verifyTxtBookmark(model, sourceFileHash, bookmark, slice));
+      const cacheKey = bookmarkVerifyCacheKey(bookmark, sessionId);
+      const cached = verifiedStatusCacheRef.current.get(cacheKey);
+      if (cached !== undefined) {
+        map.set(bookmark.id, cached);
+        continue;
+      }
+      const anchor = asTxtAnchor(bookmark.anchor);
+      const outcome =
+        model.kind === 'windowed' && anchor
+          ? offWindowSlices[sliceCacheKey(sessionId, anchor.startByteOffset, anchor.endByteOffset)]
+          : undefined;
+      if (outcome?.kind === 'unavailable') {
+        map.set(bookmark.id, 'checking');
+        continue;
+      }
+      const status = verifyTxtBookmark(
+        model,
+        sourceFileHash,
+        bookmark,
+        outcome?.kind === 'text' ? outcome.text : undefined,
+      );
+      if (status !== 'checking') {
+        verifiedStatusCacheRef.current.set(cacheKey, status);
+      }
+      map.set(bookmark.id, status);
     }
     return map;
     // `rowCount` and `complete` stand in for the mutable model's loaded length.
@@ -964,9 +1208,14 @@ export function TxtViewer({
         : 'matched'
     : 'matched';
   const jumpRange = jumpStatus === 'matched' && jumpAnchor ? model.rangeFor(jumpAnchor) : null;
+  const jumpStartInWindow =
+    jumpAnchor !== null &&
+    (model.kind !== 'windowed' ||
+      (jumpAnchor.startByteOffset >= model.windowStartByte &&
+        jumpAnchor.startByteOffset < model.windowEndByte));
   const jumpNonce = jumpRequest?.nonce ?? null;
-  const jumpResolved = jumpStatus === 'matched' && jumpRange !== null;
-  const jumpRow = jumpRange ? model.rowAtUnit(jumpRange.startUnit) : null;
+  const jumpResolved = jumpStatus === 'matched' && jumpRange !== null && jumpStartInWindow;
+  const jumpRow = jumpResolved && jumpRange ? model.rowAtUnit(jumpRange.startUnit) : null;
   const jumpIsBookmark = jumpBookmark !== undefined;
   const lastHandledJumpNonce = useRef<number | null>(null);
   const [searchPulsing, setSearchPulsing] = useState(false);
@@ -1045,13 +1294,26 @@ export function TxtViewer({
     isActive,
     runSearch: async (query, options, signal) => {
       if (model.kind === 'windowed' && content.searchTextWindow) {
-        const result = await content.searchTextWindow(
-          model.sessionId,
-          query,
-          { caseSensitive: options.caseSensitive, wholeWord: options.wholeWord },
-          signal,
-        );
-        return result.matches;
+        if (sessionInvalidated) return { matches: [], truncated: false };
+        try {
+          const result = await content.searchTextWindow(
+            model.sessionId,
+            query,
+            {
+              caseSensitive: options.caseSensitive,
+              wholeWord: options.wholeWord,
+              matchDiacritics: options.matchDiacritics,
+            },
+            signal,
+          );
+          return { matches: result.matches, truncated: result.truncated };
+        } catch (error) {
+          if (isSourceChangedError(error)) {
+            invalidateSession();
+            return { matches: [], truncated: false };
+          }
+          throw error;
+        }
       }
       return (model as TxtTextModel).search(query, options);
     },
@@ -1118,7 +1380,11 @@ export function TxtViewer({
         return;
       }
       const range = model.rangeFor(txtAnchor);
-      if (range) {
+      const startInWindow =
+        model.kind !== 'windowed' ||
+        (txtAnchor.startByteOffset >= model.windowStartByte &&
+          txtAnchor.startByteOffset < model.windowEndByte);
+      if (range && startInWindow) {
         setMissedJump(false);
         setPassageChangedNotice(null);
         cancelTurnAnimation();
@@ -1129,16 +1395,25 @@ export function TxtViewer({
       }
       if (
         model.kind === 'windowed' &&
+        !sessionInvalidated &&
         txtAnchor.endByteOffset <= model.loadedBytes &&
         content.resolveTextWindowOffset
       ) {
         setMissedJump(false);
         setPassageChangedNotice(null);
         const previousTop = scrollRef.current?.scrollTop ?? lastScrollTop.current;
-        pushHistory({ scrollTop: previousTop, row: currentRow });
+        const originRow = currentRow;
+        const seq = beginNavigation();
         void content
           .resolveTextWindowOffset(model.sessionId, txtAnchor.startByteOffset)
-          .then((pos) => scrollToGlobalRow(pos.rowIndex, 'start', { pin: true }));
+          .then((pos) => {
+            if (seq !== navSeqRef.current) return;
+            pushHistory({ scrollTop: previousTop, row: originRow });
+            scrollToGlobalRow(pos.rowIndex, 'start', { pin: true, seq });
+          })
+          .catch((error) => {
+            if (isSourceChangedError(error)) invalidateSession();
+          });
         return;
       }
       if (complete) setMissedJump(true);
@@ -1149,9 +1424,12 @@ export function TxtViewer({
       pushHistory,
       currentRow,
       model,
+      sessionInvalidated,
       complete,
       content,
+      beginNavigation,
       scrollToGlobalRow,
+      invalidateSession,
     ],
   );
 
@@ -1192,7 +1470,11 @@ export function TxtViewer({
         }, PULSE_MS);
       };
       const range = model.rangeFor(txtAnchor);
-      if (range) {
+      const startInWindow =
+        model.kind !== 'windowed' ||
+        (txtAnchor.startByteOffset >= model.windowStartByte &&
+          txtAnchor.startByteOffset < model.windowEndByte);
+      if (range && startInWindow) {
         setMissedJump(false);
         setPassageChangedNotice(null);
         cancelTurnAnimation();
@@ -1204,18 +1486,25 @@ export function TxtViewer({
       }
       if (
         model.kind === 'windowed' &&
+        !sessionInvalidated &&
         txtAnchor.endByteOffset <= model.loadedBytes &&
         content.resolveTextWindowOffset
       ) {
         setMissedJump(false);
         setPassageChangedNotice(null);
         const previousTop = scrollRef.current?.scrollTop ?? lastScrollTop.current;
-        pushHistory({ scrollTop: previousTop, row: currentRow });
+        const originRow = currentRow;
+        const seq = beginNavigation();
         void content
           .resolveTextWindowOffset(model.sessionId, txtAnchor.startByteOffset)
           .then((pos) => {
-            scrollToGlobalRow(pos.rowIndex, 'center');
+            if (seq !== navSeqRef.current) return;
+            pushHistory({ scrollTop: previousTop, row: originRow });
+            scrollToGlobalRow(pos.rowIndex, 'center', { seq });
             pulse();
+          })
+          .catch((error) => {
+            if (isSourceChangedError(error)) invalidateSession();
           });
         return;
       }
@@ -1227,9 +1516,12 @@ export function TxtViewer({
       pushHistory,
       currentRow,
       model,
+      sessionInvalidated,
       complete,
       content,
+      beginNavigation,
       scrollToGlobalRow,
+      invalidateSession,
     ],
   );
 
@@ -1364,6 +1656,7 @@ export function TxtViewer({
     if (jumpRow === null || jumpNonce === null) return;
     if (lastHandledJumpNonce.current !== jumpNonce) {
       lastHandledJumpNonce.current = jumpNonce;
+      beginNavigation();
       const previousTop = scrollRef.current?.scrollTop ?? lastScrollTop.current;
       pushHistory({ scrollTop: previousTop, row: currentRow });
     }
@@ -1380,27 +1673,34 @@ export function TxtViewer({
       jumpStatus !== 'matched' ||
       !jumpAnchor ||
       model.kind !== 'windowed' ||
+      sessionInvalidated ||
       jumpAnchor.endByteOffset > model.loadedBytes ||
       !content.resolveTextWindowOffset
     ) {
       return;
     }
-    if (lastHandledJumpNonce.current !== jumpNonce) {
-      lastHandledJumpNonce.current = jumpNonce;
-      const previousTop = scrollRef.current?.scrollTop ?? lastScrollTop.current;
-      pushHistory({ scrollTop: previousTop, row: currentRow });
-    }
+    const seq = beginNavigation();
+    const previousTop = scrollRef.current?.scrollTop ?? lastScrollTop.current;
+    const originRow = currentRow;
     let cancelled = false;
     void content
       .resolveTextWindowOffset(model.sessionId, jumpAnchor.startByteOffset)
       .then((pos) => {
-        if (!cancelled) scrollToGlobalRow(pos.rowIndex, 'center');
+        if (cancelled || seq !== navSeqRef.current) return;
+        if (lastHandledJumpNonce.current !== jumpNonce) {
+          lastHandledJumpNonce.current = jumpNonce;
+          pushHistory({ scrollTop: previousTop, row: originRow });
+        }
+        scrollToGlobalRow(pos.rowIndex, 'center', { seq });
+      })
+      .catch((error) => {
+        if (isSourceChangedError(error)) invalidateSession();
       });
     return () => {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [jumpNonce, jumpRow, jumpStatus, jumpAnchor, model, content]);
+  }, [jumpNonce, jumpRow, jumpStatus, jumpAnchor, model, sessionInvalidated, content]);
 
   const handleReturnBack = () => {
     backChip.dismiss();
@@ -1415,6 +1715,7 @@ export function TxtViewer({
       if (model.kind === 'windowed') {
         scrollToGlobalRow(target.row, 'start');
       } else {
+        beginNavigation();
         scrollUnpinned(() => virtualizer.scrollToOffset(target.scrollTop, { align: 'start' }));
       }
     }
@@ -1430,6 +1731,7 @@ export function TxtViewer({
       if (model.kind === 'windowed') {
         scrollToGlobalRow(target.row, 'start');
       } else {
+        beginNavigation();
         scrollUnpinned(() => virtualizer.scrollToOffset(target.scrollTop, { align: 'start' }));
       }
     }
@@ -1456,6 +1758,7 @@ export function TxtViewer({
     const maxScrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
     const targetTop = Math.min(Math.max(nextTop, 0), maxScrollTop);
     if (targetTop === scroller.scrollTop) return;
+    beginNavigation();
     unpin();
     backChip.dismiss();
     cancelTurnAnimation();
@@ -1481,6 +1784,7 @@ export function TxtViewer({
       scrollToGlobalRow(edge === 'start' ? 0 : Math.max(0, rowCount - 1), edge);
       return;
     }
+    beginNavigation();
     scroller.scrollTo({ top: edge === 'start' ? 0 : scroller.scrollHeight });
   };
 
@@ -1503,10 +1807,11 @@ export function TxtViewer({
   const chapterIndex = chapterAt(chapterStarts, chapterRow);
 
   /** A jump the reader may want to undo: remembered, with a chip leading back. */
-  const jumpToRow = (row: number) => {
+  const jumpToRow = (row: number, seq?: number) => {
+    if (seq !== undefined && seq !== navSeqRef.current) return;
     // Already there: nothing to go back to, as in the other readers.
     if (row === currentRow) {
-      showRow(row);
+      showRow(row, seq);
       return;
     }
     const origin = currentRow + 1;
@@ -1515,7 +1820,7 @@ export function TxtViewer({
       scrollTop: scrollRef.current?.scrollTop ?? lastScrollTop.current,
       row: currentRow,
     });
-    showRow(row);
+    showRow(row, seq);
     offerBackChip(`Back to line ${origin}`);
   };
 
@@ -1526,10 +1831,17 @@ export function TxtViewer({
         jumpToRow(match.row);
         return;
       }
-      if (content.resolveTextWindowOffset) {
+      if (!sessionInvalidated && content.resolveTextWindowOffset) {
+        const seq = beginNavigation();
         void content
           .resolveTextWindowOffset(model.sessionId, startByte)
-          .then((pos) => jumpToRow(pos.rowIndex));
+          .then((pos) => {
+            if (seq !== navSeqRef.current) return;
+            jumpToRow(pos.rowIndex, seq);
+          })
+          .catch((error) => {
+            if (isSourceChangedError(error)) invalidateSession();
+          });
       }
       return;
     }
@@ -1579,20 +1891,26 @@ export function TxtViewer({
   const jumpToFraction = (at: number, recordHistory: boolean) => {
     const clamped = Math.min(Math.max(at, 0), 1);
     const origin = currentRow + 1;
-    if (model.kind === 'windowed' && content.resolveTextWindowOffset) {
+    if (model.kind === 'windowed' && !sessionInvalidated && content.resolveTextWindowOffset) {
       const byte = Math.floor(clamped * loadedBytes);
-      if (recordHistory) {
-        pushHistory({
-          scrollTop: scrollRef.current?.scrollTop ?? lastScrollTop.current,
-          row: currentRow,
+      const originRow = currentRow;
+      const previousTop = scrollRef.current?.scrollTop ?? lastScrollTop.current;
+      const seq = beginNavigation();
+      void content
+        .resolveTextWindowOffset(model.sessionId, byte)
+        .then((pos) => {
+          if (seq !== navSeqRef.current) return;
+          if (recordHistory) {
+            pushHistory({ scrollTop: previousTop, row: originRow });
+          } else {
+            backChip.dismiss();
+          }
+          scrollToGlobalRow(pos.rowIndex, 'start', { pin: true, seq });
+          if (recordHistory) offerBackChip(`Back to line ${origin}`);
+        })
+        .catch((error) => {
+          if (isSourceChangedError(error)) invalidateSession();
         });
-      } else {
-        backChip.dismiss();
-      }
-      void content.resolveTextWindowOffset(model.sessionId, byte).then((pos) => {
-        scrollToGlobalRow(pos.rowIndex, 'start', { pin: true });
-        if (recordHistory) offerBackChip(`Back to line ${origin}`);
-      });
       return;
     }
     const targetRow = rowAtFraction(clamped);
@@ -1603,8 +1921,8 @@ export function TxtViewer({
       showRow(targetRow);
     }
   };
-  function showRow(row: number) {
-    scrollToGlobalRow(row, 'start', { pin: true });
+  function showRow(row: number, seq?: number) {
+    scrollToGlobalRow(row, 'start', seq === undefined ? { pin: true } : { pin: true, seq });
   }
   const describeRow = (row: number) => {
     const heading = headings[headingIndexAt(headings, row)];

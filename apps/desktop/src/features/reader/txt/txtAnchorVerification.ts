@@ -36,15 +36,18 @@ export function verifyTxtAnnotation(
   if (!annotation.excerptText || annotation.excerptText.trim() === '') {
     return 'needs_review';
   }
+  if (model.kind === 'windowed') {
+    if (anchor.endByteOffset > model.loadedBytes) return 'needs_review';
+    const fullRange = model.fullRangeFor(anchor);
+    if (fullRange) {
+      const currentText = model.slice(fullRange.startUnit, fullRange.endUnit);
+      return doesTxtExcerptMatch(currentText, annotation.excerptText) ? 'matched' : 'needs_review';
+    }
+    if (offWindowText === undefined) return 'checking';
+    return doesTxtExcerptMatch(offWindowText, annotation.excerptText) ? 'matched' : 'needs_review';
+  }
   const range = model.rangeFor(anchor);
   if (!range) {
-    if (model.kind === 'windowed') {
-      if (anchor.endByteOffset > model.loadedBytes) return 'needs_review';
-      if (offWindowText === undefined) return 'checking';
-      return doesTxtExcerptMatch(offWindowText, annotation.excerptText)
-        ? 'matched'
-        : 'needs_review';
-    }
     return model.complete ? 'needs_review' : 'checking';
   }
   const currentText = model.slice(range.startUnit, range.endUnit);
@@ -74,17 +77,21 @@ export function verifyTxtBookmark(
   const savedSnippet = bookmark.label.slice(separatorIndex + 3).trim();
   if (!savedSnippet) return 'needs_review';
 
-  const range = model.rangeFor(anchor);
   let currentLine: string;
-  if (!range) {
-    if (model.kind === 'windowed') {
-      if (anchor.endByteOffset > model.loadedBytes) return 'needs_review';
+  if (model.kind === 'windowed') {
+    if (anchor.endByteOffset > model.loadedBytes) return 'needs_review';
+    const fullRange = model.fullRangeFor(anchor);
+    if (fullRange) {
+      currentLine = model.rowText(model.rowAtUnit(fullRange.startUnit)).trim();
+    } else {
       if (offWindowLineText === undefined) return 'checking';
       currentLine = offWindowLineText.trim();
-    } else {
-      return model.complete ? 'needs_review' : 'checking';
     }
   } else {
+    const range = model.rangeFor(anchor);
+    if (!range) {
+      return model.complete ? 'needs_review' : 'checking';
+    }
     currentLine = model.rowText(model.rowAtUnit(range.startUnit)).trim();
   }
   if (savedSnippet.endsWith('…')) {

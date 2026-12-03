@@ -762,6 +762,7 @@ function DocumentTab({
     (state) => state.relinkedNonceByDocumentId[document.id] ?? 0,
   );
   const relinkDocument = useStudySyncStore((state) => state.relinkDocument);
+  const verifyDocumentSource = useStudySyncStore((state) => state.verifyDocumentSource);
   const annotations = useStudySyncStore((state) => state.annotations);
   const hasUndoableAnnotation = useStudySyncStore(selectHasUndoableAnnotationDeletion);
   const latestUndoableKind = useStudySyncStore(selectLatestUndoableDeletionKind);
@@ -908,6 +909,9 @@ function DocumentTab({
     (element: HTMLDivElement | null) => onRegisterPopoverLayer(document.id, element),
     [onRegisterPopoverLayer, document.id],
   );
+  const onSourceInvalidated = useCallback(() => {
+    void verifyDocumentSource(document.id);
+  }, [verifyDocumentSource, document.id]);
 
   if (sourceStatus && sourceStatus.state !== 'ok') {
     return (
@@ -974,6 +978,7 @@ function DocumentTab({
         onDocumentTitle={onDocumentTitle}
         onAnchorVerificationChange={reportAnchorVerification}
         onReanchorAnnotation={reanchorAnnotation}
+        onSourceInvalidated={onSourceInvalidated}
       />
       <UnmountSentinel key={`sentinel:${document.id}:${relinkedNonce}`} documentId={document.id} />
     </ReaderPopoverSlotProvider>

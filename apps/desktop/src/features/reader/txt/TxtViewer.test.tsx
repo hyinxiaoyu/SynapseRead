@@ -104,6 +104,7 @@ function Harness({
       onReanchorAnnotation={(annotationId, anchor, locationLabel, expectedFileHash, excerptText) =>
         state.reanchorAnnotation(annotationId, anchor, locationLabel, expectedFileHash, excerptText)
       }
+      onSourceInvalidated={() => void state.verifyDocumentSource(documentId)}
     />
   );
 }
@@ -2899,6 +2900,486 @@ describe('TxtViewer', () => {
 
       view.unmount();
       expect(closeSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('rejects stale session reads after file replacement and triggers source recovery', async () => {
+      const lines: string[] = ['Original line 1'];
+      for (let i = 2; i <= 6000; i += 1) {
+        lines.push(`Line ${i}: original prose`);
+      }
+      let currentBytes = new TextEncoder().encode(lines.join('\n'));
+      const backend = createMemoryBackend({
+        library: { '/books/replace.txt': async () => currentBytes },
+        largeTextThresholdBytes: 512,
+      });
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      await store.getState().openDocument();
+      const documentId = store.getState().activeDocumentId as string;
+
+      const view = render(<Harness store={store} documentId={documentId} />);
+      await segmentWith('Original line 1');
+
+      // Replace the file on disk while the reader still holds the old session & sourceFileHash.
+      const replacedLines: string[] = ['REPLACED line 1'];
+      for (let i = 2; i <= 6000; i += 1) {
+        replacedLines.push(`Line ${i}: REPLACED needle prose`);
+      }
+      currentBytes = new TextEncoder().encode(replacedLines.join('\n'));
+
+      // Jump across windows -> readTextWindow detects version mismatch, discards result, and triggers source recovery.
+      const goToInput = screen.getByTestId('go-to-input');
+      fireEvent.change(goToInput, { target: { value: '5500' } });
+      fireEvent.keyDown(goToInput, { key: 'Enter', code: 'Enter' });
+
+      await waitFor(() => {
+        expect(store.getState().documentSourceStatuses[documentId]?.state).toBe('changed');
+      });
+      // Search after replacement also rejects stale session and never exposes replaced text.
+      const searchInput = screen.getByTestId('search-input');
+      fireEvent.change(searchInput, { target: { value: 'REPLACED' } });
+      await waitFor(() => {
+        expect(screen.getByTestId('search-status')).toHaveTextContent('No matches');
+      });
+      expect(scroller().textContent).not.toContain('REPLACED');
+
+      view.unmount();
+    });
+
+    it('verifies anchors consistently across in-window, cross-boundary, and out-of-window positions with BOM, invalid UTF-8, and CRLF', async () => {
+      // File starts with UTF-8 BOM, then Hello\r\nworld, then an invalid 0xFF byte before "safe", then 6,000 lines.
+      const prefixBytes = [0xef, 0xbb, 0xbf];
+      const textEncoder = new TextEncoder();
+      const parts: number[] = [...prefixBytes];
+      const pushStr = (s: string) => {
+        for (const b of textEncoder.encode(s)) parts.push(b);
+      };
+      // Bytes 3..15 = "Hello\r\nworld"
+      const helloStart = parts.length;
+      pushStr('Hello\r\nworld');
+      const helloEnd = parts.length;
+      pushStr('\r\n');
+      // Invalid byte 0xFF followed by "safe"
+      pushStr('pre ');
+      parts.push(0xff);
+      const safeStart = parts.length;
+      pushStr('safe');
+      const safeEnd = parts.length;
+      pushStr('\r\n');
+      for (let i = 4; i <= 6000; i += 1) {
+        pushStr(`Line ${i}: filler prose for cross-window anchor verification\r\n`);
+      }
+      const bytesV1 = new Uint8Array(parts);
+      let currentBytes = bytesV1;
+      const backend = createMemoryBackend({
+        library: { '/books/verify.txt': async () => currentBytes },
+        largeTextThresholdBytes: 512,
+      });
+      const pickedDoc = (await backend.pickDocument())!;
+      const documentId = pickedDoc.id;
+      const notebook =
+        (await backend.listNotebooks())[0] ?? (await backend.createNotebook('Notes'));
+      const notebookId = notebook.id;
+
+      // Create two annotations on V1:
+      // 1) Multi-line CRLF "Hello\r\nworld" (line 0..1)
+      // 2) "safe" right after 0xFF (line 2)
+      const annHello = await backend.createAnnotation({
+        documentId,
+        notebookId,
+        anchor: {
+          format: 'txt',
+          startByteOffset: helloStart,
+          endByteOffset: helloEnd,
+          lineIndex: 0,
+        },
+        excerptText: 'Hello\nworld',
+        excerptImagePng: null,
+        note: null,
+        color: '#fde047',
+        style: 'highlight',
+      });
+      const annSafe = await backend.createAnnotation({
+        documentId,
+        notebookId,
+        anchor: {
+          format: 'txt',
+          startByteOffset: safeStart,
+          endByteOffset: safeEnd,
+          lineIndex: 2,
+        },
+        excerptText: 'safe',
+        excerptImagePng: null,
+        note: null,
+        color: '#86efac',
+        style: 'highlight',
+      });
+
+      // Append lines at EOF and relink in-place so sourceFileHash differs while both passages are unchanged.
+      const extra = textEncoder.encode('Line 6001: appended tail\r\n');
+      const bytesV2 = new Uint8Array(bytesV1.length + extra.length);
+      bytesV2.set(bytesV1, 0);
+      bytesV2.set(extra, bytesV1.length);
+      currentBytes = bytesV2;
+      await backend.relinkDocument(documentId, true);
+
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      await store.getState().reopenRecentDocument(documentId);
+
+      // 1. Scroll position = cross-boundary first (row 1 "world" in window, row 0 "Hello" before window!).
+      const readSpy = vi.spyOn(backend, 'readTextWindow');
+      const origReadWindow = backend.readTextWindow!.bind(backend);
+      readSpy.mockImplementationOnce(async (sessionId, _startRow, rowCount) =>
+        origReadWindow(sessionId, 1, rowCount),
+      );
+
+      const view = render(<Harness store={store} documentId={documentId} />);
+      await segmentWith('world');
+
+      // Even though window starts at row 1 ("world"), Hello\nworld must verify as matched (never needs_review)!
+      await waitFor(() => {
+        const verification = store.getState().anchorVerificationByDocumentId[documentId];
+        expect(verification?.matchedAnnotationIds).toContain(annHello.id);
+        expect(verification?.matchedAnnotationIds).toContain(annSafe.id);
+        expect(verification?.mismatchedAnnotationIds).toEqual([]);
+      });
+      expect(screen.queryByTestId('anchor-review-notice')).not.toBeInTheDocument();
+
+      // 2. Jump completely out-of-window (line 5500): verification stays matched!
+      readSpy.mockRestore();
+      const goToInput = screen.getByTestId('go-to-input');
+      fireEvent.change(goToInput, { target: { value: '5500' } });
+      fireEvent.keyDown(goToInput, { key: 'Enter', code: 'Enter' });
+      await segmentWith('Line 5500: filler prose');
+      expect(
+        store.getState().anchorVerificationByDocumentId[documentId]?.mismatchedAnnotationIds,
+      ).toEqual([]);
+      expect(
+        store.getState().anchorVerificationByDocumentId[documentId]?.matchedAnnotationIds,
+      ).toEqual(expect.arrayContaining([annHello.id, annSafe.id]));
+
+      // 3. Jump back to line 1 (fully in-window): verification stays matched!
+      fireEvent.change(goToInput, { target: { value: '1' } });
+      fireEvent.keyDown(goToInput, { key: 'Enter', code: 'Enter' });
+      await segmentWith('Hello');
+      expect(
+        store.getState().anchorVerificationByDocumentId[documentId]?.mismatchedAnnotationIds,
+      ).toEqual([]);
+      view.unmount();
+
+      // 4. Explicit slice failure (read failure / limit exceeded) must NOT falsely mark unchanged highlight as needs_review.
+      let failBytes = bytesV2;
+      const sliceFailBackend = createMemoryBackend({
+        library: { '/books/verify.txt': async () => failBytes },
+        largeTextThresholdBytes: 512,
+      });
+      vi.spyOn(sliceFailBackend, 'readTextWindowSlice').mockRejectedValue({
+        code: 'text_slice_limit_exceeded',
+        message: 'too large',
+      });
+      const failPicked = (await sliceFailBackend.pickDocument())!;
+      const failDocId = failPicked.id;
+      const failNotebook =
+        (await sliceFailBackend.listNotebooks())[0] ??
+        (await sliceFailBackend.createNotebook('Notes'));
+      await sliceFailBackend.createAnnotation({
+        documentId: failDocId,
+        notebookId: failNotebook.id,
+        anchor: {
+          format: 'txt',
+          startByteOffset: helloStart,
+          endByteOffset: helloEnd,
+          lineIndex: 0,
+        },
+        excerptText: 'Hello\nworld',
+        excerptImagePng: null,
+        note: null,
+        color: '#fde047',
+        style: 'highlight',
+      });
+      const bytesV3 = new Uint8Array(bytesV2.length + 1);
+      bytesV3.set(bytesV2, 0);
+      bytesV3[bytesV2.length] = 0x20;
+      failBytes = bytesV3;
+      await sliceFailBackend.relinkDocument(failDocId, true);
+      const failStore = createStudySyncStore(sliceFailBackend);
+      await failStore.getState().initialize();
+      await failStore.getState().reopenRecentDocument(failDocId);
+      const origReadFail = sliceFailBackend.readTextWindow!.bind(sliceFailBackend);
+      vi.spyOn(sliceFailBackend, 'readTextWindow').mockImplementationOnce(
+        async (sessionId, _startRow, rowCount) => origReadFail(sessionId, 1, rowCount),
+      );
+      const failHarness = render(<Harness store={failStore} documentId={failDocId} />);
+      await segmentWith('world');
+      await waitFor(() => expect(sliceFailBackend.readTextWindowSlice).toHaveBeenCalled());
+      expect(
+        failStore.getState().anchorVerificationByDocumentId[failDocId]?.mismatchedAnnotationIds ??
+          [],
+      ).toEqual([]);
+      expect(screen.queryByTestId('anchor-review-notice')).not.toBeInTheDocument();
+      failHarness.unmount();
+    });
+
+    it('matches Find semantics across the large-TXT threshold and surfaces truncated results', async () => {
+      const parts: string[] = [
+        'A café and a cafe\u0301 and inter-\nnational.\n',
+        'The lazy dog.\n\n  Pack my box.\n',
+        `${'z'.repeat(4092)} splitword tail\n`,
+      ];
+      for (let i = 0; i < 2005; i += 1) {
+        parts.push(`Row ${i}: bulkneedle\n`);
+      }
+      const bytes = new TextEncoder().encode(parts.join(''));
+
+      const runCorpus = async (thresholdBytes: number) => {
+        const backend = createMemoryBackend({
+          library: { '/books/corpus.txt': bytes },
+          largeTextThresholdBytes: thresholdBytes,
+        });
+        const store = createStudySyncStore(backend);
+        await store.getState().initialize();
+        await store.getState().openDocument();
+        const docId = store.getState().activeDocumentId as string;
+        const view = render(<Harness store={store} documentId={docId} />);
+        await segmentWith('café');
+        await waitFor(() =>
+          expect(screen.getByTestId('reader-footer-readout')).not.toHaveTextContent('…'),
+        );
+        return { backend, store, docId, view };
+      };
+
+      const streamRun = await runCorpus(10 * 1024 * 1024);
+      const searchStream = async (query: string, matchDiacritics = false) => {
+        const input = screen.getByTestId('search-input');
+        if (matchDiacritics) {
+          fireEvent.click(screen.getByRole('button', { name: 'Search options' }));
+          fireEvent.click(screen.getByRole('menuitemcheckbox', { name: /Match diacritics/ }));
+        }
+        fireEvent.change(input, { target: { value: query } });
+        await waitFor(() =>
+          expect(screen.getByTestId('search-status').textContent).not.toMatch(/Searching|^\s*$/),
+        );
+        const statusText = screen.getByTestId('search-status').textContent ?? '';
+        if (matchDiacritics) {
+          fireEvent.click(screen.getByRole('button', { name: 'Search options' }));
+          fireEvent.click(screen.getByRole('menuitemcheckbox', { name: /Match diacritics/ }));
+        }
+        return statusText;
+      };
+
+      expect(await searchStream('cafe', false)).toBe('1 of 2');
+      expect(await searchStream('cafe', true)).toBe('No matches');
+      expect(await searchStream('international', false)).toBe('1 of 1');
+      expect(await searchStream('dog. Pack', false)).toBe('1 of 1');
+      expect(await searchStream('splitword', false)).toBe('1 of 1');
+      expect(await searchStream('bulkneedle', false)).toBe('1 of 2005');
+      streamRun.view.unmount();
+
+      const windowedRun = await runCorpus(512);
+      expect(await searchStream('cafe', false)).toBe('1 of 2');
+      expect(await searchStream('cafe', true)).toBe('No matches');
+      expect(await searchStream('international', false)).toBe('1 of 1');
+      expect(await searchStream('dog. Pack', false)).toBe('1 of 1');
+      expect(await searchStream('splitword', false)).toBe('1 of 1');
+      // Over 2,000 hits in windowed mode surfaces truncated indicator in toolbar and results panel.
+      expect(await searchStream('bulkneedle', false)).toBe('1 of 2000+');
+      fireEvent.click(screen.getByRole('button', { name: 'Show search results' }));
+      expect(await screen.findByTestId('search-results-truncated')).toHaveTextContent(
+        'Showing the first 2000 matches',
+      );
+      // Compare exact anchors across threshold for diacritics toggle, newline, 4096-split, and >2000 hits.
+      const wInfo = await windowedRun.backend.openTextWindowSession!(windowedRun.docId, null);
+      const sInfo = await streamRun.backend.openTextWindowSession!(streamRun.docId, null);
+      expect(sInfo).toBeNull();
+      const { TxtTextModel } = await import('./textModel');
+      const { streamUtf8Lossy } = await import('@/lib/backend/memoryTextStream');
+      const streamModel = new TxtTextModel();
+      streamUtf8Lossy(bytes, 64 * 1024, (chunk) => streamModel.append(chunk));
+      for (const [q, matchDiacritics] of [
+        ['cafe', false],
+        ['cafe', true],
+        ['café', true],
+        ['international', false],
+        ['dog. Pack', false],
+        ['splitword', false],
+      ] as const) {
+        const expected = streamModel.search(q, {
+          caseSensitive: false,
+          wholeWord: false,
+          matchDiacritics,
+        });
+        const actual = await windowedRun.backend.searchTextWindow!(wInfo!.sessionId, q, {
+          caseSensitive: false,
+          wholeWord: false,
+          matchDiacritics,
+          maxMatches: 5000,
+        });
+        expect(actual.matches.map((m) => m.anchor)).toEqual(expected.map((m) => m.anchor));
+      }
+      const streamBulk = streamModel.search('bulkneedle', {
+        caseSensitive: false,
+        wholeWord: false,
+        matchDiacritics: false,
+      });
+      const winBulk = await windowedRun.backend.searchTextWindow!(wInfo!.sessionId, 'bulkneedle', {
+        caseSensitive: false,
+        wholeWord: false,
+        matchDiacritics: false,
+        maxMatches: 5000,
+      });
+      expect(streamBulk).toHaveLength(2005);
+      expect(winBulk.matches.map((m) => m.anchor)).toEqual(streamBulk.map((m) => m.anchor));
+      windowedRun.view.unmount();
+    }, 15_000);
+
+    it('prevents stale cross-window jumps from overwriting newer Go To across far->near, far->far, and retry after failure', async () => {
+      const lines: string[] = [];
+      for (let i = 1; i <= 6000; i += 1) {
+        lines.push(`Line ${i}: navigation sequence target`);
+      }
+      const bytes = new TextEncoder().encode(lines.join('\n'));
+      const backend = createMemoryBackend({
+        library: { '/books/nav-seq.txt': bytes },
+        largeTextThresholdBytes: 512,
+      });
+      const origRead = backend.readTextWindow!.bind(backend);
+      type ReadResult = Awaited<ReturnType<typeof origRead>>;
+      const pendingReads: Array<{
+        startRow: number;
+        resolve: (value: ReadResult) => void;
+        reject: (err: unknown) => void;
+      }> = [];
+      let intercept = false;
+      vi.spyOn(backend, 'readTextWindow').mockImplementation((sessionId, startRow, rowCount) => {
+        if (!intercept) return origRead(sessionId, startRow, rowCount);
+        return new Promise<ReadResult>((resolve, reject) => {
+          pendingReads.push({
+            startRow,
+            resolve: (val) => resolve(val),
+            reject,
+          });
+        });
+      });
+
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      await store.getState().openDocument();
+      const documentId = store.getState().activeDocumentId as string;
+
+      const view = render(<Harness store={store} documentId={documentId} />);
+      const readout = await screen.findByTestId('reader-footer-readout');
+      await waitFor(() => expect(readout).toHaveTextContent('Line 1 of 6000'));
+      const goToInput = screen.getByTestId('go-to-input');
+
+      // 1. Far -> Near: stall Go To 5500, then Go To 100 (in-window), then resolve 5500 late.
+      intercept = true;
+      fireEvent.change(goToInput, { target: { value: '5500' } });
+      fireEvent.keyDown(goToInput, { key: 'Enter', code: 'Enter' });
+      await waitFor(() => expect(pendingReads).toHaveLength(1));
+
+      fireEvent.change(goToInput, { target: { value: '100' } });
+      fireEvent.keyDown(goToInput, { key: 'Enter', code: 'Enter' });
+      await waitFor(() => expect(readout).toHaveTextContent('Line 100 of 6000'));
+      await segmentWith('Line 100: navigation sequence target');
+
+      // Resolve stalled read for 5500 -> must NOT overwrite Line 100!
+      const stale5500 = pendingReads.shift()!;
+      const staleResult = await origRead(
+        (await backend.openTextWindowSession!(documentId, null))!.sessionId,
+        stale5500.startRow,
+        4000,
+      );
+      await act(async () => {
+        stale5500.resolve(staleResult);
+        await Promise.resolve();
+      });
+      expect(readout).toHaveTextContent('Line 100 of 6000');
+      await segmentWith('Line 100: navigation sequence target');
+
+      // 2. Far -> Far: stall 5500, then Go To 4800, resolve 5500 first then 4800 -> ends at 4800.
+      fireEvent.change(goToInput, { target: { value: '5500' } });
+      fireEvent.keyDown(goToInput, { key: 'Enter', code: 'Enter' });
+      await waitFor(() => expect(pendingReads).toHaveLength(1));
+
+      fireEvent.change(goToInput, { target: { value: '4800' } });
+      fireEvent.keyDown(goToInput, { key: 'Enter', code: 'Enter' });
+      await waitFor(() => expect(pendingReads).toHaveLength(2));
+
+      const reqA = pendingReads.shift()!;
+      const reqB = pendingReads.shift()!;
+      intercept = false;
+      const tempSession = (await backend.openTextWindowSession!(documentId, null))!.sessionId;
+      const resA = await origRead(tempSession, reqA.startRow, 4000);
+      const resB = await origRead(tempSession, reqB.startRow, 4000);
+      await act(async () => {
+        reqA.resolve(resA);
+        await Promise.resolve();
+      });
+      // Stale reqA must NOT move to 5500.
+      expect(readout).not.toHaveTextContent('Line 5500 of 6000');
+      await act(async () => {
+        reqB.resolve(resB);
+        await Promise.resolve();
+      });
+      await waitFor(() => expect(readout).toHaveTextContent('Line 4800 of 6000'));
+      await segmentWith('Line 4800: navigation sequence target');
+
+      // 3. Failure -> Retry: fail Go To 200 (far from 4800 window), verify pending cleared, then retry Go To 200.
+      intercept = true;
+      fireEvent.change(goToInput, { target: { value: '200' } });
+      fireEvent.keyDown(goToInput, { key: 'Enter', code: 'Enter' });
+      await waitFor(() => expect(pendingReads).toHaveLength(1));
+      const failedReq = pendingReads.shift()!;
+      await act(async () => {
+        failedReq.reject(new Error('transient io failure'));
+        await Promise.resolve();
+      });
+      expect(readout).toHaveTextContent('Line 4800 of 6000');
+
+      intercept = false;
+      fireEvent.change(goToInput, { target: { value: '200' } });
+      fireEvent.keyDown(goToInput, { key: 'Enter', code: 'Enter' });
+      await waitFor(() => expect(readout).toHaveTextContent('Line 200 of 6000'));
+      await segmentWith('Line 200: navigation sequence target');
+
+      // Unmount flushes the saved cursor anchor matching the final jump (Line 200, lineIndex 199).
+      // 4. Stalled percentage offset resolution (far) -> in-window Go To 100 (near) must stay at 100.
+      const origResolve = backend.resolveTextWindowOffset!.bind(backend);
+      let resolveDelayedOffset: ((pos: Awaited<ReturnType<typeof origResolve>>) => void) | null =
+        null;
+      vi.spyOn(backend, 'resolveTextWindowOffset').mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveDelayedOffset = resolve;
+          }),
+      );
+      fireEvent.change(goToInput, { target: { value: '90%' } });
+      fireEvent.keyDown(goToInput, { key: 'Enter', code: 'Enter' });
+      await waitFor(() => expect(resolveDelayedOffset).not.toBeNull());
+
+      fireEvent.change(goToInput, { target: { value: '100' } });
+      fireEvent.keyDown(goToInput, { key: 'Enter', code: 'Enter' });
+      await waitFor(() => expect(readout).toHaveTextContent('Line 100 of 6000'));
+      await segmentWith('Line 100: navigation sequence target');
+
+      const realPos = await origResolve(
+        (await backend.openTextWindowSession!(documentId, null))!.sessionId,
+        Math.floor(bytes.length * 0.9),
+      );
+      await act(async () => {
+        resolveDelayedOffset!(realPos);
+        await Promise.resolve();
+      });
+      expect(readout).toHaveTextContent('Line 100 of 6000');
+
+      view.unmount();
+      await waitFor(() => {
+        const doc = store.getState().documents.find((d) => d.id === documentId);
+        expect(doc?.lastCursorAnchor).toEqual(
+          expect.objectContaining({ format: 'txt', lineIndex: 99 }),
+        );
+      });
     });
   });
 });

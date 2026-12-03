@@ -1,0 +1,289 @@
+[
+  {
+    "name": "leading-bom-and-unicode-whitespace",
+    "sourceHex": "efbbbf666f6fefbbbf6261720a666f6fc2856261720a666f6fc2a06261720a6c65616420efbbbf20666f6fe280836261720a",
+    "queries": [
+      {
+        "query": "foo bar",
+        "caseSensitive": false,
+        "wholeWord": false,
+        "matchDiacritics": false,
+        "expected": [
+          { "lineIndex": 0, "startByteOffset": 3, "endByteOffset": 12 },
+          { "lineIndex": 2, "startByteOffset": 22, "endByteOffset": 30 },
+          { "lineIndex": 3, "startByteOffset": 40, "endByteOffset": 49 }
+        ]
+      },
+      {
+        "query": "\uFEFFfoo\u00A0bar\uFEFF",
+        "caseSensitive": false,
+        "wholeWord": false,
+        "matchDiacritics": false,
+        "expected": [
+          { "lineIndex": 0, "startByteOffset": 3, "endByteOffset": 12 },
+          { "lineIndex": 2, "startByteOffset": 22, "endByteOffset": 30 },
+          { "lineIndex": 3, "startByteOffset": 40, "endByteOffset": 49 }
+        ]
+      },
+      {
+        "query": "foo\u0085bar",
+        "caseSensitive": false,
+        "wholeWord": false,
+        "matchDiacritics": false,
+        "expected": [{ "lineIndex": 1, "startByteOffset": 13, "endByteOffset": 21 }]
+      },
+      {
+        "query": "\u0085",
+        "caseSensitive": false,
+        "wholeWord": false,
+        "matchDiacritics": false,
+        "expected": [{ "lineIndex": 1, "startByteOffset": 16, "endByteOffset": 18 }]
+      },
+      {
+        "query": "\uFEFF",
+        "caseSensitive": false,
+        "wholeWord": false,
+        "matchDiacritics": false,
+        "expected": []
+      },
+      {
+        "query": "foo",
+        "caseSensitive": false,
+        "wholeWord": true,
+        "matchDiacritics": false,
+        "expected": [
+          { "lineIndex": 0, "startByteOffset": 3, "endByteOffset": 6 },
+          { "lineIndex": 1, "startByteOffset": 13, "endByteOffset": 16 },
+          { "lineIndex": 2, "startByteOffset": 22, "endByteOffset": 25 },
+          { "lineIndex": 3, "startByteOffset": 40, "endByteOffset": 43 }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "diacritics-hyphens-and-line-breaks",
+    "sourceHex": "636166c3a920616e642063616665cc8120616e6420696e7465722d0a6e6174696f6e616c20616e6420636fc2ad0a6f7065726174652e0a",
+    "queries": [
+      {
+        "query": "cafe",
+        "caseSensitive": false,
+        "wholeWord": true,
+        "matchDiacritics": false,
+        "expected": [
+          { "lineIndex": 0, "startByteOffset": 0, "endByteOffset": 5 },
+          { "lineIndex": 0, "startByteOffset": 10, "endByteOffset": 16 }
+        ]
+      },
+      {
+        "query": "cafe",
+        "caseSensitive": false,
+        "wholeWord": true,
+        "matchDiacritics": true,
+        "expected": []
+      },
+      {
+        "query": "café",
+        "caseSensitive": false,
+        "wholeWord": true,
+        "matchDiacritics": true,
+        "expected": [
+          { "lineIndex": 0, "startByteOffset": 0, "endByteOffset": 5 },
+          { "lineIndex": 0, "startByteOffset": 10, "endByteOffset": 16 }
+        ]
+      },
+      {
+        "query": "international",
+        "caseSensitive": false,
+        "wholeWord": true,
+        "matchDiacritics": false,
+        "expected": [{ "lineIndex": 0, "startByteOffset": 21, "endByteOffset": 36 }]
+      },
+      {
+        "query": "cooperate",
+        "caseSensitive": false,
+        "wholeWord": true,
+        "matchDiacritics": false,
+        "expected": [{ "lineIndex": 1, "startByteOffset": 41, "endByteOffset": 53 }]
+      }
+    ]
+  },
+  {
+    "name": "whole-word-combining-marks-and-uncomposed-diacritics",
+    "sourceHex": "d791d6b00ad7910a78cc810a636166c3a920616e642063616665cc810a",
+    "queries": [
+      {
+        "query": "\u05D1",
+        "caseSensitive": false,
+        "wholeWord": true,
+        "matchDiacritics": true,
+        "expected": [
+          { "lineIndex": 0, "startByteOffset": 0, "endByteOffset": 2 },
+          { "lineIndex": 1, "startByteOffset": 5, "endByteOffset": 7 }
+        ]
+      },
+      {
+        "query": "\u05D1",
+        "caseSensitive": false,
+        "wholeWord": true,
+        "matchDiacritics": false,
+        "expected": [
+          { "lineIndex": 0, "startByteOffset": 0, "endByteOffset": 4 },
+          { "lineIndex": 1, "startByteOffset": 5, "endByteOffset": 7 }
+        ]
+      },
+      {
+        "query": "x",
+        "caseSensitive": false,
+        "wholeWord": true,
+        "matchDiacritics": true,
+        "expected": [{ "lineIndex": 2, "startByteOffset": 8, "endByteOffset": 9 }]
+      },
+      {
+        "query": "x",
+        "caseSensitive": false,
+        "wholeWord": true,
+        "matchDiacritics": false,
+        "expected": [{ "lineIndex": 2, "startByteOffset": 8, "endByteOffset": 11 }]
+      },
+      {
+        "query": "x\u0301",
+        "caseSensitive": false,
+        "wholeWord": true,
+        "matchDiacritics": true,
+        "expected": [{ "lineIndex": 2, "startByteOffset": 8, "endByteOffset": 11 }]
+      },
+      {
+        "query": "café",
+        "caseSensitive": false,
+        "wholeWord": true,
+        "matchDiacritics": true,
+        "expected": [
+          { "lineIndex": 3, "startByteOffset": 12, "endByteOffset": 17 },
+          { "lineIndex": 3, "startByteOffset": 22, "endByteOffset": 28 }
+        ]
+      },
+      {
+        "query": "cafe",
+        "caseSensitive": false,
+        "wholeWord": true,
+        "matchDiacritics": false,
+        "expected": [
+          { "lineIndex": 3, "startByteOffset": 12, "endByteOffset": 17 },
+          { "lineIndex": 3, "startByteOffset": 22, "endByteOffset": 28 }
+        ]
+      },
+      {
+        "query": "cafe",
+        "caseSensitive": false,
+        "wholeWord": true,
+        "matchDiacritics": true,
+        "expected": []
+      }
+    ]
+  },
+  {
+    "name": "greek-final-sigma",
+    "sourceHex": "ce9ace8ccea3ce9cce9fcea30acebacf8ccf83cebccebfcf820ace9acf8ccf83cebccebfcf820ace9ace8ccea3ce9cce9fcea32c20ce9ace8ccea3ce9cce9fcea32e20ce9ace8ccea3ce9cce9fcea32ece9120cea3ce9120cea30a",
+    "queries": [
+      {
+        "query": "κόσμος",
+        "caseSensitive": false,
+        "wholeWord": false,
+        "matchDiacritics": false,
+        "expected": [
+          { "lineIndex": 0, "startByteOffset": 0, "endByteOffset": 12 },
+          { "lineIndex": 1, "startByteOffset": 13, "endByteOffset": 25 },
+          { "lineIndex": 2, "startByteOffset": 26, "endByteOffset": 38 },
+          { "lineIndex": 3, "startByteOffset": 39, "endByteOffset": 51 },
+          { "lineIndex": 3, "startByteOffset": 53, "endByteOffset": 65 }
+        ]
+      },
+      {
+        "query": "ΚΌΣΜΟΣ",
+        "caseSensitive": false,
+        "wholeWord": false,
+        "matchDiacritics": false,
+        "expected": [
+          { "lineIndex": 0, "startByteOffset": 0, "endByteOffset": 12 },
+          { "lineIndex": 1, "startByteOffset": 13, "endByteOffset": 25 },
+          { "lineIndex": 2, "startByteOffset": 26, "endByteOffset": 38 },
+          { "lineIndex": 3, "startByteOffset": 39, "endByteOffset": 51 },
+          { "lineIndex": 3, "startByteOffset": 53, "endByteOffset": 65 }
+        ]
+      },
+      {
+        "query": "κόσμοσ.α",
+        "caseSensitive": false,
+        "wholeWord": false,
+        "matchDiacritics": false,
+        "expected": [{ "lineIndex": 3, "startByteOffset": 67, "endByteOffset": 82 }]
+      },
+      {
+        "query": "σα",
+        "caseSensitive": false,
+        "wholeWord": true,
+        "matchDiacritics": false,
+        "expected": [{ "lineIndex": 3, "startByteOffset": 83, "endByteOffset": 87 }]
+      },
+      {
+        "query": "σ",
+        "caseSensitive": false,
+        "wholeWord": true,
+        "matchDiacritics": false,
+        "expected": [{ "lineIndex": 3, "startByteOffset": 88, "endByteOffset": 90 }]
+      }
+    ]
+  },
+  {
+    "name": "vietnamese-nfc-canonical-ordering",
+    "sourceHex": "61cc82cca30a61cca3cc820ae1baad0ac3a2cca30ae1baa1cc820a",
+    "queries": [
+      {
+        "query": "ậ",
+        "caseSensitive": false,
+        "wholeWord": true,
+        "matchDiacritics": true,
+        "expected": [
+          { "lineIndex": 0, "startByteOffset": 0, "endByteOffset": 5 },
+          { "lineIndex": 1, "startByteOffset": 6, "endByteOffset": 11 },
+          { "lineIndex": 2, "startByteOffset": 12, "endByteOffset": 15 },
+          { "lineIndex": 3, "startByteOffset": 16, "endByteOffset": 20 },
+          { "lineIndex": 4, "startByteOffset": 21, "endByteOffset": 26 }
+        ]
+      },
+      {
+        "query": "a\u0302\u0323",
+        "caseSensitive": false,
+        "wholeWord": true,
+        "matchDiacritics": true,
+        "expected": [
+          { "lineIndex": 0, "startByteOffset": 0, "endByteOffset": 5 },
+          { "lineIndex": 1, "startByteOffset": 6, "endByteOffset": 11 },
+          { "lineIndex": 2, "startByteOffset": 12, "endByteOffset": 15 },
+          { "lineIndex": 3, "startByteOffset": 16, "endByteOffset": 20 },
+          { "lineIndex": 4, "startByteOffset": 21, "endByteOffset": 26 }
+        ]
+      },
+      {
+        "query": "a",
+        "caseSensitive": false,
+        "wholeWord": true,
+        "matchDiacritics": false,
+        "expected": [
+          { "lineIndex": 0, "startByteOffset": 0, "endByteOffset": 5 },
+          { "lineIndex": 1, "startByteOffset": 6, "endByteOffset": 11 },
+          { "lineIndex": 2, "startByteOffset": 12, "endByteOffset": 15 },
+          { "lineIndex": 3, "startByteOffset": 16, "endByteOffset": 20 },
+          { "lineIndex": 4, "startByteOffset": 21, "endByteOffset": 26 }
+        ]
+      },
+      {
+        "query": "a",
+        "caseSensitive": false,
+        "wholeWord": true,
+        "matchDiacritics": true,
+        "expected": []
+      }
+    ]
+  }
+]

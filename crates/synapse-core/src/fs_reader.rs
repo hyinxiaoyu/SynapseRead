@@ -216,6 +216,27 @@ struct Utf8LossyStream {
 
 impl StreamDecoder for Utf8LossyStream {
     fn decode(&mut self, input: &[u8], is_last: bool) -> DecodedText {
+        if self.pending.is_empty() {
+            let valid_len = if is_last {
+                input.len()
+            } else {
+                incomplete_tail_start(input)
+            };
+            if valid_len < input.len() {
+                self.pending.extend_from_slice(&input[valid_len..]);
+            }
+            let slice = &input[..valid_len];
+            if let Ok(valid) = std::str::from_utf8(slice) {
+                return DecodedText {
+                    text: valid.to_owned(),
+                    consumed_bytes: slice.len(),
+                    had_replacements: false,
+                    source_spans: Vec::new(),
+                };
+            }
+            return decode_lossy_slice(slice);
+        }
+
         let mut bytes = std::mem::take(&mut self.pending);
         bytes.extend_from_slice(input);
 
@@ -224,27 +245,40 @@ impl StreamDecoder for Utf8LossyStream {
             self.pending = bytes.split_off(held_from);
         }
 
-        // Equivalent to `String::from_utf8_lossy`, which walks the same chunks,
-        // but this keeps what each replacement stood for.
-        let mut text = String::with_capacity(bytes.len());
-        let mut source_spans = Vec::new();
-        for chunk in bytes.utf8_chunks() {
-            text.push_str(chunk.valid());
-            if !chunk.invalid().is_empty() {
-                source_spans.push(SourceSpan {
-                    text_offset: text.len(),
-                    text_len: char::REPLACEMENT_CHARACTER.len_utf8(),
-                    source_len: chunk.invalid().len(),
-                });
-                text.push(char::REPLACEMENT_CHARACTER);
-            }
+        let consumed_bytes = bytes.len();
+        match String::from_utf8(bytes) {
+            Ok(text) => DecodedText {
+                text,
+                consumed_bytes,
+                had_replacements: false,
+                source_spans: Vec::new(),
+            },
+            Err(err) => decode_lossy_slice(err.as_bytes()),
         }
-        DecodedText {
-            text,
-            consumed_bytes: bytes.len(),
-            had_replacements: !source_spans.is_empty(),
-            source_spans,
+    }
+}
+
+fn decode_lossy_slice(bytes: &[u8]) -> DecodedText {
+    // Equivalent to `String::from_utf8_lossy`, which walks the same chunks,
+    // but this keeps what each replacement stood for.
+    let mut text = String::with_capacity(bytes.len());
+    let mut source_spans = Vec::new();
+    for chunk in bytes.utf8_chunks() {
+        text.push_str(chunk.valid());
+        if !chunk.invalid().is_empty() {
+            source_spans.push(SourceSpan {
+                text_offset: text.len(),
+                text_len: char::REPLACEMENT_CHARACTER.len_utf8(),
+                source_len: chunk.invalid().len(),
+            });
+            text.push(char::REPLACEMENT_CHARACTER);
         }
+    }
+    DecodedText {
+        text,
+        consumed_bytes: bytes.len(),
+        had_replacements: !source_spans.is_empty(),
+        source_spans,
     }
 }
 
@@ -403,6 +437,7 @@ where
     }
     let chunk_bytes = chunk_bytes.max(4);
     let mut buffer = vec![0_u8; chunk_bytes];
+    let mut next = vec![0_u8; chunk_bytes];
     let mut filled = read_full(&mut reader, &mut buffer)?;
     let service = registry.resolve(requested_encoding, &buffer[..filled])?;
     let encoding = service.label();
@@ -419,7 +454,6 @@ where
         }
         // The chunk is the last one only once a further read comes back empty,
         // so read ahead rather than guessing from a short read.
-        let mut next = vec![0_u8; chunk_bytes];
         let next_filled = if filled == chunk_bytes {
             read_full(&mut reader, &mut next)?
         } else {
@@ -481,7 +515,7 @@ where
         if is_last || cancelled.load(Ordering::Acquire) {
             return Ok(seq);
         }
-        buffer = next;
+        std::mem::swap(&mut buffer, &mut next);
         filled = next_filled;
     }
 }

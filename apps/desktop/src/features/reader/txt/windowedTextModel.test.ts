@@ -110,4 +110,56 @@ describe('WindowedTxtModel', () => {
       endUnit: 1001 * WINDOW_ROW_UNIT_SLOT + 12,
     });
   });
+
+  it('distinguishes clipped painting rangeFor from fullRangeFor across window boundaries and joins virtual splits without newlines', () => {
+    const model = new WindowedTxtModel(info, 1, [
+      {
+        rowIndex: 1,
+        lineIndex: 1,
+        startByteOffset: 10,
+        endByteOffset: 16,
+        text: 'world',
+        hadReplacements: false,
+        sourceSpans: [],
+      },
+      {
+        rowIndex: 2,
+        lineIndex: 2,
+        startByteOffset: 16,
+        endByteOffset: 22,
+        text: 'part1',
+        hadReplacements: false,
+        sourceSpans: [],
+      },
+      {
+        rowIndex: 3,
+        lineIndex: 2, // Same lineIndex: virtual split of one long line.
+        startByteOffset: 22,
+        endByteOffset: 28,
+        text: 'part2',
+        hadReplacements: false,
+        sourceSpans: [],
+      },
+    ]);
+
+    const crossBoundary = {
+      format: 'txt' as const,
+      startByteOffset: 4, // Starts in row 0 ("Hello\n") before this window.
+      endByteOffset: 15, // Ends inside row 1 ("world").
+      lineIndex: 0,
+    };
+    // Painting still clips to the visible portion in the window.
+    expect(model.rangeFor(crossBoundary)).toEqual({
+      startUnit: WINDOW_ROW_UNIT_SLOT,
+      endUnit: WINDOW_ROW_UNIT_SLOT + 5,
+    });
+    // Verification requires full coverage, so coversAnchor/fullRangeFor return false/null.
+    expect(model.coversAnchor(crossBoundary)).toBe(false);
+    expect(model.fullRangeFor(crossBoundary)).toBeNull();
+
+    // Virtual split rows share lineIndex so slice joins them with '' instead of '\n'.
+    expect(model.slice(2 * WINDOW_ROW_UNIT_SLOT + 1, 3 * WINDOW_ROW_UNIT_SLOT + 4)).toBe(
+      'art1part',
+    );
+  });
 });

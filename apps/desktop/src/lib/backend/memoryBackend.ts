@@ -282,8 +282,29 @@ export function createMemoryBackendWithPreview({
   const captures = new Map<string, string>();
   const textWindowSessions = new Map<
     string,
-    { model: TxtTextModel; totalBytes: number; hasBom: boolean }
+    {
+      filePath: string;
+      versionHash: string;
+      model: TxtTextModel;
+      totalBytes: number;
+      hasBom: boolean;
+    }
   >();
+
+  const requireWindowSession = async (sessionId: string) => {
+    const session = textWindowSessions.get(sessionId);
+    if (!session) throw fail('not_found', `text_window_session not found: ${sessionId}`);
+    let currentBytes: Uint8Array;
+    try {
+      currentBytes = await readFile(session.filePath);
+    } catch {
+      throw fail('source_changed', 'source file is missing or was replaced');
+    }
+    if (hashBytes(currentBytes) !== session.versionHash) {
+      throw fail('source_changed', 'source file changed since text session was indexed');
+    }
+    return session;
+  };
   /** Deleted this session, with the cards that cited them, until restored. */
   const deletedAnnotations = new Map<string, { annotation: Annotation; cardIds: string[] }>();
   /** Deleted cards this session, with nodes, edges, and re-rooted children, until restored. */
@@ -1616,6 +1637,13 @@ export function createMemoryBackendWithPreview({
       if (encoding !== null && !/^\s*utf-?8\s*$/i.test(encoding)) {
         throw fail('unsupported_encoding', `unsupported text encoding: ${encoding}`);
       }
+      const versionHash = hashBytes(bytes);
+      if (
+        document.fileHash !== versionHash &&
+        document.fileHash !== `memory:${document.filePath}`
+      ) {
+        throw fail('source_changed', 'source file hash does not match registered document');
+      }
 
       const model = new TxtTextModel();
       await streamUtf8Lossy(bytes, chunkBytes, (chunk) => model.append(chunk), signal);
@@ -1624,7 +1652,13 @@ export function createMemoryBackendWithPreview({
       const hasBom =
         bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
       const sessionId = `mem-txt-win-${crypto.randomUUID()}`;
-      textWindowSessions.set(sessionId, { model, totalBytes: bytes.length, hasBom });
+      textWindowSessions.set(sessionId, {
+        filePath: document.filePath,
+        versionHash,
+        model,
+        totalBytes: bytes.length,
+        hasBom,
+      });
 
       const lastRow = Math.max(model.rowCount - 1, 0);
       const lastLine = model.cursorAnchorForRow(lastRow)?.lineIndex ?? 0;
@@ -1646,83 +1680,55 @@ export function createMemoryBackendWithPreview({
     },
 
     async readTextWindow(sessionId, startRow, rowCount) {
-      const session = textWindowSessions.get(sessionId);
-      if (!session) throw fail('not_found', `text_window_session not found: ${sessionId}`);
+      const session = await requireWindowSession(sessionId);
       const { model, hasBom } = session;
       const clampedStart = Math.max(0, Math.min(startRow, model.rowCount));
       const endRow = Math.min(clampedStart + Math.max(0, rowCount), model.rowCount);
       const rows: TextWindowRow[] = [];
       const encoder = new TextEncoder();
 
-      if (!model.hadReplacements) {
-        let curByte =
-          clampedStart === 0
-            ? hasBom
-              ? 3
-              : 0
-            : model.sourceOffsetAt(model.rowStart(clampedStart));
-        let curLine =
-          clampedStart === 0 ? 0 : (model.cursorAnchorForRow(clampedStart)?.lineIndex ?? 0);
-
-        for (let rowIndex = clampedStart; rowIndex < endRow; rowIndex += 1) {
-          const startUnit = model.rowStart(rowIndex);
-          const nextRowUnit = model.rowStart(rowIndex + 1);
-          const raw = model.slice(startUnit, nextRowUnit);
-          const hasNewline = raw.endsWith('\n');
-          const text = hasNewline ? raw.slice(0, raw.endsWith('\r\n') ? -2 : -1) : raw;
-          const rawUtf8Len = encoder.encode(raw).length;
-          const startByteOffset = rowIndex === 0 && hasBom ? 0 : curByte;
-          const endByteOffset = curByte + rawUtf8Len;
-          const lineIndex = nextRowUnit > startUnit ? curLine : Math.max(0, curLine - 1);
-          const sourceSpans: SourceSpan[] = [];
-          if (rowIndex === 0 && hasBom) {
-            sourceSpans.push({ textOffset: 0, textLen: 0, sourceLen: 3 });
-          }
-          rows.push({
-            rowIndex,
-            lineIndex,
-            startByteOffset,
-            endByteOffset,
-            text,
-            hadReplacements: false,
-            sourceSpans,
-          });
-          curByte = endByteOffset;
-          if (hasNewline) curLine += 1;
-        }
-        return { startRow: clampedStart, totalRows: model.rowCount, rows };
-      }
+      let curByte =
+        clampedStart === 0 ? (hasBom ? 3 : 0) : model.sourceOffsetAt(model.rowStart(clampedStart));
+      let curLine =
+        clampedStart === 0 ? 0 : (model.cursorAnchorForRow(clampedStart)?.lineIndex ?? 0);
 
       for (let rowIndex = clampedStart; rowIndex < endRow; rowIndex += 1) {
         const startUnit = model.rowStart(rowIndex);
         const nextRowUnit = model.rowStart(rowIndex + 1);
-        const text = model.rowText(rowIndex);
-        const startByteOffset = rowIndex === 0 && hasBom ? 0 : model.sourceOffsetAt(startUnit);
-        const endByteOffset = model.sourceOffsetAt(nextRowUnit);
-        const lineIndex =
-          model.cursorAnchorForRow(rowIndex)?.lineIndex ??
-          (rowIndex === 0 ? 0 : (rows[rows.length - 1]?.lineIndex ?? 0));
+        const raw = model.slice(startUnit, nextRowUnit);
+        const hasNewline = raw.endsWith('\n');
+        const text = hasNewline ? raw.slice(0, raw.endsWith('\r\n') ? -2 : -1) : raw;
+        const startByteOffset = rowIndex === 0 && hasBom ? 0 : curByte;
+        const lineIndex = nextRowUnit > startUnit ? curLine : Math.max(0, curLine - 1);
         const sourceSpans: SourceSpan[] = [];
         let rowHadReplacements = false;
         if (rowIndex === 0 && hasBom) {
           sourceSpans.push({ textOffset: 0, textLen: 0, sourceLen: 3 });
         }
-        let utf8Offset = 0;
-        let unitPos = 0;
-        while (unitPos < text.length) {
-          const cp = text.codePointAt(unitPos) ?? 0;
-          const unitLen = cp > 0xffff ? 2 : 1;
-          const ch = text.slice(unitPos, unitPos + unitLen);
-          const chUtf8 = encoder.encode(ch).length;
-          const b0 = model.sourceOffsetAt(startUnit + unitPos);
-          const b1 = model.sourceOffsetAt(startUnit + unitPos + unitLen);
-          const srcLen = b1 - b0;
-          if (srcLen !== chUtf8) {
-            sourceSpans.push({ textOffset: utf8Offset, textLen: chUtf8, sourceLen: srcLen });
-            rowHadReplacements = true;
+        let endByteOffset: number;
+        if (!model.hadReplacements || !text.includes('\uFFFD')) {
+          endByteOffset = curByte + encoder.encode(raw).length;
+        } else {
+          endByteOffset = model.sourceOffsetAt(nextRowUnit);
+          let utf8Offset = 0;
+          let unitPos = 0;
+          while (unitPos < text.length) {
+            const cp = text.codePointAt(unitPos) ?? 0;
+            const unitLen = cp > 0xffff ? 2 : 1;
+            const ch = text.slice(unitPos, unitPos + unitLen);
+            const chUtf8 = encoder.encode(ch).length;
+            if (ch === '\uFFFD') {
+              const b0 = model.sourceOffsetAt(startUnit + unitPos);
+              const b1 = model.sourceOffsetAt(startUnit + unitPos + unitLen);
+              const srcLen = b1 - b0;
+              if (srcLen !== chUtf8) {
+                sourceSpans.push({ textOffset: utf8Offset, textLen: chUtf8, sourceLen: srcLen });
+                rowHadReplacements = true;
+              }
+            }
+            utf8Offset += chUtf8;
+            unitPos += unitLen;
           }
-          utf8Offset += chUtf8;
-          unitPos += unitLen;
         }
         rows.push({
           rowIndex,
@@ -1733,13 +1739,14 @@ export function createMemoryBackendWithPreview({
           hadReplacements: rowHadReplacements,
           sourceSpans,
         });
+        curByte = endByteOffset;
+        if (hasNewline) curLine += 1;
       }
       return { startRow: clampedStart, totalRows: model.rowCount, rows };
     },
 
     async resolveTextWindowOffset(sessionId, byteOffset) {
-      const session = textWindowSessions.get(sessionId);
-      if (!session) throw fail('not_found', `text_window_session not found: ${sessionId}`);
+      const session = await requireWindowSession(sessionId);
       const { model } = session;
       const clamped = Math.max(0, Math.min(byteOffset, model.loadedBytes));
       const unit = model.unitAtSourceOffset(clamped, 'down') ?? 0;
@@ -1754,9 +1761,22 @@ export function createMemoryBackendWithPreview({
     },
 
     async readTextWindowSlice(sessionId, startByte, endByte) {
-      const session = textWindowSessions.get(sessionId);
-      if (!session) throw fail('not_found', `text_window_session not found: ${sessionId}`);
-      const { model } = session;
+      const session = await requireWindowSession(sessionId);
+      const { model, totalBytes } = session;
+      if (startByte > endByte || endByte > totalBytes) {
+        throw fail(
+          'invalid_anchor',
+          `byte slice ${startByte}..${endByte} is out of bounds (total ${totalBytes})`,
+        );
+      }
+      const requested = endByte - startByte;
+      if (requested > 64 * 1024) {
+        throw fail(
+          'text_slice_limit_exceeded',
+          `requested text slice (${requested} bytes) exceeds maximum (${64 * 1024} bytes)`,
+        );
+      }
+      if (requested === 0) return '';
       const startUnit = model.unitAtSourceOffset(startByte, 'down');
       const endUnit = model.unitAtSourceOffset(endByte, 'up');
       if (startUnit === null || endUnit === null || endUnit <= startUnit) return '';
@@ -1764,14 +1784,13 @@ export function createMemoryBackendWithPreview({
     },
 
     async searchTextWindow(sessionId, query, options, signal) {
-      const session = textWindowSessions.get(sessionId);
-      if (!session) throw fail('not_found', `text_window_session not found: ${sessionId}`);
+      const session = await requireWindowSession(sessionId);
       if (signal?.aborted) return { matches: [], truncated: false };
       const limit = options.maxMatches ?? 2000;
       const all = session.model.search(query, {
         caseSensitive: options.caseSensitive,
         wholeWord: options.wholeWord,
-        matchDiacritics: true,
+        matchDiacritics: options.matchDiacritics,
       });
       const truncated = all.length > limit;
       return {

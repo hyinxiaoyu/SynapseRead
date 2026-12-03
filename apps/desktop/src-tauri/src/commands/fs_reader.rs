@@ -64,11 +64,14 @@ pub async fn open_text_window_session(
     let decoders = Arc::clone(&state.decoders);
     let sessions = Arc::clone(&state.text_windows);
     let ticket = state.streams.register(stream_id.as_deref());
-    let path = state.database()?.document_path(&document_id)?;
+    let doc = state.database()?.get_document(&document_id)?;
+    let path = std::path::PathBuf::from(doc.file_path);
+    let expected_hash = doc.file_hash;
     let info = tauri::async_runtime::spawn_blocking(move || {
-        sessions.open_session(
+        sessions.open_session_with_expected_hash(
             &path,
             encoding.as_deref(),
+            Some(&expected_hash),
             &decoders,
             LARGE_TEXT_THRESHOLD_BYTES,
             ticket.flag(),
@@ -129,12 +132,15 @@ pub async fn read_text_window_slice(
     Ok(slice)
 }
 
+// Tauri maps each named JS IPC argument separately onto command parameters.
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn search_text_window(
     session_id: String,
     query: String,
     case_sensitive: bool,
     whole_word: bool,
+    match_diacritics: Option<bool>,
     max_matches: Option<usize>,
     search_id: Option<String>,
     state: State<'_, AppState>,
@@ -153,6 +159,7 @@ pub async fn search_text_window(
             TextWindowSearchOptions {
                 case_sensitive,
                 whole_word,
+                match_diacritics: match_diacritics.unwrap_or(false),
                 max_matches: limit,
             },
             ticket.flag(),

@@ -183,20 +183,22 @@ export class WindowedTxtModel implements TxtReaderModelBase {
     if (endUnit <= startUnit) return '';
     const startRow = this.rowAtUnit(startUnit);
     const endRow = this.rowAtUnit(endUnit);
-    const parts: string[] = [];
+    let result = '';
+    let prevRow: TextWindowRow | null = null;
     for (let r = startRow; r <= endRow; r += 1) {
       const row = this.rowByIndex(r);
       if (!row) continue;
       const rBase = this.rowStart(r);
-      const from = r === startRow ? Math.max(0, startUnit - rBase) : 0;
-      const to = r === endRow ? Math.min(row.text.length, endUnit - rBase) : row.text.length;
-      if (to > from || (r > startRow && r < endRow)) {
-        parts.push(row.text.slice(from, to));
-      } else if (r === endRow && parts.length > 0 && to === 0) {
-        parts.push('');
+      const from = r === startRow ? Math.max(0, Math.min(startUnit - rBase, row.text.length)) : 0;
+      const to =
+        r === endRow ? Math.max(from, Math.min(endUnit - rBase, row.text.length)) : row.text.length;
+      if (prevRow !== null) {
+        result += prevRow.lineIndex === row.lineIndex ? '' : '\n';
       }
+      result += row.text.slice(from, to);
+      prevRow = row;
     }
-    return parts.join('\n');
+    return result;
   }
 
   selectionFor(startUnit: number, endUnit: number): { anchor: TxtAnchor; text: string } | null {
@@ -235,6 +237,17 @@ export class WindowedTxtModel implements TxtReaderModelBase {
       },
       text,
     };
+  }
+
+  coversAnchor(anchor: TxtAnchor): boolean {
+    if (this.rows.length === 0) return false;
+    return (
+      anchor.startByteOffset >= this.windowStartByte && anchor.endByteOffset <= this.windowEndByte
+    );
+  }
+
+  fullRangeFor(anchor: TxtAnchor): { startUnit: number; endUnit: number } | null {
+    return this.coversAnchor(anchor) ? this.rangeFor(anchor) : null;
   }
 
   rangeFor(anchor: TxtAnchor): { startUnit: number; endUnit: number } | null {
