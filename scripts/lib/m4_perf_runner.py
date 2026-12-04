@@ -137,21 +137,98 @@ def read_build_provenance(app_path: Path) -> dict[str, Any] | None:
         return None
 
 
+def detect_binary_archs(app_path: Path) -> tuple[list[str], str]:
+    """Inspect the bundle's Mach-O executable with `lipo -archs` to derive its true target."""
+    info_plist = app_path / "Contents" / "Info.plist"
+    exe_name = run_capture(
+        ["/usr/libexec/PlistBuddy", "-c", "Print :CFBundleExecutable", str(info_plist)]
+    )
+    candidates = []
+    if exe_name:
+        candidates.append(app_path / "Contents" / "MacOS" / exe_name)
+    candidates.append(app_path / "Contents" / "MacOS" / "synapseread-desktop")
+    binary = next((path for path in candidates if path.is_file()), None)
+    if binary is None or not shutil.which("lipo"):
+        return [], "unknown"
+
+    raw = run_capture(["lipo", "-archs", str(binary)])
+    archs = sorted(set(raw.split())) if raw else []
+    has_arm64 = any(arch in ("arm64", "arm64e") for arch in archs)
+    has_x86_64 = "x86_64" in archs
+    if has_arm64 and has_x86_64:
+        return archs, "universal-apple-darwin"
+    if has_arm64:
+        return archs, "aarch64-apple-darwin"
+    if has_x86_64:
+        return archs, "x86_64-apple-darwin"
+    return archs, "unknown"
+
+
+def verify_bundle_signature(app_path: Path) -> tuple[bool, str]:
+    """Verify the bundle's code signature and resource seal (`codesign --verify --deep --strict`)."""
+    if not shutil.which("codesign"):
+        return False, "codesign unavailable"
+    try:
+        proc = subprocess.run(
+            ["codesign", "--verify", "--deep", "--strict", str(app_path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+        return proc.returncode == 0, proc.stderr.strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, str(exc)
+
+
 def evaluate_provenance(
     build: dict[str, Any], checkout: dict[str, Any]
 ) -> tuple[bool | None, list[str]]:
-    """Compare embedded app-bundle build provenance against the current checkout."""
+    """Compare verified app-bundle build provenance against the current checkout and target."""
     warnings: list[str] = []
-    if build.get("provenanceSource") != "bundle-metadata" or build.get("commit") in (
-        None,
-        "",
-        "unknown",
+    requested_target = build.get("requestedTarget")
+    actual_target = build.get("target")
+    if (
+        requested_target
+        and actual_target
+        and actual_target != "unknown"
+        and requested_target != actual_target
     ):
         warnings.append(
-            "App bundle has no embedded Contents/Resources/perf-smoke-build.json metadata; "
-            "the actual build commit is unknown and is NOT assumed to match the workspace checkout."
+            f"Requested --target '{requested_target}' differs from the actual executable target "
+            f"'{actual_target}' (Mach-O archs: {', '.join(build.get('binaryArchs') or [])})."
+        )
+
+    source = build.get("provenanceSource")
+    if source == "bundle-metadata-unverified":
+        detail = build.get("signatureVerifyError") or "codesign --verify --deep --strict failed"
+        warnings.append(
+            f"App bundle contains Contents/Resources/perf-smoke-build.json, but bundle signature / "
+            f"resource seal verification failed ({detail}); build commit, type, and features are "
+            f"marked unknown rather than trusting an unsealed stamp."
         )
         return None, warnings
+
+    if source != "bundle-metadata-verified" or build.get("commit") in (None, "", "unknown"):
+        warnings.append(
+            "App bundle has no verified Contents/Resources/perf-smoke-build.json metadata; "
+            "build commit, build type, and Cargo features are marked unknown (target is derived "
+            "only from the executable Mach-O header, never from --target or workspace checkout)."
+        )
+        return None, warnings
+
+    stamped_target = build.get("stampedTarget")
+    if (
+        stamped_target
+        and actual_target
+        and actual_target != "unknown"
+        and stamped_target != actual_target
+    ):
+        warnings.append(
+            f"Stamped build target '{stamped_target}' disagrees with executable Mach-O target "
+            f"'{actual_target}'; reporting executable Mach-O target."
+        )
 
     matches_commit = build.get("commit") == checkout.get("commit")
     if not matches_commit:
@@ -170,7 +247,7 @@ def evaluate_provenance(
 
 
 def collect_build_metadata(
-    app_path: Path, target: str, *, reused_build: bool = False
+    app_path: Path, requested_target: str | None = None, *, reused_build: bool = False
 ) -> dict[str, Any]:
     info_plist = app_path / "Contents" / "Info.plist"
     app_version = run_capture(
@@ -197,41 +274,55 @@ def collect_build_metadata(
     except (OSError, subprocess.SubprocessError):
         pass
 
+    binary_archs, binary_target = detect_binary_archs(app_path)
+    signature_verified, signature_verify_error = verify_bundle_signature(app_path)
+
     stamped = read_build_provenance(app_path)
-    if stamped is not None:
+    stamped_target: str | None = None
+    if stamped is not None and signature_verified:
         build_commit = str(stamped.get("commit") or "unknown")
         build_short = str(stamped.get("shortCommit") or "unknown")
         build_branch = str(stamped.get("branch") or "unknown")
         build_dirty = stamped.get("dirty") if isinstance(stamped.get("dirty"), bool) else None
         built_at_utc = str(stamped.get("builtAtUtc")) if stamped.get("builtAtUtc") else None
-        build_target = str(stamped.get("target") or target)
-        build_type = str(stamped.get("buildType") or "release-packaged-app")
-        raw_features = stamped.get("cargoFeatures")
-        cargo_features = (
-            [str(f) for f in raw_features]
-            if isinstance(raw_features, list)
-            else ["perf-smoke"]
+        raw_stamped_target = stamped.get("target")
+        stamped_target = str(raw_stamped_target) if raw_stamped_target else None
+        # Prefer the executable's actual Mach-O architecture over any caller argument.
+        build_target = (
+            binary_target if binary_target != "unknown" else (stamped_target or "unknown")
         )
-        provenance_source = "bundle-metadata"
+        build_type = str(stamped.get("buildType") or "unknown")
+        raw_features = stamped.get("cargoFeatures")
+        cargo_features: list[str] | None = (
+            [str(f) for f in raw_features] if isinstance(raw_features, list) else None
+        )
+        provenance_source = "bundle-metadata-verified"
     else:
         build_commit = "unknown"
         build_short = "unknown"
         build_branch = "unknown"
         build_dirty = None
         built_at_utc = None
-        build_target = target
-        build_type = "release-packaged-app"
-        cargo_features = ["perf-smoke"]
-        provenance_source = "unknown"
+        build_target = binary_target
+        build_type = "unknown"
+        cargo_features = None
+        provenance_source = (
+            "bundle-metadata-unverified" if stamped is not None else "unknown"
+        )
 
     return {
         "buildType": build_type,
         "cargoFeatures": cargo_features,
         "target": build_target,
+        "binaryArchs": binary_archs,
+        "requestedTarget": requested_target,
+        "stampedTarget": stamped_target,
         "appVersion": app_version or "unknown",
         "bundleIdentifier": bundle_id or "unknown",
         "appPath": str(app_path),
         "codesignSummary": codesign_summary or "unknown",
+        "signatureVerified": signature_verified,
+        "signatureVerifyError": signature_verify_error or None,
         "reusedBuild": reused_build,
         "provenanceSource": provenance_source,
         "commit": build_commit,
@@ -586,13 +677,22 @@ def render_markdown_summary(bundle: dict[str, Any]) -> str:
         f"(`{checkout.get('commit', 'unknown')}`, branch `{checkout.get('branch', 'unknown')}`, "
         f"dirty=`{str(checkout.get('dirty')).lower()}`)"
     )
+    features_raw = build.get("cargoFeatures")
+    features_str = ", ".join(features_raw) if isinstance(features_raw, list) and features_raw else "unknown"
+    archs_raw = build.get("binaryArchs")
+    archs_str = ", ".join(archs_raw) if isinstance(archs_raw, list) and archs_raw else "unknown"
+    sig_verified = (
+        str(build["signatureVerified"]).lower()
+        if isinstance(build.get("signatureVerified"), bool)
+        else "unknown"
+    )
     lines = [
         "# M4 Large-File WKWebView Performance Smoke Report",
         "",
         f"- **Timestamp (UTC):** `{bundle['timestampUtc']}`",
         build_commit_line,
         checkout_line,
-        f"- **Build:** `{build['buildType']}` (`{build['target']}`, features=`{', '.join(build['cargoFeatures'])}`, v`{build['appVersion']}`)",
+        f"- **Build:** `{build['buildType']}` (target=`{build['target']}`, binaryArchs=`{archs_str}`, features=`{features_str}`, v`{build['appVersion']}`, signatureVerified=`{sig_verified}`)",
         f"- **Hardware / OS:** `{host['cpu']}` (`{host['arch']}`, `{host['memoryGiB']} GiB RAM`), macOS `{host['macosVersion']}` (`{host['macosBuild']}`), WebKit `{host['webkitBundleVersion']}`",
     ]
 

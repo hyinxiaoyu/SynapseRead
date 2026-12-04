@@ -94,9 +94,9 @@ assert pdf_bytes.count(manifest["pdf"]["jumpExpectText"].encode("ascii")) == 1
 PY
 pass "Fixture generator determinism, SHA-256 cache validation, and marker verification"
 
-# 2. Python runner helper unit tests (parsers, bundle provenance vs checkout, markdown summary).
+# 2. Python runner helper unit tests (parsers, Mach-O arch + seal verification, markdown summary).
 python3 -B - "$SCRIPT_DIR/lib" "$FIX_DIR" "$TMP_ROOT" "$REPO_ROOT" <<'PY'
-import json, pathlib, sys
+import json, pathlib, shutil, subprocess, sys
 sys.path.insert(0, sys.argv[1])
 import m4_perf_runner as runner
 
@@ -136,16 +136,69 @@ assert len(cfg["queries"]) == 2
 assert cfg["queries"][1]["kind"] == "high-hit"
 assert meta["pageCount"] == 20
 
-# Stamped bundle provenance must be reported independently from workspace checkout.
+
+def make_mock_app(app_path: pathlib.Path, *, with_binary: bool = True) -> None:
+    (app_path / "Contents" / "MacOS").mkdir(parents=True, exist_ok=True)
+    (app_path / "Contents" / "Resources").mkdir(parents=True, exist_ok=True)
+    (app_path / "Contents" / "Info.plist").write_text(
+        """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleExecutable</key><string>synapseread-desktop</string>
+  <key>CFBundleIdentifier</key><string>app.synapseread.desktop</string>
+  <key>CFBundleShortVersionString</key><string>1.0.0</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+</dict></plist>
+""",
+        encoding="utf-8",
+    )
+    if with_binary:
+        dst = app_path / "Contents" / "MacOS" / "synapseread-desktop"
+        shutil.copyfile("/usr/bin/true", dst)
+        dst.chmod(0o755)
+
+
+checkout = {"commit": "2" * 40, "shortCommit": "2" * 12, "branch": "feat/new", "dirty": False}
+
+# Case A: Unstamped bundle must NOT adopt caller --target, buildType, cargoFeatures, or checkout commit.
+unstamped_app = tmp_root / "Unstamped.app"
+make_mock_app(unstamped_app, with_binary=True)
+arm_call = runner.collect_build_metadata(unstamped_app, "aarch64-apple-darwin", reused_build=True)
+intel_call = runner.collect_build_metadata(unstamped_app, "x86_64-apple-darwin", reused_build=True)
+assert arm_call["target"] == intel_call["target"]
+assert arm_call["target"] != "aarch64-apple-darwin" or arm_call["binaryArchs"] == ["arm64"]
+assert arm_call["requestedTarget"] == "aarch64-apple-darwin"
+assert intel_call["requestedTarget"] == "x86_64-apple-darwin"
+for res in (arm_call, intel_call):
+    assert res["commit"] == "unknown"
+    assert res["buildType"] == "unknown"
+    assert res["cargoFeatures"] is None
+    assert res["provenanceSource"] == "unknown"
+u_matches, u_warnings = runner.evaluate_provenance(arm_call, checkout)
+assert u_matches is None
+assert any("unknown" in w for w in u_warnings)
+
+# Unstamped bundle without readable binary reports target='unknown' regardless of --target.
+empty_app = tmp_root / "NoBinary.app"
+make_mock_app(empty_app, with_binary=False)
+nb_arm = runner.collect_build_metadata(empty_app, "aarch64-apple-darwin", reused_build=True)
+nb_x64 = runner.collect_build_metadata(empty_app, "x86_64-apple-darwin", reused_build=True)
+assert nb_arm["target"] == "unknown" and nb_x64["target"] == "unknown"
+assert nb_arm["buildType"] == "unknown" and nb_arm["cargoFeatures"] is None
+
+# Case B: Signed + stamped bundle passes resource-seal verification and reports stamped build commit.
 old_app = tmp_root / "OldSynapseRead.app"
-(old_app / "Contents" / "Resources").mkdir(parents=True)
-(old_app / "Contents" / "Resources" / "perf-smoke-build.json").write_text(
+make_mock_app(old_app, with_binary=True)
+expected_archs, expected_target = runner.detect_binary_archs(old_app)
+assert expected_target != "unknown" and len(expected_archs) > 0
+stamp_path = old_app / "Contents" / "Resources" / "perf-smoke-build.json"
+stamp_path.write_text(
     json.dumps(
         {
             "schemaVersion": 1,
             "buildType": "release-packaged-app",
             "cargoFeatures": ["perf-smoke"],
-            "target": "aarch64-apple-darwin",
+            "target": expected_target,
             "commit": "1" * 40,
             "shortCommit": "1" * 12,
             "branch": "main",
@@ -155,32 +208,41 @@ old_app = tmp_root / "OldSynapseRead.app"
     ),
     encoding="utf-8",
 )
-checkout = {"commit": "2" * 40, "shortCommit": "2" * 12, "branch": "feat/new", "dirty": False}
-old_build = runner.collect_build_metadata(old_app, "aarch64-apple-darwin", reused_build=True)
+subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(old_app)], check=True, stderr=subprocess.DEVNULL)
+
+old_build = runner.collect_build_metadata(old_app, "x86_64-apple-darwin", reused_build=True)
+assert old_build["signatureVerified"] is True
+assert old_build["provenanceSource"] == "bundle-metadata-verified"
 assert old_build["commit"] == "1" * 40
-assert old_build["provenanceSource"] == "bundle-metadata"
-assert old_build["reusedBuild"] is True
+assert old_build["buildType"] == "release-packaged-app"
+assert old_build["cargoFeatures"] == ["perf-smoke"]
+assert old_build["target"] == expected_target
 matches, warnings = runner.evaluate_provenance(old_build, checkout)
 assert matches is False
-assert len(warnings) == 1 and ("1" * 12) in warnings[0] and ("2" * 12) in warnings[0]
+assert any(("1" * 12) in w and ("2" * 12) in w for w in warnings)
 
-# Unstamped bundle must report unknown commit (never falsely inherit checkout HEAD).
-unstamped_app = tmp_root / "Unstamped.app"
-(unstamped_app / "Contents").mkdir(parents=True)
-unstamped_build = runner.collect_build_metadata(unstamped_app, "aarch64-apple-darwin", reused_build=True)
-assert unstamped_build["commit"] == "unknown"
-assert unstamped_build["provenanceSource"] == "unknown"
-u_matches, u_warnings = runner.evaluate_provenance(unstamped_build, checkout)
-assert u_matches is None
-assert len(u_warnings) == 1 and "unknown" in u_warnings[0]
+# Case C: Tampering with the stamp AFTER signing breaks resource seal -> stamp rejected as unverified.
+stamp_path.write_text(stamp_path.read_text(encoding="utf-8").replace("1" * 40, "3" * 40), encoding="utf-8")
+tampered_build = runner.collect_build_metadata(old_app, expected_target, reused_build=True)
+assert tampered_build["signatureVerified"] is False
+assert tampered_build["provenanceSource"] == "bundle-metadata-unverified"
+assert tampered_build["commit"] == "unknown"
+assert tampered_build["buildType"] == "unknown"
+assert tampered_build["cargoFeatures"] is None
+assert tampered_build["target"] == expected_target
+t_matches, t_warnings = runner.evaluate_provenance(tampered_build, checkout)
+assert t_matches is None
+assert any("resource seal verification failed" in w for w in t_warnings)
 
-# Writing provenance stamps current repo checkout inside Contents/Resources.
+# Case D: Writing provenance and signing matches current repo checkout.
 stamped_app = tmp_root / "Stamped.app"
-(stamped_app / "Contents").mkdir(parents=True)
-written = runner.write_build_provenance(repo_root, stamped_app, "aarch64-apple-darwin")
-reloaded = runner.collect_build_metadata(stamped_app, "aarch64-apple-darwin", reused_build=False)
+make_mock_app(stamped_app, with_binary=True)
+written = runner.write_build_provenance(repo_root, stamped_app, expected_target)
+subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(stamped_app)], check=True, stderr=subprocess.DEVNULL)
+reloaded = runner.collect_build_metadata(stamped_app, expected_target, reused_build=False)
+assert reloaded["signatureVerified"] is True
 assert reloaded["commit"] == written["commit"]
-assert reloaded["provenanceSource"] == "bundle-metadata"
+assert reloaded["provenanceSource"] == "bundle-metadata-verified"
 
 sample_bundle = {
     "schemaVersion": 2,
@@ -238,9 +300,15 @@ md = runner.render_markdown_summary(sample_bundle)
 assert "Build Commit:" in md and ("1" * 12) in md
 assert "Workspace Checkout:" in md and ("2" * 12) in md
 assert "Provenance Warning:" in md
+assert "signatureVerified=`true`" in md
 assert "pdf-high-hit" in md and "1199" in md and "240.5 MiB" in md
+
+# Unstamped bundle renders cleanly without crashing when cargoFeatures is None.
+unstamped_bundle = dict(sample_bundle, build=arm_call, provenanceWarnings=u_warnings)
+md_unstamped = runner.render_markdown_summary(unstamped_bundle)
+assert "features=`unknown`" in md_unstamped and "`unknown`" in md_unstamped
 PY
-pass "Runner parsers, bundle provenance vs checkout isolation, and Markdown summary"
+pass "Runner parsers, Mach-O arch detection, bundle seal verification, and Markdown summary"
 
 # 3. Shell script --help, isolated target path, and invalid-argument handling.
 HELP_OUT="$("$SCRIPT_DIR/m4-wkwebview-perf-smoke.sh" --help)"
