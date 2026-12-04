@@ -1284,7 +1284,7 @@ export async function openEpubDocument(
               blockedFrameGestureTimer = null;
             }
             event.preventDefault();
-            event.stopPropagation();
+            event.stopImmediatePropagation();
             return;
           }
           blockedFrameGesture = false;
@@ -1305,7 +1305,7 @@ export async function openEpubDocument(
         (event: MouseEvent) => {
           if (!blockedFrameGesture) return;
           event.preventDefault();
-          event.stopPropagation();
+          event.stopImmediatePropagation();
         },
         true,
       );
@@ -1314,7 +1314,7 @@ export async function openEpubDocument(
         (event: PointerEvent) => {
           if (!blockedFrameGesture) return;
           event.preventDefault();
-          event.stopPropagation();
+          event.stopImmediatePropagation();
           clearBlockedFrameGestureSoon();
         },
         true,
@@ -1337,7 +1337,7 @@ export async function openEpubDocument(
             blockedFrameGestureTimer = null;
           }
           event.preventDefault();
-          event.stopPropagation();
+          event.stopImmediatePropagation();
         },
         true,
       );
@@ -1349,7 +1349,7 @@ export async function openEpubDocument(
       chapterDoc.addEventListener(
         'click',
         (event: MouseEvent) => {
-          if (event.button !== 0) return;
+          if (event.button !== 0 || event.defaultPrevented) return;
           const target = event.target as Element | null;
           const anchor = target?.closest?.('a[href]') ?? null;
           // Pandoc line-number anchors inside `<pre>` are decorative targets (and in

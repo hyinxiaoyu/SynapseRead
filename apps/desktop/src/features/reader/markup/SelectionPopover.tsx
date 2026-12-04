@@ -453,7 +453,7 @@ export function SelectionPopover({
       if (!isOutside(event.target)) return;
       if (guardOutsideDismissRef.current()) {
         event.preventDefault();
-        event.stopPropagation();
+        event.stopImmediatePropagation();
         suppressOutsideClickRef.current = true;
         return;
       }
@@ -464,7 +464,7 @@ export function SelectionPopover({
       if (guardOutsideDismissRef.current()) {
         // Keep the reader's DOM text selection intact while prompting to save or discard (#198).
         event.preventDefault();
-        event.stopPropagation();
+        event.stopImmediatePropagation();
         suppressOutsideClickRef.current = true;
       }
     };
@@ -472,7 +472,7 @@ export function SelectionPopover({
       if (!suppressOutsideClickRef.current || !isOutside(event.target)) return;
       suppressOutsideClickRef.current = false;
       event.preventDefault();
-      event.stopPropagation();
+      event.stopImmediatePropagation();
     };
     const onPointerEnd = () => {
       if (suppressOutsideClickRef.current) clearSuppressedClickSoon();

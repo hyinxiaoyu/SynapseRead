@@ -228,9 +228,50 @@ export async function epubFlow(page) {
   await page.waitFor(`${visibleHost}.querySelector('g.anchor-pulse')`, 'the highlight to pulse');
   await page.waitFor(`!${visibleHost}.querySelector('g.anchor-pulse')`, 'the pulse to end');
 
+  // Clicking an internal chapter link while an unsaved note draft is open must
+  // prompt Save or Discard instead of opening LinkPeek or navigating away (#198).
+  const chapterOneDraftPoints = await textPoints(page, 'second paragraph');
+  await page.drag(chapterOneDraftPoints.start, chapterOneDraftPoints.end);
+  await page.waitFor(
+    `document.querySelector('[data-testid="selection-popover"]')?.dataset.popoverMode === 'create'`,
+    'EPUB create popover on Chapter One before internal link click',
+  );
+  await page.clickButton('Add Note');
+  await page.setInputValue('[data-testid="popover-note-input"]', 'Draft blocking internal link');
+
+  const linkPoint = await textPoints(page, 'Go to Chapter Two');
+  await page.click(linkPoint.start);
+  await page.waitFor(
+    `document.querySelector('[data-testid="popover-unsaved-note-warning"]') && document.querySelector('[data-testid="popover-note-input"]')?.value === 'Draft blocking internal link'`,
+    'clicking internal chapter link shows Save/Discard prompt and preserves draft',
+  );
+  await new Promise((done) => setTimeout(done, 350));
+  const blockedLinkState = await page.evaluate(`(() => ({
+    stayedOnChapterOne: ${chapterIs('Chapter One')},
+    hasPeek: Boolean(document.querySelector('[data-testid="link-peek"]')),
+    warning: Boolean(document.querySelector('[data-testid="popover-unsaved-note-warning"]')),
+    draft: document.querySelector('[data-testid="popover-note-input"]')?.value ?? null,
+    iframeSelection: String(${frameDocument}?.getSelection?.() ?? ''),
+  }))()`);
+  assert(
+    blockedLinkState.stayedOnChapterOne &&
+      !blockedLinkState.hasPeek &&
+      blockedLinkState.warning &&
+      blockedLinkState.draft === 'Draft blocking internal link' &&
+      blockedLinkState.iframeSelection.includes('second paragraph'),
+    `internal link must neither peek nor navigate while unsaved note prompt is open: ${JSON.stringify(blockedLinkState)}`,
+  );
+
+  // Resolving the draft via Discard lets the internal link navigate normally afterwards.
+  await page.clickButton('Discard');
+  await page.waitFor(
+    `!document.querySelector('[data-testid="selection-popover"]')`,
+    'Discard closes popover before following internal link',
+  );
+  await page.evaluate(`${frameDocument}?.getSelection?.()?.removeAllRanges()`);
+
   // An internal book link joins the jump history, and its chip returns to the page
   // it was followed from.
-  const linkPoint = await textPoints(page, 'Go to Chapter Two');
   await page.click(linkPoint.start);
   await page.waitFor(chapterIs('Chapter Two'), 'an internal link to change chapter');
   const linkChip = await page.waitFor(
