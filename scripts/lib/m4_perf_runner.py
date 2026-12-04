@@ -24,6 +24,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+BUILD_PROVENANCE_REL = Path("Contents") / "Resources" / "perf-smoke-build.json"
+
 WEBKIT_HELPER_NAMES = (
     "com.apple.WebKit.WebContent",
     "com.apple.WebKit.GPU",
@@ -104,7 +106,72 @@ def collect_host_metadata() -> dict[str, Any]:
     }
 
 
-def collect_build_metadata(app_path: Path, target: str) -> dict[str, Any]:
+def write_build_provenance(repo_root: Path, app_path: Path, target: str) -> dict[str, Any]:
+    """Stamp build git provenance inside the .app bundle before signing."""
+    git_meta = collect_git_metadata(repo_root)
+    payload: dict[str, Any] = {
+        "schemaVersion": 1,
+        "buildType": "release-packaged-app",
+        "cargoFeatures": ["perf-smoke"],
+        "target": target,
+        "commit": git_meta["commit"],
+        "shortCommit": git_meta["shortCommit"],
+        "branch": git_meta["branch"],
+        "dirty": git_meta["dirty"],
+        "builtAtUtc": dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ"),
+    }
+    dest = app_path / BUILD_PROVENANCE_REL
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return payload
+
+
+def read_build_provenance(app_path: Path) -> dict[str, Any] | None:
+    path = app_path / BUILD_PROVENANCE_REL
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def evaluate_provenance(
+    build: dict[str, Any], checkout: dict[str, Any]
+) -> tuple[bool | None, list[str]]:
+    """Compare embedded app-bundle build provenance against the current checkout."""
+    warnings: list[str] = []
+    if build.get("provenanceSource") != "bundle-metadata" or build.get("commit") in (
+        None,
+        "",
+        "unknown",
+    ):
+        warnings.append(
+            "App bundle has no embedded Contents/Resources/perf-smoke-build.json metadata; "
+            "the actual build commit is unknown and is NOT assumed to match the workspace checkout."
+        )
+        return None, warnings
+
+    matches_commit = build.get("commit") == checkout.get("commit")
+    if not matches_commit:
+        warnings.append(
+            f"App bundle was built from commit {build.get('shortCommit')} "
+            f"(branch '{build.get('branch')}', dirty={str(build.get('dirty')).lower()}), "
+            f"which differs from workspace checkout {checkout.get('shortCommit')} "
+            f"(branch '{checkout.get('branch')}', dirty={str(checkout.get('dirty')).lower()})."
+        )
+    elif build.get("reusedBuild") and checkout.get("dirty"):
+        warnings.append(
+            "Reused app bundle matches HEAD commit, but the workspace checkout has uncommitted "
+            "changes that may not be present in the packaged .app."
+        )
+    return matches_commit, warnings
+
+
+def collect_build_metadata(
+    app_path: Path, target: str, *, reused_build: bool = False
+) -> dict[str, Any]:
     info_plist = app_path / "Contents" / "Info.plist"
     app_version = run_capture(
         ["/usr/libexec/PlistBuddy", "-c", "Print :CFBundleShortVersionString", str(info_plist)]
@@ -130,14 +197,48 @@ def collect_build_metadata(app_path: Path, target: str) -> dict[str, Any]:
     except (OSError, subprocess.SubprocessError):
         pass
 
+    stamped = read_build_provenance(app_path)
+    if stamped is not None:
+        build_commit = str(stamped.get("commit") or "unknown")
+        build_short = str(stamped.get("shortCommit") or "unknown")
+        build_branch = str(stamped.get("branch") or "unknown")
+        build_dirty = stamped.get("dirty") if isinstance(stamped.get("dirty"), bool) else None
+        built_at_utc = str(stamped.get("builtAtUtc")) if stamped.get("builtAtUtc") else None
+        build_target = str(stamped.get("target") or target)
+        build_type = str(stamped.get("buildType") or "release-packaged-app")
+        raw_features = stamped.get("cargoFeatures")
+        cargo_features = (
+            [str(f) for f in raw_features]
+            if isinstance(raw_features, list)
+            else ["perf-smoke"]
+        )
+        provenance_source = "bundle-metadata"
+    else:
+        build_commit = "unknown"
+        build_short = "unknown"
+        build_branch = "unknown"
+        build_dirty = None
+        built_at_utc = None
+        build_target = target
+        build_type = "release-packaged-app"
+        cargo_features = ["perf-smoke"]
+        provenance_source = "unknown"
+
     return {
-        "buildType": "release-packaged-app",
-        "cargoFeatures": ["perf-smoke"],
-        "target": target,
+        "buildType": build_type,
+        "cargoFeatures": cargo_features,
+        "target": build_target,
         "appVersion": app_version or "unknown",
         "bundleIdentifier": bundle_id or "unknown",
         "appPath": str(app_path),
         "codesignSummary": codesign_summary or "unknown",
+        "reusedBuild": reused_build,
+        "provenanceSource": provenance_source,
+        "commit": build_commit,
+        "shortCommit": build_short,
+        "branch": build_branch,
+        "dirty": build_dirty,
+        "builtAtUtc": built_at_utc,
     }
 
 
@@ -467,22 +568,46 @@ def run_single_case(
 
 
 def render_markdown_summary(bundle: dict[str, Any]) -> str:
-    git = bundle["git"]
+    checkout = bundle.get("checkout") or bundle.get("git") or {}
     host = bundle["host"]
     build = bundle["build"]
+    build_dirty = (
+        str(build["dirty"]).lower() if isinstance(build.get("dirty"), bool) else "unknown"
+    )
+    built_at = build.get("builtAtUtc") or "unknown"
+    build_commit_line = (
+        f"- **Build Commit:** `{build.get('shortCommit', 'unknown')}` "
+        f"(`{build.get('commit', 'unknown')}`, branch `{build.get('branch', 'unknown')}`, "
+        f"dirty=`{build_dirty}`, built=`{built_at}`, source=`{build.get('provenanceSource', 'unknown')}`, "
+        f"reused=`{str(bool(build.get('reusedBuild'))).lower()}`)"
+    )
+    checkout_line = (
+        f"- **Workspace Checkout:** `{checkout.get('shortCommit', 'unknown')}` "
+        f"(`{checkout.get('commit', 'unknown')}`, branch `{checkout.get('branch', 'unknown')}`, "
+        f"dirty=`{str(checkout.get('dirty')).lower()}`)"
+    )
     lines = [
         "# M4 Large-File WKWebView Performance Smoke Report",
         "",
         f"- **Timestamp (UTC):** `{bundle['timestampUtc']}`",
-        f"- **Commit:** `{git['shortCommit']}` (`{git['commit']}`, branch `{git['branch']}`, dirty=`{str(git['dirty']).lower()}`)",
+        build_commit_line,
+        checkout_line,
         f"- **Build:** `{build['buildType']}` (`{build['target']}`, features=`{', '.join(build['cargoFeatures'])}`, v`{build['appVersion']}`)",
         f"- **Hardware / OS:** `{host['cpu']}` (`{host['arch']}`, `{host['memoryGiB']} GiB RAM`), macOS `{host['macosVersion']}` (`{host['macosBuild']}`), WebKit `{host['webkitBundleVersion']}`",
-        "",
-        "## Case Summary",
-        "",
-        "| Case | Run | Purged | Fixture | Open / First Paint | Large Jump | Peak App RSS | Combined Peak RSS | App Peak Footprint | Window | Status |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
+
+    for warning in bundle.get("provenanceWarnings") or []:
+        lines.append(f"- **Provenance Warning:** {warning}")
+
+    lines.extend(
+        [
+            "",
+            "## Case Summary",
+            "",
+            "| Case | Run | Purged | Fixture | Open / First Paint | Large Jump | Peak App RSS | Combined Peak RSS | App Peak Footprint | Window | Status |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        ]
+    )
 
     for run in bundle["runs"]:
         fixture = run["fixture"]
@@ -563,14 +688,16 @@ def render_markdown_summary(bundle: dict[str, Any]) -> str:
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Execute packaged WKWebView M4 perf smoke cases.")
+    parser.add_argument("--stamp-build", action="store_true")
     parser.add_argument("--repo-root", type=Path, required=True)
     parser.add_argument("--app", type=Path, required=True)
     parser.add_argument("--target", required=True)
-    parser.add_argument("--fixtures-dir", type=Path, required=True)
-    parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument("--fixtures-dir", type=Path)
+    parser.add_argument("--out-dir", type=Path)
     parser.add_argument("--case", choices=("all", "txt", "pdf"), default="all")
     parser.add_argument("--mode", choices=("cold", "warm", "both"), default="both")
     parser.add_argument("--purge-cache", action="store_true")
+    parser.add_argument("--reused-build", action="store_true")
     parser.add_argument("--timeout-ms", type=int, default=240_000)
     return parser.parse_args(argv)
 
@@ -578,10 +705,34 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
     app_path = args.app.expanduser().resolve()
+    repo_root = args.repo_root.resolve()
+
+    if args.stamp_build:
+        if not app_path.is_dir():
+            print(f"Error: App bundle directory not found at {app_path}", file=sys.stderr)
+            return 1
+        stamped = write_build_provenance(repo_root, app_path, args.target)
+        print(
+            f"[m4-perf] Stamped build provenance into {app_path / BUILD_PROVENANCE_REL} "
+            f"(commit={stamped['shortCommit']}, dirty={str(stamped['dirty']).lower()})",
+            file=sys.stderr,
+        )
+        return 0
+
+    if args.fixtures_dir is None or args.out_dir is None:
+        print("Error: --fixtures-dir and --out-dir are required unless --stamp-build is set.", file=sys.stderr)
+        return 1
+
     app_binary = app_path / "Contents" / "MacOS" / "synapseread-desktop"
     if not app_binary.is_file():
         print(f"Error: Packaged binary not found at {app_binary}", file=sys.stderr)
         return 1
+
+    checkout = collect_git_metadata(repo_root)
+    build = collect_build_metadata(app_path, args.target, reused_build=args.reused_build)
+    build_matches_checkout, provenance_warnings = evaluate_provenance(build, checkout)
+    for warning in provenance_warnings:
+        print(f"[m4-perf] WARNING: {warning}", file=sys.stderr)
 
     fixtures_dir = args.fixtures_dir.expanduser().resolve()
     manifest_path = fixtures_dir / "manifest.json"
@@ -615,11 +766,13 @@ def main(argv: list[str]) -> int:
 
     timestamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     bundle = {
-        "schemaVersion": 1,
+        "schemaVersion": 2,
         "timestampUtc": timestamp,
-        "git": collect_git_metadata(args.repo_root.resolve()),
+        "build": build,
+        "checkout": checkout,
+        "buildCommitMatchesCheckout": build_matches_checkout,
+        "provenanceWarnings": provenance_warnings,
         "host": collect_host_metadata(),
-        "build": collect_build_metadata(app_path, args.target),
         "runs": runs,
     }
 

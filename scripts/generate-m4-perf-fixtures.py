@@ -320,6 +320,16 @@ def load_existing_manifest(manifest_path: Path) -> dict[str, object]:
         return {}
 
 
+def compute_file_sha256(path: Path) -> str:
+    with path.open("rb") as handle:
+        if hasattr(hashlib, "file_digest"):
+            return hashlib.file_digest(handle, "sha256").hexdigest()
+        hasher = hashlib.sha256()
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            hasher.update(chunk)
+        return hasher.hexdigest()
+
+
 def fixture_is_reusable(
     out_dir: Path,
     manifest: dict[str, object],
@@ -337,10 +347,23 @@ def fixture_is_reusable(
         return False
     if entry.get(expected_param_key) != expected_param_value:
         return False
+    expected_sha256 = entry.get("sha256")
+    if not isinstance(expected_sha256, str) or len(expected_sha256) != 64:
+        return False
     path = out_dir / expected_filename
     if not path.is_file():
         return False
-    return path.stat().st_size == entry.get("sizeBytes")
+    if path.stat().st_size != entry.get("sizeBytes"):
+        return False
+    actual_sha256 = compute_file_sha256(path)
+    if actual_sha256 != expected_sha256:
+        print(
+            f"[fixtures] SHA-256 mismatch for {path} "
+            f"(expected {expected_sha256[:12]}, got {actual_sha256[:12]}); regenerating...",
+            file=sys.stderr,
+        )
+        return False
+    return True
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:

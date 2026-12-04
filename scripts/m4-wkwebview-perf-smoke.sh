@@ -19,7 +19,7 @@ Options:
   --purge-cache              Run `sudo purge` before each cold run to drop macOS disk caches
   --target <triple>          Rust target triple (default: host macOS triple, e.g. aarch64-apple-darwin)
   --app <path>               Path to an existing perf-smoke SynapseRead.app (implies --skip-build)
-  --skip-build               Reuse target/perf-smoke/<target>/SynapseRead.app without rebuilding
+  --skip-build               Reuse target/perf-smoke/<target>/release/bundle/macos/SynapseRead.app without rebuilding
   --fixtures-dir <dir>       Directory for generated fixtures (default: $TMPDIR/synapseread-m4-perf/fixtures)
   --out-dir <dir>            Directory for JSON + Markdown reports (default: $TMPDIR/synapseread-m4-perf/results)
   --txt-bytes <n>            Override TXT fixture size in bytes (default: 2255468586 / ~2.10 GiB)
@@ -176,10 +176,19 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_ROOT"
 
-TARGET_DIR="${CARGO_TARGET_DIR:-target}"
-STAGED_APP_PATH="${TARGET_DIR}/perf-smoke/${TARGET}/SynapseRead.app"
+RAW_TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+if [[ "$RAW_TARGET_DIR" = /* ]]; then
+  BASE_TARGET_DIR="${RAW_TARGET_DIR%/}"
+else
+  BASE_TARGET_DIR="${REPO_ROOT}/${RAW_TARGET_DIR#./}"
+  BASE_TARGET_DIR="${BASE_TARGET_DIR%/}"
+fi
+# Always build into an isolated CARGO_TARGET_DIR from the start so an existing
+# official release bundle under target/<target>/release/bundle/macos is never overwritten.
+PERF_TARGET_DIR="${BASE_TARGET_DIR}/perf-smoke"
+DEFAULT_APP_PATH="${PERF_TARGET_DIR}/${TARGET}/release/bundle/macos/SynapseRead.app"
 if [[ -z "$APP_PATH" ]]; then
-  APP_PATH="$STAGED_APP_PATH"
+  APP_PATH="$DEFAULT_APP_PATH"
 fi
 
 # 1. Generate large fixtures on demand (never inside Git).
@@ -194,34 +203,37 @@ if [[ "$FORCE_FIXTURES" == "true" ]]; then
   FIXTURE_ARGS+=(--force)
 fi
 
-python3 "$SCRIPT_DIR/generate-m4-perf-fixtures.py" "${FIXTURE_ARGS[@]}" >/dev/null
+python3 -B "$SCRIPT_DIR/generate-m4-perf-fixtures.py" "${FIXTURE_ARGS[@]}" >/dev/null
 
 # 2. Build the opt-in release packaged .app unless --skip-build / --app was supplied.
 if [[ "$SKIP_BUILD" == "false" ]]; then
-  echo "[m4-perf] Building release packaged SynapseRead.app (--target $TARGET --features perf-smoke)..." >&2
+  echo "[m4-perf] Building release packaged SynapseRead.app (--target $TARGET --features perf-smoke, CARGO_TARGET_DIR=$PERF_TARGET_DIR)..." >&2
   # Keep local smoke builds offline and never attempt notarization.
   unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY
   unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
   unset APPLE_API_KEY APPLE_API_ISSUER APPLE_API_KEY_PATH
 
-  pnpm --filter @synapseread/desktop tauri build \
-    --target "$TARGET" \
-    --bundles app \
-    --features perf-smoke
+  CARGO_TARGET_DIR="$PERF_TARGET_DIR" \
+    pnpm --filter @synapseread/desktop tauri build \
+      --target "$TARGET" \
+      --bundles app \
+      --features perf-smoke
 
-  BUILT_APP="${TARGET_DIR}/${TARGET}/release/bundle/macos/SynapseRead.app"
-  if [[ ! -d "$BUILT_APP" ]]; then
-    echo "Error: Expected built bundle not found at $BUILT_APP" >&2
+  if [[ ! -d "$DEFAULT_APP_PATH" ]]; then
+    echo "Error: Expected built bundle not found at $DEFAULT_APP_PATH" >&2
     exit 1
   fi
 
-  # Move out of the standard release bundle path so a perf-smoke binary is never
-  # mistaken for a shippable bundle, then ad-hoc sign so Info.plist is bound.
-  mkdir -p "$(dirname "$STAGED_APP_PATH")"
-  rm -rf "$STAGED_APP_PATH"
-  mv "$BUILT_APP" "$STAGED_APP_PATH"
-  codesign --force --deep --sign - "$STAGED_APP_PATH" >/dev/null
-  APP_PATH="$STAGED_APP_PATH"
+  # Stamp build provenance inside the bundle BEFORE ad-hoc signing so reused
+  # .app runs always report the actual built commit instead of the current checkout.
+  python3 -B "$SCRIPT_DIR/lib/m4_perf_runner.py" \
+    --stamp-build \
+    --repo-root "$REPO_ROOT" \
+    --app "$DEFAULT_APP_PATH" \
+    --target "$TARGET"
+
+  codesign --force --deep --sign - "$DEFAULT_APP_PATH" >/dev/null
+  APP_PATH="$DEFAULT_APP_PATH"
 fi
 
 if [[ ! -d "$APP_PATH" ]]; then
@@ -242,6 +254,9 @@ RUNNER_ARGS=(
 )
 if [[ "$PURGE_CACHE" == "true" ]]; then
   RUNNER_ARGS+=(--purge-cache)
+fi
+if [[ "$SKIP_BUILD" == "true" ]]; then
+  RUNNER_ARGS+=(--reused-build)
 fi
 
 python3 -B "$SCRIPT_DIR/lib/m4_perf_runner.py" "${RUNNER_ARGS[@]}"
