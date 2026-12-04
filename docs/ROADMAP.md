@@ -133,6 +133,10 @@ for task IDs, acceptance evidence, and measurements.
     `4` canvases, `16 MiB` JS heap) and native macOS `WKWebView` (`macOS 15.6.1`, `arm64`, legacy PDF.js worker):
     first paint `234 ms`, `Go To` page `1200` `87 ms`, `Two pages` + lazy thumbnails (`7` thumbnail canvases),
     lightweight `getPageSearchText` scanning all `1,200` pages in `4,993 ms`, app RSS `~98 MiB`.
+  - **Repeatable native `WKWebView` release smoke harness (`#204`):** opt-in script
+    (`scripts/m4-wkwebview-perf-smoke.sh`) and on-demand fixture generator (`scripts/generate-m4-perf-fixtures.py`),
+    with measurement method and pre-threshold baseline (including a `1,200`-hit PDF progress-update case)
+    documented in [`docs/M4_WKWEBVIEW_PERF.md`](M4_WKWEBVIEW_PERF.md).
 - [x] **Universal macOS build & signing verification:** Developer ID signing/notarization is optional
       ([ADR 0008](adr/0008-lan-book-sync.md) `OD-2 Rev 2`); local `--adhoc-sign` universal bundle
       (`SynapseRead.app` + `SynapseRead_1.0.0_universal.dmg`) built and verified via

@@ -7,6 +7,8 @@ mod error;
 mod menu;
 #[cfg(not(target_os = "macos"))]
 mod menu_bar;
+#[cfg(feature = "perf-smoke")]
+mod perf_smoke;
 mod state;
 
 use tauri::{Builder, Manager, Runtime, Url};
@@ -18,88 +20,131 @@ use state::AppState;
 
 const DATABASE_FILE: &str = "synapseread.sqlite3";
 
+macro_rules! build_invoke_handler {
+    ($($extra:path),* $(,)?) => {
+        tauri::generate_handler![
+            commands::db::pick_document,
+            commands::db::list_documents,
+            commands::db::update_document_cursor,
+            commands::db::create_notebook,
+            commands::db::list_notebooks,
+            commands::db::save_notebook_viewport,
+            commands::db::load_notebook_graph,
+            commands::db::create_excerpt,
+            commands::db::create_card,
+            commands::db::create_card_for_annotation,
+            commands::db::create_annotation,
+            commands::db::update_annotation,
+            commands::db::reanchor_annotation,
+            commands::db::delete_annotation,
+            commands::db::restore_annotation,
+            commands::db::capture_path,
+            commands::db::update_card,
+            commands::db::delete_card,
+            commands::db::restore_card,
+            commands::db::update_node_layout,
+            commands::db::create_edge,
+            commands::db::delete_edge,
+            commands::db::restore_edge,
+            commands::db::get_reading_preferences,
+            commands::db::save_reading_preferences,
+            commands::db::get_pdf_layout,
+            commands::db::save_pdf_layout,
+            commands::db::list_bookmarks,
+            commands::db::create_bookmark,
+            commands::db::delete_bookmark,
+            commands::db::restore_bookmark,
+            commands::db::touch_document_opened,
+            commands::db::hide_document_from_recent,
+            commands::db::set_document_display_title,
+            commands::db::get_workspace_session,
+            commands::db::save_workspace_session,
+            commands::db::verify_document_source,
+            commands::db::relink_document,
+            commands::db::export_notebook_markdown,
+            commands::fs_reader::read_text_stream,
+            commands::fs_reader::cancel_text_stream,
+            commands::fs_reader::open_text_window_session,
+            commands::fs_reader::read_text_window,
+            commands::fs_reader::resolve_text_window_offset,
+            commands::fs_reader::read_text_window_slice,
+            commands::fs_reader::search_text_window,
+            commands::fs_reader::close_text_window_session,
+            commands::lan::lan_list_interfaces,
+            commands::lan::lan_share_start,
+            commands::lan::lan_share_status,
+            commands::lan::lan_share_regenerate_code,
+            commands::lan::lan_share_stop,
+            commands::lan::lan_share_disconnect_peer,
+            commands::lan::lan_import_connect,
+            commands::lan::lan_import_catalog,
+            commands::lan::lan_import_plan,
+            commands::lan::lan_import_execute,
+            commands::lan::lan_import_cancel,
+            commands::lan::lan_import_disconnect,
+            menu::set_menu_item_states,
+            close_flush::confirm_flush_before_close,
+            $($extra,)*
+        ]
+    };
+}
+
 /// Registers every IPC command. Generic over the runtime so tests can exercise
 /// the real command layer on Tauri's mock runtime, without a webview.
 fn with_commands<R: Runtime>(builder: Builder<R>) -> Builder<R> {
-    builder.invoke_handler(tauri::generate_handler![
-        commands::db::pick_document,
-        commands::db::list_documents,
-        commands::db::update_document_cursor,
-        commands::db::create_notebook,
-        commands::db::list_notebooks,
-        commands::db::save_notebook_viewport,
-        commands::db::load_notebook_graph,
-        commands::db::create_excerpt,
-        commands::db::create_card,
-        commands::db::create_card_for_annotation,
-        commands::db::create_annotation,
-        commands::db::update_annotation,
-        commands::db::reanchor_annotation,
-        commands::db::delete_annotation,
-        commands::db::restore_annotation,
-        commands::db::capture_path,
-        commands::db::update_card,
-        commands::db::delete_card,
-        commands::db::restore_card,
-        commands::db::update_node_layout,
-        commands::db::create_edge,
-        commands::db::delete_edge,
-        commands::db::restore_edge,
-        commands::db::get_reading_preferences,
-        commands::db::save_reading_preferences,
-        commands::db::get_pdf_layout,
-        commands::db::save_pdf_layout,
-        commands::db::list_bookmarks,
-        commands::db::create_bookmark,
-        commands::db::delete_bookmark,
-        commands::db::restore_bookmark,
-        commands::db::touch_document_opened,
-        commands::db::hide_document_from_recent,
-        commands::db::set_document_display_title,
-        commands::db::get_workspace_session,
-        commands::db::save_workspace_session,
-        commands::db::verify_document_source,
-        commands::db::relink_document,
-        commands::db::export_notebook_markdown,
-        commands::fs_reader::read_text_stream,
-        commands::fs_reader::cancel_text_stream,
-        commands::fs_reader::open_text_window_session,
-        commands::fs_reader::read_text_window,
-        commands::fs_reader::resolve_text_window_offset,
-        commands::fs_reader::read_text_window_slice,
-        commands::fs_reader::search_text_window,
-        commands::fs_reader::close_text_window_session,
-        commands::lan::lan_list_interfaces,
-        commands::lan::lan_share_start,
-        commands::lan::lan_share_status,
-        commands::lan::lan_share_regenerate_code,
-        commands::lan::lan_share_stop,
-        commands::lan::lan_share_disconnect_peer,
-        commands::lan::lan_import_connect,
-        commands::lan::lan_import_catalog,
-        commands::lan::lan_import_plan,
-        commands::lan::lan_import_execute,
-        commands::lan::lan_import_cancel,
-        commands::lan::lan_import_disconnect,
-        menu::set_menu_item_states,
-        close_flush::confirm_flush_before_close,
-    ])
+    #[cfg(feature = "perf-smoke")]
+    {
+        builder.invoke_handler(build_invoke_handler![
+            perf_smoke::perf_smoke_get_plan,
+            perf_smoke::perf_smoke_checkpoint,
+            perf_smoke::perf_smoke_finish,
+        ])
+    }
+    #[cfg(not(feature = "perf-smoke"))]
+    {
+        builder.invoke_handler(build_invoke_handler![])
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = with_commands(Builder::default().plugin(tauri_plugin_dialog::init()))
         .setup(|app| {
+            #[cfg(feature = "perf-smoke")]
+            let smoke_config = perf_smoke::load_config_from_env()
+                .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
+
+            #[cfg(feature = "perf-smoke")]
+            let data_dir = match &smoke_config {
+                Some(config) => config.data_dir.clone(),
+                None => app.path().app_data_dir()?,
+            };
+            #[cfg(not(feature = "perf-smoke"))]
             let data_dir = app.path().app_data_dir()?;
+
             std::fs::create_dir_all(&data_dir)?;
             let state = AppState::open(&data_dir.join(DATABASE_FILE))?;
             access::grant_all(app, &state)?;
             app.manage(state);
             app.manage(CloseFlushCoordinator::default());
+
+            #[cfg(feature = "perf-smoke")]
+            let smoke_active = if let Some(config) = &smoke_config {
+                let smoke_state = perf_smoke::prepare_state(app.handle(), config)
+                    .map_err(std::io::Error::other)?;
+                app.manage(smoke_state);
+                true
+            } else {
+                app.manage(perf_smoke::PerfSmokeState::inactive());
+                false
+            };
+            #[cfg(not(feature = "perf-smoke"))]
+            let smoke_active = false;
+
             let (menu, menu_items) = menu::build(app)?;
             app.set_menu(menu)?;
             app.manage(menu_items);
-            create_main_window(app)?;
+            create_main_window(app, smoke_active)?;
             Ok(())
         })
         .on_menu_event(|app, event| {
@@ -229,7 +274,7 @@ fn spawn_exit_flush<R: Runtime>(app: &tauri::AppHandle<R>, token: u64) {
 /// while Windows and Linux keep their standard frame. It is also where the webview
 /// is kept inside the app: no second window, and no navigation off the app's own
 /// content (#84).
-fn create_main_window(app: &tauri::App) -> tauri::Result<()> {
+fn create_main_window(app: &tauri::App, smoke_active: bool) -> tauri::Result<()> {
     let Some(config) = app.config().app.windows.first().cloned() else {
         return Ok(());
     };
@@ -245,6 +290,17 @@ fn create_main_window(app: &tauri::App) -> tauri::Result<()> {
         // app's own tabs are the only way to another document.
         .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
         .on_navigation(move |url| is_app_navigation(url, dev_server.as_ref()));
+    #[cfg(feature = "perf-smoke")]
+    let builder = if smoke_active {
+        builder
+            .initialization_script(perf_smoke::DRIVER_SCRIPT)
+            .focused(true)
+            .always_on_top(true)
+    } else {
+        builder
+    };
+    #[cfg(not(feature = "perf-smoke"))]
+    let _ = smoke_active;
     #[cfg(target_os = "macos")]
     let builder = builder
         .title_bar_style(tauri::TitleBarStyle::Overlay)

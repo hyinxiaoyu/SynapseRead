@@ -1,0 +1,97 @@
+# M4 Large-File WKWebView Performance Checks
+
+Opt-in runbook and baseline for repeating the native macOS `WKWebView` M4 large-file measurements (`2.1 GiB` TXT and `1,200`-page PDF) on the packaged release app (`#204`).
+
+The Chromium E2E suite in [`.github/workflows/frontend.yml`](../.github/workflows/frontend.yml) stays unchanged. Large fixtures are generated on demand outside Git and this suite is **not** run on pull requests.
+
+## Quick Start
+
+Run from the repository root on macOS:
+
+```sh
+# Build the opt-in release perf-smoke .app, generate fixtures in $TMPDIR, and run cold + warm passes
+scripts/m4-wkwebview-perf-smoke.sh
+
+# Reuse an already-built perf-smoke bundle and run only the PDF case (cold + warm)
+scripts/m4-wkwebview-perf-smoke.sh --skip-build --case pdf --mode both
+
+# Drop macOS disk caches before each cold run (prompts for sudo)
+scripts/m4-wkwebview-perf-smoke.sh --skip-build --case all --mode both --purge-cache
+
+# Generate fixtures only (default output: $TMPDIR/synapseread-m4-perf/fixtures)
+python3 scripts/generate-m4-perf-fixtures.py
+```
+
+Reports (`.json` and `.md`) are written to `${TMPDIR:-/tmp}/synapseread-m4-perf/results` by default (override with `--out-dir`). Generated fixtures live under `${TMPDIR:-/tmp}/synapseread-m4-perf/fixtures` (override with `--fixtures-dir`) and are reused across runs whenever `manifest.json` matches unless `--force-fixtures` is passed.
+
+## How the Opt-In Harness Works
+
+- **Isolated compile-time opt-in:** `apps/desktop/src-tauri/Cargo.toml` defines a `perf-smoke` Cargo feature that is **off by default**. Standard `pnpm build`, `scripts/macos-build-signed.sh`, and CI release builds do not compile `perf_smoke.rs` or `perf_smoke_driver.js`.
+- **Real packaged WKWebView app:** `scripts/m4-wkwebview-perf-smoke.sh` runs `tauri build --bundles app --features perf-smoke` in the release profile (same `tauri://localhost` frontend bundle, same `tauri.conf.json` CSP, same `asset://` scope, same `synapse-core` release build), moves the bundle to `target/perf-smoke/<target>/SynapseRead.app` so it can never be mistaken for a shippable bundle, and ad-hoc signs it.
+- **No path exposure and isolated data:** Activation requires `SYNAPSE_PERF_SMOKE_CONFIG`. Rust creates an isolated temporary app-data directory, pre-registers the fixture via `Database::register_document_with_hash` (using the manifest SHA-256 so registration does not pre-warm the OS page cache) + `access::grant_documents`, and hands the webview only the `documentId` ([ADR 0001](adr/0001-path-scope.md)).
+
+## Fixtures and Cases
+
+`scripts/generate-m4-perf-fixtures.py` generates deterministic inputs on demand:
+
+1. **`txt` (`m4-large-2gib.txt`, `2,255,468,586` bytes / `2,150.98 MiB`, `28,550,247` lines):**
+   - Exercises `> 32 MiB` windowed mode (`crates/synapse-core/src/text_window.rs`).
+   - Periodic chapter headings, a unique jump marker on line `28,000,000`, and a single unique search needle (`M4_TXT_NEEDLE_UNIQUE_OMEGA`) at line `28,100,000` forcing a full `2.1 GiB` scan (`txt-full-scan`).
+2. **`pdf` (`m4-large-1200p.pdf`, `3,018,750` bytes / `2.88 MiB`, `1,200` pages):**
+   - Includes a 12-section `/Outlines` tree, page `1` opening marker, page `1,200` jump marker, and two separate search queries:
+     - **`pdf-low-hit`:** unique needle `M4_PDF_NEEDLE_PAGE_1195` on page `1,195` (`1` match), measuring full-document `getPageSearchText` scanning with minimal `getPageText` refinement.
+     - **`pdf-high-hit`:** common word `synthesis` appearing once on every page (`1,200` matches across `1,200` pages), measuring per-page DOM text-layer refinement and unbatched `onProgress` UI update overhead before changing `PdfViewer.tsx`'s search loop.
+
+## Measurement Method
+
+Every JSON and Markdown report records the Git commit (SHA, branch, dirty state), build type (`release-packaged-app`, target, features, version, codesign summary), hardware and OS (`cpu`, `arch`, `memoryGiB`, `macosVersion`, `macosBuild`, `webkitBundleVersion`, WebKit UA/DPR), fixture metadata (filename, size, line/page count, SHA-256), query metadata, and cold/warm run flags (`runKind`, `osPageCachePurged`).
+
+- **Opening / first paint:** `performance.now()` from clicking the fixture's `[data-testid="recent-document-item"]` button until the opening marker is rendered (`txt`: virtualized rows + non-pending footer readout; `pdf`: `data-pdf-worker="worker"` verified, page `1` text layer marker present, and non-blank canvas ink painted) followed by two `requestAnimationFrame` commits.
+- **Large jumps:** `performance.now()` from submitting `Go To` (`28000000` in TXT `[data-testid="go-to-input"]`; `1200` in PDF `input[aria-label="Page number"]`) until the target marker renders (plus non-blank canvas ink for PDF) followed by two `requestAnimationFrame` commits.
+- **Search timing and progress updates:** `MutationObserver` on `[data-testid="search-status"]` plus a concurrent `requestAnimationFrame` loop from setting `[data-testid="search-input"]` until completion. Both wall time from input (which includes the fixed `200 ms` `SEARCH_DEBOUNCE_MS`) and net time after debounce (`max(0, wall - 200)`) are recorded, along with:
+  - `timeToFirstMatchNetMs` / `timeToFirstMatchFromInputMs`
+  - `timeToCompleteNetMs` / `timeToCompleteFromInputMs`
+  - `progressUpdateCount` (distinct intermediate `1 of N…` DOM status commits), `progressUpdatesPerSec`, and `progressGapMs` (`min`, `median`, `p95`, `max`)
+  - `mainThread.rafFrames`, `mainThread.maxFrameGapMs`, `mainThread.longFramesOver50Ms`
+- **Peak memory:** During execution, the host polls `ps -u <uid> -o pid=,rss=,comm=` every `100 ms` (non-intrusive, avoiding task suspension during timing). Immediately after `all-metrics-complete` (once all timings are frozen), the host runs a single `footprint --noCategories --format bytes` snapshot to record kernel-tracked `phys_footprint_peak`. Newly spawned user-owned `com.apple.WebKit.{WebContent,GPU,Networking}` XPC processes are attributed by diffing user processes before and after launch.
+- **Cold vs. warm & environment hygiene:**
+  - Each case and mode launches a fresh `SynapseRead.app` process and temporary SQLite database so Rust, WebKit, and `pdf.js` caches start empty.
+  - Without `--purge-cache`, macOS APFS page cache may retain fixture blocks across runs (`osPageCachePurged: false`); pass `--purge-cache` to run `sudo purge` before each cold pass (`osPageCachePurged: true`).
+  - Keep the display awake while running and verify `Window: visible` (`rafThrottledCount: 0`) in the report; macOS window occlusion throttles `requestAnimationFrame` and slows WebKit search loops. Close other Safari/WebKit apps when comparing WebKit helper memory.
+
+## Recorded Baseline (Pre-Threshold, Pre-PDF-Search-Loop Change)
+
+No hard latency thresholds are enforced yet; this baseline anchors future comparisons on the same Mac before changing the PDF search loop.
+
+- **Date (UTC):** `2026-12-04T05:51:58Z`
+- **Base Commit:** `f145712aaeb6` (branch `feat/m4-wkwebview-perf-smoke`, working tree containing the `#204` harness with no reader engine changes)
+- **Build:** `release-packaged-app` (`aarch64-apple-darwin`, features=`perf-smoke`, v`1.0.0`, `Signature=adhoc`)
+- **Hardware / OS:** `Apple M4` (`arm64`, `24.0 GiB RAM`), `macOS 15.6.1` (`24G90`), WebKit `20621` (`AppleWebKit/605.1.15`, DPR `2`, `1440×900`)
+- **Page Cache:** `osPageCachePurged: false` (back-to-back fresh-process runs after fixture generation; all runs `Window: visible`, `rafThrottledCount: 0`, `0` CSP violations, `0` runtime errors)
+
+### Open, Jump, and Peak Memory
+
+| Case  | Run    | Fixture                                  | Open / First Paint | Large Jump                | App Peak RSS | Combined Peak RSS (App + WebKit) | App Peak Footprint | WebKit Helpers Sum Peak Footprint |
+| ----- | ------ | ---------------------------------------- | ------------------ | ------------------------- | ------------ | -------------------------------- | ------------------ | --------------------------------- |
+| `txt` | `cold` | `m4-large-2gib.txt` (2.10 GiB, 28.55M l) | `3,344 ms` (33 r)  | `50 ms` (`-> 28,000,000`) | `99.38 MiB`  | `263.36 MiB`                     | `31.67 MiB`        | `455.64 MiB`                      |
+| `txt` | `warm` | `m4-large-2gib.txt` (2.10 GiB, 28.55M l) | `3,331 ms` (33 r)  | `51 ms` (`-> 28,000,000`) | `103.94 MiB` | `271.80 MiB`                     | `34.31 MiB`        | `449.58 MiB`                      |
+| `pdf` | `cold` | `m4-large-1200p.pdf` (2.88 MiB, 1,200 p) | `217 ms` (worker)  | `217 ms` (`-> 1,200`)     | `101.86 MiB` | `894.36 MiB`                     | `30.61 MiB`        | `821.56 MiB`                      |
+| `pdf` | `warm` | `m4-large-1200p.pdf` (2.88 MiB, 1,200 p) | `214 ms` (worker)  | `151 ms` (`-> 1,200`)     | `95.50 MiB`  | `1,172.20 MiB`                   | `28.66 MiB`        | `1,031.91 MiB`                    |
+
+### Search and High-Hit PDF Progress Updates
+
+Times below are **net after the `200 ms` debounce** (wall time from input is `+200 ms`).
+
+| Case  | Run    | Query ID        | Kind       | Query                        | Matches | First Match (net) | Complete (net) | Progress Updates | Rate     | Progress Gap (med / p95 / max) | Max Frame Gap |
+| ----- | ------ | --------------- | ---------- | ---------------------------- | ------- | ----------------- | -------------- | ---------------- | -------- | ------------------------------ | ------------- |
+| `txt` | `cold` | `txt-full-scan` | `low-hit`  | `M4_TXT_NEEDLE_UNIQUE_OMEGA` | `1`     | `4,165 ms`        | `4,165 ms`     | `0`              | `-`      | `-`                            | `22 ms`       |
+| `txt` | `warm` | `txt-full-scan` | `low-hit`  | `M4_TXT_NEEDLE_UNIQUE_OMEGA` | `1`     | `4,176 ms`        | `4,176 ms`     | `0`              | `-`      | `-`                            | `20 ms`       |
+| `pdf` | `cold` | `pdf-low-hit`   | `low-hit`  | `M4_PDF_NEEDLE_PAGE_1195`    | `1`     | `662 ms`          | `676 ms`       | `1`              | `71.4/s` | `-`                            | `22 ms`       |
+| `pdf` | `cold` | `pdf-high-hit`  | `high-hit` | `synthesis`                  | `1,200` | `25 ms`           | `26,294 ms`    | `1,196`          | `45.5/s` | `22 / 24 / 49 ms`              | `34 ms`       |
+| `pdf` | `warm` | `pdf-low-hit`   | `low-hit`  | `M4_PDF_NEEDLE_PAGE_1195`    | `1`     | `666 ms`          | `682 ms`       | `1`              | `62.5/s` | `-`                            | `20 ms`       |
+| `pdf` | `warm` | `pdf-high-hit`  | `high-hit` | `synthesis`                  | `1,200` | `25 ms`           | `25,836 ms`    | `1,199`          | `46.5/s` | `21 / 24 / 39 ms`              | `35 ms`       |
+
+### Baseline Observations
+
+- **High-hit PDF search bottleneck confirmed:** Scanning all `1,200` pages with `1` hit (`pdf-low-hit`) finishes in `~680 ms`, whereas matching every page (`pdf-high-hit`, `1,200` hits) takes **`~26 s`** (~38× slower), triggers **`1,196–1,199` intermediate DOM progress updates** (`~46/s`), and drives WebKit helper RSS to **`894–1,172 MiB`**. This directly quantifies the pre-change cost of per-matching-page `getPageText` DOM measurement and unbatched `onProgress([...matches])` updates in `PdfViewer.tsx`.
+- **2.1 GiB TXT stays bounded:** Windowed TXT opening (`~3.3 s`, `33` rendered DOM rows), `Go To` line `28,000,000` (`50–51 ms`), full-file search (`~4.17 s`), and app memory (`~100 MiB` RSS / `~32–34 MiB` physical footprint) reproduce closely across runs.
