@@ -2935,12 +2935,51 @@ describe('TxtViewer', () => {
       await waitFor(() => {
         expect(store.getState().documentSourceStatuses[documentId]?.state).toBe('changed');
       });
-      // Search after replacement also rejects stale session and never exposes replaced text.
+      // Search after invalidation fails instead of reporting a false completed zero-hit search.
       const searchInput = screen.getByTestId('search-input');
       fireEvent.change(searchInput, { target: { value: 'REPLACED' } });
       await waitFor(() => {
-        expect(screen.getByTestId('search-status')).toHaveTextContent('No matches');
+        expect(screen.getByTestId('search-status')).toHaveTextContent('Search failed');
       });
+      expect(screen.getByTestId('search-status')).not.toHaveTextContent('No matches');
+      expect(scroller().textContent).not.toContain('REPLACED');
+
+      view.unmount();
+    });
+
+    it('reports search failure and triggers source recovery when Find first detects file replacement', async () => {
+      const lines: string[] = ['Original line 1'];
+      for (let i = 2; i <= 6000; i += 1) {
+        lines.push(`Line ${i}: original prose`);
+      }
+      let currentBytes = new TextEncoder().encode(lines.join('\n'));
+      const backend = createMemoryBackend({
+        library: { '/books/replace-via-find.txt': async () => currentBytes },
+        largeTextThresholdBytes: 512,
+      });
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      await store.getState().openDocument();
+      const documentId = store.getState().activeDocumentId as string;
+
+      const view = render(<Harness store={store} documentId={documentId} />);
+      await segmentWith('Original line 1');
+
+      // Replace the file on disk while the windowed session is still live.
+      const replacedLines: string[] = ['REPLACED line 1'];
+      for (let i = 2; i <= 6000; i += 1) {
+        replacedLines.push(`Line ${i}: REPLACED needle prose`);
+      }
+      currentBytes = new TextEncoder().encode(replacedLines.join('\n'));
+
+      // Find is the first operation to hit the replaced file: it triggers source recovery and reports failure.
+      const searchInput = screen.getByTestId('search-input');
+      fireEvent.change(searchInput, { target: { value: 'REPLACED' } });
+      await waitFor(() => {
+        expect(store.getState().documentSourceStatuses[documentId]?.state).toBe('changed');
+        expect(screen.getByTestId('search-status')).toHaveTextContent('Search failed');
+      });
+      expect(screen.getByTestId('search-status')).not.toHaveTextContent('No matches');
       expect(scroller().textContent).not.toContain('REPLACED');
 
       view.unmount();

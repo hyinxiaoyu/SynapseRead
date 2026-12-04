@@ -1294,7 +1294,9 @@ export function TxtViewer({
     isActive,
     runSearch: async (query, options, signal) => {
       if (model.kind === 'windowed' && content.searchTextWindow) {
-        if (sessionInvalidated) return { matches: [], truncated: false };
+        if (sessionInvalidated) {
+          throw new Error('Document source changed; search unavailable until reloaded.');
+        }
         try {
           const result = await content.searchTextWindow(
             model.sessionId,
@@ -1310,7 +1312,6 @@ export function TxtViewer({
         } catch (error) {
           if (isSourceChangedError(error)) {
             invalidateSession();
-            return { matches: [], truncated: false };
           }
           throw error;
         }
