@@ -11,6 +11,12 @@ publish.workspace = true
 name = "synapseread_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+default = []
+# Opt-in release smoke harness for repeatable native WKWebView M4 performance checks (#204).
+# Never enabled in default or shipped production builds.
+perf-smoke = []
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
