@@ -580,12 +580,28 @@ export function TxtViewer({
     },
   });
 
+  const activeWindowJumpRef = useRef<{ nonce: number; seq: number } | null>(null);
+  const onJumpHandledRef = useRef(onJumpHandled);
+  useEffect(() => {
+    onJumpHandledRef.current = onJumpHandled;
+  });
+
+  const settleSupersededWindowJump = useCallback(() => {
+    const superseded = activeWindowJumpRef.current;
+    if (superseded === null) return;
+    activeWindowJumpRef.current = null;
+    // Settle a cross-window store jump superseded by newer navigation without
+    // showing a false out-of-range notice (`completeJump` checks the nonce, #197).
+    onJumpHandledRef.current(superseded.nonce);
+  }, []);
+
   const beginNavigation = useCallback(() => {
     navSeqRef.current += 1;
     pendingWindowScrollRef.current = null;
     cancelWindowLoad();
+    settleSupersededWindowJump();
     return navSeqRef.current;
-  }, [cancelWindowLoad]);
+  }, [cancelWindowLoad, settleSupersededWindowJump]);
 
   useLayoutEffect(() => {
     const pending = pendingWindowScrollRef.current;
@@ -621,17 +637,22 @@ export function TxtViewer({
         pin = false,
         seq,
         onSettled,
+        onSuperseded,
       }: {
         pin?: boolean;
         seq?: number;
         onSettled?: (loaded: WindowedTxtModel | true | null) => void;
+        onSuperseded?: () => void;
       } = {},
     ) => {
       if (sessionInvalidated) {
         onSettled?.(null);
         return;
       }
-      if (seq !== undefined && seq !== navSeqRef.current) return;
+      if (seq !== undefined && seq !== navSeqRef.current) {
+        onSuperseded?.();
+        return;
+      }
       const target = Math.max(0, Math.min(globalRow, Math.max(0, rowCount - 1)));
       cancelTurnAnimation();
       const inLoadedWindow =
@@ -666,7 +687,10 @@ export function TxtViewer({
         Math.min(target - Math.floor(TXT_WINDOW_SIZE / 2), Math.max(0, rowCount - TXT_WINDOW_SIZE)),
       );
       void loadWindow(desiredStart, activeSeq).then((loaded) => {
-        if (activeSeq !== navSeqRef.current) return;
+        if (activeSeq !== navSeqRef.current) {
+          onSuperseded?.();
+          return;
+        }
         onSettled?.(loaded);
       });
     },
@@ -886,6 +910,7 @@ export function TxtViewer({
         );
         if (nextStart !== windowStartRow) {
           const seq = ++navSeqRef.current;
+          settleSupersededWindowJump();
           pendingWindowScrollRef.current = {
             kind: 'preserve',
             navSeq: seq,
@@ -898,6 +923,7 @@ export function TxtViewer({
         const nextStart = Math.max(0, windowStartRow - TXT_WINDOW_STEP);
         if (nextStart !== windowStartRow) {
           const seq = ++navSeqRef.current;
+          settleSupersededWindowJump();
           pendingWindowScrollRef.current = {
             kind: 'preserve',
             navSeq: seq,
@@ -1266,8 +1292,10 @@ export function TxtViewer({
       options: {
         align: 'start' | 'center';
         pin?: boolean;
+        onStarted?: (seq: number) => void;
         onBeforeScroll?: () => void;
         onSettled?: (loaded: WindowedTxtModel | true | null) => void;
+        onSuperseded?: () => void;
         onError?: (error: unknown) => void;
       },
     ): (() => void) | null => {
@@ -1282,23 +1310,39 @@ export function TxtViewer({
         return null;
       }
       const seq = beginNavigation();
+      options.onStarted?.(seq);
       let cancelled = false;
       void content
         .resolveTextWindowOffset(model.sessionId, anchor.startByteOffset)
         .then((pos) => {
-          if (cancelled || seq !== navSeqRef.current) return;
+          if (cancelled) return;
+          if (seq !== navSeqRef.current) {
+            options.onSuperseded?.();
+            return;
+          }
           options.onBeforeScroll?.();
           scrollToGlobalRow(pos.rowIndex, options.align, {
             ...(options.pin ? { pin: true } : {}),
             seq,
             onSettled: (loaded) => {
-              if (cancelled || seq !== navSeqRef.current) return;
+              if (cancelled) return;
+              if (seq !== navSeqRef.current) {
+                options.onSuperseded?.();
+                return;
+              }
               options.onSettled?.(loaded);
+            },
+            onSuperseded: () => {
+              if (!cancelled) options.onSuperseded?.();
             },
           });
         })
         .catch((error: unknown) => {
-          if (cancelled || seq !== navSeqRef.current) return;
+          if (cancelled) return;
+          if (seq !== navSeqRef.current) {
+            options.onSuperseded?.();
+            return;
+          }
           if (isSourceChangedError(error)) invalidateSession();
           options.onError?.(error);
         });
@@ -1751,8 +1795,16 @@ export function TxtViewer({
     if (!canResolveWindowedJump || jumpNonce === null || !jumpAnchor) return;
     const previousTop = scrollRef.current?.scrollTop ?? lastScrollTop.current;
     const originRow = resolveWindowedJumpRef.current.currentRow;
+    const clearActiveIfCurrent = () => {
+      if (activeWindowJumpRef.current?.nonce === jumpNonce) {
+        activeWindowJumpRef.current = null;
+      }
+    };
     const cancel = resolveWindowedJumpRef.current.resolveWindowedAnchor(jumpAnchor, {
       align: 'center',
+      onStarted: (seq) => {
+        activeWindowJumpRef.current = { nonce: jumpNonce, seq };
+      },
       onBeforeScroll: () => {
         setMissedJump(false);
         setPassageChangedNotice(null);
@@ -1765,6 +1817,7 @@ export function TxtViewer({
         }
       },
       onSettled: (loaded) => {
+        clearActiveIfCurrent();
         if (loaded === null) {
           setFailedWindowJumpNonce(jumpNonce);
           return;
@@ -1773,11 +1826,19 @@ export function TxtViewer({
           setFailedWindowJumpNonce(jumpNonce);
         }
       },
+      onSuperseded: () => {
+        clearActiveIfCurrent();
+        onJumpHandledRef.current(jumpNonce);
+      },
       onError: () => {
+        clearActiveIfCurrent();
         setFailedWindowJumpNonce(jumpNonce);
       },
     });
-    return cancel ?? undefined;
+    return () => {
+      clearActiveIfCurrent();
+      cancel?.();
+    };
   }, [jumpNonce, canResolveWindowedJump, jumpAnchor, windowedSessionId]);
 
   const handleReturnBack = () => {
