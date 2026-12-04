@@ -1275,9 +1275,13 @@ export function EpubViewer({
     });
     handle.onPointer((down) => {
       // A press in the chapter never reaches the window, where a card listens.
-      if (down) dismissLinkPeek();
-      else pendingFrameDownRef.current = null;
-      reportPointer(down);
+      if (down) {
+        if (reportPointer(true)) return true;
+        dismissLinkPeek();
+        return false;
+      }
+      pendingFrameDownRef.current = null;
+      return reportPointer(false);
     });
     handle.onCodeBlockHover?.((block) => {
       if (!latest.current.isActive) return;

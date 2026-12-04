@@ -29,8 +29,11 @@ export interface SelectionPopoverController {
   openNote: () => void;
   closeNote: () => void;
   dismiss: () => void;
-  /** Readers whose pages live in an iframe report its pointer here. */
-  reportPointer: (down: boolean) => void;
+  /**
+   * Readers whose pages live in an iframe report its pointer here.
+   * Returns `true` when an unsaved note draft blocked the press (#198).
+   */
+  reportPointer: (down: boolean) => boolean;
   /**
    * Registers a predicate that returns `true` when an outside press or target
    * switch should be blocked (e.g. while asking to save or discard a note draft, #198).
@@ -79,7 +82,7 @@ export function useSelectionPopover({
     dismissGuardRef.current = guard;
   }, []);
 
-  const reportPointer = useCallback((down: boolean) => {
+  const reportPointer = useCallback((down: boolean): boolean => {
     if (down) {
       const blocked =
         dismissGuardRef.current?.() === true ||
@@ -88,7 +91,7 @@ export function useSelectionPopover({
           latestRef.current.draftNote.trim().length > 0);
       if (blocked) {
         blockedPointerRef.current = true;
-        return;
+        return true;
       }
       blockedPointerRef.current = false;
       setPointerDown(true);
@@ -97,14 +100,16 @@ export function useSelectionPopover({
       setNoteOpen(false);
       if (latestRef.current.draftNote !== '') latestRef.current.setDraftNote('');
       setSettledAt(null);
+      return false;
     } else {
       if (blockedPointerRef.current) {
         blockedPointerRef.current = false;
-        return;
+        return false;
       }
       setPointerDown(false);
       releases.current += 1;
       setSettledAt(releases.current);
+      return false;
     }
   }, []);
 

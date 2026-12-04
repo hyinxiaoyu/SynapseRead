@@ -43,7 +43,7 @@ function Harness({
     openNote: () => setNoteOpen(true),
     closeNote: () => setNoteOpen(false),
     dismiss: vi.fn(),
-    reportPointer: vi.fn(),
+    reportPointer: vi.fn(() => false),
   };
 
   return (
@@ -170,7 +170,7 @@ function HighlightHarness({
     openNote: () => setNoteOpen(true),
     closeNote: () => setNoteOpen(false),
     dismiss,
-    reportPointer: vi.fn(),
+    reportPointer: vi.fn(() => false),
   };
   return (
     <div>
@@ -668,7 +668,7 @@ describe('SelectionPopover MindMap actions for existing highlights (#124)', () =
         openNote: () => setNoteOpen(true),
         closeNote: () => setNoteOpen(false),
         dismiss,
-        reportPointer: vi.fn(),
+        reportPointer: vi.fn(() => false),
       };
       return (
         <div style={{ width: 800, height: 600 }}>
