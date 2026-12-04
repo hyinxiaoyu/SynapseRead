@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { MENUS } from '@/features/commands/commands';
@@ -12,6 +12,7 @@ import {
 } from '@/features/commands/registry';
 import { INFO_NOTICE_MS, NOTICE_FADE_MS } from '@/features/reader/ReaderNotice';
 import { TOOLBAR_HEIGHT_PX } from '@/features/reader/ReaderToolbar';
+import { useFocusPageOnActivate } from '@/features/reader/focusPage';
 import { AUTO_HIDE_DELAY_MS } from '@/features/workspace/UnifiedToolbar';
 import { createMemoryBackend, createMemoryBackendWithPreview } from '@/lib/backend/memoryBackend';
 import type { MenuItemState, StudyBackend } from '@/lib/backend/types';
@@ -51,6 +52,8 @@ function FakeViewer({
   onShowAnnotationCard,
 }: DocumentViewerProps) {
   const [localState, setLocalState] = useState(0);
+  const pageRef = useRef<HTMLDivElement>(null);
+  useFocusPageOnActivate(pageRef, isActive);
   const pulsing = jumpRequest?.annotationId;
   useEffect(() => {
     if (!jumpRequest) return;
@@ -71,7 +74,7 @@ function FakeViewer({
     throw new Error('corrupted document stream');
   }
   return (
-    <div>
+    <div ref={pageRef} tabIndex={-1} data-testid="fake-reader-page">
       <h2>{document.title}</h2>
       <button type="button" onClick={() => setLocalState((value) => value + 1)}>
         Local state of {document.title}: {localState}
@@ -3687,6 +3690,108 @@ describe('StudyWorkspace', () => {
         rendered.unmount();
         unbind();
       }
+    });
+  });
+
+  describe('collapsed side pane inertness and focus return (#196)', () => {
+    it('marks collapsed MindMap, Inspector, and their resize handles inert across toggles and focus mode', async () => {
+      await renderReady();
+      fireEvent.click(screen.getByRole('button', { name: 'Open' }));
+      await screen.findByRole('button', { name: 'Simulate selection' });
+
+      const mindMapPanel = document.getElementById('mindmap') as HTMLElement;
+      const inspectorPanel = document.getElementById('inspector') as HTMLElement;
+      const handles = [...document.querySelectorAll<HTMLElement>('[data-slot="resizable-handle"]')];
+      expect(handles).toHaveLength(2);
+      const [mindMapHandle, inspectorHandle] = handles as [HTMLElement, HTMLElement];
+
+      // Fresh launch: both side panes and their separators are collapsed and inert.
+      expect(mindMapPanel).toHaveAttribute('inert');
+      expect(inspectorPanel).toHaveAttribute('inert');
+      expect(mindMapHandle).toHaveAttribute('inert');
+      expect(inspectorHandle).toHaveAttribute('inert');
+
+      // Showing MindMap clears inert only on MindMap and its handle; Inspector stays inert.
+      fireEvent.click(screen.getByRole('button', { name: 'Show MindMap' }));
+      expect(mindMapPanel).not.toHaveAttribute('inert');
+      expect(mindMapHandle).not.toHaveAttribute('inert');
+      expect(inspectorPanel).toHaveAttribute('inert');
+      expect(inspectorHandle).toHaveAttribute('inert');
+
+      // Showing Inspector clears inert on Inspector and its handle too.
+      fireEvent.click(screen.getByRole('button', { name: 'Show inspector' }));
+      expect(mindMapPanel).not.toHaveAttribute('inert');
+      expect(inspectorPanel).not.toHaveAttribute('inert');
+      expect(mindMapHandle).not.toHaveAttribute('inert');
+      expect(inspectorHandle).not.toHaveAttribute('inert');
+
+      // Focus mode collapses both panels and makes them inert again; exiting clears inert.
+      fireEvent.click(screen.getByRole('button', { name: 'Enter focus mode' }));
+      expect(mindMapPanel).toHaveAttribute('inert');
+      expect(inspectorPanel).toHaveAttribute('inert');
+      expect(mindMapHandle).toHaveAttribute('inert');
+      expect(inspectorHandle).toHaveAttribute('inert');
+
+      fireEvent.click(screen.getByRole('button', { name: 'Exit focus mode' }));
+      expect(mindMapPanel).not.toHaveAttribute('inert');
+      expect(inspectorPanel).not.toHaveAttribute('inert');
+      expect(mindMapHandle).not.toHaveAttribute('inert');
+      expect(inspectorHandle).not.toHaveAttribute('inert');
+    });
+
+    it('moves focus to the reading page when hiding a focused side pane, without stealing focus on show', async () => {
+      await renderReady();
+      fireEvent.click(screen.getByRole('button', { name: 'Open' }));
+      fireEvent.click(await screen.findByRole('button', { name: 'Simulate selection' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Excerpt to MindMap' }));
+      await waitFor(() => expect(useStudySyncStore.getState().nodes.length).toBeGreaterThan(0));
+
+      const readerPage = screen.getByTestId('fake-reader-page');
+
+      // Focus a control inside MindMap, hide via shortcut -> focus returns to the reader page.
+      fireEvent.click(screen.getByRole('button', { name: 'Show MindMap' }));
+      const mindMapControl = within(document.getElementById('mindmap') as HTMLElement).getByRole(
+        'button',
+        { name: 'Zoom In' },
+      );
+      mindMapControl.focus();
+      expect(mindMapControl).toHaveFocus();
+
+      forgetRecentCommandRuns();
+      fireEvent.keyDown(window, { key: 'M', code: 'KeyM', metaKey: true, shiftKey: true });
+      await waitFor(() => expect(document.getElementById('mindmap')).toHaveAttribute('inert'));
+      expect(readerPage).toHaveFocus();
+
+      // Re-showing MindMap does not steal focus from the reader page.
+      forgetRecentCommandRuns();
+      fireEvent.keyDown(window, { key: 'M', code: 'KeyM', metaKey: true, shiftKey: true });
+      await waitFor(() => expect(document.getElementById('mindmap')).not.toHaveAttribute('inert'));
+      expect(readerPage).toHaveFocus();
+
+      // Focus an input inside Inspector, hide Inspector via menu command -> focus returns to the reader page.
+      fireEvent.click(screen.getByRole('button', { name: 'Show inspector' }));
+      const titleInput = within(document.getElementById('inspector') as HTMLElement).getByLabelText(
+        'Title',
+      );
+      titleInput.focus();
+      expect(titleInput).toHaveFocus();
+
+      forgetRecentCommandRuns();
+      act(() => {
+        expect(runCommand('window.inspector', 'menu')).toBe(true);
+      });
+      await waitFor(() => expect(document.getElementById('inspector')).toHaveAttribute('inert'));
+      expect(readerPage).toHaveFocus();
+
+      // Re-showing Inspector does not steal focus from the reader page.
+      forgetRecentCommandRuns();
+      act(() => {
+        expect(runCommand('window.inspector', 'menu')).toBe(true);
+      });
+      await waitFor(() =>
+        expect(document.getElementById('inspector')).not.toHaveAttribute('inert'),
+      );
+      expect(readerPage).toHaveFocus();
     });
   });
 });
