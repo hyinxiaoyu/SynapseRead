@@ -1,10 +1,12 @@
-import { act, renderHook, waitFor } from '@testing-library/react';
+import { act, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 
 import {
   type DocumentSearchResultItem,
   type RunDocumentSearch,
+  SearchResultsList,
   searchStatusLabel,
+  ToolbarSearchField,
   useDocumentSearch,
 } from './DocumentSearch';
 
@@ -261,5 +263,223 @@ describe('useDocumentSearch', () => {
     await waitFor(() => expect(result.current.status).toBe('done'));
     expect(result.current.truncated).toBe(true);
     expect(searchStatusLabel(result.current)).toBe('1 of 2+');
+  });
+
+  it('reports "No matches" when a search finishes successfully with zero matches', async () => {
+    const { result } = renderHook(() =>
+      useDocumentSearch({
+        isActive: true,
+        runSearch: async () => [],
+        onNavigateToMatch: vi.fn(),
+        debounceMs: 0,
+      }),
+    );
+
+    act(() => result.current.setQuery('missing'));
+    await waitFor(() => expect(result.current.status).toBe('done'));
+    expect(result.current.results).toEqual([]);
+    expect(result.current.activeIndex).toBe(-1);
+    expect(result.current.activeMatch).toBeNull();
+    expect(searchStatusLabel(result.current)).toBe('No matches');
+  });
+
+  it('distinguishes a failure before the first result from zero matches', async () => {
+    const { result } = renderHook(() =>
+      useDocumentSearch({
+        isActive: true,
+        runSearch: async () => {
+          throw new Error('page read failed');
+        },
+        onNavigateToMatch: vi.fn(),
+        debounceMs: 0,
+      }),
+    );
+
+    act(() => result.current.setQuery('fox'));
+    await waitFor(() => expect(result.current.status).toBe('error'));
+    expect(result.current.results).toEqual([]);
+    expect(result.current.activeIndex).toBe(-1);
+    expect(result.current.activeMatch).toBeNull();
+    expect(searchStatusLabel(result.current)).toBe('Search failed');
+    expect(searchStatusLabel(result.current)).not.toBe('No matches');
+  });
+
+  it('keeps partial results and reports failure when a search fails after progress', async () => {
+    let failSearch: ((error: Error) => void) | undefined;
+    const runSearch: RunDocumentSearch<DocumentSearchResultItem> = async (
+      _query,
+      _options,
+      _signal,
+      onProgress,
+    ) => {
+      onProgress([match('1'), match('2')]);
+      await new Promise<void>((_resolve, reject) => {
+        failSearch = reject;
+      });
+      return [match('1'), match('2')];
+    };
+    const onNavigateToMatch = vi.fn();
+    const { result } = renderHook(() =>
+      useDocumentSearch({ isActive: true, runSearch, onNavigateToMatch, debounceMs: 0 }),
+    );
+
+    act(() => result.current.setQuery('fox'));
+    await waitFor(() => expect(result.current.results).toHaveLength(2));
+    expect(result.current.status).toBe('searching');
+    expect(result.current.activeIndex).toBe(0);
+
+    await act(async () => failSearch?.(new Error('chapter 3 failed')));
+    await waitFor(() => expect(result.current.status).toBe('error'));
+    expect(result.current.results).toEqual([match('1'), match('2')]);
+    expect(result.current.activeIndex).toBe(0);
+    expect(result.current.activeMatch).toEqual(match('1'));
+    expect(result.current.truncated).toBe(false);
+    expect(searchStatusLabel(result.current)).toBe('Search failed · 2 found');
+
+    // Kept partial results remain navigable.
+    act(() => result.current.nextMatch());
+    expect(result.current.activeIndex).toBe(1);
+    expect(result.current.activeMatch).toEqual(match('2'));
+    expect(onNavigateToMatch).toHaveBeenLastCalledWith(match('2'), 1, expect.any(Number));
+  });
+
+  it('does not display an error when a cancelled request later rejects', async () => {
+    let rejectRun: ((error: Error) => void) | undefined;
+    const runSearch: RunDocumentSearch<DocumentSearchResultItem> = (
+      _query,
+      _options,
+      _signal,
+      onProgress,
+    ) => {
+      onProgress([match('1')]);
+      return new Promise<readonly DocumentSearchResultItem[]>((_resolve, reject) => {
+        rejectRun = reject;
+      });
+    };
+    const { result } = renderHook(() =>
+      useDocumentSearch({ isActive: true, runSearch, onNavigateToMatch: vi.fn(), debounceMs: 0 }),
+    );
+
+    act(() => result.current.setQuery('fox'));
+    await waitFor(() => expect(result.current.results).toHaveLength(1));
+
+    act(() => result.current.cancelSearch());
+    expect(result.current.status).toBe('cancelled');
+
+    await act(async () => {
+      rejectRun?.(new Error('aborted'));
+      await Promise.resolve();
+    });
+    expect(result.current.status).toBe('cancelled');
+    expect(result.current.results).toEqual([match('1')]);
+    expect(searchStatusLabel(result.current)).toBe('Search cancelled · 1 found');
+  });
+
+  it('does not display an error from a replaced or cleared request that rejects later', async () => {
+    let rejectFirst: ((error: Error) => void) | undefined;
+    let rejectSecond: ((error: Error) => void) | undefined;
+    const runSearch: RunDocumentSearch<DocumentSearchResultItem> = (query) => {
+      if (query === 'first') {
+        return new Promise<readonly DocumentSearchResultItem[]>((_resolve, reject) => {
+          rejectFirst = reject;
+        });
+      }
+      if (query === 'second') {
+        return Promise.resolve([match('2')]);
+      }
+      return new Promise<readonly DocumentSearchResultItem[]>((_resolve, reject) => {
+        rejectSecond = reject;
+      });
+    };
+    const { result } = renderHook(() =>
+      useDocumentSearch({ isActive: true, runSearch, onNavigateToMatch: vi.fn(), debounceMs: 0 }),
+    );
+
+    act(() => result.current.setQuery('first'));
+    await waitFor(() => expect(rejectFirst).toBeDefined());
+
+    act(() => result.current.setQuery('second'));
+    await waitFor(() => expect(result.current.status).toBe('done'));
+    expect(result.current.results).toEqual([match('2')]);
+
+    // Stale rejection from the replaced query must not overwrite the newer completed search.
+    await act(async () => {
+      rejectFirst?.(new Error('stale request failed'));
+      await Promise.resolve();
+    });
+    expect(result.current.status).toBe('done');
+    expect(result.current.results).toEqual([match('2')]);
+    expect(searchStatusLabel(result.current)).toBe('1 of 1');
+
+    // Clearing a query before its request rejects must leave the controller idle.
+    act(() => result.current.setQuery('third'));
+    await waitFor(() => expect(rejectSecond).toBeDefined());
+    act(() => result.current.clearSearch());
+    await act(async () => {
+      rejectSecond?.(new Error('cleared request failed'));
+      await Promise.resolve();
+    });
+    expect(result.current.status).toBe('idle');
+    expect(result.current.active).toBe(false);
+    expect(searchStatusLabel(result.current)).toBe('');
+  });
+
+  it('renders failure states distinctly in the toolbar status and results list', async () => {
+    let failSearch: ((error: Error) => void) | undefined;
+    const runSearch: RunDocumentSearch<DocumentSearchResultItem> = (
+      query,
+      _options,
+      _signal,
+      onProgress,
+    ) => {
+      if (query === 'fail-early') {
+        return Promise.reject(new Error('boom'));
+      }
+      onProgress([match('1')]);
+      return new Promise<readonly DocumentSearchResultItem[]>((_resolve, reject) => {
+        failSearch = reject;
+      });
+    };
+
+    function Harness() {
+      const search = useDocumentSearch({
+        isActive: true,
+        runSearch,
+        onNavigateToMatch: vi.fn(),
+        debounceMs: 0,
+      });
+      return (
+        <>
+          <ToolbarSearchField search={search} />
+          <SearchResultsList search={search} grouped={false} />
+          <button type="button" onClick={() => search.setQuery('fail-early')}>
+            Run early failure
+          </button>
+          <button type="button" onClick={() => search.setQuery('fail-late')}>
+            Run late failure
+          </button>
+        </>
+      );
+    }
+
+    render(<Harness />);
+
+    act(() => screen.getByText('Run early failure').click());
+    await waitFor(() =>
+      expect(screen.getByTestId('search-status')).toHaveTextContent('Search failed'),
+    );
+    expect(screen.getByTestId('search-results-error')).toHaveTextContent(
+      'Search failed before completing',
+    );
+    expect(screen.queryByText(/No matches/)).toBeNull();
+
+    act(() => screen.getByText('Run late failure').click());
+    await waitFor(() => expect(screen.getAllByTestId('search-result-item')).toHaveLength(1));
+    await act(async () => failSearch?.(new Error('late boom')));
+    await waitFor(() =>
+      expect(screen.getByTestId('search-status')).toHaveTextContent('Search failed · 1 found'),
+    );
+    expect(screen.getByTestId('search-results-error')).toHaveTextContent('Search did not finish');
+    expect(screen.getAllByTestId('search-result-item')).toHaveLength(1);
   });
 });

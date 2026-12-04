@@ -35,7 +35,7 @@ export interface DocumentSearchResultItem {
   contextAfter: string;
 }
 
-export type DocumentSearchStatus = 'idle' | 'searching' | 'done' | 'cancelled';
+export type DocumentSearchStatus = 'idle' | 'searching' | 'done' | 'cancelled' | 'error';
 
 export { findSearchMatches, type SearchMatchRange, type SearchOptions } from './searchText';
 
@@ -263,10 +263,9 @@ export function useDocumentSearch<TMatch extends DocumentSearchResultItem>({
         .catch(() => {
           if (!isCurrent()) return;
           abortRef.current = null;
-          setResults([]);
           setTruncated(false);
-          setActiveIndex(-1);
-          setStatus('done');
+          // Keep any matches already streamed via onProgress so partial results are not lost.
+          setStatus('error');
         });
     },
     [pickStart],
@@ -475,7 +474,9 @@ export function searchStatusLabel(
       return count > 0 ? `${position}…` : 'Searching…';
     case 'cancelled':
       return count > 0 ? `Search cancelled · ${count} found` : 'Search cancelled';
-    default:
+    case 'error':
+      return count > 0 ? `Search failed · ${count} found` : 'Search failed';
+    case 'done':
       if (count === 0) return 'No matches';
       return search.truncated ? `${position}+` : position;
   }
@@ -626,6 +627,7 @@ export function ToolbarSearchField<TMatch extends DocumentSearchResultItem>({
           data-testid="search-status"
           className={cn(
             'shrink-0 px-1 text-[11px] whitespace-nowrap text-muted-foreground tabular-nums',
+            search.status === 'error' && 'text-destructive',
             !search.active && 'sr-only',
           )}
         >
@@ -716,6 +718,8 @@ export function SearchResultsList<TMatch extends DocumentSearchResultItem>({
     : `${count} ${count === 1 ? 'match' : 'matches'}`;
   if (searching) summary = count > 0 ? `${count} so far…` : 'Searching…';
   else if (search.status === 'cancelled') summary = `Cancelled · ${summary}`;
+  else if (search.status === 'error')
+    summary = count > 0 ? `Search failed · ${summary}` : 'Search failed';
 
   const rows: { item: TMatch; index: number; groupStart: boolean }[] = search.results.map(
     (item, index) => ({
@@ -749,12 +753,27 @@ export function SearchResultsList<TMatch extends DocumentSearchResultItem>({
         )}
       </div>
       {search.active && count === 0 && !searching ? (
-        <p className="px-3 py-3 text-[13px] text-muted-foreground">
-          No matches. Check the spelling, or adjust Match Case, Whole Word, or Match Diacritics in
-          the search field’s menu.
-        </p>
+        search.status === 'error' ? (
+          <p data-testid="search-results-error" className="px-3 py-3 text-[13px] text-destructive">
+            Search failed before completing. Try searching again.
+          </p>
+        ) : (
+          <p className="px-3 py-3 text-[13px] text-muted-foreground">
+            No matches. Check the spelling, or adjust Match Case, Whole Word, or Match Diacritics in
+            the search field’s menu.
+          </p>
+        )
       ) : (
         <>
+          {search.status === 'error' && count > 0 && (
+            <p
+              data-testid="search-results-error"
+              className="border-b bg-destructive/10 px-3 py-1.5 text-[11px] text-destructive"
+            >
+              Search did not finish. Showing {count} {count === 1 ? 'match' : 'matches'} found
+              before it failed.
+            </p>
+          )}
           {search.truncated && !searching && (
             <p
               data-testid="search-results-truncated"
