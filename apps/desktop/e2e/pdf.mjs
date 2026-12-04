@@ -1,6 +1,6 @@
 import { assertCardKeysStayInReader } from './cardKeys.mjs';
 import { assert } from './harness.mjs';
-import { notesInPlaceFlow } from './notes.mjs';
+import { notesInPlaceFlow, unsavedNoteClickAwayFlow } from './notes.mjs';
 
 const TEXT = '.textLayer span';
 /** `WHEEL_ZOOM_IDLE_MS` in `usePinchZoom.ts`: how long a quiet wheel takes to end a pinch. */
@@ -603,6 +603,25 @@ export async function pdfFlow(page) {
     `!document.querySelector('[data-testid="appearance-popover"]')`,
     'the PDF appearance popover to close',
   );
+
+  // Unsaved note click-away guard & draft isolation on new PDF selections (#198).
+  await page.hideSidebar();
+  await page.waitForReaderLayout();
+  await unsavedNoteClickAwayFlow(page, {
+    name: 'PDF',
+    viewer: pdfViewer,
+    selector: '[data-page-index="0"] .textLayer span',
+    firstText: 'five dozen liquor',
+    secondText: 'daft zebras',
+    outsidePoint: `(() => {
+      const el = [...document.querySelectorAll('[data-page-index="0"] .textLayer span')].find(
+        (e) => e.checkVisibility({ visibilityProperty: true }) && e.textContent.includes('SynapseRead PDF fixture'),
+      );
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { x: r.left + 20, y: r.top + r.height / 2 };
+    })()`,
+  });
   const linkTarget = await page.evaluate(`(() => {
     const link = document.querySelector('[data-testid="pdf-viewer"] [data-testid="pdf-internal-link"]');
     return {

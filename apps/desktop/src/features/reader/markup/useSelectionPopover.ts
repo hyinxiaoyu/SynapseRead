@@ -31,6 +31,11 @@ export interface SelectionPopoverController {
   dismiss: () => void;
   /** Readers whose pages live in an iframe report its pointer here. */
   reportPointer: (down: boolean) => void;
+  /**
+   * Registers a predicate that returns `true` when an outside press or target
+   * switch should be blocked (e.g. while asking to save or discard a note draft, #198).
+   */
+  registerDismissGuard?: ((guard: (() => boolean) | null) => void) | undefined;
 }
 
 /**
@@ -61,14 +66,43 @@ export function useSelectionPopover({
   const [noteOpen, setNoteOpen] = useState(false);
 
   const releases = useRef(0);
+  const dismissGuardRef = useRef<(() => boolean) | null>(null);
+  const blockedPointerRef = useRef(false);
+  const latestRef = useRef({
+    noteOpen,
+    hasSelectionTarget: false,
+    draftNote: annotations.draftNote,
+    setDraftNote: annotations.setDraftNote,
+  });
+
+  const registerDismissGuard = useCallback((guard: (() => boolean) | null) => {
+    dismissGuardRef.current = guard;
+  }, []);
+
   const reportPointer = useCallback((down: boolean) => {
-    setPointerDown(down);
     if (down) {
+      const blocked =
+        dismissGuardRef.current?.() === true ||
+        (latestRef.current.noteOpen &&
+          latestRef.current.hasSelectionTarget &&
+          latestRef.current.draftNote.trim().length > 0);
+      if (blocked) {
+        blockedPointerRef.current = true;
+        return;
+      }
+      blockedPointerRef.current = false;
+      setPointerDown(true);
       // A new press puts away a highlight's popover; a selection's waits for release.
       setAnnotationTarget(null);
       setNoteOpen(false);
+      if (latestRef.current.draftNote !== '') latestRef.current.setDraftNote('');
       setSettledAt(null);
     } else {
+      if (blockedPointerRef.current) {
+        blockedPointerRef.current = false;
+        return;
+      }
+      setPointerDown(false);
       releases.current += 1;
       setSettledAt(releases.current);
     }
@@ -157,15 +191,33 @@ export function useSelectionPopover({
 
   const target: PopoverTarget | null =
     liveAnnotationTarget ?? (selectionShown ? { kind: 'selection' } : null);
+  const effectiveNoteOpen = noteOpen && target !== null;
+
+  useEffect(() => {
+    latestRef.current = {
+      noteOpen: effectiveNoteOpen,
+      hasSelectionTarget: target?.kind === 'selection',
+      draftNote: annotations.draftNote,
+      setDraftNote: annotations.setDraftNote,
+    };
+  });
+
+  useEffect(() => {
+    if (!isActive && latestRef.current.draftNote !== '') {
+      latestRef.current.setDraftNote('');
+    }
+  }, [isActive]);
 
   return {
     target,
     focusRequest,
-    noteOpen: noteOpen && target !== null,
+    noteOpen: effectiveNoteOpen,
     selectionRect: getSelectionRect,
     openForAnnotation: (annotationId, rect) => {
+      if (dismissGuardRef.current?.() === true) return;
       setAnnotationTarget({ kind: 'annotation', annotationId, rect });
       setNoteOpen(false);
+      if (latestRef.current.draftNote !== '') latestRef.current.setDraftNote('');
     },
     showFromKeyboard: () => {
       setDismissed(null);
@@ -176,12 +228,17 @@ export function useSelectionPopover({
       setNoteOpen(true);
       setFocusRequest((current) => current + 1);
     },
-    closeNote: () => setNoteOpen(false),
+    closeNote: () => {
+      setNoteOpen(false);
+      if (latestRef.current.draftNote !== '') latestRef.current.setDraftNote('');
+    },
     dismiss: () => {
       setAnnotationTarget(null);
       setNoteOpen(false);
+      if (latestRef.current.draftNote !== '') latestRef.current.setDraftNote('');
       if (selection) setDismissed(selection);
     },
     reportPointer,
+    registerDismissGuard,
   };
 }

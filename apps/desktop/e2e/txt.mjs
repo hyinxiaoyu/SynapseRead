@@ -1,5 +1,5 @@
 import { assert } from './harness.mjs';
-import { notesInPlaceFlow } from './notes.mjs';
+import { notesInPlaceFlow, unsavedNoteClickAwayFlow } from './notes.mjs';
 
 /** The text `measureCharWidth` samples; see `appearance/measure.ts`. */
 const MEASURE_SAMPLE =
@@ -259,6 +259,23 @@ export async function txtFlow(page) {
   );
   await page.press('Home');
   await page.waitFor(`${visibleScroller}.scrollTop === 0`, 'Home to go to the start');
+
+  // Unsaved note click-away guard & draft isolation on new selections (#198).
+  await unsavedNoteClickAwayFlow(page, {
+    name: 'TXT',
+    viewer: visibleTxtViewer,
+    selector: SEGMENT,
+    firstText: 'five dozen liquor',
+    secondText: 'daft zebras',
+    outsidePoint: `(() => {
+      const el = [...document.querySelectorAll(${JSON.stringify(SEGMENT)})].find(
+        (e) => e.checkVisibility({ visibilityProperty: true }) && e.textContent.includes('Filler line 001'),
+      );
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { x: r.left + 20, y: r.top + r.height / 2 };
+    })()`,
+  });
 
   // Drag and drop a file onto the workspace and verify it opens and renders automatically.
   await page.evaluate(`(() => {
