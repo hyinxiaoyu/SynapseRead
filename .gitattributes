@@ -1,1 +1,2 @@
 fixtures/documents/* -text
+crates/synapse-core/tests/fixtures/notebook_export.golden.md text eol=lf

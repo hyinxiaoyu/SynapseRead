@@ -1343,7 +1343,9 @@ mod tests {
             .unwrap();
 
         let export_dir = tempfile::tempdir().unwrap();
-        let dest = export_dir.path().join("笔记 (2026) #1%?.md");
+        // Keep the filesystem fixture valid on Windows (no `?`); `?` -> `%3F` is
+        // verified directly in `encode_uri_path_segment_encodes_question_mark_and_special_characters`.
+        let dest = export_dir.path().join("笔记 (2026) #1%.md");
         let summary = db.export_notebook_markdown(&nb.id, &dest).unwrap();
         assert_eq!(
             summary,
@@ -1357,19 +1359,36 @@ mod tests {
         // Filesystem uses raw Unicode/special characters.
         let fs_png = export_dir
             .path()
-            .join("笔记 (2026) #1%?.assets")
+            .join("笔记 (2026) #1%.assets")
             .join(format!("{}.png", created.annotation.id));
         assert_eq!(fs::read(&fs_png).unwrap(), TINY_PNG);
 
         // Markdown link uses RFC 3986 percent-encoded URI segments.
         let content = fs::read_to_string(&dest).unwrap();
         let expected_uri = format!(
-            "%E7%AC%94%E8%AE%B0%20%282026%29%20%231%25%3F.assets/{}.png",
+            "%E7%AC%94%E8%AE%B0%20%282026%29%20%231%25.assets/{}.png",
             created.annotation.id
         );
         assert!(
             content.contains(&format!("![Captured excerpt]({expected_uri})")),
             "unexpected markdown:\n{content}"
+        );
+    }
+
+    #[test]
+    fn encode_uri_path_segment_encodes_question_mark_and_special_characters() {
+        assert_eq!(
+            encode_uri_path_segment("笔记 (2026) #1%?.assets"),
+            "%E7%AC%94%E8%AE%B0%20%282026%29%20%231%25%3F.assets"
+        );
+        assert_eq!(
+            encode_uri_path_segment("a?b#c%d [e](f)"),
+            "a%3Fb%23c%25d%20%5Be%5D%28f%29"
+        );
+        assert_eq!(encode_uri_path_segment("AZaz09-._~"), "AZaz09-._~");
+        assert_eq!(
+            format_relative_markdown_uri("notes?.assets", "ann-1.png"),
+            "notes%3F.assets/ann-1.png"
         );
     }
 
