@@ -253,6 +253,7 @@ export interface MemoryBackendWithPreview {
   triggerBeforeClose(): Promise<void>;
   pauseNextCursorWrite(): void;
   releasePausedCursorWrite(): void;
+  setLargeTextThresholdBytes(bytes: number): void;
 }
 
 /**
@@ -271,6 +272,7 @@ export function createMemoryBackendWithPreview({
   lanPeer,
   onExportMarkdown,
 }: MemoryBackendOptions = {}): MemoryBackendWithPreview {
+  let currentLargeTextThresholdBytes = largeTextThresholdBytes;
   const files: Record<string, MemoryFile> = { ...library };
   const paths = Object.keys(files);
   const documents = new Map<string, StudyDocument>();
@@ -1633,7 +1635,7 @@ export function createMemoryBackendWithPreview({
       if (signal?.aborted) throw fail('stream_cancelled', 'stream cancelled by consumer');
       const bytes = await readFile(document.filePath);
       if (signal?.aborted) throw fail('stream_cancelled', 'stream cancelled by consumer');
-      if (bytes.length <= largeTextThresholdBytes) return null;
+      if (bytes.length <= currentLargeTextThresholdBytes) return null;
       if (encoding !== null && !/^\s*utf-?8\s*$/i.test(encoding)) {
         throw fail('unsupported_encoding', `unsupported text encoding: ${encoding}`);
       }
@@ -1867,6 +1869,9 @@ export function createMemoryBackendWithPreview({
     },
     releasePausedCursorWrite() {
       pendingCursorWaiter?.();
+    },
+    setLargeTextThresholdBytes(bytes: number) {
+      currentLargeTextThresholdBytes = bytes;
     },
   };
 }

@@ -555,4 +555,149 @@ export async function txtFlow(page) {
     `document.querySelector('[data-testid="unified-toolbar"]').dataset.immersive !== 'true'`,
     'Esc to leave TXT focus mode',
   );
+
+  // Large TXT windowed mode (#197): Jump to source from a card, its context menu,
+  // and the Inspector across 4,000-row windows — both while open and after closing
+  // the tab — without showing a false "past the end of this file" notice.
+  await page.evaluate(`window.__synapsePreview?.setLargeTextThresholdBytes(1024)`);
+  try {
+    await page.evaluate(`(() => {
+      const lines = ['Windowed TXT E2E header'];
+      for (let i = 2; i <= 6000; i += 1) {
+        if (i === 5) lines.push('Line 5: windowed source anchor for card jump');
+        else if (i === 5500) lines.push('Line 5500: far windowed reading position');
+        else lines.push('Line ' + i + ': filler prose for windowed TXT verification');
+      }
+      const dt = new DataTransfer();
+      dt.items.add(new File([lines.join('\\n')], 'windowed-e2e.txt', { type: 'text/plain' }));
+      const main = document.querySelector('main');
+      main.dispatchEvent(new DragEvent('dragenter', { bubbles: true, cancelable: true, dataTransfer: dt }));
+      main.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+    })()`);
+    await page.waitFor(
+      `[...document.querySelectorAll('[role="tab"]')].some((t) => t.textContent.includes('windowed-e2e') && t.getAttribute('aria-selected') === 'true')`,
+      'the windowed TXT tab to open and activate',
+    );
+    await page.waitFor(
+      `${visibleTxtViewer}?.querySelector('[data-testid="reader-footer-readout"]')?.textContent === 'Line 1 of 6000'`,
+      'windowed TXT footer showing 6000 lines',
+    );
+    await page.waitFor(
+      `[...document.querySelectorAll(${JSON.stringify(SEGMENT)})].some((e) => e.checkVisibility({ visibilityProperty: true }) && e.textContent.includes('windowed source anchor'))`,
+      'Line 5 rendered in initial window',
+    );
+
+    await page.selectText(SEGMENT, 'windowed source anchor');
+    await page.clickButton('Excerpt to MindMap');
+    const cardJumpSelector = `[aria-label^="Jump to source of windowed source anchor"]`;
+    await page.waitFor(
+      `document.querySelector(${JSON.stringify(cardJumpSelector)})`,
+      'MindMap card for windowed source anchor',
+    );
+
+    const goToLine5500 = async () => {
+      await page.evaluate(`(() => {
+        const input = document.querySelector('[data-testid="unified-toolbar"] [data-testid="go-to-input"]');
+        input.focus();
+      })()`);
+      await page.setInputValue(
+        '[data-testid="unified-toolbar"] [data-testid="go-to-input"]',
+        '5500',
+      );
+      await page.press('Enter', 'Enter');
+      await page.waitFor(
+        `${visibleTxtViewer}?.querySelector('[data-testid="reader-footer-readout"]')?.textContent === 'Line 5500 of 6000'`,
+        'Go To line 5500 across windows',
+      );
+      await page.waitFor(
+        `[...document.querySelectorAll(${JSON.stringify(SEGMENT)})].some((e) => e.checkVisibility({ visibilityProperty: true }) && e.textContent.includes('far windowed reading position'))`,
+        'Line 5500 rendered in distant window',
+      );
+    };
+
+    const assertCrossWindowLandedAndNoFalseNotice = async (label) => {
+      await page.waitFor(
+        `[...${visibleTxtViewer}.querySelectorAll('[data-annotation-id].anchor-pulse')].some((e) => e.textContent.includes('windowed source anchor'))`,
+        `${label}: lands on Line 5 and pulses highlight`,
+      );
+      const falseNotice = await page.evaluate(
+        `document.body.textContent.includes('past the end of this file')`,
+      );
+      assert(!falseNotice, `${label}: must not show false past-the-end notice`);
+      await page.waitFor(
+        `!${visibleTxtViewer}.querySelector('.anchor-pulse')`,
+        `${label}: pulse completes`,
+      );
+    };
+
+    // 1. Card Jump to source button across windows + Back returns to Line 5500.
+    await goToLine5500();
+    await page.evaluate(`document.querySelector(${JSON.stringify(cardJumpSelector)}).click()`);
+    await assertCrossWindowLandedAndNoFalseNotice('card Jump to source');
+    await page.clickButton('Return to previous location');
+    await page.waitFor(
+      `${visibleTxtViewer}?.querySelector('[data-testid="reader-footer-readout"]')?.textContent === 'Line 5500 of 6000'`,
+      'Back returns to Line 5500 after cross-window card jump',
+    );
+
+    // 2. Card context menu Jump to Source across windows + Back returns to Line 5500.
+    await page.evaluate(`(() => {
+      const btn = document.querySelector(${JSON.stringify(cardJumpSelector)});
+      const node = btn?.closest('.react-flow__node');
+      const r = node.getBoundingClientRect();
+      node.dispatchEvent(new MouseEvent('contextmenu', {
+        bubbles: true,
+        cancelable: true,
+        button: 2,
+        clientX: r.left + r.width / 2,
+        clientY: r.top + r.height / 2,
+      }));
+    })()`);
+    await page.waitFor(
+      `[...document.querySelectorAll('[role="menuitem"]')].some((m) => m.textContent?.includes('Jump to Source'))`,
+      'card context menu with Jump to Source',
+    );
+    await page.evaluate(`(() => {
+      const item = [...document.querySelectorAll('[role="menuitem"]')].find((m) => m.textContent?.includes('Jump to Source'));
+      item?.click();
+    })()`);
+    await assertCrossWindowLandedAndNoFalseNotice('card context menu Jump to Source');
+    await page.clickButton('Return to previous location');
+    await page.waitFor(
+      `${visibleTxtViewer}?.querySelector('[data-testid="reader-footer-readout"]')?.textContent === 'Line 5500 of 6000'`,
+      'Back returns to Line 5500 after card context menu jump',
+    );
+
+    // 3. Inspector Jump to this excerpt across windows + Back returns to Line 5500.
+    await page.clickButton('Show inspector');
+    await page.waitFor(
+      `document.querySelector('#inspector [aria-label^="Jump to this excerpt"]')`,
+      'Inspector Jump to this excerpt button',
+    );
+    await page.evaluate(
+      `document.querySelector('#inspector [aria-label^="Jump to this excerpt"]').click()`,
+    );
+    await assertCrossWindowLandedAndNoFalseNotice('Inspector Jump to this excerpt');
+    await page.clickButton('Return to previous location');
+    await page.waitFor(
+      `${visibleTxtViewer}?.querySelector('[data-testid="reader-footer-readout"]')?.textContent === 'Line 5500 of 6000'`,
+      'Back returns to Line 5500 after Inspector jump',
+    );
+    await page.clickButton('Hide inspector');
+
+    // 4. Close the windowed TXT tab, then Card Jump to source reopens it at Line 5 and pulses.
+    await page.evaluate(`window.__synapsePreview?.chooseMenuCommand('file.closeTab')`);
+    await page.waitFor(
+      `![...document.querySelectorAll('[role="tab"]')].some((t) => t.textContent.includes('windowed-e2e'))`,
+      'windowed TXT tab closed',
+    );
+    await page.evaluate(`document.querySelector(${JSON.stringify(cardJumpSelector)}).click()`);
+    await page.waitFor(
+      `[...document.querySelectorAll('[role="tab"]')].some((t) => t.textContent.includes('windowed-e2e') && t.getAttribute('aria-selected') === 'true')`,
+      'Card Jump to source reopens closed windowed TXT tab',
+    );
+    await assertCrossWindowLandedAndNoFalseNotice('reopened-tab card Jump to source');
+  } finally {
+    await page.evaluate(`window.__synapsePreview?.setLargeTextThresholdBytes(32 * 1024 * 1024)`);
+  }
 }
