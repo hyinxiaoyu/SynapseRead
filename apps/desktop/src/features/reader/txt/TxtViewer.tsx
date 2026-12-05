@@ -580,12 +580,28 @@ export function TxtViewer({
     },
   });
 
+  const activeWindowJumpRef = useRef<{ nonce: number; seq: number } | null>(null);
+  const onJumpHandledRef = useRef(onJumpHandled);
+  useEffect(() => {
+    onJumpHandledRef.current = onJumpHandled;
+  });
+
+  const settleSupersededWindowJump = useCallback(() => {
+    const superseded = activeWindowJumpRef.current;
+    if (superseded === null) return;
+    activeWindowJumpRef.current = null;
+    // Settle a cross-window store jump superseded by newer navigation without
+    // showing a false out-of-range notice (`completeJump` checks the nonce, #197).
+    onJumpHandledRef.current(superseded.nonce);
+  }, []);
+
   const beginNavigation = useCallback(() => {
     navSeqRef.current += 1;
     pendingWindowScrollRef.current = null;
     cancelWindowLoad();
+    settleSupersededWindowJump();
     return navSeqRef.current;
-  }, [cancelWindowLoad]);
+  }, [cancelWindowLoad, settleSupersededWindowJump]);
 
   useLayoutEffect(() => {
     const pending = pendingWindowScrollRef.current;
@@ -617,10 +633,26 @@ export function TxtViewer({
     (
       globalRow: number,
       align: 'start' | 'center' | 'end' = 'start',
-      { pin = false, seq }: { pin?: boolean; seq?: number } = {},
+      {
+        pin = false,
+        seq,
+        onSettled,
+        onSuperseded,
+      }: {
+        pin?: boolean;
+        seq?: number;
+        onSettled?: (loaded: WindowedTxtModel | true | null) => void;
+        onSuperseded?: () => void;
+      } = {},
     ) => {
-      if (sessionInvalidated) return;
-      if (seq !== undefined && seq !== navSeqRef.current) return;
+      if (sessionInvalidated) {
+        onSettled?.(null);
+        return;
+      }
+      if (seq !== undefined && seq !== navSeqRef.current) {
+        onSuperseded?.();
+        return;
+      }
       const target = Math.max(0, Math.min(globalRow, Math.max(0, rowCount - 1)));
       cancelTurnAnimation();
       const inLoadedWindow =
@@ -639,6 +671,7 @@ export function TxtViewer({
         setCurrentRow(target);
         setAtEnd(false);
         virtualizer.scrollToIndex(target - windowStartRow, { align });
+        onSettled?.(true);
         return;
       }
       const activeSeq = seq ?? beginNavigation();
@@ -653,7 +686,13 @@ export function TxtViewer({
         0,
         Math.min(target - Math.floor(TXT_WINDOW_SIZE / 2), Math.max(0, rowCount - TXT_WINDOW_SIZE)),
       );
-      void loadWindow(desiredStart, activeSeq);
+      void loadWindow(desiredStart, activeSeq).then((loaded) => {
+        if (activeSeq !== navSeqRef.current) {
+          onSuperseded?.();
+          return;
+        }
+        onSettled?.(loaded);
+      });
     },
     [
       sessionInvalidated,
@@ -871,6 +910,7 @@ export function TxtViewer({
         );
         if (nextStart !== windowStartRow) {
           const seq = ++navSeqRef.current;
+          settleSupersededWindowJump();
           pendingWindowScrollRef.current = {
             kind: 'preserve',
             navSeq: seq,
@@ -883,6 +923,7 @@ export function TxtViewer({
         const nextStart = Math.max(0, windowStartRow - TXT_WINDOW_STEP);
         if (nextStart !== windowStartRow) {
           const seq = ++navSeqRef.current;
+          settleSupersededWindowJump();
           pendingWindowScrollRef.current = {
             kind: 'preserve',
             navSeq: seq,
@@ -1217,9 +1258,100 @@ export function TxtViewer({
   const jumpResolved = jumpStatus === 'matched' && jumpRange !== null && jumpStartInWindow;
   const jumpRow = jumpResolved && jumpRange ? model.rowAtUnit(jumpRange.startUnit) : null;
   const jumpIsBookmark = jumpBookmark !== undefined;
+  const [failedWindowJumpNonce, setFailedWindowJumpNonce] = useState<number | null>(null);
+  const [lastSeenJumpNonce, setLastSeenJumpNonce] = useState<number | null>(jumpNonce);
+  if (lastSeenJumpNonce !== jumpNonce) {
+    setLastSeenJumpNonce(jumpNonce);
+    if (jumpNonce !== null && missedJump) setMissedJump(false);
+  }
+  const windowedSessionId = model.kind === 'windowed' ? model.sessionId : null;
+  const canResolveWindowedJump =
+    jumpNonce !== null &&
+    !jumpResolved &&
+    jumpStatus === 'matched' &&
+    jumpAnchor !== null &&
+    model.kind === 'windowed' &&
+    !sessionInvalidated &&
+    jumpAnchor.startByteOffset >= 0 &&
+    jumpAnchor.endByteOffset >= jumpAnchor.startByteOffset &&
+    jumpAnchor.endByteOffset <= model.loadedBytes &&
+    content.resolveTextWindowOffset !== undefined &&
+    failedWindowJumpNonce !== jumpNonce;
   const lastHandledJumpNonce = useRef<number | null>(null);
   const [searchPulsing, setSearchPulsing] = useState(false);
   const searchPulseTimerRef = useRef<number | null>(null);
+
+  /**
+   * Resolves a byte offset outside the currently loaded TXT window to its global
+   * row and scrolls there, cancelling stale lookups on newer navigation (#197).
+   * Shared across store `jumpRequest`, Highlights & Notes, and Bookmarks.
+   */
+  const resolveWindowedAnchor = useCallback(
+    (
+      anchor: TxtAnchor,
+      options: {
+        align: 'start' | 'center';
+        pin?: boolean;
+        onStarted?: (seq: number) => void;
+        onBeforeScroll?: () => void;
+        onSettled?: (loaded: WindowedTxtModel | true | null) => void;
+        onSuperseded?: () => void;
+        onError?: (error: unknown) => void;
+      },
+    ): (() => void) | null => {
+      if (
+        model.kind !== 'windowed' ||
+        sessionInvalidated ||
+        anchor.startByteOffset < 0 ||
+        anchor.endByteOffset < anchor.startByteOffset ||
+        anchor.endByteOffset > model.loadedBytes ||
+        !content.resolveTextWindowOffset
+      ) {
+        return null;
+      }
+      const seq = beginNavigation();
+      options.onStarted?.(seq);
+      let cancelled = false;
+      void content
+        .resolveTextWindowOffset(model.sessionId, anchor.startByteOffset)
+        .then((pos) => {
+          if (cancelled) return;
+          if (seq !== navSeqRef.current) {
+            options.onSuperseded?.();
+            return;
+          }
+          options.onBeforeScroll?.();
+          scrollToGlobalRow(pos.rowIndex, options.align, {
+            ...(options.pin ? { pin: true } : {}),
+            seq,
+            onSettled: (loaded) => {
+              if (cancelled) return;
+              if (seq !== navSeqRef.current) {
+                options.onSuperseded?.();
+                return;
+              }
+              options.onSettled?.(loaded);
+            },
+            onSuperseded: () => {
+              if (!cancelled) options.onSuperseded?.();
+            },
+          });
+        })
+        .catch((error: unknown) => {
+          if (cancelled) return;
+          if (seq !== navSeqRef.current) {
+            options.onSuperseded?.();
+            return;
+          }
+          if (isSourceChangedError(error)) invalidateSession();
+          options.onError?.(error);
+        });
+      return () => {
+        cancelled = true;
+      };
+    },
+    [model, sessionInvalidated, content, beginNavigation, scrollToGlobalRow, invalidateSession],
+  );
 
   /** The global row at the top of the viewport, which is where the reader is. */
   const readingRow = useCallback(
@@ -1394,27 +1526,19 @@ export function TxtViewer({
         scrollToGlobalRow(model.rowAtUnit(range.startUnit), 'start', { pin: true });
         return;
       }
+      const previousTop = scrollRef.current?.scrollTop ?? lastScrollTop.current;
+      const originRow = currentRow;
       if (
-        model.kind === 'windowed' &&
-        !sessionInvalidated &&
-        txtAnchor.endByteOffset <= model.loadedBytes &&
-        content.resolveTextWindowOffset
-      ) {
-        setMissedJump(false);
-        setPassageChangedNotice(null);
-        const previousTop = scrollRef.current?.scrollTop ?? lastScrollTop.current;
-        const originRow = currentRow;
-        const seq = beginNavigation();
-        void content
-          .resolveTextWindowOffset(model.sessionId, txtAnchor.startByteOffset)
-          .then((pos) => {
-            if (seq !== navSeqRef.current) return;
+        resolveWindowedAnchor(txtAnchor, {
+          align: 'start',
+          pin: true,
+          onBeforeScroll: () => {
+            setMissedJump(false);
+            setPassageChangedNotice(null);
             pushHistory({ scrollTop: previousTop, row: originRow });
-            scrollToGlobalRow(pos.rowIndex, 'start', { pin: true, seq });
-          })
-          .catch((error) => {
-            if (isSourceChangedError(error)) invalidateSession();
-          });
+          },
+        })
+      ) {
         return;
       }
       if (complete) setMissedJump(true);
@@ -1425,12 +1549,9 @@ export function TxtViewer({
       pushHistory,
       currentRow,
       model,
-      sessionInvalidated,
       complete,
-      content,
-      beginNavigation,
       scrollToGlobalRow,
-      invalidateSession,
+      resolveWindowedAnchor,
     ],
   );
 
@@ -1485,28 +1606,21 @@ export function TxtViewer({
         pulse();
         return;
       }
+      const previousTop = scrollRef.current?.scrollTop ?? lastScrollTop.current;
+      const originRow = currentRow;
       if (
-        model.kind === 'windowed' &&
-        !sessionInvalidated &&
-        txtAnchor.endByteOffset <= model.loadedBytes &&
-        content.resolveTextWindowOffset
-      ) {
-        setMissedJump(false);
-        setPassageChangedNotice(null);
-        const previousTop = scrollRef.current?.scrollTop ?? lastScrollTop.current;
-        const originRow = currentRow;
-        const seq = beginNavigation();
-        void content
-          .resolveTextWindowOffset(model.sessionId, txtAnchor.startByteOffset)
-          .then((pos) => {
-            if (seq !== navSeqRef.current) return;
+        resolveWindowedAnchor(txtAnchor, {
+          align: 'center',
+          onBeforeScroll: () => {
+            setMissedJump(false);
+            setPassageChangedNotice(null);
             pushHistory({ scrollTop: previousTop, row: originRow });
-            scrollToGlobalRow(pos.rowIndex, 'center', { seq });
-            pulse();
-          })
-          .catch((error) => {
-            if (isSourceChangedError(error)) invalidateSession();
-          });
+          },
+          onSettled: (loaded) => {
+            if (loaded !== null) pulse();
+          },
+        })
+      ) {
         return;
       }
       if (complete) setMissedJump(true);
@@ -1517,12 +1631,9 @@ export function TxtViewer({
       pushHistory,
       currentRow,
       model,
-      sessionInvalidated,
       complete,
-      content,
-      beginNavigation,
       scrollToGlobalRow,
-      invalidateSession,
+      resolveWindowedAnchor,
     ],
   );
 
@@ -1667,41 +1778,68 @@ export function TxtViewer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pushHistory, jumpNonce, jumpRow, windowStartRow, virtualizer]);
 
+  const resolveWindowedJumpRef = useRef({
+    resolveWindowedAnchor,
+    pushHistory,
+    currentRow,
+  });
   useEffect(() => {
-    if (
-      jumpNonce === null ||
-      jumpRow !== null ||
-      jumpStatus !== 'matched' ||
-      !jumpAnchor ||
-      model.kind !== 'windowed' ||
-      sessionInvalidated ||
-      jumpAnchor.endByteOffset > model.loadedBytes ||
-      !content.resolveTextWindowOffset
-    ) {
-      return;
-    }
-    const seq = beginNavigation();
+    resolveWindowedJumpRef.current = {
+      resolveWindowedAnchor,
+      pushHistory,
+      currentRow,
+    };
+  });
+
+  useEffect(() => {
+    if (!canResolveWindowedJump || jumpNonce === null || !jumpAnchor) return;
     const previousTop = scrollRef.current?.scrollTop ?? lastScrollTop.current;
-    const originRow = currentRow;
-    let cancelled = false;
-    void content
-      .resolveTextWindowOffset(model.sessionId, jumpAnchor.startByteOffset)
-      .then((pos) => {
-        if (cancelled || seq !== navSeqRef.current) return;
+    const originRow = resolveWindowedJumpRef.current.currentRow;
+    const clearActiveIfCurrent = () => {
+      if (activeWindowJumpRef.current?.nonce === jumpNonce) {
+        activeWindowJumpRef.current = null;
+      }
+    };
+    const cancel = resolveWindowedJumpRef.current.resolveWindowedAnchor(jumpAnchor, {
+      align: 'center',
+      onStarted: (seq) => {
+        activeWindowJumpRef.current = { nonce: jumpNonce, seq };
+      },
+      onBeforeScroll: () => {
+        setMissedJump(false);
+        setPassageChangedNotice(null);
         if (lastHandledJumpNonce.current !== jumpNonce) {
           lastHandledJumpNonce.current = jumpNonce;
-          pushHistory({ scrollTop: previousTop, row: originRow });
+          resolveWindowedJumpRef.current.pushHistory({
+            scrollTop: previousTop,
+            row: originRow,
+          });
         }
-        scrollToGlobalRow(pos.rowIndex, 'center', { seq });
-      })
-      .catch((error) => {
-        if (isSourceChangedError(error)) invalidateSession();
-      });
+      },
+      onSettled: (loaded) => {
+        clearActiveIfCurrent();
+        if (loaded === null) {
+          setFailedWindowJumpNonce(jumpNonce);
+          return;
+        }
+        if (loaded !== true && loaded.rangeFor(jumpAnchor) === null) {
+          setFailedWindowJumpNonce(jumpNonce);
+        }
+      },
+      onSuperseded: () => {
+        clearActiveIfCurrent();
+        onJumpHandledRef.current(jumpNonce);
+      },
+      onError: () => {
+        clearActiveIfCurrent();
+        setFailedWindowJumpNonce(jumpNonce);
+      },
+    });
     return () => {
-      cancelled = true;
+      clearActiveIfCurrent();
+      cancel?.();
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [jumpNonce, jumpRow, jumpStatus, jumpAnchor, model, sessionInvalidated, content]);
+  }, [jumpNonce, canResolveWindowedJump, jumpAnchor, windowedSessionId]);
 
   const handleReturnBack = () => {
     backChip.dismiss();
@@ -2042,6 +2180,9 @@ export function TxtViewer({
       const timer = window.setTimeout(() => onJumpHandled(jumpNonce), PULSE_MS);
       return () => window.clearTimeout(timer);
     }
+    // In windowed mode an anchor within `loadedBytes` lives outside the current
+    // 4,000-row slice until `resolveWindowedAnchor` loads its window (#197).
+    if (canResolveWindowedJump) return;
     // Not loaded yet: this effect re-runs as chunks arrive. Once the file has
     // ended the anchor is unreachable, which means the file changed on disk.
     if (!complete && jumpAnchor) return;
@@ -2050,7 +2191,16 @@ export function TxtViewer({
       onJumpHandled(jumpNonce);
     }, 0);
     return () => window.clearTimeout(timer);
-  }, [jumpNonce, jumpStatus, jumpIsBookmark, jumpResolved, jumpAnchor, complete, onJumpHandled]);
+  }, [
+    jumpNonce,
+    jumpStatus,
+    jumpIsBookmark,
+    jumpResolved,
+    canResolveWindowedJump,
+    jumpAnchor,
+    complete,
+    onJumpHandled,
+  ]);
 
   // ---- Rendering -----------------------------------------------------------
 

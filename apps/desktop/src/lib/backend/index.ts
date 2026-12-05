@@ -24,6 +24,7 @@ export interface SynapsePreviewController {
   triggerBeforeClose: MemoryBackendWithPreview['triggerBeforeClose'];
   pauseNextCursorWrite(): void;
   releasePausedCursorWrite(): void;
+  setLargeTextThresholdBytes(bytes: number): void;
 }
 
 declare global {
@@ -51,6 +52,7 @@ export function createDefaultBackend(): StudyBackend {
       triggerBeforeClose: preview.triggerBeforeClose,
       pauseNextCursorWrite: preview.pauseNextCursorWrite,
       releasePausedCursorWrite: preview.releasePausedCursorWrite,
+      setLargeTextThresholdBytes: preview.setLargeTextThresholdBytes,
     };
   }
   return preview.backend;

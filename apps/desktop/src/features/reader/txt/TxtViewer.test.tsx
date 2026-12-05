@@ -3420,5 +3420,312 @@ describe('TxtViewer', () => {
         );
       });
     });
+
+    it('resolves store jumpRequest across windows, pulses the highlight, completes only after pulse, and returns on Back (#197)', async () => {
+      const lines: string[] = ['Chapter 1: Windowed Jumps'];
+      for (let i = 2; i <= 6000; i += 1) {
+        if (i === 5) {
+          lines.push('Line 5: early source passage for card jump');
+        } else if (i === 5500) {
+          lines.push('Line 5500: distant reading spot in another window');
+        } else {
+          lines.push(`Line ${i}: filler prose for cross-window jump test`);
+        }
+      }
+      const text = lines.join('\n');
+      const bytes = new TextEncoder().encode(text);
+      const backend = createMemoryBackend({
+        library: { '/books/cross-window-jump.txt': bytes },
+        largeTextThresholdBytes: 512,
+      });
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      await store.getState().openDocument();
+      const documentId = store.getState().activeDocumentId as string;
+
+      // Create an excerpt card pointing to Line 5 near the start of the file.
+      const phrase = 'early source passage';
+      const startOffset = new TextEncoder().encode(text.slice(0, text.indexOf(phrase))).length;
+      const endOffset = startOffset + new TextEncoder().encode(phrase).length;
+      await act(async () => {
+        store.getState().setSelection({
+          documentId,
+          anchor: {
+            format: 'txt',
+            startByteOffset: startOffset,
+            endByteOffset: endOffset,
+            lineIndex: 4,
+          },
+          text: phrase,
+          imagePng: null,
+        });
+        await store.getState().excerptSelection();
+      });
+      const nodeId = store.getState().nodes[0]?.id as string;
+
+      const view = render(<Harness store={store} documentId={documentId} />);
+      await segmentWith('Chapter 1: Windowed Jumps');
+
+      // Move to Line 5500 so Line 5 is outside the loaded 4,000-row window.
+      const goToInput = screen.getByTestId('go-to-input');
+      fireEvent.change(goToInput, { target: { value: '5500' } });
+      fireEvent.keyDown(goToInput, { key: 'Enter', code: 'Enter' });
+      const readout = await screen.findByTestId('reader-footer-readout');
+      await waitFor(() => expect(readout).toHaveTextContent('Line 5500 of 6000'));
+      await segmentWith('distant reading spot in another window');
+
+      // Pause `resolveTextWindowOffset` so any stale 0ms timer would fire before it resolves.
+      const origResolve = backend.resolveTextWindowOffset!.bind(backend);
+      let releaseResolve!: () => void;
+      const resolveGate = new Promise<void>((resolve) => {
+        releaseResolve = resolve;
+      });
+      vi.spyOn(backend, 'resolveTextWindowOffset').mockImplementationOnce(
+        async (sessionId, byteOffset) => {
+          await resolveGate;
+          return origResolve(sessionId, byteOffset);
+        },
+      );
+
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        act(() => store.getState().jumpToNode(nodeId));
+        expect(store.getState().jumpRequest).not.toBeNull();
+
+        // Advance past any 0ms timeout while lookup is still in flight: must not fail or complete early.
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(50);
+        });
+        expect(store.getState().jumpRequest).not.toBeNull();
+        expect(screen.queryByText(/past the end of this file/i)).not.toBeInTheDocument();
+
+        // Release lookup: reader loads Line 5's window, scrolls there, and pulses the highlight.
+        await act(async () => {
+          releaseResolve();
+          await Promise.resolve();
+        });
+        const target = await segmentWith('early source passage');
+        expect(target).toHaveClass('anchor-pulse');
+        expect(screen.queryByText(/past the end of this file/i)).not.toBeInTheDocument();
+        expect(store.getState().jumpRequest).not.toBeNull();
+
+        // `completeJump` runs only after the pulse duration finishes.
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(PULSE_MS + 20);
+        });
+        expect(store.getState().jumpRequest).toBeNull();
+        expect(await segmentWith('early source passage')).not.toHaveClass('anchor-pulse');
+        expect(screen.queryByText(/past the end of this file/i)).not.toBeInTheDocument();
+
+        // Back returns to Line 5500 where the reader was before jumping.
+        const backButton = screen.getByRole('button', { name: 'Return to previous location' });
+        expect(backButton).toBeEnabled();
+        act(() => backButton.click());
+        await waitFor(() => expect(readout).toHaveTextContent('Line 5500 of 6000'));
+        await segmentWith('distant reading spot in another window');
+      } finally {
+        vi.useRealTimers();
+      }
+      view.unmount();
+    });
+
+    it('keeps past-the-end notice for out-of-range anchors and triggers source recovery when file changes before cross-window jump (#197)', async () => {
+      const lines: string[] = ['Line 1: origin'];
+      for (let i = 2; i <= 6000; i += 1) {
+        lines.push(`Line ${i}: body prose`);
+      }
+      const text = lines.join('\n');
+      let activeBytes = new TextEncoder().encode(text);
+      const backend = createMemoryBackend({
+        library: { '/books/windowed-errors.txt': async () => activeBytes },
+        largeTextThresholdBytes: 512,
+      });
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      await store.getState().openDocument();
+      const documentId = store.getState().activeDocumentId as string;
+
+      // 1. Genuinely out-of-range anchor (> totalBytes) still shows the past-the-end notice.
+      await act(async () => {
+        store.getState().setSelection({
+          documentId,
+          anchor: {
+            format: 'txt',
+            startByteOffset: activeBytes.length + 100,
+            endByteOffset: activeBytes.length + 120,
+            lineIndex: 9999,
+          },
+          text: 'past end excerpt',
+          imagePng: null,
+        });
+        await store.getState().excerptSelection();
+      });
+      const outOfRangeNodeId = store.getState().nodes[0]?.id as string;
+
+      // 2. Valid anchor on Line 5 for testing source-changed recovery later.
+      const phrase = 'Line 5: body prose';
+      const start5 = new TextEncoder().encode(text.slice(0, text.indexOf(phrase))).length;
+      await act(async () => {
+        store.getState().setSelection({
+          documentId,
+          anchor: {
+            format: 'txt',
+            startByteOffset: start5,
+            endByteOffset: start5 + new TextEncoder().encode(phrase).length,
+            lineIndex: 4,
+          },
+          text: phrase,
+          imagePng: null,
+        });
+        await store.getState().excerptSelection();
+      });
+      const validNodeId = store.getState().nodes[1]?.id as string;
+
+      const view = render(<Harness store={store} documentId={documentId} />);
+      await segmentWith('Line 1: origin');
+
+      act(() => store.getState().jumpToNode(outOfRangeNodeId));
+      await waitFor(() => {
+        expect(screen.getByText(/past the end of this file/i)).toBeInTheDocument();
+        expect(store.getState().jumpRequest).toBeNull();
+      });
+
+      // Move to Line 5500, replace the file on disk, then jump to Line 5 -> triggers #181 recovery.
+      const goToInput = screen.getByTestId('go-to-input');
+      fireEvent.change(goToInput, { target: { value: '5500' } });
+      fireEvent.keyDown(goToInput, { key: 'Enter', code: 'Enter' });
+      const readout = await screen.findByTestId('reader-footer-readout');
+      await waitFor(() => expect(readout).toHaveTextContent('Line 5500 of 6000'));
+
+      activeBytes = new TextEncoder().encode(
+        lines.map((line) => line.replace('body', 'mutated')).join('\n'),
+      );
+      act(() => store.getState().jumpToNode(validNodeId));
+      await waitFor(() => {
+        expect(store.getState().documentSourceStatuses[documentId]?.state).toBe('changed');
+        expect(store.getState().jumpRequest).toBeNull();
+      });
+
+      view.unmount();
+    });
+
+    it('settles a superseded cross-window store jump without a false notice when Go To runs during offset lookup or window load (#197)', async () => {
+      const lines: string[] = ['Line 1: start of file'];
+      for (let i = 2; i <= 10000; i += 1) {
+        if (i === 5500) {
+          lines.push('Line 5500: intermediate Go To window');
+        } else if (i === 9500) {
+          lines.push('Line 9500: far card source anchor');
+        } else {
+          lines.push(`Line ${i}: filler prose for superseded jump test`);
+        }
+      }
+      const text = lines.join('\n');
+      const bytes = new TextEncoder().encode(text);
+      const backend = createMemoryBackend({
+        library: { '/books/superseded-jump.txt': bytes },
+        largeTextThresholdBytes: 512,
+      });
+      const store = createStudySyncStore(backend);
+      await store.getState().initialize();
+      await store.getState().openDocument();
+      const documentId = store.getState().activeDocumentId as string;
+
+      // Card at Line 9500 (outside both window [0..4000) and Go To 5500's window [3500..7500)).
+      const phrase = 'far card source anchor';
+      const start9500 = new TextEncoder().encode(text.slice(0, text.indexOf(phrase))).length;
+      await act(async () => {
+        store.getState().setSelection({
+          documentId,
+          anchor: {
+            format: 'txt',
+            startByteOffset: start9500,
+            endByteOffset: start9500 + new TextEncoder().encode(phrase).length,
+            lineIndex: 9499,
+          },
+          text: phrase,
+          imagePng: null,
+        });
+        await store.getState().excerptSelection();
+      });
+      const farNodeId = store.getState().nodes[0]?.id as string;
+
+      const view = render(<Harness store={store} documentId={documentId} />);
+      await segmentWith('Line 1: start of file');
+      const readout = await screen.findByTestId('reader-footer-readout');
+      const goToInput = screen.getByTestId('go-to-input');
+
+      // 1. Superseded while `resolveTextWindowOffset` is in flight.
+      const origResolve = backend.resolveTextWindowOffset!.bind(backend);
+      let releaseOffset!: () => void;
+      const offsetGate = new Promise<void>((resolve) => {
+        releaseOffset = resolve;
+      });
+      vi.spyOn(backend, 'resolveTextWindowOffset').mockImplementationOnce(
+        async (sessionId, byteOffset) => {
+          await offsetGate;
+          return origResolve(sessionId, byteOffset);
+        },
+      );
+
+      act(() => store.getState().jumpToNode(farNodeId));
+      expect(store.getState().jumpRequest).not.toBeNull();
+
+      // User runs Go To 5500 (different window, leaving Line 9500 still out-of-window).
+      fireEvent.change(goToInput, { target: { value: '5500' } });
+      fireEvent.keyDown(goToInput, { key: 'Enter', code: 'Enter' });
+      await waitFor(() => expect(readout).toHaveTextContent('Line 5500 of 10000'));
+      await segmentWith('intermediate Go To window');
+
+      // Superseded store request is cleared immediately without a false out-of-range notice.
+      expect(store.getState().jumpRequest).toBeNull();
+      expect(screen.queryByText(/past the end of this file/i)).not.toBeInTheDocument();
+
+      // Releasing the stale offset lookup keeps Line 5500 and leaves no notice or stale jumpRequest.
+      await act(async () => {
+        releaseOffset();
+        await Promise.resolve();
+      });
+      expect(readout).toHaveTextContent('Line 5500 of 10000');
+      expect(store.getState().jumpRequest).toBeNull();
+      expect(screen.queryByText(/past the end of this file/i)).not.toBeInTheDocument();
+
+      // 2. Superseded while `readTextWindow` (`loadWindow`) is in flight.
+      const origReadWindow = backend.readTextWindow!.bind(backend);
+      let releaseWindow!: () => void;
+      const windowGate = new Promise<void>((resolve) => {
+        releaseWindow = resolve;
+      });
+      let windowStarted = false;
+      vi.spyOn(backend, 'readTextWindow').mockImplementationOnce(
+        async (sessionId, startRow, count) => {
+          windowStarted = true;
+          await windowGate;
+          return origReadWindow(sessionId, startRow, count);
+        },
+      );
+
+      act(() => store.getState().jumpToNode(farNodeId));
+      await waitFor(() => expect(windowStarted).toBe(true));
+      expect(store.getState().jumpRequest).not.toBeNull();
+
+      // User runs Go To 100 (window [0..4000), Line 9500 still outside window) before window load settles.
+      fireEvent.change(goToInput, { target: { value: '100' } });
+      fireEvent.keyDown(goToInput, { key: 'Enter', code: 'Enter' });
+      await waitFor(() => expect(readout).toHaveTextContent('Line 100 of 10000'));
+      expect(store.getState().jumpRequest).toBeNull();
+      expect(screen.queryByText(/past the end of this file/i)).not.toBeInTheDocument();
+
+      // Releasing the stale window load keeps Line 100 and leaves no notice.
+      await act(async () => {
+        releaseWindow();
+        await Promise.resolve();
+      });
+      expect(readout).toHaveTextContent('Line 100 of 10000');
+      expect(store.getState().jumpRequest).toBeNull();
+      expect(screen.queryByText(/past the end of this file/i)).not.toBeInTheDocument();
+
+      view.unmount();
+    });
   });
 });
