@@ -1,4 +1,4 @@
-import { type RefObject, useCallback, useEffect, useSyncExternalStore } from 'react';
+import { type RefObject, useCallback, useEffect, useRef, useSyncExternalStore } from 'react';
 
 import { isEditableShortcutTarget } from '@/features/commands/registry';
 
@@ -35,7 +35,12 @@ export function focusReadingPage(
   return true;
 }
 
-let focusRequestVersion = 0;
+interface FocusRequest {
+  version: number;
+  force: boolean;
+}
+
+let focusRequestState: FocusRequest = { version: 0, force: false };
 const focusRequestListeners = new Set<() => void>();
 
 function subscribeFocusRequests(listener: () => void): () => void {
@@ -45,20 +50,24 @@ function subscribeFocusRequests(listener: () => void): () => void {
   };
 }
 
-function getFocusRequestSnapshot(): number {
-  return focusRequestVersion;
+function getFocusRequestSnapshot(): FocusRequest {
+  return focusRequestState;
 }
 
 const noopSubscribe = (): (() => void) => () => {};
-const zeroSnapshot = (): number => 0;
+const ZERO_SNAPSHOT: FocusRequest = { version: 0, force: false };
+const getZeroSnapshot = (): FocusRequest => ZERO_SNAPSHOT;
 
 /**
  * Asks whichever reading page is active after the current render to take the
- * keyboard, using the same non-forced rules as tab activation (so keyboard
- * Enter/Space inside `[role="tablist"]` or an undisturbed text field keeps focus).
+ * keyboard, using the same non-forced rules as tab activation unless `force`
+ * is set (for example, when hiding a side pane that currently holds focus, #196).
  */
-export function requestActivePageFocus(): void {
-  focusRequestVersion += 1;
+export function requestActivePageFocus(options: FocusReadingPageOptions = {}): void {
+  focusRequestState = {
+    version: focusRequestState.version + 1,
+    force: options.force ?? false,
+  };
   for (const listener of focusRequestListeners) listener();
 }
 
@@ -73,12 +82,16 @@ export function useFocusPageOnActivate<T extends HTMLElement>(
 ): (force?: boolean) => boolean {
   const focusRequest = useSyncExternalStore(
     isActive ? subscribeFocusRequests : noopSubscribe,
-    isActive ? getFocusRequestSnapshot : zeroSnapshot,
-    zeroSnapshot,
+    isActive ? getFocusRequestSnapshot : getZeroSnapshot,
+    getZeroSnapshot,
   );
   const focusPage = useCallback((force = false) => focusReadingPage(ref.current, { force }), [ref]);
+  const handledVersionRef = useRef(focusRequest.version);
   useEffect(() => {
-    if (isActive) focusPage();
+    if (!isActive) return;
+    const isNewRequest = handledVersionRef.current !== focusRequest.version;
+    handledVersionRef.current = focusRequest.version;
+    focusPage(isNewRequest ? focusRequest.force : false);
   }, [isActive, focusRequest, focusPage]);
   return focusPage;
 }

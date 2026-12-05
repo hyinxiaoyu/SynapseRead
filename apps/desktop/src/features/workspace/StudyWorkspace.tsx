@@ -38,6 +38,7 @@ import {
 import { pageSurfaceStyle } from '@/features/reader/appearance/themes';
 import { useReaderChromeTheme } from '@/features/reader/appearance/useReaderChromeTheme';
 import { useResolvedReadingTheme } from '@/features/reader/appearance/useResolvedTheme';
+import { requestActivePageFocus } from '@/features/reader/focusPage';
 import { UnifiedToolbar } from '@/features/workspace/UnifiedToolbar';
 import {
   DEFAULT_INSPECTOR_SIZE,
@@ -111,6 +112,10 @@ export function StudyWorkspace() {
   const groupRef = useGroupRef();
   const mindMapRef = usePanelRef();
   const inspectorRef = usePanelRef();
+  const mindMapElementRef = useRef<HTMLDivElement>(null);
+  const inspectorElementRef = useRef<HTMLDivElement>(null);
+  const mindMapHandleRef = useRef<HTMLDivElement>(null);
+  const inspectorHandleRef = useRef<HTMLDivElement>(null);
   const panelContainerRef = useRef<HTMLDivElement>(null);
   const excerptStatusRef = useRef<HTMLParagraphElement>(null);
   const dropStatusRef = useRef<HTMLParagraphElement>(null);
@@ -352,6 +357,27 @@ export function StudyWorkspace() {
 
   useNativeMenu(onMenuCommand, setMenuItemStates);
 
+  // Move focus back to the reading page before collapsing a side pane that holds
+  // focus, so `inert` never leaves the keyboard stranded on a hidden control (#196).
+  const releaseCollapsedPaneFocus = useCallback(
+    (nextMindMapOpen: boolean, nextInspectorOpen: boolean) => {
+      const active = document.activeElement;
+      if (!active) return;
+      const leavingMindMap =
+        !nextMindMapOpen &&
+        (Boolean(mindMapElementRef.current?.contains(active)) ||
+          Boolean(mindMapHandleRef.current?.contains(active)));
+      const leavingInspector =
+        !nextInspectorOpen &&
+        (Boolean(inspectorElementRef.current?.contains(active)) ||
+          Boolean(inspectorHandleRef.current?.contains(active)));
+      if (!leavingMindMap && !leavingInspector) return;
+      if (active instanceof HTMLElement) active.blur();
+      requestActivePageFocus({ force: true });
+    },
+    [],
+  );
+
   // Set the entire group layout explicitly on show/hide so hiding a side pane
   // returns its width to the reader instead of inflating the sibling pane (#180).
   const applyPaneVisibility = useCallback(
@@ -377,6 +403,7 @@ export function StudyWorkspace() {
         const applied = applyGroupLayout(nextLayout);
         const appliedMindMapOpen = applied.mindmap > 0;
         const appliedInspectorOpen = applied.inspector > 0;
+        releaseCollapsedPaneFocus(appliedMindMapOpen, appliedInspectorOpen);
         openPanesRef.current = { mindMap: appliedMindMapOpen, inspector: appliedInspectorOpen };
         setMindMapOpen(appliedMindMapOpen);
         setInspectorOpen(appliedInspectorOpen);
@@ -392,7 +419,7 @@ export function StudyWorkspace() {
         });
       }
     },
-    [applyGroupLayout, getContainerWidth, groupRef, setPaneLayout],
+    [applyGroupLayout, getContainerWidth, groupRef, releaseCollapsedPaneFocus, setPaneLayout],
   );
 
   const openMindMap = useCallback(
@@ -490,6 +517,7 @@ export function StudyWorkspace() {
       const nextInspectorOpen = inspector > 0;
       const prevMindMapOpen = openPanesRef.current.mindMap;
       const prevInspectorOpen = openPanesRef.current.inspector;
+      releaseCollapsedPaneFocus(nextMindMapOpen, nextInspectorOpen);
       openPanesRef.current = { mindMap: nextMindMapOpen, inspector: nextInspectorOpen };
       setMindMapOpen(nextMindMapOpen);
       setInspectorOpen(nextInspectorOpen);
@@ -518,7 +546,7 @@ export function StudyWorkspace() {
           : {}),
       });
     },
-    [setPaneLayout],
+    [releaseCollapsedPaneFocus, setPaneLayout],
   );
 
   // Focus mode collapses the MindMap and inspector and restores them afterwards,
@@ -878,30 +906,42 @@ export function StudyWorkspace() {
                   immediateNotice={immediateNotice}
                 />
               </ResizablePanel>
-              <ResizableHandle />
+              <ResizableHandle elementRef={mindMapHandleRef} inert={!mindMapOpen} />
               <ResizablePanel
                 id="mindmap"
                 panelRef={mindMapRef}
+                elementRef={mindMapElementRef}
+                inert={!mindMapOpen}
                 defaultSize={`${panelDefaultLayout.mindmap}%`}
                 minSize={`${DEFAULT_MIND_MAP_SIZE}%`}
                 maxSize={`${sidePaneMaxSizes.mindmap}%`}
                 collapsible
                 onResize={(size) => {
-                  if (!Number.isNaN(size.asPercentage)) setMindMapOpen(size.asPercentage > 0);
+                  if (!Number.isNaN(size.asPercentage)) {
+                    const nextOpen = size.asPercentage > 0;
+                    if (!nextOpen) releaseCollapsedPaneFocus(false, openPanesRef.current.inspector);
+                    setMindMapOpen(nextOpen);
+                  }
                 }}
               >
                 <MindMapPane open={mindMapOpen} inspectorOpen={inspectorOpen} />
               </ResizablePanel>
-              <ResizableHandle />
+              <ResizableHandle elementRef={inspectorHandleRef} inert={!inspectorOpen} />
               <ResizablePanel
                 id="inspector"
                 panelRef={inspectorRef}
+                elementRef={inspectorElementRef}
+                inert={!inspectorOpen}
                 defaultSize={`${panelDefaultLayout.inspector}%`}
                 minSize={`${DEFAULT_INSPECTOR_SIZE}%`}
                 maxSize={`${sidePaneMaxSizes.inspector}%`}
                 collapsible
                 onResize={(size) => {
-                  if (!Number.isNaN(size.asPercentage)) setInspectorOpen(size.asPercentage > 0);
+                  if (!Number.isNaN(size.asPercentage)) {
+                    const nextOpen = size.asPercentage > 0;
+                    if (!nextOpen) releaseCollapsedPaneFocus(openPanesRef.current.mindMap, false);
+                    setInspectorOpen(nextOpen);
+                  }
                 }}
               >
                 <InspectorPane open={inspectorOpen} />

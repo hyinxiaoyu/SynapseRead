@@ -1,5 +1,8 @@
 import { assert } from './harness.mjs';
 
+const META = 4;
+const SHIFT = 8;
+
 const PANE_METRICS = `(() => {
   const rect = (el) => {
     if (!el) return null;
@@ -328,5 +331,137 @@ export async function workspaceLayoutFlow(page) {
     draggedAllOpen.inspector.width,
     2,
     'Widen-inside-focus-mode then exit restores Inspector width',
+  );
+
+  // 4) Hidden side panes stay inert and out of Tab order, and hiding a focused
+  //    pane returns focus to the reading page without stealing focus on show (#196).
+  await page.selectText('[data-testid="txt-scroll"] [data-unit]', 'quick brown fox');
+  await page.clickButton('Excerpt to MindMap');
+  await page.waitFor(
+    `document.querySelector('[aria-label^="Jump to source of quick brown fox"]')`,
+    'card created before testing hidden-pane focus isolation',
+  );
+  const initialCardTransform = await page.waitFor(
+    `document.querySelector('.react-flow__node')?.style.transform`,
+    'card transform before hiding panes',
+  );
+
+  // Focus a card in MindMap, hide via ⇧⌘M -> MindMap is inert and focus returns to reader page.
+  await page.waitFor(
+    `(() => {
+      const node = document.querySelector('.react-flow__node');
+      return Boolean(node && getComputedStyle(node).visibility === 'visible');
+    })()`,
+    'MindMap card visible before focusing',
+  );
+  await page.evaluate(`document.querySelector('.react-flow__node')?.focus()`);
+  await page.waitFor(
+    `Boolean(document.getElementById('mindmap')?.contains(document.activeElement))`,
+    'focus inside MindMap before hiding',
+  );
+  await page.press('m', 'KeyM', META | SHIFT);
+  await page.waitFor(
+    `document.getElementById('mindmap')?.inert === true && document.activeElement?.dataset?.testid === 'txt-scroll'`,
+    'hiding focused MindMap marks it inert and moves focus to the reader page',
+  );
+
+  // Showing MindMap again must not take focus from the reader page.
+  await page.press('m', 'KeyM', META | SHIFT);
+  await page.waitFor(
+    `document.getElementById('mindmap')?.inert === false`,
+    're-showing MindMap clears inert',
+  );
+  const focusAfterShowMindMap = await page.evaluate(
+    `document.activeElement?.dataset?.testid ?? null`,
+  );
+  assert(
+    focusAfterShowMindMap === 'txt-scroll',
+    `showing MindMap must not steal focus, got ${JSON.stringify(focusAfterShowMindMap)}`,
+  );
+
+  // Focus a control inside Inspector, enter focus mode via ⇧⌘F -> both panes become inert and focus returns to reader page.
+  await page.evaluate(
+    `document.querySelector('#inspector button[aria-label="Copy as Markdown"], #inspector button')?.focus()`,
+  );
+  await page.waitFor(
+    `Boolean(document.getElementById('inspector')?.contains(document.activeElement))`,
+    'focus inside Inspector before hiding',
+  );
+  await page.press('f', 'KeyF', META | SHIFT);
+  await page.waitFor(
+    `document.getElementById('inspector')?.inert === true && document.getElementById('mindmap')?.inert === true && document.activeElement?.dataset?.testid === 'txt-scroll'`,
+    'focus mode marks both panes inert and moves focus from Inspector to the reader page',
+  );
+  await page.press('Escape');
+  await page.waitFor(
+    `document.getElementById('inspector')?.inert === false && document.getElementById('mindmap')?.inert === false`,
+    'exiting focus mode restores both panes',
+  );
+
+  // Now hide both side panes so both are collapsed and inert outside focus mode.
+  await page.clickButton('Hide inspector');
+  await page.clickButton('Hide MindMap');
+  await page.waitFor(
+    `document.getElementById('mindmap')?.inert === true && document.getElementById('inspector')?.inert === true`,
+    'both side panes collapsed and inert',
+  );
+
+  // Tab and Shift+Tab through the entire window: focus must never enter a hidden
+  // panel, hit a collapsed resize handle, or land outside the visible window.
+  await page.evaluate(`document.querySelector('[data-testid="txt-scroll"]')?.focus()`);
+  for (let step = 0; step < 35; step += 1) {
+    await page.press('Tab', 'Tab', step >= 25 ? SHIFT : 0);
+    const active = await page.evaluate(`(() => {
+      const el = document.activeElement;
+      if (!el || el === document.body) return { isBody: true };
+      const r = el.getBoundingClientRect();
+      return {
+        isBody: false,
+        tag: el.tagName,
+        label: el.getAttribute('aria-label') || el.textContent?.trim().slice(0, 40) || '',
+        inMindMap: Boolean(document.getElementById('mindmap')?.contains(el)),
+        inInspector: Boolean(document.getElementById('inspector')?.contains(el)),
+        isHandle: el.dataset.slot === 'resizable-handle',
+        rect: { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height },
+        viewport: { width: window.innerWidth, height: window.innerHeight },
+      };
+    })()`);
+    if (active.isBody) continue;
+    assert(
+      !active.inMindMap && !active.inInspector && !active.isHandle,
+      `step ${step}: focus escaped into hidden pane or handle: ${JSON.stringify(active)}`,
+    );
+    assert(
+      active.rect.width > 0 &&
+        active.rect.height > 0 &&
+        active.rect.right > 0 &&
+        active.rect.left < active.viewport.width &&
+        active.rect.bottom > 0 &&
+        active.rect.top < active.viewport.height,
+      `step ${step}: focus landed outside visible window: ${JSON.stringify(active)}`,
+    );
+  }
+
+  // Pressing editing/arrow keys while side panes are hidden cannot edit, move, or delete cards.
+  await page.press('ArrowDown', 'ArrowDown');
+  await page.press('ArrowDown', 'ArrowDown');
+  await page.press('Backspace', 'Backspace');
+  await page.typeText('EDITED-INVISIBLY');
+
+  await page.clickButton('Show MindMap');
+  await page.clickButton('Show inspector');
+  const cardAfter = await page.evaluate(`(() => {
+    const node = document.querySelector('.react-flow__node');
+    const title = document.querySelector('#inspector input')?.value ?? null;
+    return node ? { transform: node.style.transform, text: node.textContent, title } : null;
+  })()`);
+  assert(cardAfter !== null, 'hidden-pane keys must not delete the card');
+  assert(
+    cardAfter.transform === initialCardTransform,
+    `hidden-pane arrows must not move the card (${initialCardTransform} -> ${cardAfter.transform})`,
+  );
+  assert(
+    cardAfter.title && !cardAfter.title.includes('EDITED-INVISIBLY'),
+    `hidden-pane typing must not rename the card: ${JSON.stringify(cardAfter.title)}`,
   );
 }
