@@ -96,8 +96,11 @@ function trimUnicodeWhitespace(raw: string): string {
  * blocks/lists and trailing two-space hard line breaks), normalizing only CRLF
  * and stripping trailing line breaks so block separators stay clean.
  */
-function preserveMarkdownBlock(raw: string): string | null {
-  if (trimUnicodeWhitespace(raw).length === 0) return null;
+function preserveMarkdownBlock(raw: string, useUnicodeWhitespace = false): string | null {
+  const isBlank = useUnicodeWhitespace
+    ? trimUnicodeWhitespace(raw).length === 0
+    : raw.trim().length === 0;
+  if (isBlank) return null;
   return raw.replace(/\r\n/g, '\n').replace(/\n+$/, '');
 }
 
@@ -211,6 +214,7 @@ interface CaptureRenderOptions {
 
 interface AnnotationBlockOptions extends CaptureRenderOptions {
   normalizedCardNotes?: string | null | undefined;
+  useUnicodeWhitespace?: boolean | undefined;
 }
 
 function formatAnnotationBlock(
@@ -242,7 +246,10 @@ function formatAnnotationBlock(
     }
   }
   if (annotation.note) {
-    const note = preserveMarkdownBlock(annotation.note);
+    const note = preserveMarkdownBlock(
+      annotation.note,
+      captureOptions.useUnicodeWhitespace ?? false,
+    );
     if (
       note &&
       (captureOptions.normalizedCardNotes === undefined ||
@@ -286,7 +293,7 @@ export function formatCardMarkdown(
   const tagsLine = formatTags(card.tags);
   if (tagsLine) blocks.push(tagsLine);
 
-  const notes = preserveMarkdownBlock(card.markdownNotes);
+  const notes = preserveMarkdownBlock(card.markdownNotes, true);
   const normalizedCardNotes = notes ? normalizeNoteForDedup(notes) : null;
   if (notes) blocks.push(notes);
 
@@ -307,6 +314,7 @@ export function formatCardMarkdown(
         assetDirName: context.assetDirName,
         isCaptureAvailable: context.isCaptureAvailable,
         normalizedCardNotes,
+        useUnicodeWhitespace: true,
       }),
     );
   }

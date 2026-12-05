@@ -522,16 +522,34 @@ describe('markdownExport (#187)', () => {
       ),
     );
 
-    // Highlights & Notes Copy All prints each highlight's note unchanged.
+    // Highlights & Notes Copy All prints each highlight's note unchanged, including
+    // its existing blank check for U+0085-only (emitted) and U+FEFF-only (skipped) notes.
     const annDuplicateHighlightNote: Annotation = {
       ...ANN_2,
       id: 'ann-2-dup',
       excerptText: 'Another passage with the same highlight note.',
       locationLabel: 'Chapter 4',
     };
-    const highlightsCopy = formatHighlightsMarkdown([ANN_2, annDuplicateHighlightNote], {
-      documentTitle: 'Local-First Software',
-    });
+    const annNelOnly: Annotation = {
+      ...ANN_2,
+      id: 'ann-nel-only',
+      excerptText: 'Passage with NEL-only note.',
+      note: '\u0085',
+      locationLabel: 'Chapter 5',
+    };
+    const annBomOnly: Annotation = {
+      ...ANN_2,
+      id: 'ann-bom-only',
+      excerptText: 'Passage with BOM-only note.',
+      note: '\uFEFF',
+      locationLabel: 'Chapter 6',
+    };
+    const highlightsCopy = formatHighlightsMarkdown(
+      [ANN_2, annDuplicateHighlightNote, annNelOnly, annBomOnly],
+      {
+        documentTitle: 'Local-First Software',
+      },
+    );
     expect(highlightsCopy).toBe(
       [
         '# Local-First Software',
@@ -539,6 +557,9 @@ describe('markdownExport (#187)', () => {
         'Key principle for export design.',
         '> Another passage with the same highlight note.\n>\n> — Local-First Software, Chapter 4',
         'Key principle for export design.',
+        '> Passage with NEL-only note.\n>\n> — Local-First Software, Chapter 5',
+        '\u0085',
+        '> Passage with BOM-only note.\n>\n> — Local-First Software, Chapter 6',
       ].join('\n\n'),
     );
   });
