@@ -228,9 +228,50 @@ export async function epubFlow(page) {
   await page.waitFor(`${visibleHost}.querySelector('g.anchor-pulse')`, 'the highlight to pulse');
   await page.waitFor(`!${visibleHost}.querySelector('g.anchor-pulse')`, 'the pulse to end');
 
+  // Clicking an internal chapter link while an unsaved note draft is open must
+  // prompt Save or Discard instead of opening LinkPeek or navigating away (#198).
+  const chapterOneDraftPoints = await textPoints(page, 'second paragraph');
+  await page.drag(chapterOneDraftPoints.start, chapterOneDraftPoints.end);
+  await page.waitFor(
+    `document.querySelector('[data-testid="selection-popover"]')?.dataset.popoverMode === 'create'`,
+    'EPUB create popover on Chapter One before internal link click',
+  );
+  await page.clickButton('Add Note');
+  await page.setInputValue('[data-testid="popover-note-input"]', 'Draft blocking internal link');
+
+  const linkPoint = await textPoints(page, 'Go to Chapter Two');
+  await page.click(linkPoint.start);
+  await page.waitFor(
+    `document.querySelector('[data-testid="popover-unsaved-note-warning"]') && document.querySelector('[data-testid="popover-note-input"]')?.value === 'Draft blocking internal link'`,
+    'clicking internal chapter link shows Save/Discard prompt and preserves draft',
+  );
+  await new Promise((done) => setTimeout(done, 350));
+  const blockedLinkState = await page.evaluate(`(() => ({
+    stayedOnChapterOne: ${chapterIs('Chapter One')},
+    hasPeek: Boolean(document.querySelector('[data-testid="link-peek"]')),
+    warning: Boolean(document.querySelector('[data-testid="popover-unsaved-note-warning"]')),
+    draft: document.querySelector('[data-testid="popover-note-input"]')?.value ?? null,
+    iframeSelection: String(${frameDocument}?.getSelection?.() ?? ''),
+  }))()`);
+  assert(
+    blockedLinkState.stayedOnChapterOne &&
+      !blockedLinkState.hasPeek &&
+      blockedLinkState.warning &&
+      blockedLinkState.draft === 'Draft blocking internal link' &&
+      blockedLinkState.iframeSelection.includes('second paragraph'),
+    `internal link must neither peek nor navigate while unsaved note prompt is open: ${JSON.stringify(blockedLinkState)}`,
+  );
+
+  // Resolving the draft via Discard lets the internal link navigate normally afterwards.
+  await page.clickButton('Discard');
+  await page.waitFor(
+    `!document.querySelector('[data-testid="selection-popover"]')`,
+    'Discard closes popover before following internal link',
+  );
+  await page.evaluate(`${frameDocument}?.getSelection?.()?.removeAllRanges()`);
+
   // An internal book link joins the jump history, and its chip returns to the page
   // it was followed from.
-  const linkPoint = await textPoints(page, 'Go to Chapter Two');
   await page.click(linkPoint.start);
   await page.waitFor(chapterIs('Chapter Two'), 'an internal link to change chapter');
   const linkChip = await page.waitFor(
@@ -747,6 +788,182 @@ export async function epubFlow(page) {
       return box.width > 0 && Math.abs(box.left - points.end.x) < 8;
     })()`,
   });
+
+  // Unsaved note click-away inside the EPUB chapter iframe (#198): clicking plain
+  // chapter text must keep the iframe selection and draft intact so Save attaches
+  // to the original passage, and Discard clears before the next passage.
+  const uncoveredChapterTextPoint = async (excludeText, description) => {
+    const point = await page.waitFor(
+      `(() => {
+        const view = ${frame};
+        const book = view?.contentDocument;
+        const area = ${visibleViewer}?.querySelector('[data-testid="epub-page-area"]');
+        const pop = document.querySelector('[data-testid="selection-popover"]');
+        if (!view || !book || !area || !pop) return null;
+        if (pop.getAnimations({ subtree: true }).some((a) => a.playState === 'running')) {
+          return null;
+        }
+        const outer = view.getBoundingClientRect();
+        const bounds = area.getBoundingClientRect();
+        const popRect = pop.getBoundingClientRect();
+        const paragraphs = [...book.querySelectorAll('p')].reverse();
+        for (const p of paragraphs) {
+          if (!p.textContent || p.textContent.includes(${JSON.stringify(excludeText)})) continue;
+          if (p.querySelector('a[href]')) continue;
+          const node = p.firstChild;
+          if (node?.nodeType !== Node.TEXT_NODE || !node.data.trim()) continue;
+          const range = book.createRange();
+          range.selectNodeContents(node);
+          for (const r of range.getClientRects()) {
+            if (r.width < 10 || r.height < 4) continue;
+            const x = outer.left + r.left + r.width / 2;
+            const y = outer.top + r.top + r.height / 2;
+            if (
+              x <= Math.max(bounds.left, outer.left) + 4 ||
+              x >= Math.min(bounds.right, outer.right, window.innerWidth) - 4 ||
+              y <= Math.max(bounds.top, outer.top) + 4 ||
+              y >= Math.min(bounds.bottom, outer.bottom, window.innerHeight) - 4
+            ) {
+              continue;
+            }
+            if (
+              x >= popRect.left - 4 &&
+              x <= popRect.right + 4 &&
+              y >= popRect.top - 4 &&
+              y <= popRect.bottom + 4
+            ) {
+              continue;
+            }
+            if (document.elementFromPoint(x, y) !== view) continue;
+            return { x, y };
+          }
+        }
+        return null;
+      })()`,
+      description,
+    );
+    const hitIsFrame = await page.evaluate(
+      `document.elementFromPoint(${point.x}, ${point.y}) === (${frame})`,
+    );
+    assert(
+      hitIsFrame,
+      `${description}: expected active chapter iframe at ${JSON.stringify(point)}`,
+    );
+    return point;
+  };
+
+  await page.waitForReaderLayout();
+  const epubFirstPoints = await textPoints(page, 'Filler paragraph 1');
+  await page.drag(epubFirstPoints.start, epubFirstPoints.end);
+  await page.waitFor(
+    `document.querySelector('[data-testid="selection-popover"]')?.dataset.popoverMode === 'create'`,
+    'EPUB create popover for first filler passage',
+  );
+  await page.clickButton('Add Note');
+  await page.setInputValue('[data-testid="popover-note-input"]', 'EPUB iframe click-away draft');
+
+  // Click an uncovered plain chapter text point inside the EPUB iframe outside the popover.
+  const epubSaveAwayPoint = await uncoveredChapterTextPoint(
+    'Filler paragraph 1',
+    'uncovered EPUB chapter text point for Save click-away',
+  );
+  await page.click(epubSaveAwayPoint);
+  await page.waitFor(
+    `document.querySelector('[data-testid="popover-unsaved-note-warning"]') && document.querySelector('[data-testid="popover-note-input"]')?.value === 'EPUB iframe click-away draft'`,
+    'EPUB iframe click-away shows Save/Discard warning and preserves draft',
+  );
+  // Wait past epub.js's 250 ms selectionchange debounce to ensure iframe selection was not cleared.
+  await new Promise((done) => setTimeout(done, 350));
+  const epubStillAlive = await page.evaluate(`(() => ({
+    warning: Boolean(document.querySelector('[data-testid="popover-unsaved-note-warning"]')),
+    draft: document.querySelector('[data-testid="popover-note-input"]')?.value ?? null,
+    iframeSelection: String(${frameDocument}?.getSelection?.() ?? ''),
+  }))()`);
+  assert(
+    epubStillAlive.warning &&
+      epubStillAlive.draft === 'EPUB iframe click-away draft' &&
+      epubStillAlive.iframeSelection.includes('Filler paragraph 1'),
+    `EPUB iframe click must preserve warning, draft, and iframe selection: ${JSON.stringify(epubStillAlive)}`,
+  );
+
+  // Save from the warning attaches the note to the original passage ('Filler paragraph 1').
+  await page.clickButton('Save');
+  await page.waitFor(
+    `!document.querySelector('[data-testid="selection-popover"]')`,
+    'EPUB Save from click-away prompt closes popover',
+  );
+  await page.showSidebarTab('Highlights & Notes');
+  await page.waitFor(
+    `${visibleViewer}?.querySelectorAll('[data-testid="annotation-item"]').length === 5`,
+    'EPUB click-away Save creates the highlight with its note',
+  );
+  const epubSavedOnOriginal = await page.evaluate(`(() => {
+    const items = [...${visibleViewer}.querySelectorAll('[data-testid="annotation-item"]')];
+    return items.some((el) => el.textContent.includes('Filler paragraph 1') && el.textContent.includes('EPUB iframe click-away draft'));
+  })()`);
+  assert(epubSavedOnOriginal, 'EPUB saved note must attach to Filler paragraph 1');
+  // Delete the temporary highlight so downstream counts stay unchanged.
+  await page.evaluate(`(() => {
+    const items = [...${visibleViewer}.querySelectorAll('[data-testid="annotation-item"]')];
+    const match = items.find((el) => el.textContent.includes('Filler paragraph 1') && el.textContent.includes('EPUB iframe click-away draft'));
+    match?.querySelector('[data-testid="annotation-delete-button"]')?.click();
+  })()`);
+  await page.waitFor(
+    `${visibleViewer}?.querySelectorAll('[data-testid="annotation-item"]').length === 4`,
+    'EPUB click-away test highlight cleaned up',
+  );
+  await page.hideSidebar();
+  await page.waitForReaderLayout();
+
+  // Discard on click-away must leave the next EPUB passage's Add Note field empty.
+  const epubSecondPoints = await textPoints(page, 'Filler paragraph 2');
+  await page.drag(epubSecondPoints.start, epubSecondPoints.end);
+  await page.waitFor(
+    `document.querySelector('[data-testid="selection-popover"]')?.dataset.popoverMode === 'create'`,
+    'EPUB create popover for second filler passage',
+  );
+  await page.clickButton('Add Note');
+  await page.setInputValue('[data-testid="popover-note-input"]', 'EPUB discarded draft');
+  const epubDiscardAwayPoint = await uncoveredChapterTextPoint(
+    'Filler paragraph 2',
+    'uncovered EPUB chapter text point for Discard click-away',
+  );
+  await page.click(epubDiscardAwayPoint);
+  await page.waitFor(
+    `document.querySelector('[data-testid="popover-unsaved-note-discard"]')`,
+    'EPUB Discard button in click-away warning',
+  );
+  await page.clickButton('Discard');
+  await page.waitFor(
+    `!document.querySelector('[data-testid="selection-popover"]')`,
+    'EPUB Discard closes popover',
+  );
+  const epubThirdPoints = await textPoints(page, 'Filler paragraph 3');
+  await page.drag(epubThirdPoints.start, epubThirdPoints.end);
+  await page.waitFor(
+    `document.querySelector('[data-testid="selection-popover"]')?.dataset.popoverMode === 'create'`,
+    'EPUB create popover for third filler passage',
+  );
+  await page.clickButton('Add Note');
+  await page.waitFor(
+    `document.querySelector('[data-testid="popover-note-input"]')?.closest('[inert]') === null`,
+    'EPUB note input open on third passage',
+  );
+  const epubNextDraft = await page.evaluate(
+    `document.querySelector('[data-testid="popover-note-input"]')?.value`,
+  );
+  assert(
+    epubNextDraft === '',
+    `EPUB Add Note after Discard must start empty, got ${JSON.stringify(epubNextDraft)}`,
+  );
+  await page.press('Escape');
+  await page.press('Escape');
+  await page.waitFor(
+    `!document.querySelector('[data-testid="selection-popover"]')`,
+    'Esc closes EPUB popover after verifying empty field',
+  );
+  await page.evaluate(`${frameDocument}?.getSelection?.()?.removeAllRanges()`);
+  await page.waitFor(`!(${excerptEnabled})`, 'EPUB iframe selection cleared after click-away flow');
 
   // Readers know chapters by title: no row names a chapter file.
   await page.showSidebarTab('Highlights & Notes');

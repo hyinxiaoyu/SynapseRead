@@ -261,8 +261,12 @@ export interface EpubHandle {
   onSelection(listener: (selection: EpubSelection | null) => void): void;
   /** A click on a highlight or underline, with the box around its marks. */
   onMarkClick(listener: (annotationId: string, rect: ViewportRect | null) => void): void;
-  /** The primary button going down and up inside a chapter frame. */
-  onPointer(listener: (down: boolean) => void): void;
+  /**
+   * The primary button going down and up inside a chapter frame. Returning `true`
+   * on `down` cancels the native chapter gesture (preserving iframe selection while
+   * prompting to save or discard an unsaved note draft, #198).
+   */
+  onPointer(listener: (down: boolean) => boolean | void): void;
   onLocation(listener: (location: EpubLocation) => void): void;
   onKeyDown(listener: (event: KeyboardEvent) => void): void;
   /**
@@ -972,10 +976,12 @@ export async function openEpubDocument(
   let wheelListener: (wheel: WheelSample) => boolean = () => false;
   let markClickListener: (annotationId: string, rect: ViewportRect | null) => void = () =>
     undefined;
-  let pointerListener: (down: boolean) => void = () => undefined;
+  let pointerListener: (down: boolean) => boolean | void = () => undefined;
   let codeBlockHoverListener: (block: EpubCodeBlockHover | null) => void = () => undefined;
   let destroyed = false;
   let framePointerDown = false;
+  let blockedFrameGesture = false;
+  let blockedFrameGestureTimer: number | null = null;
   let frameCursor = '';
   /** One listener for every chapter document, so it can be removed again by identity. */
   const onChapterContextMenu = (event: MouseEvent) => contextMenuListener(event);
@@ -1257,6 +1263,84 @@ export async function openEpubDocument(
     chapterDoc.documentElement.style.cursor = frameCursor;
     if (!wiredChapterDocs.has(chapterDoc)) {
       wiredChapterDocs.add(chapterDoc);
+      const clearBlockedFrameGestureSoon = () => {
+        if (blockedFrameGestureTimer !== null) window.clearTimeout(blockedFrameGestureTimer);
+        blockedFrameGestureTimer = window.setTimeout(() => {
+          blockedFrameGestureTimer = null;
+          blockedFrameGesture = false;
+        }, 0);
+      };
+      // Capture pointer/mouse/click events in the chapter frame before epub.js or
+      // our link/page-turn handlers run so a blocked dismiss (e.g. an unsaved note
+      // draft in SelectionPopover, #198) keeps the iframe's text selection intact.
+      chapterDoc.addEventListener(
+        'pointerdown',
+        (event: PointerEvent) => {
+          if (event.button !== 0) return;
+          if (pointerListener(true) === true) {
+            blockedFrameGesture = true;
+            if (blockedFrameGestureTimer !== null) {
+              window.clearTimeout(blockedFrameGestureTimer);
+              blockedFrameGestureTimer = null;
+            }
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            return;
+          }
+          blockedFrameGesture = false;
+          framePointerDown = true;
+          pressedSelection = selectionOf(contents);
+          const { left, top } = offset();
+          gestureListener({
+            kind: 'down',
+            x: left + event.clientX,
+            y: top + event.clientY,
+            hasSelection: hasSelection(),
+          });
+        },
+        true,
+      );
+      chapterDoc.addEventListener(
+        'mousedown',
+        (event: MouseEvent) => {
+          if (!blockedFrameGesture) return;
+          event.preventDefault();
+          event.stopImmediatePropagation();
+        },
+        true,
+      );
+      chapterDoc.addEventListener(
+        'pointerup',
+        (event: PointerEvent) => {
+          if (!blockedFrameGesture) return;
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          clearBlockedFrameGestureSoon();
+        },
+        true,
+      );
+      chapterDoc.addEventListener(
+        'pointercancel',
+        () => {
+          if (!blockedFrameGesture) return;
+          blockedFrameGesture = false;
+        },
+        true,
+      );
+      chapterDoc.addEventListener(
+        'click',
+        (event: MouseEvent) => {
+          if (!blockedFrameGesture) return;
+          blockedFrameGesture = false;
+          if (blockedFrameGestureTimer !== null) {
+            window.clearTimeout(blockedFrameGestureTimer);
+            blockedFrameGestureTimer = null;
+          }
+          event.preventDefault();
+          event.stopImmediatePropagation();
+        },
+        true,
+      );
       // epub.js puts a click handler on every relative link that calls `display()`
       // directly, before the viewer hears about it, so an internal link would jump
       // without joining the reader's jump history or offering the way back. Capture
@@ -1265,7 +1349,7 @@ export async function openEpubDocument(
       chapterDoc.addEventListener(
         'click',
         (event: MouseEvent) => {
-          if (event.button !== 0) return;
+          if (event.button !== 0 || event.defaultPrevented) return;
           const target = event.target as Element | null;
           const anchor = target?.closest?.('a[href]') ?? null;
           // Pandoc line-number anchors inside `<pre>` are decorative targets (and in
@@ -1378,19 +1462,6 @@ export async function openEpubDocument(
         if (turnZoneAt(left + event.clientX) !== null) {
           event.preventDefault();
         }
-      });
-      chapterDoc.addEventListener('pointerdown', (event: PointerEvent) => {
-        if (event.button !== 0) return;
-        framePointerDown = true;
-        pressedSelection = selectionOf(contents);
-        pointerListener(true);
-        const { left, top } = offset();
-        gestureListener({
-          kind: 'down',
-          x: left + event.clientX,
-          y: top + event.clientY,
-          hasSelection: hasSelection(),
-        });
       });
       chapterDoc.addEventListener('pointermove', (event: PointerEvent) => {
         if (event.buttons !== 0) return;
@@ -3449,6 +3520,11 @@ export async function openEpubDocument(
       clearCodeBlockHover();
       destroyed = true;
       framePointerDown = false;
+      blockedFrameGesture = false;
+      if (blockedFrameGestureTimer !== null) {
+        window.clearTimeout(blockedFrameGestureTimer);
+        blockedFrameGestureTimer = null;
+      }
       clearPendingTurns();
       framePointerUpListener = () => undefined;
       codeBlockHoverListener = () => undefined;

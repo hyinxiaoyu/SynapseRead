@@ -101,7 +101,7 @@ function stubPopover(): SelectionPopoverController {
     openNote: noop,
     closeNote: noop,
     dismiss: noop,
-    reportPointer: noop,
+    reportPointer: () => false,
   };
 }
 

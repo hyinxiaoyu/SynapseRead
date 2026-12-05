@@ -204,18 +204,10 @@ export function SelectionPopover({
     };
   }, [shown, editing, annotationRect, selectionRect, selection, boundsRef, popover.noteOpen]);
 
-  // ---- A highlight's popover closes on a press anywhere else ---------------
+  // ---- A highlight's popover closes on a press anywhere else; an unsaved note
+  // asks to save or discard instead of closing or clearing the selection (#198).
 
-  const { dismiss } = popover;
-  useEffect(() => {
-    if (!editing) return;
-    const view = rootRef.current?.ownerDocument.defaultView;
-    const onPointerDown = (event: PointerEvent) => {
-      if (!rootRef.current?.contains(event.target as Node)) dismiss();
-    };
-    view?.addEventListener('pointerdown', onPointerDown, true);
-    return () => view?.removeEventListener('pointerdown', onPointerDown, true);
-  }, [editing, dismiss]);
+  const { dismiss, registerDismissGuard } = popover;
 
   // ---- Focus: ⇧F10 and Add Note move into the popover ----------------------
 
@@ -261,6 +253,7 @@ export function SelectionPopover({
   const saveSeqRef = useRef(0);
   const mountedRef = useRef(true);
   const latestEditNoteRef = useRef(editNote);
+  const latestDraftNoteRef = useRef(annotations.draftNote);
   const activeAnnotationIdRef = useRef<string | null>(annotation?.id ?? null);
   const latestCallbacksRef = useRef({
     closeNote: popover.closeNote,
@@ -277,6 +270,7 @@ export function SelectionPopover({
   }, []);
   useEffect(() => {
     latestEditNoteRef.current = editNote;
+    latestDraftNoteRef.current = annotations.draftNote;
     activeAnnotationIdRef.current = annotation?.id ?? null;
     latestCallbacksRef.current = {
       closeNote: popover.closeNote,
@@ -323,8 +317,8 @@ export function SelectionPopover({
   const confirmingDelete = editing && confirmDeleteFor === annotation.id;
   const noteValue = editing ? editNote : annotations.draftNote;
 
-  // Guard MindMap actions while an existing highlight has unsaved note edits so
-  // clicking Excerpt/Show (or using ⇧⌘E / the Edit menu) never drops the draft (#124).
+  // Guard MindMap actions (#124) and click-away dismiss (#198) while a note draft
+  // has unsaved text so neither silently drops what the reader wrote.
   // While a save is still in flight, compare against that submitted draft rather than
   // the stale `annotation.note` so reverting back to the old value cannot bypass the guard.
   const savingForActive =
@@ -332,38 +326,172 @@ export function SelectionPopover({
   const isSavingCurrentDraft =
     savingForActive !== null && savingForActive.draft.trim() === editNote.trim();
   const committedNote = savingForActive ? savingForActive.draft : (annotation?.note ?? '');
-  const hasUnsavedNoteChanges =
+  const hasUnsavedEditChanges =
     editing &&
     popover.noteOpen &&
     !isSavingCurrentDraft &&
     editNote.trim() !== committedNote.trim();
-  const [unsavedNotePromptFor, setUnsavedNotePromptFor] = useState<string | null>(null);
-  if ((!editing || !hasUnsavedNoteChanges) && unsavedNotePromptFor !== null) {
-    setUnsavedNotePromptFor(null);
+  const hasUnsavedDraftNote =
+    !editing && popover.noteOpen && annotations.draftNote.trim().length > 0;
+  const hasUnsavedNoteChanges = hasUnsavedEditChanges || hasUnsavedDraftNote;
+  const unsavedNoteKey = editing ? `edit:${annotation.id}` : 'draft';
+  const [unsavedNotePrompt, setUnsavedNotePrompt] = useState<{
+    key: string;
+    reason: 'action' | 'dismiss';
+  } | null>(null);
+  if (
+    unsavedNotePrompt !== null &&
+    (!hasUnsavedNoteChanges || unsavedNotePrompt.key !== unsavedNoteKey)
+  ) {
+    setUnsavedNotePrompt(null);
   }
-  const showingUnsavedNotePrompt = editing && unsavedNotePromptFor === annotation.id;
+  const showingUnsavedNotePrompt =
+    hasUnsavedNoteChanges && unsavedNotePrompt !== null && unsavedNotePrompt.key === unsavedNoteKey;
 
   const close = () => {
     pendingNoteSaveRef.current = null;
     setSavingNote(null);
     setQueuedActionWhileSaving(false);
+    setUnsavedNotePrompt(null);
     dismiss();
     onReturnFocus();
   };
 
+  const cancelNote = () => {
+    pendingNoteSaveRef.current = null;
+    setSavingNote(null);
+    setQueuedActionWhileSaving(false);
+    setUnsavedNotePrompt(null);
+    if (editing) {
+      setEditNote(annotation.note ?? '');
+      setEditNoteDirty(false);
+    } else {
+      latestDraftNoteRef.current = '';
+      annotations.setDraftNote('');
+    }
+    popover.closeNote();
+  };
+
+  const discardUnsavedNoteAndClose = () => {
+    pendingNoteSaveRef.current = null;
+    setSavingNote(null);
+    setQueuedActionWhileSaving(false);
+    setUnsavedNotePrompt(null);
+    if (editing) {
+      setEditNote(annotation.note ?? '');
+      setEditNoteDirty(false);
+    } else {
+      latestDraftNoteRef.current = '';
+      annotations.setDraftNote('');
+    }
+    dismiss();
+    onReturnFocus();
+  };
+
+  const hasUnsavedNoteNow = (): boolean => {
+    if (!popover.noteOpen) return false;
+    if (editing) {
+      const draft = latestEditNoteRef.current.trim();
+      const pending = pendingNoteSaveRef.current;
+      const committed =
+        pending && pending.annotationId === annotation.id
+          ? pending.draft.trim()
+          : (annotation.note ?? '').trim();
+      return draft !== committed;
+    }
+    return latestDraftNoteRef.current.trim().length > 0;
+  };
+
   const guardUnsavedNote = (): boolean => {
-    if (!editing || !popover.noteOpen) return false;
-    const draft = latestEditNoteRef.current.trim();
-    const pending = pendingNoteSaveRef.current;
-    const committed =
-      pending && pending.annotationId === annotation.id
-        ? pending.draft.trim()
-        : (annotation.note ?? '').trim();
-    if (draft === committed) return false;
-    setUnsavedNotePromptFor(annotation.id);
+    if (!hasUnsavedNoteNow()) return false;
+    setUnsavedNotePrompt({ key: unsavedNoteKey, reason: 'action' });
     noteFieldRef.current?.focus();
     return true;
   };
+
+  const guardOutsideDismiss = (): boolean => {
+    if (!hasUnsavedNoteNow()) return false;
+    setUnsavedNotePrompt({ key: unsavedNoteKey, reason: 'dismiss' });
+    noteFieldRef.current?.focus();
+    return true;
+  };
+
+  const guardOutsideDismissRef = useRef(guardOutsideDismiss);
+  useEffect(() => {
+    guardOutsideDismissRef.current = guardOutsideDismiss;
+  });
+
+  useEffect(() => {
+    if (!registerDismissGuard) return;
+    if (!shown) {
+      registerDismissGuard(null);
+      return;
+    }
+    registerDismissGuard(() => guardOutsideDismissRef.current());
+    return () => registerDismissGuard(null);
+  }, [registerDismissGuard, shown]);
+
+  const suppressOutsideClickRef = useRef(false);
+  useEffect(() => {
+    if (!shown || (!editing && !hasUnsavedNoteChanges)) {
+      suppressOutsideClickRef.current = false;
+      return;
+    }
+    const view = rootRef.current?.ownerDocument.defaultView;
+    if (!view) return;
+    let clearSuppressTimer: number | null = null;
+    const clearSuppressedClickSoon = () => {
+      if (clearSuppressTimer !== null) view.clearTimeout(clearSuppressTimer);
+      clearSuppressTimer = view.setTimeout(() => {
+        clearSuppressTimer = null;
+        suppressOutsideClickRef.current = false;
+      }, 0);
+    };
+    const isOutside = (eventTarget: EventTarget | null) =>
+      !(eventTarget instanceof Node) || !rootRef.current?.contains(eventTarget);
+    const onPointerDown = (event: PointerEvent) => {
+      if (!isOutside(event.target)) return;
+      if (guardOutsideDismissRef.current()) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        suppressOutsideClickRef.current = true;
+        return;
+      }
+      if (editing) dismiss();
+    };
+    const onMouseDown = (event: MouseEvent) => {
+      if (!isOutside(event.target)) return;
+      if (guardOutsideDismissRef.current()) {
+        // Keep the reader's DOM text selection intact while prompting to save or discard (#198).
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        suppressOutsideClickRef.current = true;
+      }
+    };
+    const onClick = (event: MouseEvent) => {
+      if (!suppressOutsideClickRef.current || !isOutside(event.target)) return;
+      suppressOutsideClickRef.current = false;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    };
+    const onPointerEnd = () => {
+      if (suppressOutsideClickRef.current) clearSuppressedClickSoon();
+    };
+    view.addEventListener('pointerdown', onPointerDown, true);
+    view.addEventListener('mousedown', onMouseDown, true);
+    view.addEventListener('click', onClick, true);
+    view.addEventListener('pointerup', onPointerEnd, true);
+    view.addEventListener('pointercancel', onPointerEnd, true);
+    return () => {
+      if (clearSuppressTimer !== null) view.clearTimeout(clearSuppressTimer);
+      suppressOutsideClickRef.current = false;
+      view.removeEventListener('pointerdown', onPointerDown, true);
+      view.removeEventListener('mousedown', onMouseDown, true);
+      view.removeEventListener('click', onClick, true);
+      view.removeEventListener('pointerup', onPointerEnd, true);
+      view.removeEventListener('pointercancel', onPointerEnd, true);
+    };
+  }, [shown, editing, hasUnsavedNoteChanges, dismiss]);
 
   const triggerExcerpt = () => {
     if (!canExcerpt) return;
@@ -411,12 +539,11 @@ export function SelectionPopover({
   // Esc from the page, or forwarded from an EPUB chapter, while focus is not in
   // the popover: the note or delete confirmation closes first, then the popover.
   // Inside the popover its own key handler does the same.
-  const { closeNote } = popover;
   useEscapeLayer(
     ESCAPE_LAYER.noteField,
     shown && popover.noteOpen
       ? () => {
-          closeNote();
+          cancelNote();
           return true;
         }
       : null,
@@ -458,7 +585,7 @@ export function SelectionPopover({
       event.preventDefault();
       event.stopPropagation();
       if (popover.noteOpen) {
-        popover.closeNote();
+        cancelNote();
         rootRef.current?.querySelector<HTMLElement>('[data-testid="popover-note"]')?.focus();
         return;
       }
@@ -497,8 +624,12 @@ export function SelectionPopover({
   };
 
   const toggleNote = () => {
-    if (popover.noteOpen) popover.closeNote();
-    else popover.openNote();
+    if (popover.noteOpen) {
+      if (guardOutsideDismiss()) return;
+      cancelNote();
+    } else {
+      popover.openNote();
+    }
   };
 
   const saveNote = () => {
@@ -570,7 +701,10 @@ export function SelectionPopover({
       );
       return;
     }
+    latestDraftNoteRef.current = '';
+    setUnsavedNotePrompt(null);
     annotations.submitNoteSelection();
+    popover.closeNote();
   };
 
   const copy = () => {
@@ -775,13 +909,42 @@ export function SelectionPopover({
         </div>
       )}
       {showingUnsavedNotePrompt && (
-        <p
+        <div
           role="alert"
           data-testid="popover-unsaved-note-warning"
-          className="px-2 pt-1 text-xs font-medium text-destructive"
+          className="flex items-center justify-between gap-2 px-2 pt-1 text-xs font-medium text-destructive"
         >
-          Save or cancel your note changes first.
-        </p>
+          <span>
+            {unsavedNotePrompt.reason === 'dismiss'
+              ? 'Unsaved note. Save or discard it?'
+              : 'Save or cancel your note changes first.'}
+          </span>
+          {unsavedNotePrompt.reason === 'dismiss' && (
+            <div className="flex shrink-0 items-center gap-1">
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-5 px-1.5 text-xs text-foreground"
+                data-testid="popover-unsaved-note-discard"
+                onMouseDown={keepSelection}
+                onClick={discardUnsavedNoteAndClose}
+              >
+                Discard
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                className="h-5 px-1.5 text-xs"
+                data-testid="popover-unsaved-note-save"
+                onMouseDown={keepSelection}
+                onClick={saveNote}
+              >
+                Save
+              </Button>
+            </div>
+          )}
+        </div>
       )}
       {/*
         The note stays mounted so `grid-template-rows` can transition between
@@ -823,16 +986,12 @@ export function SelectionPopover({
                   setQueuedActionWhileSaving(false);
                 }
               } else {
+                latestDraftNoteRef.current = value;
                 annotations.setDraftNote(value);
               }
             }}
             onSave={saveNote}
-            onCancel={() => {
-              pendingNoteSaveRef.current = null;
-              setSavingNote(null);
-              setQueuedActionWhileSaving(false);
-              popover.closeNote();
-            }}
+            onCancel={cancelNote}
           />
         </div>
       </div>

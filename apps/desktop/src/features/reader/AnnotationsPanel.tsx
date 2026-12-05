@@ -150,6 +150,15 @@ export interface UseAnnotationsOptions {
   onSelectAnnotation: (annotation: Annotation) => void;
 }
 
+/**
+ * Stable identity for the selection a draft note was typed for, so abandoning
+ * or changing the selection can never carry a draft onto another passage (#198).
+ */
+function selectionDraftKey(selection: ReaderSelection | null | undefined): string | null {
+  if (!selection || selection.text === null) return null;
+  return JSON.stringify([selection.documentId, selection.anchor, selection.text]);
+}
+
 export function useAnnotationsController({
   documentId,
   documentTitle,
@@ -182,6 +191,15 @@ export function useAnnotationsController({
   const [highlightMode, setHighlightMode] = useState(false);
   const [draftNoteOpen, setDraftNoteOpen] = useState(false);
   const [draftNote, setDraftNote] = useState('');
+  const currentSelectionKey = selectionDraftKey(selection);
+  const [draftNoteForKey, setDraftNoteForKey] = useState<string | null>(currentSelectionKey);
+  if (draftNoteForKey !== currentSelectionKey) {
+    setDraftNoteForKey(currentSelectionKey);
+    if (draftNote !== '') setDraftNote('');
+    if (draftNoteOpen) setDraftNoteOpen(false);
+  }
+  const effectiveDraftNote = draftNoteForKey === currentSelectionKey ? draftNote : '';
+  const effectiveDraftNoteOpen = draftNoteForKey === currentSelectionKey ? draftNoteOpen : false;
   const [localAnnotations, setLocalAnnotations] = useState<Annotation[]>([]);
   const [localDeleted, setLocalDeleted] = useState<Annotation[]>([]);
 
@@ -224,12 +242,13 @@ export function useAnnotationsController({
     const color = options?.color ?? activeColor;
     const style = options?.style ?? activeStyle;
     setActiveMarkup({ color, style });
+    setDraftNote('');
     setDraftNoteOpen(false);
     createWithOptions({ color, style });
   };
 
   const submitNoteSelection = () => {
-    createWithOptions({ color: activeColor, style: activeStyle, note: draftNote });
+    createWithOptions({ color: activeColor, style: activeStyle, note: effectiveDraftNote });
     setDraftNote('');
     setDraftNoteOpen(false);
   };
@@ -280,17 +299,27 @@ export function useAnnotationsController({
     activeColor,
     activeStyle,
     highlightMode,
-    draftNoteOpen,
-    draftNote,
+    draftNoteOpen: effectiveDraftNoteOpen,
+    draftNote: effectiveDraftNote,
     canUndoDelete: effectiveCanUndo,
     setActiveColor,
     setActiveStyle,
     setActiveMarkup,
     toggleHighlightMode: () => setHighlightMode((current) => !current),
     setDraftNote,
-    toggleDraftNote: () => setDraftNoteOpen((current) => !current),
+    toggleDraftNote: () => {
+      if (effectiveDraftNoteOpen) {
+        setDraftNote('');
+        setDraftNoteOpen(false);
+      } else {
+        setDraftNoteOpen(true);
+      }
+    },
     openDraftNote: () => setDraftNoteOpen(true),
-    closeDraftNote: () => setDraftNoteOpen(false),
+    closeDraftNote: () => {
+      setDraftNote('');
+      setDraftNoteOpen(false);
+    },
     createHighlight,
     submitNoteSelection,
     selectAnnotation: onSelectAnnotation,

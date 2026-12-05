@@ -360,6 +360,69 @@ describe('useAnnotationsController', () => {
       setItem.mockRestore();
     }
   });
+
+  it('ties draftNote to the active selection and clears it on change or close (#198)', () => {
+    const firstSelection = {
+      documentId: 'doc',
+      text: 'quick brown fox',
+      imagePng: null,
+      anchor: { format: 'txt' as const, startByteOffset: 4, endByteOffset: 19, lineIndex: 0 },
+    };
+    const secondSelection = {
+      documentId: 'doc',
+      text: 'daft zebras',
+      imagePng: null,
+      anchor: { format: 'txt' as const, startByteOffset: 40, endByteOffset: 51, lineIndex: 2 },
+    };
+    const onCreateAnnotation = vi.fn();
+    const { result, rerender } = renderHook(
+      ({ selection }: { selection: typeof firstSelection | null }) =>
+        useAnnotationsController({
+          documentId: 'doc',
+          selection,
+          onSelectAnnotation: vi.fn(),
+          onCreateAnnotation,
+        }),
+      { initialProps: { selection: firstSelection as typeof firstSelection | null } },
+    );
+
+    act(() => {
+      result.current.openDraftNote();
+      result.current.setDraftNote('Draft about the fox');
+    });
+    expect(result.current.draftNote).toBe('Draft about the fox');
+    expect(result.current.draftNoteOpen).toBe(true);
+
+    // Re-rendering with an equivalent selection snapshot keeps the same passage's draft.
+    rerender({ selection: { ...firstSelection, anchor: { ...firstSelection.anchor } } });
+    expect(result.current.draftNote).toBe('Draft about the fox');
+
+    // Moving to a different passage immediately clears the abandoned draft.
+    rerender({ selection: secondSelection });
+    expect(result.current.draftNote).toBe('');
+    expect(result.current.draftNoteOpen).toBe(false);
+
+    // Closing or creating a plain highlight also clears the draft.
+    act(() => {
+      result.current.openDraftNote();
+      result.current.setDraftNote('Draft about zebras');
+    });
+    act(() => result.current.closeDraftNote());
+    expect(result.current.draftNote).toBe('');
+    expect(result.current.draftNoteOpen).toBe(false);
+
+    act(() => {
+      result.current.openDraftNote();
+      result.current.setDraftNote('Cleared on highlight');
+    });
+    act(() => result.current.createHighlight());
+    expect(result.current.draftNote).toBe('');
+
+    // Clearing selection to null clears any typed draft too.
+    act(() => result.current.setDraftNote('Before clear'));
+    rerender({ selection: null });
+    expect(result.current.draftNote).toBe('');
+  });
 });
 
 // #97: deleting a card's source from the sidebar asks first.

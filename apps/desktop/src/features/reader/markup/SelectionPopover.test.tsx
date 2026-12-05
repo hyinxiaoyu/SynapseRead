@@ -1,12 +1,15 @@
 import { act, fireEvent, render, screen } from '@testing-library/react';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 
 import { dispatchEscape } from '@/features/commands/escape';
 import { forgetRecentCommandRuns, runCommand } from '@/features/commands/registry';
 import { useAnnotationsController } from '@/features/reader/AnnotationsPanel';
 import { SelectionPopover } from '@/features/reader/markup/SelectionPopover';
-import type { SelectionPopoverController } from '@/features/reader/markup/useSelectionPopover';
+import {
+  type SelectionPopoverController,
+  useSelectionPopover,
+} from '@/features/reader/markup/useSelectionPopover';
 import type { Annotation, ReaderSelection } from '@/types/domain';
 
 const sampleSelection: ReaderSelection = {
@@ -40,7 +43,7 @@ function Harness({
     openNote: () => setNoteOpen(true),
     closeNote: () => setNoteOpen(false),
     dismiss: vi.fn(),
-    reportPointer: vi.fn(),
+    reportPointer: vi.fn(() => false),
   };
 
   return (
@@ -167,7 +170,7 @@ function HighlightHarness({
     openNote: () => setNoteOpen(true),
     closeNote: () => setNoteOpen(false),
     dismiss,
-    reportPointer: vi.fn(),
+    reportPointer: vi.fn(() => false),
   };
   return (
     <div>
@@ -665,7 +668,7 @@ describe('SelectionPopover MindMap actions for existing highlights (#124)', () =
         openNote: () => setNoteOpen(true),
         closeNote: () => setNoteOpen(false),
         dismiss,
-        reportPointer: vi.fn(),
+        reportPointer: vi.fn(() => false),
       };
       return (
         <div style={{ width: 800, height: 600 }}>
@@ -750,5 +753,190 @@ describe('SelectionPopover MindMap actions for existing highlights (#124)', () =
         unmount();
       }
     }
+  });
+});
+
+// #198: a note typed for a selection is never lost silently on click-away or carried to another passage.
+describe('SelectionPopover unsaved note click-away and draft isolation (#198)', () => {
+  const secondSelection: ReaderSelection = {
+    documentId: 'doc-1',
+    text: 'daft zebras',
+    imagePng: null,
+    anchor: { format: 'txt', startByteOffset: 40, endByteOffset: 51, lineIndex: 2 },
+  };
+
+  function LiveSelectionHarness({
+    initialSelection = sampleSelection,
+    onCreateAnnotation,
+  }: {
+    initialSelection?: ReaderSelection | null;
+    onCreateAnnotation?: (options?: {
+      color?: string;
+      style?: 'highlight' | 'underline';
+      note?: string;
+    }) => void;
+  }) {
+    const surfaceRef = useRef<HTMLDivElement>(null);
+    const [selection, setSelection] = useState<ReaderSelection | null>(initialSelection);
+    const annotations = useAnnotationsController({
+      documentId: 'doc-1',
+      selection,
+      onCreateAnnotation: onCreateAnnotation
+        ? (options) => {
+            onCreateAnnotation(options);
+            setSelection(null);
+          }
+        : undefined,
+      onSelectAnnotation: vi.fn(),
+    });
+    const popover = useSelectionPopover({
+      isActive: true,
+      selection,
+      annotations,
+      surfaceRef,
+      getSelectionRect: () => ({
+        left: 100,
+        top: 200,
+        right: 220,
+        bottom: 220,
+        width: 120,
+        height: 20,
+      }),
+    });
+    return (
+      <div>
+        <div ref={surfaceRef} data-testid="reader-surface">
+          Reader surface
+        </div>
+        <button
+          type="button"
+          data-testid="select-second"
+          onClick={() => setSelection(secondSelection)}
+        >
+          Select second
+        </button>
+        <SelectionPopover
+          popover={popover}
+          annotations={annotations}
+          selection={selection}
+          boundsRef={surfaceRef}
+          onExcerpt={vi.fn()}
+          onReturnFocus={vi.fn()}
+        />
+      </div>
+    );
+  }
+
+  it('prompts Save or Discard on click-away without silently saving, and lets Discard clear before the next selection', () => {
+    const onCreate = vi.fn();
+    render(<LiveSelectionHarness onCreateAnnotation={onCreate} />);
+
+    fireEvent.click(screen.getByTestId('popover-note'));
+    const field = screen.getByTestId('popover-note-input');
+    fireEvent.change(field, { target: { value: 'Draft about the fox' } });
+
+    const surface = screen.getByTestId('reader-surface');
+    const down = new Event('pointerdown', { bubbles: true, cancelable: true });
+    const mouseDown = new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 });
+    act(() => {
+      surface.dispatchEvent(down);
+      surface.dispatchEvent(mouseDown);
+    });
+    fireEvent.click(surface);
+
+    // Clicking away neither drops the draft nor saves it behind the reader's back.
+    expect(down.defaultPrevented).toBe(true);
+    expect(mouseDown.defaultPrevented).toBe(true);
+    expect(onCreate).not.toHaveBeenCalled();
+    expect(screen.getByTestId('selection-popover')).toBeInTheDocument();
+    expect(field).toHaveValue('Draft about the fox');
+    expect(screen.getByTestId('popover-unsaved-note-warning')).toHaveTextContent(
+      /save or discard/i,
+    );
+    expect(screen.getByTestId('popover-unsaved-note-save')).toBeVisible();
+    expect(screen.getByTestId('popover-unsaved-note-discard')).toBeVisible();
+
+    // Choosing Discard closes the popover without creating a highlight, and the next selection starts empty.
+    fireEvent.click(screen.getByTestId('popover-unsaved-note-discard'));
+    expect(onCreate).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('selection-popover')).toBeNull();
+
+    fireEvent.click(screen.getByTestId('select-second'));
+    fireEvent.click(screen.getByTestId('popover-note'));
+    expect(screen.getByTestId('popover-note-input')).toHaveValue('');
+  });
+
+  it('saves the draft on the original selection when Save is chosen in the click-away warning', () => {
+    const onCreate = vi.fn();
+    render(<LiveSelectionHarness onCreateAnnotation={onCreate} />);
+
+    fireEvent.click(screen.getByTestId('popover-note'));
+    fireEvent.change(screen.getByTestId('popover-note-input'), {
+      target: { value: 'Keep this fox note' },
+    });
+
+    fireEvent.pointerDown(screen.getByTestId('reader-surface'), { button: 0 });
+    expect(screen.getByTestId('popover-unsaved-note-warning')).toBeVisible();
+
+    fireEvent.click(screen.getByTestId('popover-unsaved-note-save'));
+    expect(onCreate).toHaveBeenCalledTimes(1);
+    expect(onCreate).toHaveBeenCalledWith(expect.objectContaining({ note: 'Keep this fox note' }));
+    expect(screen.queryByTestId('selection-popover')).toBeNull();
+
+    fireEvent.click(screen.getByTestId('select-second'));
+    fireEvent.click(screen.getByTestId('popover-note'));
+    expect(screen.getByTestId('popover-note-input')).toHaveValue('');
+  });
+
+  it('still discards explicitly on Esc, and closes without prompting when the draft is empty', () => {
+    const onCreate = vi.fn();
+    render(<LiveSelectionHarness onCreateAnnotation={onCreate} />);
+
+    fireEvent.click(screen.getByTestId('popover-note'));
+    const field = screen.getByTestId('popover-note-input');
+    fireEvent.change(field, { target: { value: 'Discard via Esc' } });
+    fireEvent.keyDown(field, { key: 'Escape' });
+
+    expect(field.closest('[inert]')).not.toBeNull();
+    expect(screen.queryByTestId('popover-unsaved-note-warning')).toBeNull();
+    expect(onCreate).not.toHaveBeenCalled();
+
+    // Reopening Add Note after Esc starts clean, and clicking away on an empty field does not nag.
+    fireEvent.click(screen.getByTestId('popover-note'));
+    expect(screen.getByTestId('popover-note-input')).toHaveValue('');
+    fireEvent.change(screen.getByTestId('popover-note-input'), { target: { value: '   ' } });
+    fireEvent.pointerDown(screen.getByTestId('reader-surface'), { button: 0 });
+    expect(screen.queryByTestId('popover-unsaved-note-warning')).toBeNull();
+    expect(screen.queryByTestId('selection-popover')).toBeNull();
+  });
+
+  it('prompts Save or Discard when clicking away from an unsaved edit on an existing highlight', () => {
+    const onUpdate = vi.fn();
+    const dismiss = vi.fn();
+    render(
+      <HighlightHarness
+        cardSource={false}
+        onDelete={vi.fn()}
+        onUpdate={onUpdate}
+        dismiss={dismiss}
+        annotationOverride={{ note: 'Original note' }}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId('popover-note-edit'));
+    fireEvent.change(screen.getByTestId('popover-note-input'), {
+      target: { value: 'Modified note' },
+    });
+    fireEvent.pointerDown(document.body, { button: 0 });
+
+    expect(dismiss).not.toHaveBeenCalled();
+    expect(onUpdate).not.toHaveBeenCalled();
+    expect(screen.getByTestId('popover-unsaved-note-warning')).toHaveTextContent(
+      /save or discard/i,
+    );
+
+    fireEvent.click(screen.getByTestId('popover-unsaved-note-discard'));
+    expect(onUpdate).not.toHaveBeenCalled();
+    expect(dismiss).toHaveBeenCalledTimes(1);
   });
 });

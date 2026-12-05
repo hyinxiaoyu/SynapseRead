@@ -75,7 +75,7 @@ const engine = vi.hoisted(() => ({
   emitFramePointerUp: (() => undefined) as (sample: EpubFramePointerUp) => void,
   emitWheel: (() => false) as (wheel: WheelSample) => boolean,
   emitMarkClick: (() => undefined) as (annotationId: string, rect: null) => void,
-  emitPointer: (() => undefined) as (down: boolean) => void,
+  emitPointer: (() => false) as (down: boolean) => boolean | void,
   emitCodeBlockHover: (() => undefined) as (block: EpubCodeBlockHover | null) => void,
   cursor: '',
   displayedFractions: [] as [number, number][],
@@ -221,7 +221,7 @@ vi.mock('./epubEngine', () => ({
     onMarkClick(listener: (annotationId: string, rect: null) => void) {
       engine.emitMarkClick = listener;
     },
-    onPointer(listener: (down: boolean) => void) {
+    onPointer(listener: (down: boolean) => boolean | void) {
       engine.emitPointer = listener;
     },
     onSelection(listener: (selection: EpubSelection | null) => void) {
