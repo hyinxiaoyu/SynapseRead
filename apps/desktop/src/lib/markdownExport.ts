@@ -80,22 +80,33 @@ function compareTotalNumber(a: number, b: number): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+const LEADING_OR_TRAILING_UNICODE_WHITESPACE = /^\p{White_Space}+|\p{White_Space}+$/gu;
+
+/**
+ * Trims leading and trailing Unicode `White_Space` characters, matching Rust's
+ * `str::trim` (`char::is_whitespace`) rather than JS `String.prototype.trim`
+ * (which strips U+FEFF and leaves U+0085).
+ */
+function trimUnicodeWhitespace(raw: string): string {
+  return raw.replace(LEADING_OR_TRAILING_UNICODE_WHITESPACE, '');
+}
+
 /**
  * Preserves raw user Markdown content (including leading indentation for code
  * blocks/lists and trailing two-space hard line breaks), normalizing only CRLF
  * and stripping trailing line breaks so block separators stay clean.
  */
 function preserveMarkdownBlock(raw: string): string | null {
-  if (raw.trim().length === 0) return null;
+  if (trimUnicodeWhitespace(raw).length === 0) return null;
   return raw.replace(/\r\n/g, '\n').replace(/\n+$/, '');
 }
 
 /**
  * Normalizes a note for card/excerpt deduplication (#202): unify line endings
- * (`\r\n` and `\r` -> `\n`) and trim leading/trailing whitespace.
+ * (`\r\n` and `\r` -> `\n`) and trim leading/trailing Unicode `White_Space`.
  */
 function normalizeNoteForDedup(raw: string): string {
-  return raw.replace(/\r\n?/g, '\n').trim();
+  return trimUnicodeWhitespace(raw.replace(/\r\n?/g, '\n'));
 }
 
 /**

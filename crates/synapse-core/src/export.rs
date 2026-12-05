@@ -132,11 +132,12 @@ fn preserve_markdown_block(raw: &str) -> Option<String> {
 }
 
 /// Normalizes a note for card/excerpt deduplication (#202): unify line endings
-/// (`\r\n` and `\r` -> `\n`) and trim leading/trailing whitespace.
+/// (`\r\n` and `\r` -> `\n`) and trim leading/trailing Unicode `White_Space`
+/// (`char::is_whitespace`, matching `/\p{White_Space}/u` in TypeScript).
 fn normalize_note_for_dedup(raw: &str) -> String {
     raw.replace("\r\n", "\n")
         .replace('\r', "\n")
-        .trim()
+        .trim_matches(char::is_whitespace)
         .to_owned()
 }
 

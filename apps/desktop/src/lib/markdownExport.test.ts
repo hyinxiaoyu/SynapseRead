@@ -503,6 +503,25 @@ describe('markdownExport (#187)', () => {
       ].join('\n\n'),
     );
 
+    // Unicode White_Space parity with Rust: U+FEFF (BOM) is NOT trimmed, while U+0085 (NEL) IS trimmed.
+    const bomCard = graph.cards.find((card) => card.id === 'card-seeded-bom');
+    const nelCard = graph.cards.find((card) => card.id === 'card-seeded-nel');
+    expect(bomCard).toBeDefined();
+    expect(nelCard).toBeDefined();
+    expect(formatCardMarkdown(bomCard!, { annotations: graph.annotations, documents })).toBe(
+      [
+        '## BOM Note',
+        'Unicode whitespace check',
+        '> BOM boundary.\n>\n> — Field Notes, Line 8',
+        '\uFEFFUnicode whitespace check',
+      ].join('\n\n'),
+    );
+    expect(formatCardMarkdown(nelCard!, { annotations: graph.annotations, documents })).toBe(
+      ['## NEL Note', 'NEL whitespace check', '> NEL boundary.\n>\n> — Field Notes, Line 9'].join(
+        '\n\n',
+      ),
+    );
+
     // Highlights & Notes Copy All prints each highlight's note unchanged.
     const annDuplicateHighlightNote: Annotation = {
       ...ANN_2,

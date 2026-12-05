@@ -237,6 +237,34 @@
         "locationLabel": "Line 7",
         "sourceFileHash": "h3",
         "createdAt": "2026-01-01T12:00:00Z"
+      },
+      {
+        "id": "ann-seeded-bom",
+        "documentId": "doc-3",
+        "notebookId": "nb-parity",
+        "anchor": { "format": "txt", "startByteOffset": 50, "endByteOffset": 60, "lineIndex": 7 },
+        "excerptText": "BOM boundary.",
+        "excerptImagePath": null,
+        "note": "\uFEFFUnicode whitespace check",
+        "color": "#fde047",
+        "style": "highlight",
+        "locationLabel": "Line 8",
+        "sourceFileHash": "h3",
+        "createdAt": "2026-01-01T13:00:00Z"
+      },
+      {
+        "id": "ann-seeded-nel",
+        "documentId": "doc-3",
+        "notebookId": "nb-parity",
+        "anchor": { "format": "txt", "startByteOffset": 61, "endByteOffset": 72, "lineIndex": 8 },
+        "excerptText": "NEL boundary.",
+        "excerptImagePath": null,
+        "note": "\u0085NEL whitespace check\u0085",
+        "color": "#fde047",
+        "style": "highlight",
+        "locationLabel": "Line 9",
+        "sourceFileHash": "h3",
+        "createdAt": "2026-01-01T14:00:00Z"
       }
     ],
     "cards": [
@@ -297,6 +325,26 @@
         "annotationIds": ["ann-seeded-edited"],
         "origin": "excerpt",
         "createdAt": "2026-01-01T05:00:00Z"
+      },
+      {
+        "id": "card-seeded-bom",
+        "notebookId": "nb-parity",
+        "title": "BOM Note",
+        "markdownNotes": "Unicode whitespace check",
+        "tags": [],
+        "annotationIds": ["ann-seeded-bom"],
+        "origin": "excerpt",
+        "createdAt": "2026-01-01T06:00:00Z"
+      },
+      {
+        "id": "card-seeded-nel",
+        "notebookId": "nb-parity",
+        "title": "NEL Note",
+        "markdownNotes": "NEL whitespace check",
+        "tags": [],
+        "annotationIds": ["ann-seeded-nel"],
+        "origin": "excerpt",
+        "createdAt": "2026-01-01T07:00:00Z"
       }
     ],
     "nodes": [
@@ -349,6 +397,26 @@
         "posY": 300,
         "isCollapsed": false,
         "style": null
+      },
+      {
+        "id": "node-seeded-bom",
+        "notebookId": "nb-parity",
+        "cardId": "card-seeded-bom",
+        "parentNodeId": null,
+        "posX": 0,
+        "posY": 400,
+        "isCollapsed": false,
+        "style": null
+      },
+      {
+        "id": "node-seeded-nel",
+        "notebookId": "nb-parity",
+        "cardId": "card-seeded-nel",
+        "parentNodeId": null,
+        "posX": 0,
+        "posY": 500,
+        "isCollapsed": false,
+        "style": null
       }
     ],
     "edges": [
@@ -389,6 +457,6 @@
       }
     ]
   },
-  "expectedClipboardMarkdown": "# Parity Study\n\n## zeta\n\nTags: #alpha, #beta\n\n    codeBlock()\nLine with hard break  \nNext line\n\n> Line one\n> Line two\n>\n> — The Design of Reading Tools, Page 2\n\n    indented annotation note  \n\n### Alpha\n\n> *[Image excerpt]*\n>\n> — 本地优先, 第 1 章\n\n> *[Image excerpt]*\n>\n> — The Design of Reading Tools, Page 5\n\nLinks:\n\n- see → alpha\n- Back → zeta\n\n### alpha\n\nLowercase alpha comes after uppercase Alpha in code-point order.\n\n> Legacy PDF single-page excerpt.\n>\n> — The Design of Reading Tools, Page 12\n\n> Legacy PDF multi-page excerpt.\n>\n> — The Design of Reading Tools, Pages 2–4\n\n> Legacy TXT excerpt.\n>\n> — Field Notes, Line 5\n\n> Legacy EPUB excerpt.\n>\n> — 本地优先, OEBPS/ch4.xhtml\n\n> Drifted passage after file edit.\n>\n> — The Design of Reading Tools, location unconfirmed\n\n> *[Image excerpt]*\n>\n> — The Design of Reading Tools, location unconfirmed\n\n> *[Image excerpt]*\n>\n> — The Design of Reading Tools, Page 15 (location unconfirmed)\n\n## Seeded Note\n\nMy own thought:\nspeed vs. laziness.\n\n> Quick brown fox.\n>\n> — Field Notes, Line 6\n\n## Edited Note\n\nOriginal highlight note.\n\nAdded synthesis.\n\n> Lazy dog.\n>\n> — Field Notes, Line 7\n\nOriginal highlight note.\n",
-  "expectedFileMarkdown": "# Parity Study\n\n## zeta\n\nTags: #alpha, #beta\n\n    codeBlock()\nLine with hard break  \nNext line\n\n> Line one\n> Line two\n>\n> — The Design of Reading Tools, Page 2\n\n    indented annotation note  \n\n### Alpha\n\n![Captured excerpt](%E7%AC%94%E8%AE%B0%20%282026%29%20%231%3F.assets/ann-img-present.png)\n\n— 本地优先, 第 1 章\n\n> *[Image excerpt missing]*\n>\n> — The Design of Reading Tools, Page 5\n\nLinks:\n\n- see → alpha\n- Back → zeta\n\n### alpha\n\nLowercase alpha comes after uppercase Alpha in code-point order.\n\n> Legacy PDF single-page excerpt.\n>\n> — The Design of Reading Tools, Page 12\n\n> Legacy PDF multi-page excerpt.\n>\n> — The Design of Reading Tools, Pages 2–4\n\n> Legacy TXT excerpt.\n>\n> — Field Notes, Line 5\n\n> Legacy EPUB excerpt.\n>\n> — 本地优先, OEBPS/ch4.xhtml\n\n> Drifted passage after file edit.\n>\n> — The Design of Reading Tools, location unconfirmed\n\n![Captured excerpt](%E7%AC%94%E8%AE%B0%20%282026%29%20%231%3F.assets/ann-legacy-img-no-label.png)\n\n— The Design of Reading Tools, location unconfirmed\n\n![Captured excerpt](%E7%AC%94%E8%AE%B0%20%282026%29%20%231%3F.assets/ann-legacy-img-with-label.png)\n\n— The Design of Reading Tools, Page 15 (location unconfirmed)\n\n## Seeded Note\n\nMy own thought:\nspeed vs. laziness.\n\n> Quick brown fox.\n>\n> — Field Notes, Line 6\n\n## Edited Note\n\nOriginal highlight note.\n\nAdded synthesis.\n\n> Lazy dog.\n>\n> — Field Notes, Line 7\n\nOriginal highlight note.\n"
+  "expectedClipboardMarkdown": "# Parity Study\n\n## zeta\n\nTags: #alpha, #beta\n\n    codeBlock()\nLine with hard break  \nNext line\n\n> Line one\n> Line two\n>\n> — The Design of Reading Tools, Page 2\n\n    indented annotation note  \n\n### Alpha\n\n> *[Image excerpt]*\n>\n> — 本地优先, 第 1 章\n\n> *[Image excerpt]*\n>\n> — The Design of Reading Tools, Page 5\n\nLinks:\n\n- see → alpha\n- Back → zeta\n\n### alpha\n\nLowercase alpha comes after uppercase Alpha in code-point order.\n\n> Legacy PDF single-page excerpt.\n>\n> — The Design of Reading Tools, Page 12\n\n> Legacy PDF multi-page excerpt.\n>\n> — The Design of Reading Tools, Pages 2–4\n\n> Legacy TXT excerpt.\n>\n> — Field Notes, Line 5\n\n> Legacy EPUB excerpt.\n>\n> — 本地优先, OEBPS/ch4.xhtml\n\n> Drifted passage after file edit.\n>\n> — The Design of Reading Tools, location unconfirmed\n\n> *[Image excerpt]*\n>\n> — The Design of Reading Tools, location unconfirmed\n\n> *[Image excerpt]*\n>\n> — The Design of Reading Tools, Page 15 (location unconfirmed)\n\n## Seeded Note\n\nMy own thought:\nspeed vs. laziness.\n\n> Quick brown fox.\n>\n> — Field Notes, Line 6\n\n## Edited Note\n\nOriginal highlight note.\n\nAdded synthesis.\n\n> Lazy dog.\n>\n> — Field Notes, Line 7\n\nOriginal highlight note.\n\n## BOM Note\n\nUnicode whitespace check\n\n> BOM boundary.\n>\n> — Field Notes, Line 8\n\n\uFEFFUnicode whitespace check\n\n## NEL Note\n\nNEL whitespace check\n\n> NEL boundary.\n>\n> — Field Notes, Line 9\n",
+  "expectedFileMarkdown": "# Parity Study\n\n## zeta\n\nTags: #alpha, #beta\n\n    codeBlock()\nLine with hard break  \nNext line\n\n> Line one\n> Line two\n>\n> — The Design of Reading Tools, Page 2\n\n    indented annotation note  \n\n### Alpha\n\n![Captured excerpt](%E7%AC%94%E8%AE%B0%20%282026%29%20%231%3F.assets/ann-img-present.png)\n\n— 本地优先, 第 1 章\n\n> *[Image excerpt missing]*\n>\n> — The Design of Reading Tools, Page 5\n\nLinks:\n\n- see → alpha\n- Back → zeta\n\n### alpha\n\nLowercase alpha comes after uppercase Alpha in code-point order.\n\n> Legacy PDF single-page excerpt.\n>\n> — The Design of Reading Tools, Page 12\n\n> Legacy PDF multi-page excerpt.\n>\n> — The Design of Reading Tools, Pages 2–4\n\n> Legacy TXT excerpt.\n>\n> — Field Notes, Line 5\n\n> Legacy EPUB excerpt.\n>\n> — 本地优先, OEBPS/ch4.xhtml\n\n> Drifted passage after file edit.\n>\n> — The Design of Reading Tools, location unconfirmed\n\n![Captured excerpt](%E7%AC%94%E8%AE%B0%20%282026%29%20%231%3F.assets/ann-legacy-img-no-label.png)\n\n— The Design of Reading Tools, location unconfirmed\n\n![Captured excerpt](%E7%AC%94%E8%AE%B0%20%282026%29%20%231%3F.assets/ann-legacy-img-with-label.png)\n\n— The Design of Reading Tools, Page 15 (location unconfirmed)\n\n## Seeded Note\n\nMy own thought:\nspeed vs. laziness.\n\n> Quick brown fox.\n>\n> — Field Notes, Line 6\n\n## Edited Note\n\nOriginal highlight note.\n\nAdded synthesis.\n\n> Lazy dog.\n>\n> — Field Notes, Line 7\n\nOriginal highlight note.\n\n## BOM Note\n\nUnicode whitespace check\n\n> BOM boundary.\n>\n> — Field Notes, Line 8\n\n\uFEFFUnicode whitespace check\n\n## NEL Note\n\nNEL whitespace check\n\n> NEL boundary.\n>\n> — Field Notes, Line 9\n"
 }
