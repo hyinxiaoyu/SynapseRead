@@ -10,9 +10,11 @@ import { type RefObject, useEffect, useLayoutEffect, useRef } from 'react';
  * forwarded straight to `dispatchEscape`, where an open popover would make focus
  * mode decline and leave nothing to take the key.
  */
+export type DismissReason = 'escape' | 'outside' | 'blur';
+
 export function useDismissOnOutside(
   open: boolean,
-  onClose: () => void,
+  onClose: (reason: DismissReason) => void,
   {
     rootRef,
     stopPropagation = false,
@@ -30,20 +32,19 @@ export function useDismissOnOutside(
 
   useEffect(() => {
     if (!open) return;
-    const close = () => latest.current();
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented) return;
       event.preventDefault();
       if (stopPropagation) event.stopPropagation();
-      close();
+      latest.current('escape');
     };
     const onPointerDown = (event: PointerEvent) => {
       if (!rootRef) return;
       if (event.target instanceof Node && rootRef.current?.contains(event.target)) return;
-      close();
+      latest.current('outside');
     };
     const onBlur = () => {
-      if (document.activeElement instanceof HTMLIFrameElement) close();
+      if (document.activeElement instanceof HTMLIFrameElement) latest.current('blur');
     };
     window.addEventListener('keydown', onKeyDown, true);
     window.addEventListener('pointerdown', onPointerDown);

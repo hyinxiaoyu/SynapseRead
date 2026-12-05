@@ -416,6 +416,8 @@ export async function tabLabelsFlow(page) {
       const tooltip = document.querySelector('[role="tooltip"]');
       if (!(active instanceof HTMLElement) || !tablist || !tooltip) return null;
       const tabRect = active.getBoundingClientRect();
+      const tabItemRect = active.parentElement?.getBoundingClientRect() ?? tabRect;
+      const tablistRect = tablist.getBoundingClientRect();
       const tRect = tooltip.getBoundingClientRect();
       const walker = document.createTreeWalker(tooltip, NodeFilter.SHOW_TEXT);
       const textRects = [];
@@ -436,6 +438,8 @@ export async function tabLabelsFlow(page) {
         innerHeight: window.innerHeight,
         activeAriaLabel: active.getAttribute('aria-label') ?? '',
         tabRect: { left: tabRect.left, right: tabRect.right, bottom: tabRect.bottom },
+        tabItemRect: { left: tabItemRect.left, right: tabItemRect.right },
+        tablistRect: { left: tablistRect.left, right: tablistRect.right },
         scrollLeft: tablist.scrollLeft,
         tooltipText: tooltip.textContent ?? '',
         tooltipRect: {
@@ -515,8 +519,12 @@ export async function tabLabelsFlow(page) {
   );
   const caseB = await inspectFocusedTooltip();
   assert(
-    caseB.tabRect.left > 400,
-    `Case B: expected rightmost tab to be near the right edge, got left=${caseB.tabRect.left}`,
+    caseB.tabRect.left > 350 && Math.abs(caseB.tabItemRect.right - caseB.tablistRect.right) <= 1.5,
+    `Case B: expected rightmost tab to sit flush at the tablist right edge, got ${JSON.stringify({
+      tabRect: caseB.tabRect,
+      tabItemRect: caseB.tabItemRect,
+      tablistRect: caseB.tablistRect,
+    })}`,
   );
   assert(
     caseB.tooltipRect.left >= 7.5 && caseB.tooltipRect.right <= 952.5,
@@ -565,4 +573,332 @@ export async function tabLabelsFlow(page) {
     `Case C after scroll: tooltip (${afterScroll.tooltipRect.left}) should track tab (${afterScroll.tabRect.left})`,
   );
   assertTooltipWithinBounds(afterScroll, 'Case C (scrolled middle tab)');
+
+  // Stage 4 (#200): Active tab stays visible on every activation, overflow menu reaches and
+  // closes off-screen tabs with the pointer, and 960×600 with both side panes keeps the
+  // active tab's truncated title and close button visible.
+  const META = 4;
+  const SHIFT = 8;
+
+  const inspectActiveTabVisibility = () =>
+    page.evaluate(`(() => {
+      const tablist = document.querySelector('[aria-label="Open documents"]');
+      const activeTab = tablist?.querySelector('[role="tab"][aria-selected="true"]');
+      const wrapper = activeTab?.parentElement ?? null;
+      const close = activeTab?.nextElementSibling ?? null;
+      const base = activeTab?.querySelector('span:not([data-testid])') ?? null;
+      if (!tablist || !activeTab || !wrapper || !close || !base) return null;
+      const listRect = tablist.getBoundingClientRect();
+      const wrapRect = wrapper.getBoundingClientRect();
+      const closeRect = close.getBoundingClientRect();
+      const baseRect = base.getBoundingClientRect();
+      const closeCx = closeRect.left + closeRect.width / 2;
+      const closeCy = closeRect.top + closeRect.height / 2;
+      const hitAtClose = document.elementFromPoint(closeCx, closeCy);
+      return {
+        activeId: activeTab.id,
+        ariaLabel: activeTab.getAttribute('aria-label') ?? '',
+        scrollLeft: tablist.scrollLeft,
+        scrollWidth: tablist.scrollWidth,
+        clientWidth: tablist.clientWidth,
+        listRect: { left: listRect.left, right: listRect.right, width: listRect.width },
+        wrapRect: { left: wrapRect.left, right: wrapRect.right, width: wrapRect.width },
+        baseRect: { width: baseRect.width },
+        closeRect: { left: closeRect.left, right: closeRect.right, width: closeRect.width },
+        closeHittable: close.contains(hitAtClose),
+        hasOverflowToggle: Boolean(document.querySelector('[data-testid="tab-overflow-toggle"]')),
+        hasLeftFade: Boolean(document.querySelector('[data-testid="tab-overflow-fade-left"]')),
+        hasRightFade: Boolean(document.querySelector('[data-testid="tab-overflow-fade-right"]')),
+        activeElementInTablist: Boolean(tablist.contains(document.activeElement)),
+      };
+    })()`);
+
+  const assertActiveTabInView = async (label) => {
+    await page.evaluate(
+      'new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))',
+    );
+    const state = await inspectActiveTabVisibility();
+    assert(state, `${label}: active tab metrics missing`);
+    assert(
+      state.wrapRect.left >= state.listRect.left - 1 &&
+        state.wrapRect.right <= state.listRect.right + 1,
+      `${label}: active tab (${JSON.stringify(state.wrapRect)}) must be inside tablist (${JSON.stringify(state.listRect)})`,
+    );
+    assert(
+      state.baseRect.width > 20,
+      `${label}: active tab title should stay visible, got ${JSON.stringify(state.baseRect)}`,
+    );
+    assert(
+      state.closeRect.left >= state.listRect.left - 1 &&
+        state.closeRect.right <= state.listRect.right + 1 &&
+        state.closeHittable,
+      `${label}: active tab Close button must be visible and clickable (${JSON.stringify(state)})`,
+    );
+    return state;
+  };
+
+  // Start at 1440×900 with MindMap open so the 7 tabs overflow the strip.
+  await page.setViewport(1440, 900);
+  await page.clickButton('Show MindMap');
+  const initialOverflow = await assertActiveTabInView('1440x900 MindMap open, 7 tabs');
+  assert(
+    initialOverflow.scrollWidth > initialOverflow.clientWidth && initialOverflow.hasOverflowToggle,
+    `expected overflow indicator and toggle at 1440x900 with MindMap: ${JSON.stringify(initialOverflow)}`,
+  );
+
+  // Move focus to the page so shortcut switching does not rely on tablist focus.
+  await page.evaluate(`document.querySelector('[data-testid="txt-scroll"]')?.focus()`);
+
+  // Next Tab (⇧⌘]) wraps from last tab (longM) to first tab (longW) and scrolls it into view without focusing tablist.
+  await page.press(']', 'BracketRight', META | SHIFT);
+  const wrappedFirst = await assertActiveTabInView('1440x900 Next Tab wrapped to first tab');
+  assert(
+    wrappedFirst.ariaLabel === longW && !wrappedFirst.activeElementInTablist,
+    `expected first tab active without moving focus to tablist: ${JSON.stringify(wrappedFirst)}`,
+  );
+  assert(
+    wrappedFirst.hasRightFade,
+    `expected right overflow fade when scrolled to start: ${JSON.stringify(wrappedFirst)}`,
+  );
+
+  // Previous Tab (⇧⌘[) wraps back to last tab (longM) and scrolls it into view.
+  await page.press('[', 'BracketLeft', META | SHIFT);
+  const wrappedLast = await assertActiveTabInView('1440x900 Previous Tab wrapped to last tab');
+  assert(
+    wrappedLast.ariaLabel === longM && wrappedLast.scrollLeft > 0 && wrappedLast.hasLeftFade,
+    `expected last tab scrolled into view with left fade: ${JSON.stringify(wrappedLast)}`,
+  );
+
+  // Pointer overflow menu: open it, switch to an off-screen tab (longW), then close an off-screen tab (longM).
+  await page.clickButton('All open tabs');
+  await page.waitFor(
+    `document.querySelectorAll('[data-testid="tab-overflow-item"]').length === 7`,
+    'overflow menu lists all 7 open tabs',
+  );
+  await page.click(
+    await page.evaluate(`(() => {
+      const btn = document.querySelectorAll('[data-testid="tab-overflow-item"]')[0];
+      const r = btn.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    })()`),
+  );
+  await page.waitFor(
+    `!document.querySelector('[data-testid="tab-overflow-menu"]')`,
+    'overflow menu closes after picking a tab',
+  );
+  const pickedFirst = await assertActiveTabInView('1440x900 picked first tab from overflow menu');
+  assert(
+    pickedFirst.ariaLabel === longW,
+    `expected longW active after overflow menu click, got ${pickedFirst.ariaLabel}`,
+  );
+
+  // Reopen overflow menu and close the off-screen last tab (longM) with the pointer.
+  await page.clickButton('All open tabs');
+  await page.waitFor(
+    `document.querySelectorAll('[data-testid="tab-overflow-close"]').length === 7`,
+    'overflow menu close buttons rendered',
+  );
+  await page.click(
+    await page.evaluate(`(() => {
+      const buttons = document.querySelectorAll('[data-testid="tab-overflow-close"]');
+      const last = buttons[buttons.length - 1];
+      const r = last.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    })()`),
+  );
+  await page.waitFor(
+    `document.querySelectorAll('[aria-label="Open documents"] [role="tab"]').length === 6`,
+    'off-screen tab closed from overflow menu',
+  );
+  await page.press('Escape');
+  await page.waitFor(
+    `!document.querySelector('[data-testid="tab-overflow-menu"]')`,
+    'Escape closes overflow menu',
+  );
+
+  // Reopen Closed Tab (⇧⌘T) restores longM and scrolls it fully into view.
+  await page.press('t', 'KeyT', META | SHIFT);
+  await page.waitFor(
+    `document.querySelectorAll('[aria-label="Open documents"] [role="tab"]').length === 7`,
+    'Reopen Closed Tab restores 7th tab',
+  );
+  const reopenedLast = await assertActiveTabInView('1440x900 Reopen Closed Tab');
+  assert(
+    reopenedLast.ariaLabel === longM,
+    `expected longM active after Reopen Closed Tab, got ${reopenedLast.ariaLabel}`,
+  );
+
+  // Create a card from tab #1 (longW), switch away to longM, then Jump to source scrolls longW back into view.
+  await page.press(']', 'BracketRight', META | SHIFT);
+  await assertActiveTabInView('1440x900 switched to longW before excerpt');
+  await page.selectText('[data-testid="txt-scroll"] [data-unit]', 'body of');
+  await page.clickButton('Excerpt to MindMap');
+  await page.waitFor(
+    `document.querySelector('[aria-label^="Jump to source of"]')`,
+    'card created for Jump to source test',
+  );
+  await page.press('[', 'BracketLeft', META | SHIFT);
+  await assertActiveTabInView('1440x900 switched to longM before Jump to source');
+  await page.evaluate(`document.querySelector('[aria-label^="Jump to source of"]')?.click()`);
+  const jumpedFirst = await assertActiveTabInView('1440x900 after Jump to source');
+  assert(
+    jumpedFirst.ariaLabel === longW,
+    `expected Jump to source to reactivate longW, got ${jumpedFirst.ariaLabel}`,
+  );
+
+  // Expanded side of the compact header breakpoint WITH a nesting target active:
+  // click the MindMap card so "Excerpt into ‘…’" + clear button appear, then verify both
+  // 550 px (compact) and 600 px (just above @xl/tabstrip where full button labels return
+  // and the strip narrows below 192 px) keep the active tab truncated to fit with Close clickable.
+  await page.click(
+    await page.evaluate(`(() => {
+      const node = document.querySelector('.react-flow__node');
+      const r = node.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    })()`),
+  );
+  await page.waitFor(
+    `Boolean(document.querySelector('[data-testid="clear-nesting-target-button"]'))`,
+    'nesting target set for expanded-breakpoint overflow check',
+  );
+
+  // Constrain the Reader pane via viewport so Reader sits at ~550 px (compact) and ~600 px (expanded).
+  // With MindMap + Inspector open, drag/size via viewport width so Reader stays right around each width.
+  await page.clickButton('Show inspector');
+  // Fine-tune viewport width so headerWidth is just above @xl/tabstrip (576 px content + 16 px padding = 592 px),
+  // where expanded labels + nesting target leave a tab strip narrower than 192 px.
+  let viewportWidth = 1180;
+  for (let pass = 0; pass < 2; pass += 1) {
+    await page.setViewport(viewportWidth, 700);
+    await page.evaluate(
+      'new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))',
+    );
+    const measuredHeaderWidth = await page.evaluate(
+      `document.querySelector('#reader header')?.getBoundingClientRect().width ?? 0`,
+    );
+    if (measuredHeaderWidth >= 596 && measuredHeaderWidth <= 616) break;
+    viewportWidth = Math.max(960, Math.round(viewportWidth + (604 - measuredHeaderWidth) * 2));
+  }
+  const adjustedViewportWidth = viewportWidth;
+  await page.evaluate(
+    'new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))',
+  );
+  const expandedState = await page.evaluate(`(() => {
+    const header = document.querySelector('#reader header');
+    const excerptLabel = document.querySelector('[data-testid="excerpt-button"] span');
+    return {
+      headerWidth: header?.getBoundingClientRect().width ?? 0,
+      excerptLabelVisible: excerptLabel ? getComputedStyle(excerptLabel).display !== 'none' : false,
+    };
+  })()`);
+  const expandedActive = await assertActiveTabInView(
+    `expanded-breakpoint (${Math.round(expandedState.headerWidth)} px) with nesting target`,
+  );
+  assert(
+    expandedState.excerptLabelVisible,
+    `expected expanded Excerpt label at ${expandedState.headerWidth} px header width`,
+  );
+  assert(
+    expandedActive.listRect.width < 192 &&
+      expandedActive.wrapRect.width <= expandedActive.listRect.width + 1,
+    `expected tab wrapper to shrink below 192 px to fit ${expandedActive.listRect.width} px strip: ${JSON.stringify(expandedActive)}`,
+  );
+
+  // Also test ~550 px Reader width with nesting target set.
+  const midViewportWidth = Math.max(
+    960,
+    Math.round(adjustedViewportWidth - (expandedState.headerWidth - 550) * 2),
+  );
+  await page.setViewport(midViewportWidth, 700);
+  await assertActiveTabInView('~550 px reader width with nesting target');
+
+  // Clear nesting target before the remaining 960×600 and keyboard overflow menu checks.
+  await page.click(
+    await page.evaluate(`(() => {
+      const btn = document.querySelector('[data-testid="clear-nesting-target-button"]');
+      const r = btn.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    })()`),
+  );
+
+  // 960×600 with BOTH MindMap and Inspector showing: active tab title (truncated) and close button stay visible.
+  await page.setViewport(960, 600);
+  const narrowAllOpen = await assertActiveTabInView('960x600 both side panes, 7 tabs');
+  assert(
+    narrowAllOpen.hasOverflowToggle,
+    `expected overflow toggle at 960x600 with both side panes: ${JSON.stringify(narrowAllOpen)}`,
+  );
+
+  // Keyboard switching at 960×600 with both side panes keeps each newly active tab visible.
+  await page.press('[', 'BracketLeft', META | SHIFT);
+  const narrowWrapped = await assertActiveTabInView('960x600 both side panes after Previous Tab');
+  assert(
+    narrowWrapped.ariaLabel === longM,
+    `expected longM active at 960x600 after Previous Tab, got ${narrowWrapped.ariaLabel}`,
+  );
+
+  // Keyboard focus in overflow menu: Escape returns focus to All open tabs, and keyboard Close
+  // moves focus to a remaining row instead of falling back to BODY.
+  await page.clickButton('All open tabs');
+  await page.waitFor(
+    `document.querySelector('[data-testid="tab-overflow-menu"]')`,
+    'overflow menu opens at 960x600',
+  );
+  await page.evaluate(`document.querySelectorAll('[data-testid="tab-overflow-item"]')[0]?.focus()`);
+  await page.press('Escape');
+  await page.waitFor(
+    `!document.querySelector('[data-testid="tab-overflow-menu"]')`,
+    'Escape closes overflow menu from keyboard item focus',
+  );
+  const focusAfterEscape = await page.evaluate(
+    `document.activeElement?.dataset?.testid ?? document.activeElement?.tagName ?? null`,
+  );
+  assert(
+    focusAfterEscape === 'tab-overflow-toggle',
+    `Escape from overflow menu must return focus to All open tabs, got ${JSON.stringify(focusAfterEscape)}`,
+  );
+
+  // Reopen overflow menu, focus a Close button via keyboard, press Enter -> focus moves to a remaining row.
+  await page.clickButton('All open tabs');
+  await page.waitFor(
+    `document.querySelectorAll('[data-testid="tab-overflow-close"]').length === 7`,
+    'overflow menu reopened for keyboard Close test',
+  );
+  await page.evaluate(
+    `document.querySelectorAll('[data-testid="tab-overflow-close"]')[1]?.focus()`,
+  );
+  await page.press('Enter');
+  await page.waitFor(
+    `document.querySelectorAll('[aria-label="Open documents"] [role="tab"]').length === 6`,
+    'keyboard Enter on overflow Close removed tab',
+  );
+  const focusAfterKbClose = await page.evaluate(
+    `document.activeElement?.dataset?.testid ?? document.activeElement?.tagName ?? null`,
+  );
+  assert(
+    focusAfterKbClose === 'tab-overflow-item',
+    `keyboard Close in overflow menu must move focus to a remaining row, got ${JSON.stringify(focusAfterKbClose)}`,
+  );
+
+  // Overflow menu fits inside 960×600 and can switch back to an off-screen tab with the pointer.
+  const narrowMenuRect = await page.evaluate(`(() => {
+    const r = document.querySelector('[data-testid="tab-overflow-menu"]').getBoundingClientRect();
+    return { left: r.left, right: r.right, top: r.top, bottom: r.bottom };
+  })()`);
+  assert(
+    narrowMenuRect.left >= 0 && narrowMenuRect.right <= 960,
+    `960x600 overflow menu must fit in viewport: ${JSON.stringify(narrowMenuRect)}`,
+  );
+  await page.click(
+    await page.evaluate(`(() => {
+      const btn = document.querySelectorAll('[data-testid="tab-overflow-item"]')[0];
+      const r = btn.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    })()`),
+  );
+  const narrowPicked = await assertActiveTabInView('960x600 picked tab from overflow menu');
+  assert(
+    narrowPicked.ariaLabel === longW,
+    `expected longW active at 960x600 after overflow menu click, got ${narrowPicked.ariaLabel}`,
+  );
 }

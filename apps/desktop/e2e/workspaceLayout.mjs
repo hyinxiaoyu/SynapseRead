@@ -12,13 +12,17 @@ const PANE_METRICS = `(() => {
   const reader = document.getElementById('reader');
   const mindmap = document.getElementById('mindmap');
   const inspector = document.getElementById('inspector');
+  const tablist = document.querySelector('[aria-label="Open documents"]');
   const activeTab = document.querySelector('[role="tab"][aria-selected="true"]');
+  const activeTabClose = activeTab?.nextElementSibling ?? null;
   const excerptButton = document.querySelector('[data-testid="excerpt-button"]');
   return {
     reader: rect(reader),
     mindmap: rect(mindmap),
     inspector: rect(inspector),
+    tablist: rect(tablist),
     activeTab: rect(activeTab),
+    activeTabClose: rect(activeTabClose),
     excerptButton: rect(excerptButton),
   };
 })()`;
@@ -43,6 +47,13 @@ function assertReaderControlsVisible(metrics, context) {
   assert(
     metrics.activeTab && metrics.activeTab.width > 20,
     `${context}: active tab should remain visible, got ${JSON.stringify(metrics.activeTab)}`,
+  );
+  assert(
+    metrics.tablist &&
+      metrics.activeTabClose &&
+      metrics.activeTabClose.left >= metrics.tablist.left - 0.5 &&
+      metrics.activeTabClose.right <= metrics.tablist.right + 0.5,
+    `${context}: active tab Close button (${JSON.stringify(metrics.activeTabClose)}) must stay inside tablist (${JSON.stringify(metrics.tablist)})`,
   );
   assert(
     metrics.excerptButton &&
