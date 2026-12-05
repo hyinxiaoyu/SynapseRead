@@ -1941,17 +1941,52 @@ describe('ReaderPane tab commands', () => {
     // Still overflowing -> menu stays open so more tabs can be reached/closed.
     expect(screen.getByTestId('tab-overflow-menu')).toBeInTheDocument();
 
-    // Pressing Escape dismisses the overflow menu.
+    // Pressing Escape while focus is inside the overflow menu restores focus to All open tabs.
+    const remainingItems = screen.getAllByTestId('tab-overflow-item');
+    remainingItems[0]!.focus();
+    expect(remainingItems[0]).toHaveFocus();
     press('Escape', 'Escape');
     expect(screen.queryByTestId('tab-overflow-menu')).not.toBeInTheDocument();
+    expect(screen.getByTestId('tab-overflow-toggle')).toHaveFocus();
 
-    // When tabs no longer overflow, the fades and overflow button disappear.
+    // Outside pointer press dismisses the overflow menu without stealing focus from another control.
+    fireEvent.click(screen.getByTestId('tab-overflow-toggle'));
+    expect(screen.getByTestId('tab-overflow-menu')).toBeInTheDocument();
+    const openButton = screen.getByRole('button', { name: 'Open' });
+    openButton.focus();
+    fireEvent.pointerDown(openButton);
+    expect(screen.queryByTestId('tab-overflow-menu')).not.toBeInTheDocument();
+    expect(openButton).toHaveFocus();
+
+    // Keyboard Close inside the overflow menu moves focus to a remaining row while still overflowing.
+    fireEvent.click(screen.getByTestId('tab-overflow-toggle'));
+    const kbCloseButtons = screen.getAllByTestId('tab-overflow-close');
+    const closeSecondBtn = kbCloseButtons.find(
+      (btn) => btn.getAttribute('aria-label') === 'Close same · Markdown',
+    );
+    expect(closeSecondBtn).toBeDefined();
+    closeSecondBtn!.focus();
+    expect(closeSecondBtn).toHaveFocus();
+    fireEvent.click(closeSecondBtn!);
+    expect(screen.getByTestId('tab-overflow-menu')).toBeInTheDocument();
+    const afterKbCloseItems = screen.getAllByTestId('tab-overflow-item');
+    expect(afterKbCloseItems.map((el) => el.getAttribute('aria-label'))).toEqual(['same', 'third']);
+    expect(afterKbCloseItems[1]).toHaveFocus();
+
+    // Keyboard Close that eliminates overflow moves focus to the active tab in the strip (not BODY).
+    const closeThirdBtn = screen
+      .getAllByTestId('tab-overflow-close')
+      .find((btn) => btn.getAttribute('aria-label') === 'Close third');
+    expect(closeThirdBtn).toBeDefined();
+    closeThirdBtn!.focus();
     mockScrollLeft = 0;
     mockScrollWidth = 180;
-    fireEvent.scroll(tablist);
+    fireEvent.click(closeThirdBtn!);
+    expect(screen.queryByTestId('tab-overflow-menu')).not.toBeInTheDocument();
     expect(screen.queryByTestId('tab-overflow-toggle')).not.toBeInTheDocument();
     expect(screen.queryByTestId('tab-overflow-fade-left')).not.toBeInTheDocument();
     expect(screen.queryByTestId('tab-overflow-fade-right')).not.toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: 'same' })).toHaveFocus();
   });
 });
 

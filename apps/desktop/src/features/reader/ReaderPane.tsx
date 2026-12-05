@@ -149,6 +149,14 @@ export function ReaderPane({
   const tablistRef = useRef<HTMLDivElement>(null);
   const tabItemRefs = useRef(new Map<string, HTMLDivElement>());
   const tabMenuRootRef = useRef<HTMLDivElement>(null);
+  const tabMenuToggleRef = useRef<HTMLButtonElement>(null);
+  const tabOverflowItemRefs = useRef(new Map<string, HTMLButtonElement>());
+  const openButtonRef = useRef<HTMLButtonElement>(null);
+  const pendingOverflowCloseFocusRef = useRef<{
+    closedId: string;
+    nextTargetId: string | null;
+  } | null>(null);
+  const pendingOverflowGoneFocusRef = useRef(false);
   const tabTooltipRef = useRef<HTMLDivElement>(null);
   const [viewerLayers, setViewerLayers] = useState<Record<string, HTMLDivElement>>({});
   const chromeTheme = useReaderChromeTheme();
@@ -190,6 +198,13 @@ export function ReaderPane({
       current.left === left && current.right === right ? current : { left, right },
     );
     if (!left && !right) {
+      const active = window.document.activeElement;
+      if (
+        (active instanceof Node && tabMenuRootRef.current?.contains(active)) ||
+        pendingOverflowCloseFocusRef.current !== null
+      ) {
+        pendingOverflowGoneFocusRef.current = true;
+      }
       setTabMenuOpen(false);
     }
   }, [immersive]);
@@ -200,6 +215,27 @@ export function ReaderPane({
       const tabItem = tabItemRefs.current.get(documentId);
       if (!tabItem) return;
       tabItem.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+      const list = tablistRef.current;
+      if (!list || list.scrollWidth <= list.clientWidth) return;
+      // Keep the active tab clear of the 16 px edge fades only when there is spare room;
+      // never push an edge out of view when the tab fills the strip width (#200).
+      const pad = Math.max(
+        0,
+        Math.min(16, Math.floor((list.clientWidth - tabItem.offsetWidth) / 2)),
+      );
+      if (pad === 0) return;
+      const listRect = list.getBoundingClientRect();
+      const itemRect = tabItem.getBoundingClientRect();
+      if (listRect.width <= 0 || itemRect.width <= 0) return;
+      if (itemRect.left < listRect.left + pad) {
+        list.scrollLeft = Math.max(0, list.scrollLeft - (listRect.left + pad - itemRect.left));
+      } else if (itemRect.right > listRect.right - pad) {
+        const maxScroll = Math.max(0, list.scrollWidth - list.clientWidth);
+        list.scrollLeft = Math.min(
+          maxScroll,
+          list.scrollLeft + (itemRect.right - (listRect.right - pad)),
+        );
+      }
     },
     [immersive],
   );
@@ -328,7 +364,70 @@ export function ReaderPane({
   });
 
   useDismissOnOutside(recentMenuOpen, () => setRecentMenuOpen(false));
-  useDismissOnOutside(tabMenuOpen, () => setTabMenuOpen(false), { rootRef: tabMenuRootRef });
+  useDismissOnOutside(
+    tabMenuOpen,
+    (reason) => {
+      const active = window.document.activeElement;
+      const shouldRestoreFocus =
+        reason === 'escape' &&
+        active instanceof Node &&
+        (tabMenuRootRef.current?.contains(active) ?? false);
+      setTabMenuOpen(false);
+      if (shouldRestoreFocus) {
+        tabMenuToggleRef.current?.focus();
+      }
+    },
+    { rootRef: tabMenuRootRef },
+  );
+
+  // Restore keyboard focus after closing a tab from the overflow menu (or when
+  // overflow disappears while focus is inside the menu), running in useEffect so
+  // it executes after any sibling Viewer's activation focus effect (#200).
+  useEffect(() => {
+    const pendingClose = pendingOverflowCloseFocusRef.current;
+    if (pendingClose !== null) {
+      if (openDocuments.some((doc) => doc.id === pendingClose.closedId)) return;
+      pendingOverflowCloseFocusRef.current = null;
+      if (tabMenuOpen && hasTabOverflow) {
+        const nextRow =
+          pendingClose.nextTargetId !== null
+            ? tabOverflowItemRefs.current.get(pendingClose.nextTargetId)
+            : undefined;
+        if (nextRow) {
+          nextRow.focus();
+          return;
+        }
+        if (tabMenuToggleRef.current) {
+          tabMenuToggleRef.current.focus();
+          return;
+        }
+      }
+      pendingOverflowGoneFocusRef.current = false;
+      const activeTab =
+        activeDocumentId !== null
+          ? window.document.getElementById(`reader-tab-${activeDocumentId}`)
+          : null;
+      if (activeTab instanceof HTMLElement) {
+        activeTab.focus();
+      } else {
+        openButtonRef.current?.focus();
+      }
+      return;
+    }
+
+    if (pendingOverflowGoneFocusRef.current && !hasTabOverflow) {
+      pendingOverflowGoneFocusRef.current = false;
+      const activeTab =
+        activeDocumentId !== null
+          ? window.document.getElementById(`reader-tab-${activeDocumentId}`)
+          : null;
+      if (activeTab instanceof HTMLElement) {
+        activeTab.focus();
+      } else {
+        openButtonRef.current?.focus();
+      }
+    }
+  }, [activeDocumentId, hasTabOverflow, openDocuments, tabMenuOpen]);
 
   const handleTablistWheel = useCallback((event: ReactWheelEvent<HTMLDivElement>) => {
     const el = tablistRef.current;
@@ -399,11 +498,34 @@ export function ReaderPane({
     const active = window.document.activeElement;
     if (
       active instanceof HTMLElement &&
-      (active.closest('[role="tablist"]') !== null || isEditableShortcutTarget(active))
+      (active.closest('[role="tablist"]') !== null ||
+        tabMenuRootRef.current?.contains(active) ||
+        isEditableShortcutTarget(active))
     ) {
       active.blur();
     }
   }, []);
+
+  const handleCloseFromOverflow = useCallback(
+    (documentId: string) => {
+      const active = window.document.activeElement;
+      const keyboardActivated =
+        active instanceof Node && (tabMenuRootRef.current?.contains(active) ?? false);
+      if (keyboardActivated) {
+        const index = openDocuments.findIndex((doc) => doc.id === documentId);
+        const nextTarget =
+          index === -1 ? null : (openDocuments[index + 1] ?? openDocuments[index - 1] ?? null);
+        pendingOverflowCloseFocusRef.current = {
+          closedId: documentId,
+          nextTargetId: nextTarget?.id ?? null,
+        };
+      } else {
+        pendingOverflowCloseFocusRef.current = null;
+      }
+      closeDocument(documentId);
+    },
+    [closeDocument, openDocuments],
+  );
 
   return (
     <section
@@ -425,7 +547,7 @@ export function ReaderPane({
             role="tablist"
             aria-label="Open documents"
             onWheel={handleTablistWheel}
-            className="flex min-w-0 flex-1 scroll-px-4 gap-1 overflow-x-auto overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+            className="flex min-w-0 flex-1 gap-1 overflow-x-auto overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
           >
             {openDocuments.map((document, index) => {
               const isActive = document.id === activeDocumentId;
@@ -447,7 +569,7 @@ export function ReaderPane({
                   }}
                   data-document-stem={document.title}
                   className={cn(
-                    'flex max-w-48 shrink-0 items-center rounded-md text-sm',
+                    'flex max-w-[min(12rem,100%)] shrink-0 items-center rounded-md text-sm',
                     isActive ? 'bg-accent font-medium' : 'text-muted-foreground hover:bg-accent/60',
                   )}
                 >
@@ -463,7 +585,7 @@ export function ReaderPane({
                     }
                     title={tooltipText}
                     tabIndex={isActive ? 0 : -1}
-                    className="flex min-w-0 items-center overflow-hidden py-1 pr-1 pl-3 outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    className="flex min-w-0 flex-1 items-center overflow-hidden py-1 pr-1 pl-3 outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     onMouseDown={releaseTabPointerFocus}
                     onFocus={() => setFocusedTabId(document.id)}
                     onBlur={() => {
@@ -524,6 +646,7 @@ export function ReaderPane({
         {hasTabOverflow && (
           <div ref={tabMenuRootRef} className="contents">
             <Button
+              ref={tabMenuToggleRef}
               variant={tabMenuOpen ? 'selected' : 'ghost'}
               size="icon"
               aria-label="All open tabs"
@@ -568,6 +691,10 @@ export function ReaderPane({
                         className={cn('flex items-center rounded', isActive && 'bg-accent/70')}
                       >
                         <button
+                          ref={(element) => {
+                            if (element) tabOverflowItemRefs.current.set(document.id, element);
+                            else tabOverflowItemRefs.current.delete(document.id);
+                          }}
                           type="button"
                           data-testid="tab-overflow-item"
                           data-document-id={document.id}
@@ -606,7 +733,7 @@ export function ReaderPane({
                           aria-label={`Close ${tabLabel.text}`}
                           title={`Close ${displayName}`}
                           onMouseDown={releaseTabPointerFocus}
-                          onClick={() => closeDocument(document.id)}
+                          onClick={() => handleCloseFromOverflow(document.id)}
                           className="mr-1 flex size-6 shrink-0 items-center justify-center rounded text-muted-foreground outline-none hover:bg-background hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
                         >
                           <X className="size-3.5" />
@@ -628,26 +755,27 @@ export function ReaderPane({
             title="Recent documents"
             data-testid="recent-documents-toggle"
             data-recent-count={recentDocuments.length}
-            className="shrink-0 @max-lg/tabstrip:size-8 @max-lg/tabstrip:px-0"
+            className="shrink-0 @max-xl/tabstrip:size-8 @max-xl/tabstrip:px-0"
             onClick={() => {
               setTabMenuOpen(false);
               setRecentMenuOpen((open) => !open);
             }}
           >
             <Clock />
-            <span className="@max-lg/tabstrip:hidden">Recent</span>
+            <span className="@max-xl/tabstrip:hidden">Recent</span>
           </Button>
         )}
         <Button
+          ref={openButtonRef}
           variant="ghost"
           size="sm"
           aria-label="Open"
           title={commandTooltip('Open', 'file.open')}
-          className="shrink-0 @max-lg/tabstrip:size-8 @max-lg/tabstrip:px-0"
+          className="shrink-0 @max-xl/tabstrip:size-8 @max-xl/tabstrip:px-0"
           onClick={() => void openDocument()}
         >
           <FolderOpen />
-          <span className="@max-lg/tabstrip:hidden">Open</span>
+          <span className="@max-xl/tabstrip:hidden">Open</span>
         </Button>
         <ExcerptButton
           hasSelection={selection !== null}
@@ -799,7 +927,7 @@ function ExcerptButton({
           aria-description={reason ?? undefined}
           disabled={reason !== null}
           className={cn(
-            '@max-lg/tabstrip:size-8 @max-lg/tabstrip:px-0',
+            '@max-xl/tabstrip:size-8 @max-xl/tabstrip:px-0',
             nestingTargetTitle && 'max-w-56 rounded-r-none',
           )}
           // Keeps the reader's text selection alive through the click in every engine.
@@ -807,7 +935,7 @@ function ExcerptButton({
           onClick={onExcerpt}
         >
           <Quote className="shrink-0" />
-          <span className="truncate @max-lg/tabstrip:hidden">{label}</span>
+          <span className="truncate @max-xl/tabstrip:hidden">{label}</span>
         </Button>
       </span>
       {nestingTargetTitle && (
