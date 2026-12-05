@@ -131,6 +131,16 @@ fn preserve_markdown_block(raw: &str) -> Option<String> {
     Some(normalized.trim_end_matches('\n').to_owned())
 }
 
+/// Normalizes a note for card/excerpt deduplication (#202): unify line endings
+/// (`\r\n` and `\r` -> `\n`) and trim leading/trailing Unicode `White_Space`
+/// (`char::is_whitespace`, matching `/\p{White_Space}/u` in TypeScript).
+fn normalize_note_for_dedup(raw: &str) -> String {
+    raw.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .trim_matches(char::is_whitespace)
+        .to_owned()
+}
+
 fn document_display_name(doc: &Document) -> &str {
     doc.display_title
         .as_deref()
@@ -402,7 +412,9 @@ where
                 blocks.push(tags_line);
             }
 
-            if let Some(notes) = preserve_markdown_block(&card.markdown_notes) {
+            let card_notes = preserve_markdown_block(&card.markdown_notes);
+            let normalized_card_notes = card_notes.as_deref().map(normalize_note_for_dedup);
+            if let Some(notes) = card_notes {
                 blocks.push(notes);
             }
 
@@ -448,7 +460,12 @@ where
                 }
 
                 if let Some(note) = annotation.note.as_deref().and_then(preserve_markdown_block) {
-                    blocks.push(note);
+                    let is_duplicate_of_card_notes = normalized_card_notes
+                        .as_deref()
+                        .is_some_and(|card_norm| normalize_note_for_dedup(&note) == card_norm);
+                    if !is_duplicate_of_card_notes {
+                        blocks.push(note);
+                    }
                 }
             }
 
@@ -1057,8 +1074,9 @@ mod tests {
 
     use super::*;
     use crate::domain::{
-        AnchorLocation, AnnotationStyle, CardOrigin, CardPatch, CreateCardInput,
-        CreateExcerptInput, DocumentFormat, NormalizedRect, StudyNotebook, Viewport,
+        AnchorLocation, AnnotationStyle, CardOrigin, CardPatch, CreateAnnotationInput,
+        CreateCardForAnnotationInput, CreateCardInput, CreateExcerptInput, DocumentFormat,
+        NormalizedRect, StudyNotebook, Viewport,
     };
 
     const TINY_PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
@@ -1182,6 +1200,23 @@ mod tests {
                     source_file_hash: Some("h1".to_owned()),
                     created_at: "2026-01-01T03:00:00Z".to_owned(),
                 },
+                Annotation {
+                    id: "ann-4".to_owned(),
+                    document_id: "doc-2".to_owned(),
+                    notebook_id: "nb-1".to_owned(),
+                    anchor: AnchorLocation::Epub {
+                        cfi_range: "epubcfi(/6/6!/4/2)".to_owned(),
+                        chapter_href: "ch4.xhtml".to_owned(),
+                    },
+                    excerpt_text: Some("Notes should travel with their citations.".to_owned()),
+                    excerpt_image_path: None,
+                    note: Some("  Key insight:\r\ndon't duplicate on export.  \r\n".to_owned()),
+                    color: "#93c5fd".to_owned(),
+                    style: AnnotationStyle::Highlight,
+                    location_label: Some("Chapter 4".to_owned()),
+                    source_file_hash: None,
+                    created_at: "2026-01-01T04:00:00Z".to_owned(),
+                },
             ],
             cards: vec![
                 NoteCard {
@@ -1216,6 +1251,16 @@ mod tests {
                     origin: CardOrigin::Own,
                     created_at: "2026-01-01T03:00:00Z".to_owned(),
                 },
+                NoteCard {
+                    id: "card-seeded".to_owned(),
+                    notebook_id: "nb-1".to_owned(),
+                    title: "Seeded Highlight Note".to_owned(),
+                    markdown_notes: "Key insight:\ndon't duplicate on export.".to_owned(),
+                    tags: vec![],
+                    annotation_ids: vec!["ann-4".to_owned()],
+                    origin: CardOrigin::Excerpt,
+                    created_at: "2026-01-01T04:00:00Z".to_owned(),
+                },
             ],
             nodes: vec![
                 MindMapNode {
@@ -1245,6 +1290,16 @@ mod tests {
                     parent_node_id: None,
                     pos_x: 0.0,
                     pos_y: 200.0,
+                    is_collapsed: false,
+                    style: None,
+                },
+                MindMapNode {
+                    id: "node-seeded".to_owned(),
+                    notebook_id: "nb-1".to_owned(),
+                    card_id: "card-seeded".to_owned(),
+                    parent_node_id: None,
+                    pos_x: 0.0,
+                    pos_y: 300.0,
                     is_collapsed: false,
                     style: None,
                 },
@@ -1303,10 +1358,129 @@ mod tests {
 
         let golden = include_str!("../tests/fixtures/notebook_export.golden.md");
         assert_eq!(rendered.markdown, golden);
-        assert_eq!(rendered.card_count, 3);
-        assert_eq!(rendered.excerpt_count, 3);
+        assert_eq!(rendered.card_count, 4);
+        assert_eq!(rendered.excerpt_count, 4);
         assert_eq!(rendered.captures.len(), 1);
         assert_eq!(rendered.captures[0].export_file_name, "ann-3.png");
+    }
+
+    #[test]
+    fn export_notebook_deduplicates_seeded_highlight_note_and_keeps_edited_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("synapse.db")).unwrap();
+        let txt_path = dir.path().join("sample.txt");
+        fs::write(&txt_path, b"The quick brown fox jumps over the lazy dog.\n").unwrap();
+        let doc = db.register_document(&txt_path).unwrap();
+        let nb = db.create_notebook("Dedup Study").unwrap();
+
+        let ann_same = db
+            .create_annotation(&CreateAnnotationInput {
+                document_id: doc.id.clone(),
+                notebook_id: nb.id.clone(),
+                anchor: AnchorLocation::Txt {
+                    start_byte_offset: 4,
+                    end_byte_offset: 19,
+                    line_index: 0,
+                },
+                excerpt_text: Some("quick brown fox".to_owned()),
+                excerpt_image_png: None,
+                note: Some("  My own thought:\r\nspeed vs. laziness.  \r\n".to_owned()),
+                color: "#fde047".to_owned(),
+                style: AnnotationStyle::Highlight,
+                location_label: Some("Line 1".to_owned()),
+                expected_file_hash: Some(doc.file_hash.clone()),
+            })
+            .unwrap();
+        let seeded = db
+            .create_card_for_annotation(&CreateCardForAnnotationInput {
+                annotation_id: ann_same.id.clone(),
+                notebook_id: nb.id.clone(),
+                parent_node_id: None,
+                pos_x: 0.0,
+                pos_y: 0.0,
+            })
+            .unwrap();
+
+        let ann_cr = db
+            .create_annotation(&CreateAnnotationInput {
+                document_id: doc.id.clone(),
+                notebook_id: nb.id.clone(),
+                anchor: AnchorLocation::Txt {
+                    start_byte_offset: 35,
+                    end_byte_offset: 43,
+                    line_index: 0,
+                },
+                excerpt_text: Some("lazy dog".to_owned()),
+                excerpt_image_png: None,
+                note: Some("Line A\rLine B".to_owned()),
+                color: "#fde047".to_owned(),
+                style: AnnotationStyle::Highlight,
+                location_label: Some("Line 1".to_owned()),
+                expected_file_hash: Some(doc.file_hash.clone()),
+            })
+            .unwrap();
+        let cr_card = db
+            .create_card_for_annotation(&CreateCardForAnnotationInput {
+                annotation_id: ann_cr.id.clone(),
+                notebook_id: nb.id.clone(),
+                parent_node_id: None,
+                pos_x: 0.0,
+                pos_y: 100.0,
+            })
+            .unwrap();
+        db.update_card(
+            &cr_card.card.id,
+            &CardPatch {
+                title: None,
+                markdown_notes: Some("  Line A\nLine B  ".to_owned()),
+                tags: None,
+            },
+        )
+        .unwrap();
+
+        let export_dir = tempfile::tempdir().unwrap();
+        let dest = export_dir.path().join("dedup.md");
+        let summary = db.export_notebook_markdown(&nb.id, &dest).unwrap();
+        assert_eq!(summary.card_count, 2);
+        assert_eq!(summary.excerpt_count, 2);
+
+        let exported = fs::read_to_string(&dest).unwrap();
+        assert_eq!(
+            exported
+                .matches("My own thought:\nspeed vs. laziness.")
+                .count(),
+            1,
+            "seeded highlight note must appear once:\n{exported}"
+        );
+        assert_eq!(
+            exported.matches("Line A").count(),
+            1,
+            "CR vs LF note with surrounding whitespace must deduplicate:\n{exported}"
+        );
+
+        // Editing the card's notes so it contains the original note plus extra content
+        // makes the normalized texts differ, so both card notes and excerpt note must appear.
+        db.update_card(
+            &seeded.card.id,
+            &CardPatch {
+                title: None,
+                markdown_notes: Some(
+                    "My own thought:\nspeed vs. laziness.\n\nFollow-up synthesis.".to_owned(),
+                ),
+                tags: None,
+            },
+        )
+        .unwrap();
+        db.export_notebook_markdown(&nb.id, &dest).unwrap();
+        let exported_after_edit = fs::read_to_string(&dest).unwrap();
+        assert_eq!(
+            exported_after_edit
+                .matches("My own thought:\nspeed vs. laziness.")
+                .count(),
+            2,
+            "edited card note and original highlight note must both appear:\n{exported_after_edit}"
+        );
+        assert!(exported_after_edit.contains("Follow-up synthesis."));
     }
 
     #[test]

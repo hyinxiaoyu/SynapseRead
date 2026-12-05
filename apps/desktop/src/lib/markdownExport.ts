@@ -80,14 +80,36 @@ function compareTotalNumber(a: number, b: number): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+const LEADING_OR_TRAILING_UNICODE_WHITESPACE = /^\p{White_Space}+|\p{White_Space}+$/gu;
+
+/**
+ * Trims leading and trailing Unicode `White_Space` characters, matching Rust's
+ * `str::trim` (`char::is_whitespace`) rather than JS `String.prototype.trim`
+ * (which strips U+FEFF and leaves U+0085).
+ */
+function trimUnicodeWhitespace(raw: string): string {
+  return raw.replace(LEADING_OR_TRAILING_UNICODE_WHITESPACE, '');
+}
+
 /**
  * Preserves raw user Markdown content (including leading indentation for code
  * blocks/lists and trailing two-space hard line breaks), normalizing only CRLF
  * and stripping trailing line breaks so block separators stay clean.
  */
-function preserveMarkdownBlock(raw: string): string | null {
-  if (raw.trim().length === 0) return null;
+function preserveMarkdownBlock(raw: string, useUnicodeWhitespace = false): string | null {
+  const isBlank = useUnicodeWhitespace
+    ? trimUnicodeWhitespace(raw).length === 0
+    : raw.trim().length === 0;
+  if (isBlank) return null;
   return raw.replace(/\r\n/g, '\n').replace(/\n+$/, '');
+}
+
+/**
+ * Normalizes a note for card/excerpt deduplication (#202): unify line endings
+ * (`\r\n` and `\r` -> `\n`) and trim leading/trailing Unicode `White_Space`.
+ */
+function normalizeNoteForDedup(raw: string): string {
+  return trimUnicodeWhitespace(raw.replace(/\r\n?/g, '\n'));
 }
 
 /**
@@ -190,10 +212,15 @@ interface CaptureRenderOptions {
   isCaptureAvailable?: ((relativePath: string) => boolean) | undefined;
 }
 
+interface AnnotationBlockOptions extends CaptureRenderOptions {
+  normalizedCardNotes?: string | null | undefined;
+  useUnicodeWhitespace?: boolean | undefined;
+}
+
 function formatAnnotationBlock(
   annotation: Pick<Annotation, 'id' | 'excerptText' | 'excerptImagePath' | 'note'>,
   citation: string | null,
-  captureOptions: CaptureRenderOptions = {},
+  captureOptions: AnnotationBlockOptions = {},
 ): string[] {
   const blocks: string[] = [];
   if (annotation.excerptImagePath) {
@@ -219,8 +246,16 @@ function formatAnnotationBlock(
     }
   }
   if (annotation.note) {
-    const note = preserveMarkdownBlock(annotation.note);
-    if (note) {
+    const note = preserveMarkdownBlock(
+      annotation.note,
+      captureOptions.useUnicodeWhitespace ?? false,
+    );
+    if (
+      note &&
+      (captureOptions.normalizedCardNotes === undefined ||
+        captureOptions.normalizedCardNotes === null ||
+        normalizeNoteForDedup(note) !== captureOptions.normalizedCardNotes)
+    ) {
       blocks.push(note);
     }
   }
@@ -258,7 +293,8 @@ export function formatCardMarkdown(
   const tagsLine = formatTags(card.tags);
   if (tagsLine) blocks.push(tagsLine);
 
-  const notes = preserveMarkdownBlock(card.markdownNotes);
+  const notes = preserveMarkdownBlock(card.markdownNotes, true);
+  const normalizedCardNotes = notes ? normalizeNoteForDedup(notes) : null;
   if (notes) blocks.push(notes);
 
   const docsById = new Map(context.documents.map((doc) => [doc.id, doc]));
@@ -277,6 +313,8 @@ export function formatCardMarkdown(
       ...formatAnnotationBlock(annotation, citation, {
         assetDirName: context.assetDirName,
         isCaptureAvailable: context.isCaptureAvailable,
+        normalizedCardNotes,
+        useUnicodeWhitespace: true,
       }),
     );
   }
