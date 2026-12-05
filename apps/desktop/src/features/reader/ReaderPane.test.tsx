@@ -1760,6 +1760,199 @@ describe('ReaderPane tab commands', () => {
     expect(screen.getByTestId('confirm-changed-file-button')).toBeInTheDocument();
     expect(screen.getByTestId('relink-file-button')).toBeInTheDocument();
   });
+
+  it('scrolls the active tab wrapper into view without stealing focus across activation paths (#200)', async () => {
+    const scrolledTabStems: string[] = [];
+    const scrollIntoViewMock = vi.fn(function (
+      this: Element,
+      arg?: boolean | ScrollIntoViewOptions,
+    ) {
+      expect(arg).toEqual({ block: 'nearest', inline: 'nearest' });
+      const stem = this.getAttribute('data-document-stem');
+      if (stem) scrolledTabStems.push(stem);
+    });
+    const origScrollIntoView = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = scrollIntoViewMock;
+
+    try {
+      await openDocuments(['alpha.txt', 'bravo.txt', 'charlie.txt', 'delta.txt']);
+      const store = useStudySyncStore.getState;
+      const [alphaId, bravoId, , deltaId] = store().openDocumentIds;
+      render(
+        <div>
+          <input aria-label="External field" />
+          <ReaderPane />
+        </div>,
+      );
+
+      // Initial mount scrolls the active tab (delta) into view.
+      expect(scrolledTabStems.at(-1)).toBe('delta');
+
+      // Keyboard Next/Previous Tab keeps focus on an input while scrolling the newly active tab.
+      const input = screen.getByRole('textbox', { name: 'External field' });
+      input.focus();
+      expect(input).toHaveFocus();
+      scrolledTabStems.length = 0;
+
+      press(']', 'BracketRight', { metaKey: true, shiftKey: true });
+      expect(store().activeDocumentId).toBe(alphaId);
+      expect(scrolledTabStems.at(-1)).toBe('alpha');
+      expect(input).toHaveFocus();
+
+      press('[', 'BracketLeft', { metaKey: true, shiftKey: true });
+      expect(store().activeDocumentId).toBe(deltaId);
+      expect(scrolledTabStems.at(-1)).toBe('delta');
+      expect(input).toHaveFocus();
+
+      // Reopen Closed Tab scrolls the restored tab into view.
+      scrolledTabStems.length = 0;
+      press('w', 'KeyW', { metaKey: true });
+      expect(store().activeDocumentId).not.toBe(deltaId);
+      press('t', 'KeyT', { metaKey: true, shiftKey: true });
+      await waitFor(() => expect(store().activeDocumentId).toBe(deltaId));
+      expect(scrolledTabStems.at(-1)).toBe('delta');
+
+      // Jump to source targeting an inactive tab activates and scrolls it into view.
+      scrolledTabStems.length = 0;
+      act(() => {
+        useStudySyncStore.setState({
+          activeDocumentId: bravoId!,
+          jumpRequest: {
+            documentId: bravoId!,
+            anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 5, lineIndex: 0 },
+            annotationId: 'ann-jump',
+            nonce: 1,
+          },
+        });
+      });
+      expect(scrolledTabStems.at(-1)).toBe('bravo');
+
+      // Jump to source targeting the already-active tab still re-scrolls it into view.
+      scrolledTabStems.length = 0;
+      act(() => {
+        useStudySyncStore.setState({
+          jumpRequest: {
+            documentId: bravoId!,
+            anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 5, lineIndex: 0 },
+            annotationId: 'ann-jump-2',
+            nonce: 2,
+          },
+        });
+      });
+      expect(scrolledTabStems.at(-1)).toBe('bravo');
+
+      // Reopening via Recent scrolls the target tab into view.
+      scrolledTabStems.length = 0;
+      act(() => {
+        useStudySyncStore.setState((state) => ({
+          documents: state.documents.map((doc) => ({
+            ...doc,
+            lastOpenedAt: '2026-01-01T00:00:00Z',
+          })),
+        }));
+      });
+      fireEvent.click(screen.getByTestId('recent-documents-toggle'));
+      const recentAlpha = screen
+        .getAllByTestId('recent-document-item')
+        .find((el) => el.getAttribute('data-document-id') === alphaId);
+      expect(recentAlpha).toBeDefined();
+      fireEvent.click(recentAlpha!);
+      await waitFor(() => expect(store().activeDocumentId).toBe(alphaId));
+      expect(scrolledTabStems.at(-1)).toBe('alpha');
+
+      // Arrow keys within the tablist keep focus inside the tablist and scroll the target tab.
+      scrolledTabStems.length = 0;
+      const alphaTab = screen.getByRole('tab', { name: 'alpha' });
+      alphaTab.focus();
+      fireEvent.keyDown(alphaTab, { key: 'End' });
+      expect(store().activeDocumentId).toBe(deltaId);
+      expect(screen.getByRole('tab', { name: 'delta' })).toHaveFocus();
+      expect(scrolledTabStems.at(-1)).toBe('delta');
+    } finally {
+      HTMLElement.prototype.scrollIntoView = origScrollIntoView;
+    }
+  });
+
+  it('shows overflow indicators and lets the pointer reach and close overflowing tabs (#200)', async () => {
+    await openDocuments(['same.txt', 'same.md', 'third.txt', 'fourth.txt']);
+    const store = useStudySyncStore.getState;
+    const [firstId, , thirdId, fourthId] = store().openDocumentIds;
+    render(<ReaderPane />);
+
+    const tablist = screen.getByRole('tablist', { name: 'Open documents' });
+    const mockClientWidth = 200;
+    let mockScrollWidth = 600;
+    let mockScrollLeft = 0;
+    Object.defineProperties(tablist, {
+      clientWidth: { configurable: true, get: () => mockClientWidth },
+      scrollWidth: { configurable: true, get: () => mockScrollWidth },
+      scrollLeft: {
+        configurable: true,
+        get: () => mockScrollLeft,
+        set: (value: number) => {
+          mockScrollLeft = Math.max(0, Math.min(value, mockScrollWidth - mockClientWidth));
+        },
+      },
+    });
+
+    // At scrollLeft = 0 with overflow to the right: right fade + overflow toggle appear.
+    fireEvent.scroll(tablist);
+    expect(screen.queryByTestId('tab-overflow-fade-left')).not.toBeInTheDocument();
+    expect(screen.getByTestId('tab-overflow-fade-right')).toBeInTheDocument();
+    const overflowToggle = screen.getByTestId('tab-overflow-toggle');
+
+    // Vertical wheel over the overflowing strip scrolls sideways.
+    fireEvent.wheel(tablist, { deltaY: 120, deltaX: 0 });
+    expect(mockScrollLeft).toBe(120);
+    fireEvent.scroll(tablist);
+    expect(screen.getByTestId('tab-overflow-fade-left')).toBeInTheDocument();
+    expect(screen.getByTestId('tab-overflow-fade-right')).toBeInTheDocument();
+
+    // Open the overflow menu: lists all open documents using the same disambiguated labels as tabs.
+    fireEvent.click(overflowToggle);
+    const menu = screen.getByTestId('tab-overflow-menu');
+    expect(menu).toBeInTheDocument();
+    const menuItems = screen.getAllByTestId('tab-overflow-item');
+    expect(menuItems.map((el) => el.getAttribute('aria-label'))).toEqual([
+      'same · TXT',
+      'same · Markdown',
+      'third',
+      'fourth',
+    ]);
+
+    // Clicking an overflowed document activates it, closes the menu, and focuses the active page.
+    fireEvent.mouseDown(menuItems[0]!, { button: 0 });
+    fireEvent.click(menuItems[0]!);
+    expect(store().activeDocumentId).toBe(firstId);
+    expect(screen.queryByTestId('tab-overflow-menu')).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.getByTestId(`fake-viewer-${firstId}`)).toHaveFocus());
+
+    // Reopen the menu and close an off-screen tab with the pointer without scrolling the strip.
+    fireEvent.click(screen.getByTestId('tab-overflow-toggle'));
+    const overflowCloseButtons = screen.getAllByTestId('tab-overflow-close');
+    const closeFourthInMenu = overflowCloseButtons.find(
+      (btn) => btn.getAttribute('aria-label') === 'Close fourth',
+    );
+    expect(closeFourthInMenu).toBeDefined();
+    fireEvent.mouseDown(closeFourthInMenu!, { button: 0 });
+    fireEvent.click(closeFourthInMenu!);
+    expect(store().openDocumentIds).not.toContain(fourthId);
+    expect(store().openDocumentIds).toContain(thirdId);
+    // Still overflowing -> menu stays open so more tabs can be reached/closed.
+    expect(screen.getByTestId('tab-overflow-menu')).toBeInTheDocument();
+
+    // Pressing Escape dismisses the overflow menu.
+    press('Escape', 'Escape');
+    expect(screen.queryByTestId('tab-overflow-menu')).not.toBeInTheDocument();
+
+    // When tabs no longer overflow, the fades and overflow button disappear.
+    mockScrollLeft = 0;
+    mockScrollWidth = 180;
+    fireEvent.scroll(tablist);
+    expect(screen.queryByTestId('tab-overflow-toggle')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('tab-overflow-fade-left')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('tab-overflow-fade-right')).not.toBeInTheDocument();
+  });
 });
 
 describe('describeResumeLocation', () => {
