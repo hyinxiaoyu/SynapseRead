@@ -445,4 +445,82 @@ describe('markdownExport (#187)', () => {
     expect(cardMd).not.toContain('— The Design of Reading Tools, Page 15\n');
     expect(highlightsMd).not.toContain('— The Design of Reading Tools, Page 15\n');
   });
+
+  it('deduplicates an excerpt note only when identical to card notes after trimming and newline normalization (#202)', () => {
+    const graph = parityFixture.graph as unknown as NotebookGraph;
+    const documents = parityFixture.documents as unknown as StudyDocument[];
+
+    const seededCard = graph.cards.find((card) => card.id === 'card-seeded-same');
+    const editedCard = graph.cards.find((card) => card.id === 'card-seeded-edited');
+    expect(seededCard).toBeDefined();
+    expect(editedCard).toBeDefined();
+
+    const seededCopy = formatCardMarkdown(seededCard!, {
+      annotations: graph.annotations,
+      documents,
+    });
+    expect(seededCopy).toBe(
+      [
+        '## Seeded Note',
+        'My own thought:\nspeed vs. laziness.',
+        '> Quick brown fox.\n>\n> — Field Notes, Line 6',
+      ].join('\n\n'),
+    );
+
+    const editedCopy = formatCardMarkdown(editedCard!, {
+      annotations: graph.annotations,
+      documents,
+    });
+    expect(editedCopy).toBe(
+      [
+        '## Edited Note',
+        'Original highlight note.\n\nAdded synthesis.',
+        '> Lazy dog.\n>\n> — Field Notes, Line 7',
+        'Original highlight note.',
+      ].join('\n\n'),
+    );
+
+    // Classic CR line endings and surrounding spaces still match as identical.
+    const crAnn: Annotation = {
+      ...ANN_2,
+      id: 'ann-cr',
+      note: '  First line\rSecond line  ',
+    };
+    const crCopy = formatCardMarkdown(
+      {
+        title: 'CR Note',
+        markdownNotes: 'First line\nSecond line',
+        tags: [],
+        annotationIds: ['ann-cr'],
+      },
+      { annotations: [crAnn], documents: [DOC_2] },
+    );
+    expect(crCopy).toBe(
+      [
+        '## CR Note',
+        'First line\nSecond line',
+        '> Local-first software lets you keep your data.\n>\n> — Local-First Software, Chapter 3',
+      ].join('\n\n'),
+    );
+
+    // Highlights & Notes Copy All prints each highlight's note unchanged.
+    const annDuplicateHighlightNote: Annotation = {
+      ...ANN_2,
+      id: 'ann-2-dup',
+      excerptText: 'Another passage with the same highlight note.',
+      locationLabel: 'Chapter 4',
+    };
+    const highlightsCopy = formatHighlightsMarkdown([ANN_2, annDuplicateHighlightNote], {
+      documentTitle: 'Local-First Software',
+    });
+    expect(highlightsCopy).toBe(
+      [
+        '# Local-First Software',
+        '> Local-first software lets you keep your data.\n>\n> — Local-First Software, Chapter 3',
+        'Key principle for export design.',
+        '> Another passage with the same highlight note.\n>\n> — Local-First Software, Chapter 4',
+        'Key principle for export design.',
+      ].join('\n\n'),
+    );
+  });
 });

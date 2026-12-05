@@ -91,6 +91,14 @@ function preserveMarkdownBlock(raw: string): string | null {
 }
 
 /**
+ * Normalizes a note for card/excerpt deduplication (#202): unify line endings
+ * (`\r\n` and `\r` -> `\n`) and trim leading/trailing whitespace.
+ */
+function normalizeNoteForDedup(raw: string): string {
+  return raw.replace(/\r\n?/g, '\n').trim();
+}
+
+/**
  * Derives a human-readable location label from a trusted anchor when a legacy
  * annotation has no stored `locationLabel`, matching `format_anchor_fallback`
  * in `crates/synapse-core/src/export.rs`.
@@ -190,10 +198,14 @@ interface CaptureRenderOptions {
   isCaptureAvailable?: ((relativePath: string) => boolean) | undefined;
 }
 
+interface AnnotationBlockOptions extends CaptureRenderOptions {
+  normalizedCardNotes?: string | null | undefined;
+}
+
 function formatAnnotationBlock(
   annotation: Pick<Annotation, 'id' | 'excerptText' | 'excerptImagePath' | 'note'>,
   citation: string | null,
-  captureOptions: CaptureRenderOptions = {},
+  captureOptions: AnnotationBlockOptions = {},
 ): string[] {
   const blocks: string[] = [];
   if (annotation.excerptImagePath) {
@@ -220,7 +232,12 @@ function formatAnnotationBlock(
   }
   if (annotation.note) {
     const note = preserveMarkdownBlock(annotation.note);
-    if (note) {
+    if (
+      note &&
+      (captureOptions.normalizedCardNotes === undefined ||
+        captureOptions.normalizedCardNotes === null ||
+        normalizeNoteForDedup(note) !== captureOptions.normalizedCardNotes)
+    ) {
       blocks.push(note);
     }
   }
@@ -259,6 +276,7 @@ export function formatCardMarkdown(
   if (tagsLine) blocks.push(tagsLine);
 
   const notes = preserveMarkdownBlock(card.markdownNotes);
+  const normalizedCardNotes = notes ? normalizeNoteForDedup(notes) : null;
   if (notes) blocks.push(notes);
 
   const docsById = new Map(context.documents.map((doc) => [doc.id, doc]));
@@ -277,6 +295,7 @@ export function formatCardMarkdown(
       ...formatAnnotationBlock(annotation, citation, {
         assetDirName: context.assetDirName,
         isCaptureAvailable: context.isCaptureAvailable,
+        normalizedCardNotes,
       }),
     );
   }

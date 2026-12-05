@@ -35,3 +35,12 @@ Links:
 ## Open Questions
 
 How should cross-links render?
+
+## Seeded Highlight Note
+
+Key insight:
+don't duplicate on export.
+
+> Notes should travel with their citations.
+>
+> — Local-First Software, Chapter 4
