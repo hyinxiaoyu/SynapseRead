@@ -1120,7 +1120,7 @@ function PdfPages({
   const pendingScrollRef = useRef<{
     row: number;
     pageIndex: number;
-    top: number;
+    top?: number;
     left?: number;
   } | null>(null);
   /**
@@ -1712,6 +1712,27 @@ function PdfPages({
         const actualScrollTop = scroller?.scrollTop ?? offset;
         lastScrollTop.current = actualScrollTop;
         programmaticScrollRef.current = { pageIndex, scrollTop: actualScrollTop };
+        if (!paged && options?.scrollLeft !== undefined && scroller) {
+          // In continuous mode, an unmounted wide page has not yet expanded the
+          // virtualized column's `innerMinWidth`, so the synchronous write above
+          // is clamped against the outgoing viewport width. Re-apply `scrollLeft`
+          // once the target row mounts and the column reflects its width (#226).
+          const expectedMinWidth = Math.ceil(rowWidth(targetRow) + SIDE_PADDING_PX * 2);
+          const rowMounted = Boolean(
+            scroller.querySelector(`[data-continuous-row="${targetRow}"]`),
+          );
+          if (
+            !rowMounted ||
+            (Math.abs(scroller.scrollLeft - options.scrollLeft) > 1 &&
+              scroller.scrollWidth < expectedMinWidth - 1)
+          ) {
+            pendingScrollRef.current = {
+              row: targetRow,
+              pageIndex,
+              left: options.scrollLeft,
+            };
+          }
+        }
       }
       const height = pageHeight(pageIndex);
       const fraction = height > 0 ? (offset - offsetWithin(pageIndex, 0)) / height : 0;
@@ -1729,6 +1750,7 @@ function PdfPages({
       pageHeight,
       paged,
       rowOfPage,
+      rowWidth,
       scheduleCursorReport,
       scrollToOffset,
       setCurrentPageIndex,
@@ -1740,6 +1762,7 @@ function PdfPages({
 
   const applyZoom = useCallback(
     (nextMode: PdfZoomMode, nextScale?: number) => {
+      pendingScrollRef.current = null;
       settleActiveSlide();
       scrubbingRef.current = false;
       pendingZoomTarget.current = currentReturnLocation();
@@ -1785,6 +1808,7 @@ function PdfPages({
       const height = pageHeight(pageIndex);
       const fractionY =
         height > 0 ? Math.min(1, Math.max(0, (point.y - (item?.start ?? 0)) / height)) : 0;
+      pendingScrollRef.current = null;
       pendingZoomTarget.current = null;
       pendingPointerAnchor.current = { pageIndex, fractionX, fractionY, pointer };
       // One render at the new scale and page: the content's minimum width, which
@@ -1827,6 +1851,7 @@ function PdfPages({
   const applyDisplayMode = useCallback(
     (nextMode: PdfDisplayMode) => {
       if (nextMode === displayMode) return;
+      pendingScrollRef.current = null;
       settleActiveSlide();
       scrubbingRef.current = false;
       pendingZoomTarget.current = currentReturnLocation();
@@ -1836,6 +1861,7 @@ function PdfPages({
   );
 
   const toggleCoverPageAlone = useCallback(() => {
+    pendingScrollRef.current = null;
     settleActiveSlide();
     scrubbingRef.current = false;
     pendingZoomTarget.current = currentReturnLocation();
@@ -1844,6 +1870,7 @@ function PdfPages({
 
   const rotateBy = useCallback(
     (degrees: 90 | -90) => {
+      pendingScrollRef.current = null;
       settleActiveSlide();
       scrubbingRef.current = false;
       pendingZoomTarget.current = currentReturnLocation();
@@ -2353,6 +2380,7 @@ function PdfPages({
       Math.abs(nextScrollTop - programmaticScrollRef.current.scrollTop) <= 2;
     // A programmatic scroll already recorded its exact target.
     if (!isProgrammatic) {
+      pendingScrollRef.current = null;
       if (paged && Math.abs(nextScrollTop - prevScrollTop) > 0.5) {
         lastScrollStreamAtRef.current = Date.now();
       }
@@ -3103,6 +3131,7 @@ function PdfPages({
         direction,
       });
       if (!scroller || nextTop === null) return;
+      pendingScrollRef.current = null;
       backChip.dismiss();
       scrubbingRef.current = false;
       settleActiveSlide();
@@ -3590,6 +3619,10 @@ function PdfPages({
   /** The rows the virtualizer renders in a continuous mode. */
   const virtualItems = paged ? [] : virtualizer.getVirtualItems();
   const virtualItemsKey = virtualItems.map((item) => item.index).join(',');
+  const mountedContinuousRows = useMemo(
+    () => (virtualItemsKey ? virtualItemsKey.split(',').map(Number) : []),
+    [virtualItemsKey],
+  );
   useLayoutEffect(() => {
     if (paged || effectiveTransition === 'none' || prefersReducedMotion()) {
       clearContinuousFade();
@@ -3636,21 +3669,39 @@ function PdfPages({
 
   useLayoutEffect(() => {
     const pending = pendingScrollRef.current;
-    if (!pending || pending.row !== currentRow) return;
+    if (!pending) return;
+    if (paged) {
+      if (pending.row !== currentRow) return;
+    } else if (
+      !mountedContinuousRows.includes(pending.row) ||
+      columnWidth < rowWidth(pending.row) - 1
+    ) {
+      return;
+    }
     pendingScrollRef.current = null;
     const scroller = scrollRef.current;
     if (!scroller) return;
-    scroller.scrollTop = pending.top;
+    if (pending.top !== undefined) {
+      scroller.scrollTop = pending.top;
+      const actualScrollTop = scroller.scrollTop;
+      lastScrollTop.current = actualScrollTop;
+      programmaticScrollRef.current = {
+        pageIndex: pending.pageIndex,
+        scrollTop: actualScrollTop,
+      };
+    }
     if (pending.left !== undefined) {
       scroller.scrollLeft = pending.left;
     }
-    const actualScrollTop = scroller.scrollTop;
-    lastScrollTop.current = actualScrollTop;
-    programmaticScrollRef.current = {
-      pageIndex: pending.pageIndex,
-      scrollTop: actualScrollTop,
-    };
-  }, [currentRow, columnHeight, innerMinWidth]);
+  }, [
+    paged,
+    currentRow,
+    columnWidth,
+    columnHeight,
+    innerMinWidth,
+    mountedContinuousRows,
+    rowWidth,
+  ]);
 
   return (
     <div

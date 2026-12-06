@@ -34,6 +34,7 @@ import { WHEEL_ZOOM_IDLE_MS } from './usePinchZoom';
 // `pnpm e2e` drives the real one. Everything above that seam here is real.
 const engineState = vi.hoisted(() => ({
   usesRealWorker: true,
+  pageCount: 5,
   opened: 0,
   destroyed: 0,
   outline: [] as PdfOutlineItem[],
@@ -82,7 +83,9 @@ vi.mock('./pdfEngine', () => ({
     engineState.opened += 1;
     const done = () => ({ promise: Promise.resolve(), cancel() {} });
     return {
-      pageCount: 5,
+      get pageCount() {
+        return engineState.pageCount;
+      },
       get usesRealWorker() {
         return engineState.usesRealWorker;
       },
@@ -313,6 +316,7 @@ const scrollTo = async (top: number) => {
 describe('PdfViewer', () => {
   beforeEach(() => {
     engineState.usesRealWorker = true;
+    engineState.pageCount = 5;
     engineState.opened = 0;
     engineState.destroyed = 0;
     engineState.pageTextGate = null;
@@ -4619,6 +4623,63 @@ describe('PdfViewer', () => {
     await waitFor(() => expect(pageInput).toHaveValue('1'));
     expect(pane.scrollTop).toBeCloseTo(60, 0);
     expect(pane.scrollLeft).toBeCloseTo(42, 0);
+
+    viewer.unmount();
+  });
+
+  it('defers horizontal alignment in Continuous mode until an unmounted wide page mounts (#226)', async () => {
+    engineState.pageCount = 9;
+    for (let i = 0; i < 8; i += 1) {
+      engineState.overridePageSizes.set(i, { width: 440, height: 220 });
+    }
+    engineState.overridePageSizes.set(8, { width: 1650, height: 1100 });
+    engineState.overrideRuns.set(8, [
+      {
+        // Canonical x=30/1650, y=(1100-800)/1100 -> at 180° sits near the far right edge.
+        text: 'Wide continuous target',
+        rect: { x: 30 / 1650, y: 300 / 1100, width: 160 / 1650, height: 20 / 1100 },
+      },
+    ]);
+
+    const { store, documentId } = await setup();
+    const viewer = render(<Harness store={store} documentId={documentId} />);
+    await pageElement(0);
+    const pane = await scroller();
+    const contentEl = pane.firstElementChild as HTMLElement;
+
+    // Simulate real browser clamping of scrollLeft against the currently committed column width.
+    let clampedLeft = 0;
+    Object.defineProperty(pane, 'scrollLeft', {
+      configurable: true,
+      get: () => clampedLeft,
+      set: (value: number) => {
+        const widthPx = contentEl.style.width.endsWith('px')
+          ? parseFloat(contentEl.style.width)
+          : pane.clientWidth;
+        const maxLeft = Math.max(0, widthPx - pane.clientWidth);
+        clampedLeft = Math.min(Math.max(0, value), maxLeft);
+      },
+    });
+
+    // Continuous mode at Actual size and 180°: pages 1-8 are 440px wide, so column width is 100%
+    // and page 9 (1650px wide) is outside the initial virtualized window.
+    fireEvent.click(screen.getByRole('button', { name: 'Actual size' }));
+    fireEvent.click(screen.getByTestId('pdf-rotate-button'));
+    fireEvent.click(screen.getByTestId('pdf-rotate-button'));
+    expect(screen.getByTestId('pdf-viewer')).toHaveAttribute('data-display-mode', 'continuous');
+    expect(screen.getByTestId('pdf-viewer')).toHaveAttribute('data-rotation', '180');
+    expect(document.querySelector('[data-continuous-row="8"]')).toBeNull();
+    expect(contentEl.style.width).toBe('100%');
+
+    // First Find must jump vertically to page 9 AND apply scrollLeft once row 8 mounts and widens the column.
+    fireEvent.keyDown(window, { key: 'f', metaKey: true });
+    const searchInput = await screen.findByTestId('search-input');
+    fireEvent.change(searchInput, { target: { value: 'Wide continuous target' } });
+    await waitFor(() => expect(screen.getByTestId('search-status')).toHaveTextContent('1 of 1'));
+    await waitFor(() => expect(document.querySelector('[data-continuous-row="8"]')).not.toBeNull());
+    expect(screen.getByLabelText('Page number')).toHaveValue('9');
+    expect(pane.scrollTop).toBeGreaterThan(8 * (220 + GAP_PX));
+    expect(pane.scrollLeft).toBeGreaterThan(500);
 
     viewer.unmount();
   });

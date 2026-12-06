@@ -1423,4 +1423,72 @@ export async function pdfRotatedNavigationFlow(page, server) {
     `Math.abs(${visibleScroller}.scrollLeft - 36) <= 2 && ${visibleScroller}.scrollTop === 0`,
     'cross-spread Back to restore horizontal scrollLeft=36 and scrollTop=0',
   );
+  await page.leaveSearch();
+
+  // ---- Part 3: Continuous mode jump from narrow page 1 to unmounted wide page 9 (1650x1100) ----
+  await page.evaluate(closeActiveTab);
+  await page.waitFor(`!${viewer}`, 'mixed-size PDF tab to close');
+  server.clearAssetOverrides();
+
+  const continuousWidePdf = buildMixedSizePdf([
+    ...Array.from({ length: 8 }, (_, index) => ({
+      width: 440,
+      height: 220,
+      runs: [{ x: 36, y: 170, text: `Narrow page ${index + 1}` }],
+    })),
+    {
+      width: 1650,
+      height: 1100,
+      runs: [{ x: 30, y: 800, text: 'Wide continuous target' }],
+    },
+  ]);
+  server.addAssetOverride((relative) => {
+    if (
+      relative.endsWith('.pdf') &&
+      !relative.includes('footnotes') &&
+      !relative.includes('labels')
+    ) {
+      return continuousWidePdf;
+    }
+    return null;
+  });
+
+  await page.setViewport(1440, 900);
+  await openPdf(page);
+  await page.hideSidebar();
+  await page.waitFor(
+    `[...document.querySelectorAll(${JSON.stringify(TEXT)})].some((e) => e.textContent.includes('Narrow page 1'))`,
+    '9-page continuous PDF text layer',
+  );
+  await page.evaluate(`${control('pdf-mode-continuous')}.click()`);
+  await page.waitFor(`${viewer}?.dataset.displayMode === 'continuous'`, 'continuous mode');
+  await page.clickButton('Actual size');
+  await page.waitFor(`${viewer}?.dataset.zoomMode === 'actual-size'`, 'actual-size zoom');
+  while ((await page.evaluate(`${viewer}?.dataset.rotation`)) !== '180') {
+    await page.evaluate(`${control('pdf-rotate-button')}.click()`);
+  }
+  await page.waitFor(`${viewer}?.dataset.rotation === '180'`, '180° rotation on 9-page PDF');
+  await page.setViewport(800, 860);
+  await page.waitForReaderLayout();
+  await page.evaluate(`${visibleScroller}.scrollTop = 0; ${visibleScroller}.scrollLeft = 0;`);
+  await page.waitFor(
+    `!document.querySelector('[data-continuous-row="8"]') && ${visibleScroller}.scrollTop === 0`,
+    'page 9 outside rendered rows before Find',
+  );
+
+  // First Find must reveal the active overlay on BOTH axes without needing a second Next match click.
+  await page.setInputValue('[data-testid="search-input"]', 'Wide continuous target');
+  await page.waitFor(statusIs('1 of 1'), 'Find match on unmounted wide page 9');
+  await page.waitFor(`${pageField} === '9'`, 'Continuous Find to move to page 9');
+  const wideHit = await page.waitFor(
+    `(() => {
+      const m = ${overlayInViewport(8)};
+      return m && m.scrollLeft > 500 ? m : null;
+    })()`,
+    'active search highlight on newly mounted wide page 9 with horizontal alignment',
+  );
+  assert(
+    wideHit.inVertical && wideHit.inHorizontal,
+    `first Continuous Find to an unmounted wide page must reveal overlay on both axes: ${JSON.stringify(wideHit)}`,
+  );
 }
