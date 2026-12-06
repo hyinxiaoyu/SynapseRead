@@ -31,6 +31,33 @@ describe('shortcutMatches on non-QWERTY and non-Latin layouts (#222)', () => {
     const azertyCmdMinus = key({ key: '-', code: 'Digit6', metaKey: true });
     expect(shortcutMatches(azertyCmdMinus, 'CmdOrCtrl+-')).toBe(true);
     expect(shortcutMatches(azertyCmdMinus, 'CmdOrCtrl+6')).toBe(false);
+
+    // Traditional French AZERTY unshifted number row (`&`, `é`, `"`, `_`, `ç`, `à`).
+    expect(shortcutMatches(key({ key: '&', code: 'Digit1', ctrlKey: true }), 'CmdOrCtrl+1')).toBe(
+      true,
+    );
+    expect(shortcutMatches(key({ key: 'é', code: 'Digit2', ctrlKey: true }), 'CmdOrCtrl+2')).toBe(
+      true,
+    );
+    expect(shortcutMatches(key({ key: '"', code: 'Digit3', ctrlKey: true }), 'CmdOrCtrl+3')).toBe(
+      true,
+    );
+    expect(shortcutMatches(key({ key: '_', code: 'Digit8', ctrlKey: true }), 'CmdOrCtrl+8')).toBe(
+      true,
+    );
+    expect(shortcutMatches(key({ key: 'ç', code: 'Digit9', ctrlKey: true }), 'CmdOrCtrl+9')).toBe(
+      true,
+    );
+    expect(shortcutMatches(key({ key: 'à', code: 'Digit0', ctrlKey: true }), 'CmdOrCtrl+0')).toBe(
+      true,
+    );
+    // Bound punctuation on a number-row key (e.g. Programmer Dvorak `[` on Digit2) stays logical.
+    expect(shortcutMatches(key({ key: '[', code: 'Digit2', ctrlKey: true }), 'CmdOrCtrl+[')).toBe(
+      true,
+    );
+    expect(shortcutMatches(key({ key: '[', code: 'Digit2', ctrlKey: true }), 'CmdOrCtrl+2')).toBe(
+      false,
+    );
   });
 
   it('prefers logical event.key on German QWERTZ', () => {
@@ -181,12 +208,64 @@ describe('shortcutMatches on non-QWERTY and non-Latin layouts (#222)', () => {
     expect(dispatchCommandKeydown(key({ key: ',', code: 'KeyW', metaKey: true }))).toBe(false);
     expect(closeTab).toHaveBeenCalledTimes(1);
 
-    // QWERTZ ⌘Y: code is KeyZ; must not trigger edit.undoDelete.
+    // QWERTZ ⌘Y / Ctrl+Y: code is KeyZ; must not trigger edit.undoDelete.
     expect(dispatchCommandKeydown(key({ key: 'y', code: 'KeyZ', metaKey: true }))).toBe(false);
+    expect(dispatchCommandKeydown(key({ key: 'y', code: 'KeyZ', ctrlKey: true }))).toBe(false);
     expect(undoDelete).toHaveBeenCalledTimes(1);
 
     // Cyrillic ⌘я (physical KeyZ): falls back to edit.undoDelete.
     expect(dispatchCommandKeydown(key({ key: 'я', code: 'KeyZ', metaKey: true }))).toBe(true);
     expect(undoDelete).toHaveBeenCalledTimes(2);
+  });
+
+  it('dispatches all three AZERTY number-row layout shortcuts without breaking letter or Zoom Out bindings', () => {
+    const layoutSingle = vi.fn();
+    const layoutTwoPage = vi.fn();
+    const layoutScroll = vi.fn();
+    const zoomOut = vi.fn();
+    const actualSize = vi.fn();
+    const zoomToFit = vi.fn();
+    const zoomToWidth = vi.fn();
+    const closeTab = vi.fn();
+    const undoDelete = vi.fn();
+    register(() => ({
+      'view.layoutSingle': { run: layoutSingle },
+      'view.layoutTwoPage': { run: layoutTwoPage },
+      'view.layoutScroll': { run: layoutScroll },
+      'view.zoomOut': { run: zoomOut },
+      'view.actualSize': { run: actualSize },
+      'view.zoomToFit': { run: zoomToFit },
+      'view.zoomToWidth': { run: zoomToWidth },
+      'file.closeTab': { run: closeTab },
+      'edit.undoDelete': { run: undoDelete },
+    }));
+
+    expect(dispatchCommandKeydown(key({ key: '&', code: 'Digit1', ctrlKey: true }))).toBe(true);
+    expect(dispatchCommandKeydown(key({ key: 'é', code: 'Digit2', ctrlKey: true }))).toBe(true);
+    expect(dispatchCommandKeydown(key({ key: '"', code: 'Digit3', ctrlKey: true }))).toBe(true);
+    expect(layoutSingle).toHaveBeenCalledTimes(1);
+    expect(layoutTwoPage).toHaveBeenCalledTimes(1);
+    expect(layoutScroll).toHaveBeenCalledTimes(1);
+
+    expect(dispatchCommandKeydown(key({ key: '-', code: 'Digit6', ctrlKey: true }))).toBe(true);
+    expect(dispatchCommandKeydown(key({ key: '_', code: 'Digit8', ctrlKey: true }))).toBe(true);
+    expect(dispatchCommandKeydown(key({ key: 'ç', code: 'Digit9', ctrlKey: true }))).toBe(true);
+    expect(dispatchCommandKeydown(key({ key: 'à', code: 'Digit0', ctrlKey: true }))).toBe(true);
+    expect(zoomOut).toHaveBeenCalledTimes(1);
+    expect(zoomToFit).toHaveBeenCalledTimes(1);
+    expect(zoomToWidth).toHaveBeenCalledTimes(1);
+    expect(actualSize).toHaveBeenCalledTimes(1);
+
+    // AZERTY undo / closeTab and QWERTZ Ctrl+Y / undo stay isolated alongside DigitN support.
+    expect(dispatchCommandKeydown(key({ key: 'z', code: 'KeyW', ctrlKey: true }))).toBe(true);
+    expect(undoDelete).toHaveBeenCalledTimes(1);
+    expect(closeTab).not.toHaveBeenCalled();
+
+    expect(dispatchCommandKeydown(key({ key: 'w', code: 'KeyZ', ctrlKey: true }))).toBe(true);
+    expect(closeTab).toHaveBeenCalledTimes(1);
+    expect(undoDelete).toHaveBeenCalledTimes(1);
+
+    expect(dispatchCommandKeydown(key({ key: 'y', code: 'KeyZ', ctrlKey: true }))).toBe(false);
+    expect(undoDelete).toHaveBeenCalledTimes(1);
   });
 });

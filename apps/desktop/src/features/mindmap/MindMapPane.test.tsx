@@ -2322,5 +2322,173 @@ describe('MindMapPane', () => {
         expect(removeEdge).not.toHaveBeenCalled();
       });
     });
+
+    it('keeps a selected nesting link intact when canvas Controls buttons have focus, then deletes and undoes once focus returns to the edge', () => {
+      const nestingEdge: MindMapEdge = {
+        id: 'edge-nesting',
+        notebookId: notebook.id,
+        sourceNodeId: 'a',
+        targetNodeId: 'b',
+        label: null,
+      };
+      const snapshot: DeletedEdgeSnapshot = {
+        edge: nestingEdge,
+        unnestedNodeId: 'b',
+        opId: 7,
+      };
+      const removeEdge = vi.fn(async (edgeId: string) => {
+        useStudySyncStore.setState((state) => ({
+          edges: state.edges.filter((candidate) => candidate.id !== edgeId),
+          nodes: state.nodes.map((candidate) =>
+            candidate.id === 'b' ? { ...candidate, parentNodeId: null } : candidate,
+          ),
+          deletedEdgeHistory: [...state.deletedEdgeHistory, snapshot],
+          undoableDeletions: [{ opId: 7, kind: 'edge', targetId: edgeId }],
+          deletionOrder: [...state.deletionOrder, 'edge'],
+        }));
+      });
+      const undoRemoveEdge = vi.fn(async () => null);
+      seed([node('a', 40, 40), { ...node('b', 360, 40), parentNodeId: 'a' }], {
+        edges: [nestingEdge],
+        removeEdge,
+        undoRemoveEdge,
+      });
+
+      withMeasuredCanvas(() => {
+        const edgeGroup = document.querySelector(
+          `.react-flow__edge[data-id="${nestingEdge.id}"]`,
+        ) as SVGGElement;
+        fireEvent.click(edgeGroup);
+        expect(edgeGroup.classList.contains('selected')).toBe(true);
+
+        const zoomInButton = document.querySelector<HTMLButtonElement>(
+          '.react-flow__controls-zoomin',
+        );
+        const fitViewButton = document.querySelector<HTMLButtonElement>(
+          '.react-flow__controls-fitview',
+        );
+        expect(zoomInButton).not.toBeNull();
+        expect(fitViewButton).not.toBeNull();
+
+        for (const button of [zoomInButton!, fitViewButton!]) {
+          button.focus();
+          fireEvent.keyDown(button, { key: 'Backspace', code: 'Backspace' });
+          fireEvent.keyDown(button, { key: 'Delete', code: 'Delete' });
+        }
+        expect(removeEdge).not.toHaveBeenCalled();
+        expect(useStudySyncStore.getState().edges).toHaveLength(1);
+        expect(
+          useStudySyncStore.getState().nodes.find((candidate) => candidate.id === 'b')
+            ?.parentNodeId,
+        ).toBe('a');
+
+        // Moving focus back to the selected edge restores Backspace delete + Undo.
+        edgeGroup.focus();
+        fireEvent.keyDown(edgeGroup, { key: 'Backspace', code: 'Backspace' });
+        expect(removeEdge).toHaveBeenCalledTimes(1);
+        expect(removeEdge).toHaveBeenCalledWith(nestingEdge.id);
+        expect(commandState('edit.undoDelete')).toMatchObject({
+          enabled: true,
+          title: 'Undo Delete Link',
+        });
+
+        fireEvent.keyDown(window, { key: 'z', code: 'KeyZ', metaKey: true });
+        expect(undoRemoveEdge).toHaveBeenCalledWith(7);
+      });
+    });
+
+    it('deletes the menu-targeted link on Backspace/Delete in EdgeContextMenu, supports Undo, and keeps CardContextMenu and modals blocked', () => {
+      const edge1: MindMapEdge = {
+        id: 'edge-1',
+        notebookId: notebook.id,
+        sourceNodeId: 'a',
+        targetNodeId: 'b',
+        label: null,
+      };
+      const edge2: MindMapEdge = {
+        id: 'edge-2',
+        notebookId: notebook.id,
+        sourceNodeId: 'b',
+        targetNodeId: 'c',
+        label: null,
+      };
+      let nextOpId = 1;
+      const removeEdge = vi.fn(async (edgeId: string) => {
+        const opId = nextOpId++;
+        const deleted = useStudySyncStore.getState().edges.find((e) => e.id === edgeId)!;
+        const snapshot: DeletedEdgeSnapshot = { edge: deleted, unnestedNodeId: null, opId };
+        useStudySyncStore.setState((state) => ({
+          edges: state.edges.filter((candidate) => candidate.id !== edgeId),
+          deletedEdgeHistory: [...state.deletedEdgeHistory, snapshot],
+          undoableDeletions: [...state.undoableDeletions, { opId, kind: 'edge', targetId: edgeId }],
+          deletionOrder: [...state.deletionOrder, 'edge'],
+        }));
+      });
+      const undoRemoveEdge = vi.fn(async () => null);
+      const removeCard = vi.fn(async () => {});
+      seed([node('a', 40, 40), node('b', 360, 40), node('c', 360, 220)], {
+        edges: [edge1, edge2],
+        removeEdge,
+        undoRemoveEdge,
+        removeCard,
+      });
+
+      withMeasuredCanvas(() => {
+        const edge2Group = document.querySelector(
+          `.react-flow__edge[data-id="${edge2.id}"]`,
+        ) as SVGGElement;
+        fireEvent.contextMenu(edge2Group, { clientX: 220, clientY: 140 });
+        const edgeMenu = screen.getByTestId('edge-context-menu');
+        const deleteLinkItem = within(edgeMenu).getByRole('menuitem', { name: /Delete Link/i });
+        expect(document.activeElement).toBe(deleteLinkItem);
+
+        // Modal dialog blocks Backspace/Delete even inside EdgeContextMenu.
+        const modal = document.createElement('div');
+        modal.setAttribute('role', 'dialog');
+        modal.setAttribute('aria-modal', 'true');
+        document.body.append(modal);
+        try {
+          fireEvent.keyDown(deleteLinkItem, { key: 'Backspace', code: 'Backspace' });
+          fireEvent.keyDown(deleteLinkItem, { key: 'Delete', code: 'Delete' });
+          expect(removeEdge).not.toHaveBeenCalled();
+        } finally {
+          modal.remove();
+        }
+
+        // Pressing Backspace on the focused Delete Link item deletes edge-2 (not edge-1).
+        fireEvent.keyDown(deleteLinkItem, { key: 'Backspace', code: 'Backspace' });
+        expect(removeEdge).toHaveBeenCalledTimes(1);
+        expect(removeEdge).toHaveBeenCalledWith(edge2.id);
+        expect(screen.queryByTestId('edge-context-menu')).toBeNull();
+        expect(useStudySyncStore.getState().edges.map((e) => e.id)).toEqual([edge1.id]);
+
+        fireEvent.keyDown(window, { key: 'z', code: 'KeyZ', metaKey: true });
+        expect(undoRemoveEdge).toHaveBeenCalledWith(1);
+
+        // Delete key also works on EdgeContextMenu for edge-1.
+        const edge1Group = document.querySelector(
+          `.react-flow__edge[data-id="${edge1.id}"]`,
+        ) as SVGGElement;
+        fireEvent.contextMenu(edge1Group, { clientX: 200, clientY: 100 });
+        const edge1DeleteItem = within(screen.getByTestId('edge-context-menu')).getByRole(
+          'menuitem',
+          { name: /Delete Link/i },
+        );
+        fireEvent.keyDown(edge1DeleteItem, { key: 'Delete', code: 'Delete' });
+        expect(removeEdge).toHaveBeenCalledTimes(2);
+        expect(removeEdge).toHaveBeenLastCalledWith(edge1.id);
+
+        // CardContextMenu remains blocked from bare Backspace/Delete.
+        fireEvent.contextMenu(cardElement('a'), { clientX: 80, clientY: 80 });
+        const cardDeleteItem = within(screen.getByTestId('card-context-menu')).getByRole(
+          'menuitem',
+          { name: /Delete Card/i },
+        );
+        cardDeleteItem.focus();
+        fireEvent.keyDown(cardDeleteItem, { key: 'Backspace', code: 'Backspace' });
+        fireEvent.keyDown(cardDeleteItem, { key: 'Delete', code: 'Delete' });
+        expect(removeCard).not.toHaveBeenCalled();
+      });
+    });
   });
 });

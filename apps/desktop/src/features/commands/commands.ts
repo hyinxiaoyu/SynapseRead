@@ -237,6 +237,13 @@ const SHIFTED_PUNCTUATION: Record<string, string> = {
   '=': '+',
 };
 
+/**
+ * Printable ASCII characters owned by letter, digit, or punctuation bindings that
+ * must stay logical rather than falling back to physical `DigitN` (e.g. AZERTY
+ * `Digit6` produces `-` for Zoom Out, Programmer Dvorak `Digit2` produces `[`).
+ */
+const DIGIT_FALLBACK_BLOCKED_KEY = /^[a-z0-9=+\-[\]/]$/i;
+
 function isPrintableAscii(value: string): boolean {
   if (value.length !== 1) return false;
   const code = value.charCodeAt(0);
@@ -259,6 +266,18 @@ function keyMatches(event: KeyboardEvent, key: string): boolean {
     if (isPrintableAscii(event.key)) {
       if (event.key.toLowerCase() === key.toLowerCase()) return true;
       if (event.shiftKey && SHIFTED_PUNCTUATION[key] === event.key) return true;
+      // Traditional AZERTY (and similar layouts) place unshifted symbols such as `&`,
+      // `"`, `'`, `(`, `_` on the number row. Allow bounded `DigitN` fallback for digit
+      // bindings as long as `event.key` is not itself a letter, digit, or bound punctuation.
+      if (
+        /^[0-9]$/.test(key) &&
+        !event.shiftKey &&
+        code !== null &&
+        event.code === code &&
+        !DIGIT_FALLBACK_BLOCKED_KEY.test(event.key)
+      ) {
+        return true;
+      }
       return false;
     }
     // Non-Latin layouts and IMEs (e.g. Cyrillic `я`, Greek, Arabic, `Process`, `Dead`)
