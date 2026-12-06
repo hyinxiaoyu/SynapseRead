@@ -1382,6 +1382,7 @@ export function createStudySyncStore(backend: StudyBackend) {
       epochsAtStart?: ReadonlyMap<string, number>,
       seqsAtStart?: ReadonlyMap<string, number>,
       recentOverlappedIds?: ReadonlySet<string>,
+      verifiedStatuses?: ReadonlyMap<string, DocumentSourceStatus>,
     ): Set<string> => {
       const committedIds = new Set<string>();
       set((state) => {
@@ -1438,7 +1439,7 @@ export function createStudySyncStore(backend: StudyBackend) {
           if (!openDocumentIds.includes(document.id)) {
             openDocumentIds = [...openDocumentIds, document.id];
           }
-          documentSourceStatuses[document.id] = {
+          documentSourceStatuses[document.id] = verifiedStatuses?.get(document.id) ?? {
             documentId: document.id,
             state: 'ok',
             currentFileHash: document.fileHash,
@@ -1463,9 +1464,30 @@ export function createStudySyncStore(backend: StudyBackend) {
       });
       for (const id of committedIds) {
         nextDocumentRefreshSeq(id);
+        nextSourceVerifySeq(id);
       }
       if (committedIds.size > 0) persistSession();
       return committedIds;
+    };
+
+    const verifyKnownOpenedDocuments = async (
+      candidates: readonly StudyDocument[],
+      knownIds: ReadonlySet<string>,
+    ): Promise<Map<string, DocumentSourceStatus>> => {
+      const toVerify = candidates.filter(
+        (doc) => knownIds.has(doc.id) && !isDocumentLocked(doc.id),
+      );
+      const verifiedStatuses = new Map<string, DocumentSourceStatus>();
+      if (toVerify.length === 0) return verifiedStatuses;
+      const results = await Promise.all(
+        toVerify.map((doc) => backend.verifyDocumentSource(doc.id).catch(() => null)),
+      );
+      for (const status of results) {
+        if (status) {
+          verifiedStatuses.set(status.documentId, status);
+        }
+      }
+      return verifiedStatuses;
     };
 
     const collectRecentOverlappedIds = (
@@ -1496,31 +1518,42 @@ export function createStudySyncStore(backend: StudyBackend) {
       recentActiveAtStart?: ReadonlyMap<string, number>,
     ) => {
       if (opened.length === 0) return;
-      const hasSeqConflict = opened.some(
-        (doc) =>
-          !isDocumentLocked(doc.id) &&
-          getDocumentLockEpoch(doc.id) === (epochsAtStart.get(doc.id) ?? 0) &&
-          getDocumentRefreshSeq(doc.id) !== (seqsAtStart.get(doc.id) ?? 0),
-      );
+      const knownIds = new Set(get().documents.map((doc) => doc.id));
+      const checkSeqConflict = () =>
+        opened.some(
+          (doc) =>
+            !isDocumentLocked(doc.id) &&
+            getDocumentLockEpoch(doc.id) === (epochsAtStart.get(doc.id) ?? 0) &&
+            getDocumentRefreshSeq(doc.id) !== (seqsAtStart.get(doc.id) ?? 0),
+        );
+      let hasSeqConflict = checkSeqConflict();
       if (!hasSeqConflict) {
-        const overlappedIds = collectRecentOverlappedIds(
-          opened,
-          recentSeqsAtStart,
-          recentActiveAtStart,
-        );
-        const committedIds = applyOpenedDocuments(
-          opened,
-          epochsAtStart,
-          seqsAtStart,
-          overlappedIds,
-        );
-        const toReconcile = [...overlappedIds].filter(
-          (id) => committedIds.has(id) || (!isDocumentLocked(id) && recentNeedsReconcile.has(id)),
-        );
-        if (toReconcile.length > 0) {
-          await reconcileDocumentRecentState(toReconcile);
+        // Re-opening an already-registered path whose bytes changed on disk
+        // returns the existing record with its original hash (#214); verify
+        // known documents before applying so the recovery screen shows directly.
+        const verifiedStatuses = await verifyKnownOpenedDocuments(opened, knownIds);
+        hasSeqConflict = checkSeqConflict();
+        if (!hasSeqConflict) {
+          const overlappedIds = collectRecentOverlappedIds(
+            opened,
+            recentSeqsAtStart,
+            recentActiveAtStart,
+          );
+          const committedIds = applyOpenedDocuments(
+            opened,
+            epochsAtStart,
+            seqsAtStart,
+            overlappedIds,
+            verifiedStatuses,
+          );
+          const toReconcile = [...overlappedIds].filter(
+            (id) => committedIds.has(id) || (!isDocumentLocked(id) && recentNeedsReconcile.has(id)),
+          );
+          if (toReconcile.length > 0) {
+            await reconcileDocumentRecentState(toReconcile);
+          }
+          return;
         }
-        return;
       }
       // Another non-lock open, drop, or refresh completed while this picker or
       // drop was awaiting. Re-read the authoritative DB rows under fresh
@@ -1536,7 +1569,10 @@ export function createStudySyncStore(backend: StudyBackend) {
           reconcileSeqs.set(doc.id, nextDocumentRefreshSeq(doc.id));
         }
       }
-      const allDocuments = await backend.listDocuments();
+      const [allDocuments, verifiedStatuses] = await Promise.all([
+        backend.listDocuments(),
+        verifyKnownOpenedDocuments(opened, knownIds),
+      ]);
       const byId = new Map(allDocuments.map((doc) => [doc.id, doc]));
       const resolved = opened
         .filter(
@@ -1557,6 +1593,7 @@ export function createStudySyncStore(backend: StudyBackend) {
         epochsAtStart,
         reconcileSeqs,
         overlappedIds,
+        verifiedStatuses,
       );
       const toReconcile = [...overlappedIds].filter(
         (id) => committedIds.has(id) || (!isDocumentLocked(id) && recentNeedsReconcile.has(id)),
@@ -1603,8 +1640,25 @@ export function createStudySyncStore(backend: StudyBackend) {
       }
       const recentSeqsAtStart = new Map(recentDocSeq);
       const recentActiveAtStart = new Map(recentActiveOps);
+      const existingPathById = new Map(get().documents.map((doc) => [doc.id, doc.filePath]));
+      const samePathKnownIds = new Set(
+        dropped
+          .filter(
+            (doc) =>
+              !isDocumentLocked(doc.id) &&
+              knownIds.has(doc.id) &&
+              existingPathById.get(doc.id) === doc.filePath,
+          )
+          .map((doc) => doc.id),
+      );
       void guarded(async () => {
-        const allDocuments = await backend.listDocuments();
+        const [allDocuments, verifiedStatuses] =
+          samePathKnownIds.size > 0
+            ? await Promise.all([
+                backend.listDocuments(),
+                verifyKnownOpenedDocuments(dropped, samePathKnownIds),
+              ])
+            : [await backend.listDocuments(), undefined];
         const byId = new Map(allDocuments.map((doc) => [doc.id, doc]));
         const resolved = dropped
           .filter(
@@ -1625,7 +1679,13 @@ export function createStudySyncStore(backend: StudyBackend) {
           epochsAtStart,
           seqsAtStart,
           overlappedIds,
+          verifiedStatuses,
         );
+        for (const id of committedIds) {
+          if (knownIds.has(id) && !verifiedStatuses?.has(id)) {
+            void checkDocumentSource(id);
+          }
+        }
         const toReconcile = [...overlappedIds].filter(
           (id) => committedIds.has(id) || (!isDocumentLocked(id) && recentNeedsReconcile.has(id)),
         );
@@ -2119,6 +2179,7 @@ export function createStudySyncStore(backend: StudyBackend) {
             if (!result) return;
             relinked = result;
             nextDocumentRefreshSeq(documentId);
+            nextSourceVerifySeq(documentId);
             nextDocumentTitleSeq(documentId);
             if (result.contentChanged) {
               documentContentEpochs.set(
@@ -2128,21 +2189,61 @@ export function createStudySyncStore(backend: StudyBackend) {
             }
             const applyRecentDirectly = op.isUncontested();
             if (!applyRecentDirectly) op.markOverlapIfNeeded();
+            const removedId = result.removedDocumentId ?? null;
+            let sessionChanged = false;
             set((state) => {
-              const nextVerifications = result.contentChanged
-                ? (() => {
-                    const copy = { ...state.anchorVerificationByDocumentId };
-                    delete copy[documentId];
-                    return copy;
-                  })()
-                : state.anchorVerificationByDocumentId;
+              const nextVerifications = { ...state.anchorVerificationByDocumentId };
+              if (result.contentChanged) {
+                delete nextVerifications[documentId];
+              }
+              if (removedId !== null) {
+                delete nextVerifications[removedId];
+              }
+              const nextSourceStatuses: Record<string, DocumentSourceStatus> = {
+                ...state.documentSourceStatuses,
+                [documentId]: {
+                  documentId,
+                  state: 'ok',
+                  currentFileHash: result.document.fileHash,
+                  fileSizeBytes: null,
+                },
+              };
+              const nextRelinkedNonces: Record<string, number> = {
+                ...state.relinkedNonceByDocumentId,
+                [documentId]: (state.relinkedNonceByDocumentId[documentId] ?? 0) + 1,
+              };
+              const nextPdfLayouts = { ...state.pdfLayouts };
+              let nextOpenDocumentIds = state.openDocumentIds;
+              let nextClosedDocumentIds = state.closedDocumentIds;
+              let nextActiveDocumentId = state.activeDocumentId;
+              if (removedId !== null) {
+                delete nextSourceStatuses[removedId];
+                delete nextRelinkedNonces[removedId];
+                delete nextPdfLayouts[removedId];
+                nextOpenDocumentIds = state.openDocumentIds.filter((id) => id !== removedId);
+                nextClosedDocumentIds = state.closedDocumentIds.filter((id) => id !== removedId);
+                if (nextActiveDocumentId === removedId) {
+                  nextActiveDocumentId = nextOpenDocumentIds.includes(documentId)
+                    ? documentId
+                    : (nextOpenDocumentIds.at(-1) ?? null);
+                }
+                sessionChanged =
+                  nextOpenDocumentIds.length !== state.openDocumentIds.length ||
+                  nextActiveDocumentId !== state.activeDocumentId;
+              }
               return {
-                documents: state.documents.map((doc) => {
-                  if (doc.id !== documentId) return doc;
-                  return applyRecentDirectly
-                    ? result.document
-                    : { ...result.document, ...pickRecentFields(doc) };
-                }),
+                documents: state.documents
+                  .filter((doc) => doc.id !== removedId)
+                  .map((doc) => {
+                    if (doc.id !== documentId) return doc;
+                    return applyRecentDirectly
+                      ? result.document
+                      : { ...result.document, ...pickRecentFields(doc) };
+                  }),
+                openDocumentIds: nextOpenDocumentIds,
+                closedDocumentIds: nextClosedDocumentIds,
+                activeDocumentId: nextActiveDocumentId,
+                pdfLayouts: nextPdfLayouts,
                 ...(result.contentChanged
                   ? {
                       annotations: state.annotations.map((ann) =>
@@ -2166,23 +2267,19 @@ export function createStudySyncStore(backend: StudyBackend) {
                       ),
                       anchorVerificationByDocumentId: nextVerifications,
                     }
-                  : {}),
-                documentSourceStatuses: {
-                  ...state.documentSourceStatuses,
-                  [documentId]: {
-                    documentId,
-                    state: 'ok',
-                    currentFileHash: result.document.fileHash,
-                    fileSizeBytes: null,
-                  },
-                },
-                relinkedNonceByDocumentId: {
-                  ...state.relinkedNonceByDocumentId,
-                  [documentId]: (state.relinkedNonceByDocumentId[documentId] ?? 0) + 1,
-                },
-                selection: state.selection?.documentId === documentId ? null : state.selection,
+                  : removedId !== null
+                    ? { anchorVerificationByDocumentId: nextVerifications }
+                    : {}),
+                documentSourceStatuses: nextSourceStatuses,
+                relinkedNonceByDocumentId: nextRelinkedNonces,
+                selection:
+                  state.selection?.documentId === documentId ||
+                  (removedId !== null && state.selection?.documentId === removedId)
+                    ? null
+                    : state.selection,
               };
             });
+            if (sessionChanged) persistSession();
           });
         } finally {
           await op.finish();

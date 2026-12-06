@@ -7919,4 +7919,68 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
       }
     });
   });
+
+  describe('reopening edited files and empty-duplicate relink recovery (#214)', () => {
+    it('reopens an edited-in-place file directly on the changed recovery state via Open and drop, and drops removed empty duplicates on relink', async () => {
+      let notesBytes = new TextEncoder().encode('original notes line');
+      const customBackend = createMemoryBackend({
+        library: {
+          '/docs/notes.md': async () => notesBytes,
+          '/docs/empty-dup.md': new TextEncoder().encode('version three'),
+        },
+      });
+      const customStore = createStudySyncStore(customBackend);
+      await customStore.getState().initialize();
+
+      // Open `/docs/notes.md` and `/docs/empty-dup.md`.
+      await customStore.getState().openDocument();
+      const notesId = customStore.getState().activeDocumentId as string;
+      const originalHash = customStore.getState().documents.find((d) => d.id === notesId)!.fileHash;
+      await customStore.getState().openDocument();
+      const emptyDupId = customStore.getState().activeDocumentId as string;
+
+      // Add a highlight on notes so it has user records.
+      customStore.getState().setSelection({
+        documentId: notesId,
+        anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 8, lineIndex: 0 },
+        text: 'original',
+        imagePng: null,
+        sourceFileHash: originalHash,
+      });
+      await customStore.getState().createAnnotationFromSelection();
+      expect(customStore.getState().annotations).toHaveLength(1);
+
+      // Edit `/docs/notes.md` in place and reopen it via Open (picker wraps back to notes.md).
+      notesBytes = new TextEncoder().encode('edited notes line v2');
+      await customStore.getState().openDocument();
+
+      expect(customStore.getState().documents).toHaveLength(2);
+      expect(customStore.getState().activeDocumentId).toBe(notesId);
+      expect(customStore.getState().documentSourceStatuses[notesId]?.state).toBe('changed');
+      expect(customStore.getState().documents.find((d) => d.id === notesId)?.fileHash).toBe(
+        originalHash,
+      );
+
+      // Dropping an edited copy of an already-dropped file also opens directly on `changed`.
+      const fileV1 = new File(['drop alpha'], 'dropped-notes.md', { type: 'text/markdown' });
+      await customStore.getState().dropFiles([fileV1]);
+      const droppedId = customStore.getState().activeDocumentId as string;
+      const fileV2 = new File(['drop beta edited'], 'dropped-notes.md', {
+        type: 'text/markdown',
+      });
+      await customStore.getState().dropFiles([fileV2]);
+      expect(customStore.getState().activeDocumentId).toBe(droppedId);
+      expect(customStore.getState().documentSourceStatuses[droppedId]?.state).toBe('changed');
+      expect(customStore.getState().documents).toHaveLength(3);
+
+      // Relinking `notesId` to bytes matching `emptyDupId` removes `emptyDupId` from the store & open tabs.
+      notesBytes = new TextEncoder().encode('version three');
+      const relinked = await customStore.getState().relinkDocument(notesId, true);
+      expect(relinked?.removedDocumentId).toBe(emptyDupId);
+      expect(customStore.getState().documents.some((d) => d.id === emptyDupId)).toBe(false);
+      expect(customStore.getState().openDocumentIds).not.toContain(emptyDupId);
+      expect(customStore.getState().documentSourceStatuses[notesId]?.state).toBe('ok');
+      expect(customStore.getState().annotations).toHaveLength(1);
+    });
+  });
 });

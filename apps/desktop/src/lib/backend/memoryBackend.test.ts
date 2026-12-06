@@ -1958,4 +1958,70 @@ describe('memory backend card delete and restore', () => {
     await backend.deleteCard(peer.card.id);
     await expect(backend.restoreEdge(replacement.id)).rejects.toMatchObject({ code: 'not_found' });
   });
+
+  it('reuses a registered document with its original hash when edited in place and handles relink collisions (#214)', async () => {
+    let notesBytes = new TextEncoder().encode('original notes');
+    const backend = createMemoryBackend({
+      library: {
+        '/docs/notes.md': async () => notesBytes,
+        '/docs/empty-dup.md': new TextEncoder().encode('version three'),
+        '/docs/annotated-dup.md': new TextEncoder().encode('version four'),
+      },
+    });
+    const nb = await backend.createNotebook('Study');
+    const original = (await backend.pickDocument())!;
+    const highlight = await backend.createAnnotation({
+      documentId: original.id,
+      notebookId: nb.id,
+      anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 8, lineIndex: 0 },
+      excerptText: 'original',
+      excerptImagePng: null,
+      note: null,
+      color: '#fde047',
+      style: 'highlight',
+    });
+
+    // Register the two other files so the picker wraps around back to `/docs/notes.md`.
+    const emptyDup = (await backend.pickDocument())!;
+    const annotatedDup = (await backend.pickDocument())!;
+    await backend.createAnnotation({
+      documentId: annotatedDup.id,
+      notebookId: nb.id,
+      anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 7, lineIndex: 0 },
+      excerptText: 'version',
+      excerptImagePng: null,
+      note: null,
+      color: '#fde047',
+      style: 'highlight',
+    });
+
+    // Edit `/docs/notes.md` in place and open it again via pickDocument.
+    notesBytes = new TextEncoder().encode('edited notes v2');
+    const reopened = (await backend.pickDocument())!;
+    expect(reopened.id).toBe(original.id);
+    expect(reopened.fileHash).toBe(original.fileHash);
+    expect(await backend.listDocuments()).toHaveLength(3);
+    expect((await backend.verifyDocumentSource(original.id)).state).toBe('changed');
+
+    // Confirming in place keeps the highlight and updates the hash.
+    const confirmed = (await backend.relinkDocument(original.id, true))!;
+    expect(confirmed.contentChanged).toBe(true);
+    expect(confirmed.removedDocumentId).toBeUndefined();
+    expect((await backend.loadNotebookGraph(nb.id)).annotations[0]?.id).toBe(highlight.id);
+
+    // Colliding with an empty duplicate removes it atomically and returns removedDocumentId.
+    notesBytes = new TextEncoder().encode('version three');
+    const recovered = (await backend.relinkDocument(original.id, true))!;
+    expect(recovered.document.id).toBe(original.id);
+    expect(recovered.removedDocumentId).toBe(emptyDup.id);
+    expect((await backend.listDocuments()).map((d) => d.id)).not.toContain(emptyDup.id);
+
+    // Colliding with a duplicate that holds its own records is rejected and names the entry.
+    notesBytes = new TextEncoder().encode('version four');
+    await expect(backend.relinkDocument(original.id, true)).rejects.toMatchObject({
+      code: 'invalid_graph',
+      message: expect.stringContaining('annotated-dup'),
+    });
+    expect((await backend.listDocuments()).map((d) => d.id)).toContain(annotatedDup.id);
+  });
 });

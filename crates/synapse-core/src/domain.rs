@@ -315,6 +315,9 @@ pub struct RelinkDocumentResult {
     pub document: Document,
     pub content_changed: bool,
     pub previous_file_hash: String,
+    /// Id of an empty duplicate document removed in the same transaction (#214).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed_document_id: Option<String>,
 }
 
 /// A single dropped path that could not be opened (#130).

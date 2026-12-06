@@ -464,17 +464,52 @@ export function createMemoryBackendWithPreview({
     }
   };
 
+  const documentHasUserRecords = (documentId: string): boolean => {
+    for (const annotation of annotations.values()) {
+      if (annotation.documentId === documentId) return true;
+    }
+    for (const entry of deletedAnnotations.values()) {
+      if (entry.annotation.documentId === documentId) return true;
+    }
+    for (const bookmark of bookmarks.values()) {
+      if (bookmark.documentId === documentId) return true;
+    }
+    for (const bookmark of deletedBookmarks.values()) {
+      if (bookmark.documentId === documentId) return true;
+    }
+    return false;
+  };
+
   const registerDocument = async (path: string): Promise<StudyDocument> => {
     const { title, format } = parseExtensionFormat(path);
     const fileHash = await resolveHash(path);
-    const existing = [...documents.values()].find(
-      (document) => document.fileHash === fileHash || document.filePath === path,
-    );
-    if (existing) {
+    // 1. Same content hash: reuse the existing document and track moves/renames.
+    const byHash = [...documents.values()].find((document) => document.fileHash === fileHash);
+    if (byHash) {
       const touched: StudyDocument = {
-        ...existing,
+        ...byHash,
         filePath: path,
-        fileHash,
+        lastOpenedAt: monotonicNow(),
+        hiddenFromRecentAt: null,
+      };
+      documents.set(touched.id, touched);
+      return touched;
+    }
+    // 2. Same path with changed bytes (#214): reuse the existing document and
+    // keep its stored `fileHash` so source verification reports `changed`.
+    const byPathCandidates = [...documents.values()]
+      .filter((document) => document.filePath === path && document.format === format)
+      .sort((a, b) => {
+        const aHas = documentHasUserRecords(a.id) ? 1 : 0;
+        const bHas = documentHasUserRecords(b.id) ? 1 : 0;
+        if (aHas !== bHas) return bHas - aHas;
+        const createdCmp = a.createdAt.localeCompare(b.createdAt);
+        return createdCmp !== 0 ? createdCmp : a.id.localeCompare(b.id);
+      });
+    const byPath = byPathCandidates[0];
+    if (byPath) {
+      const touched: StudyDocument = {
+        ...byPath,
         lastOpenedAt: monotonicNow(),
         hiddenFromRecentAt: null,
       };
@@ -713,17 +748,24 @@ export function createMemoryBackendWithPreview({
       const collision = [...documents.values()].find(
         (doc) => doc.id !== documentId && doc.fileHash === newHash,
       );
+      let removedDocumentId: string | null = null;
       if (collision) {
-        throw fail(
-          'invalid_graph',
-          'that file is already registered as another document in your library',
-        );
+        if (documentHasUserRecords(collision.id)) {
+          const entryName = collision.displayTitle?.trim() || collision.title;
+          throw fail(
+            'invalid_graph',
+            `that file is already registered as "${entryName}" in your library with its own highlights, bookmarks, or cards`,
+          );
+        }
+        documents.delete(collision.id);
+        pdfLayouts.delete(collision.id);
+        removedDocumentId = collision.id;
       }
 
       const contentChanged = newHash !== existing.fileHash;
       const updated: StudyDocument = {
         ...existing,
-        title,
+        title: targetPath === existing.filePath ? existing.title : title,
         filePath: targetPath,
         fileHash: newHash,
         lastCursorAnchor: contentChanged ? null : existing.lastCursorAnchor,
@@ -753,6 +795,7 @@ export function createMemoryBackendWithPreview({
         document: updated,
         contentChanged,
         previousFileHash: existing.fileHash,
+        ...(removedDocumentId !== null ? { removedDocumentId } : {}),
       };
     },
 

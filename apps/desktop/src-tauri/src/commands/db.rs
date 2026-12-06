@@ -18,7 +18,7 @@ use synapse_core::export::sanitize_export_filename;
 use tauri::{AppHandle, Manager, Runtime, State};
 use tauri_plugin_dialog::DialogExt;
 
-use crate::access::{register_and_grant, relink_and_grant};
+use crate::access::{register_and_grant, relink_and_grant, relink_and_grant_with_hasher};
 use crate::error::{IpcError, IpcResult};
 use crate::state::AppState;
 
@@ -374,7 +374,8 @@ pub async fn relink_document<R: Runtime>(
             .state::<AppState>()
             .database()?
             .get_document(&document_id)?;
-        let path = if confirm_in_place.unwrap_or(false) {
+        let in_place = confirm_in_place.unwrap_or(false);
+        let path = if in_place {
             PathBuf::from(&existing.file_path)
         } else {
             let picked = app
@@ -389,7 +390,12 @@ pub async fn relink_document<R: Runtime>(
                 .into_path()
                 .map_err(|error| IpcError::internal(error.to_string()))?
         };
-        relink_and_grant(&app, &document_id, &path).map(Some)
+        if in_place && path.extension().is_none() {
+            relink_and_grant_with_hasher(&app, &document_id, &path, |_format, p| hash_file(p))
+                .map(Some)
+        } else {
+            relink_and_grant(&app, &document_id, &path).map(Some)
+        }
     })
     .await
     .map_err(|error| IpcError::internal(error.to_string()))?

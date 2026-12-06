@@ -1365,11 +1365,23 @@ export async function pdfRotatedNavigationFlow(page, server) {
     return null;
   });
 
+  const reopenUpdatedPdf = async () => {
+    await page.openUntil(
+      `document.querySelector('[data-testid="source-recovery-dialog"]')?.checkVisibility({ visibilityProperty: true })`,
+      'changed-file recovery dialog for overridden sample.pdf',
+    );
+    await page.clickButton('Use updated file');
+    await page.waitFor(
+      `${viewer}?.checkVisibility({ visibilityProperty: true })`,
+      'updated PDF viewer',
+    );
+  };
+
   // Reopen sample.pdf with our mixed-size PDF bytes, configure Two pages + Actual size + 180°
   // while the toolbar is wide, then narrow the viewport to 800x860 (~800x768 PDF pane) so 220px
   // fits vertically (maxScrollTop=0) while 1100px overflows vertically and both spreads (892px,
   // 850px) overflow horizontally.
-  await openPdf(page);
+  await reopenUpdatedPdf();
   await page.hideSidebar();
   await page.waitFor(
     `[...document.querySelectorAll(${JSON.stringify(TEXT)})].some((e) => e.textContent.includes('Short spread left'))`,
@@ -1454,7 +1466,7 @@ export async function pdfRotatedNavigationFlow(page, server) {
   });
 
   await page.setViewport(1440, 900);
-  await openPdf(page);
+  await reopenUpdatedPdf();
   await page.hideSidebar();
   await page.waitFor(
     `[...document.querySelectorAll(${JSON.stringify(TEXT)})].some((e) => e.textContent.includes('Narrow page 1'))`,

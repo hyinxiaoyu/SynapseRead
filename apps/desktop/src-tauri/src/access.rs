@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use synapse_core::CoreResult;
-use synapse_core::db::{hash_document_for_registration, hash_document_for_relink};
+use synapse_core::db::{
+    canonicalize_if_symlink, hash_document_for_registration, hash_document_for_relink,
+};
 use synapse_core::domain::{
     Document, DocumentFormat, DroppedDocumentError, DroppedDocumentsPayload, RelinkDocumentResult,
 };
@@ -21,13 +23,22 @@ use crate::state::AppState;
 pub const DOCUMENTS_DROPPED_EVENT: &str = "synapse://documents-dropped";
 
 /// Allows exactly these documents' files. `allow_file` escapes glob characters,
-/// so a file named `[a]*.pdf` grants only itself.
+/// so a file named `[a]*.pdf` grants only itself. Any symlink path also grants
+/// its canonical target so Tauri's asset protocol never hits `read_link` on a
+/// relative symlink (#227).
 pub fn grant_documents<R: Runtime>(app: &impl Manager<R>, documents: &[Document]) -> IpcResult<()> {
     let scope = app.asset_protocol_scope();
     for document in documents {
+        let stored = Path::new(&document.file_path);
         scope
-            .allow_file(&document.file_path)
+            .allow_file(stored)
             .map_err(|error| IpcError::internal(error.to_string()))?;
+        let canonical = canonicalize_if_symlink(stored);
+        if canonical != stored {
+            scope
+                .allow_file(&canonical)
+                .map_err(|error| IpcError::internal(error.to_string()))?;
+        }
     }
     Ok(())
 }
@@ -37,6 +48,9 @@ pub fn grant_documents<R: Runtime>(app: &impl Manager<R>, documents: &[Document]
 /// launches, so this runs at every startup.
 pub fn grant_all<R: Runtime>(app: &impl Manager<R>, state: &AppState) -> IpcResult<()> {
     let database = state.database()?;
+    // Heal any already-registered symlink rows from earlier versions (#227)
+    // before granting scopes and before the webview reads `list_documents`.
+    database.normalize_symlink_document_paths()?;
     grant_documents(app, &database.list_documents()?)?;
     if let Some(captures) = database.captures_directory() {
         // Not recursive, and the glob skips dotfiles such as in-progress writes.

@@ -93,6 +93,8 @@ export interface RelinkDocumentResult {
   document: StudyDocument;
   contentChanged: boolean;
   previousFileHash: string;
+  /** Id of an empty duplicate document removed in the same transaction (#214). */
+  removedDocumentId?: string | null;
 }
 
 /** A single dropped path that could not be opened (#130). */

@@ -287,6 +287,30 @@ impl Database {
         Ok(Some(get_document_in_conn(&self.conn, document_id)?))
     }
 
+    /// Resolves any already-registered symlink `documents.file_path` rows to
+    /// their canonical targets on disk when those targets exist as regular
+    /// files (#227), preserving each row's `title` and `file_hash`.
+    pub fn normalize_symlink_document_paths(&self) -> CoreResult<usize> {
+        let mut statement = self.conn.prepare("SELECT id, file_path FROM documents")?;
+        let rows: Vec<(String, String)> = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut updated = 0usize;
+        for (id, stored_path) in rows {
+            let stored = Path::new(&stored_path);
+            let canonical = canonicalize_if_symlink(stored);
+            if canonical != stored && is_existing_regular_file(&canonical) {
+                let canonical_str = canonical.to_string_lossy();
+                self.conn.execute(
+                    "UPDATE documents SET file_path = ?2 WHERE id = ?1",
+                    params![id, canonical_str],
+                )?;
+                updated += 1;
+            }
+        }
+        Ok(updated)
+    }
+
     pub fn list_documents(&self) -> CoreResult<Vec<Document>> {
         let mut statement = self
             .conn
@@ -480,7 +504,14 @@ impl Database {
         new_path: &Path,
     ) -> CoreResult<RelinkDocumentResult> {
         let existing = self.get_document(document_id)?;
-        let new_hash = hash_document_for_relink(existing.format, new_path)?;
+        let resolved_new_path = canonicalize_if_symlink(new_path);
+        let new_hash = if resolved_new_path == Path::new(&existing.file_path)
+            && new_path.extension().is_none()
+        {
+            hash_file(new_path)?
+        } else {
+            hash_document_for_relink(existing.format, new_path)?
+        };
         let _publish_lease = self.acquire_publish_shared_lock()?;
         ensure_existing_regular_file(new_path)?;
         let tx = self.conn.transaction()?;
@@ -2355,6 +2386,44 @@ impl Database {
     }
 }
 
+#[cfg(windows)]
+fn strip_verbatim_disk_prefix(path: PathBuf) -> PathBuf {
+    use std::path::{Component, Prefix};
+    let is_verbatim_disk = matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::VerbatimDisk(..))
+    );
+    if is_verbatim_disk
+        && let Some(stripped) = path.to_str().and_then(|text| text.strip_prefix(r"\\?\"))
+        && Path::new(stripped).exists()
+    {
+        return PathBuf::from(stripped);
+    }
+    path
+}
+
+#[cfg(not(windows))]
+fn strip_verbatim_disk_prefix(path: PathBuf) -> PathBuf {
+    path
+}
+
+/// Resolves a symlink path (relative, absolute, or chained) to its canonical
+/// target path so Tauri's asset protocol scope never hits `read_link` on a
+/// relative symlink (#227). Non-symlink paths are returned unchanged so
+/// platform directory aliases (such as macOS `/var` -> `/private/var`) do not
+/// rewrite ordinary paths.
+pub fn canonicalize_if_symlink(path: &Path) -> PathBuf {
+    let is_symlink =
+        std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink());
+    if !is_symlink {
+        return path.to_path_buf();
+    }
+    match std::fs::canonicalize(path) {
+        Ok(canonical) => strip_verbatim_disk_prefix(canonical),
+        Err(_) => path.to_path_buf(),
+    }
+}
+
 /// Validates `path`'s extension and hashes its bytes without touching the
 /// database, so callers can run file I/O outside any database lock.
 pub fn hash_document_for_registration(path: &Path) -> CoreResult<String> {
@@ -2449,18 +2518,120 @@ fn get_document_in_conn(conn: &Connection, document_id: &str) -> CoreResult<Docu
     .ok_or_else(|| not_found("document", document_id))
 }
 
+fn document_has_user_records(conn: &Connection, document_id: &str) -> CoreResult<bool> {
+    let has_records: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM annotations WHERE document_id = ?1)
+             OR EXISTS (SELECT 1 FROM bookmarks WHERE document_id = ?1)",
+        [document_id],
+        |row| row.get(0),
+    )?;
+    Ok(has_records)
+}
+
+fn find_document_by_path_for_registration(
+    conn: &Connection,
+    path: &Path,
+    format: DocumentFormat,
+) -> CoreResult<Option<Document>> {
+    let file_path = path.to_string_lossy();
+    let exact_id: Option<String> = conn
+        .query_row(
+            "SELECT d.id
+             FROM documents d
+             WHERE d.file_path = ?1 AND d.format = ?2
+             ORDER BY
+                 (EXISTS (SELECT 1 FROM annotations a WHERE a.document_id = d.id)
+                  OR EXISTS (SELECT 1 FROM bookmarks b WHERE b.document_id = d.id)) DESC,
+                 d.created_at ASC,
+                 d.id ASC
+             LIMIT 1",
+            params![file_path, format.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(id) = exact_id {
+        return get_document_in_conn(conn, &id).map(Some);
+    }
+
+    // Fallback: match when an existing document of the same format resolves to
+    // the same canonical file on disk (e.g. symlink vs direct path, or macOS
+    // `/var` vs `/private/var`).
+    let Ok(canonical_target) = std::fs::canonicalize(path) else {
+        return Ok(None);
+    };
+    let mut stmt = conn.prepare(
+        "SELECT d.id, d.file_path
+         FROM documents d
+         WHERE d.format = ?1
+         ORDER BY
+             (EXISTS (SELECT 1 FROM annotations a WHERE a.document_id = d.id)
+              OR EXISTS (SELECT 1 FROM bookmarks b WHERE b.document_id = d.id)) DESC,
+             d.created_at ASC,
+             d.id ASC",
+    )?;
+    let rows = stmt.query_map([format.as_str()], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (id, existing_path) = row?;
+        if std::fs::canonicalize(&existing_path)
+            .is_ok_and(|existing_canonical| existing_canonical == canonical_target)
+        {
+            return get_document_in_conn(conn, &id).map(Some);
+        }
+    }
+    Ok(None)
+}
+
 fn upsert_document_with_hash(
     conn: &Connection,
     path: &Path,
     file_hash: &str,
 ) -> CoreResult<Document> {
     let format = document_format_for_path(path)?;
-    let file_path = path.to_string_lossy();
+    let resolved_path = canonicalize_if_symlink(path);
+    let file_path = resolved_path.to_string_lossy();
     let title = path
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_else(|| file_path.clone().into_owned());
 
+    // 1. Same content hash: reuse the existing document and track moves/renames.
+    if let Some(existing_id) = conn
+        .query_row(
+            "SELECT id FROM documents WHERE file_hash = ?1",
+            [file_hash],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        conn.execute(
+            "UPDATE documents
+             SET file_path = ?2,
+                 last_opened_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                 hidden_from_recent_at = NULL
+             WHERE id = ?1",
+            params![existing_id, file_path],
+        )?;
+        return get_document_in_conn(conn, &existing_id);
+    }
+
+    // 2. Same path with changed bytes (#214): reuse the existing document and
+    // keep its stored `file_hash` so source verification reports `Changed` and
+    // shows the recovery screen instead of creating an empty duplicate.
+    if let Some(existing) = find_document_by_path_for_registration(conn, &resolved_path, format)? {
+        conn.execute(
+            "UPDATE documents
+             SET file_path = ?2,
+                 last_opened_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                 hidden_from_recent_at = NULL
+             WHERE id = ?1",
+            params![existing.id, file_path],
+        )?;
+        return get_document_in_conn(conn, &existing.id);
+    }
+
+    // 3. Brand-new document (ON CONFLICT remains race-safe across connections).
     conn.execute(
         "INSERT INTO documents (id, title, file_path, file_hash, format, encoding, last_opened_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
@@ -2631,27 +2802,48 @@ fn relink_document_in_conn(
     new_hash: &str,
 ) -> CoreResult<RelinkDocumentResult> {
     let existing = get_document_in_conn(tx, document_id)?;
-    let _format = validate_relink_format(existing.format, new_path)?;
+    let resolved_path = canonicalize_if_symlink(new_path);
+    let same_file_in_place = resolved_path == Path::new(&existing.file_path);
+    if !(same_file_in_place && new_path.extension().is_none()) {
+        let _format = validate_relink_format(existing.format, new_path)?;
+    }
 
-    let duplicate_id: Option<String> = tx
+    let duplicate: Option<Document> = tx
         .query_row(
-            "SELECT id FROM documents WHERE file_hash = ?1 AND id != ?2",
+            &format!("{DOCUMENT_SELECT} WHERE file_hash = ?1 AND id != ?2"),
             params![new_hash, document_id],
-            |row| row.get(0),
+            map_document,
         )
         .optional()?;
-    if duplicate_id.is_some() {
-        return Err(CoreError::InvalidGraph(
-            "that file is already registered as another document in your library".to_owned(),
-        ));
+    let mut removed_document_id = None;
+    if let Some(duplicate) = duplicate {
+        // Libraries that already hold an empty duplicate (#214) can recover
+        // cleanly by removing that empty row in the same transaction; never
+        // delete a duplicate that holds its own highlights, bookmarks, or cards.
+        if document_has_user_records(tx, &duplicate.id)? {
+            let entry_name = duplicate
+                .display_title
+                .as_deref()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or(&duplicate.title);
+            return Err(CoreError::InvalidGraph(format!(
+                "that file is already registered as \"{entry_name}\" in your library with its own highlights, bookmarks, or cards"
+            )));
+        }
+        tx.execute("DELETE FROM documents WHERE id = ?1", [&duplicate.id])?;
+        removed_document_id = Some(duplicate.id);
     }
 
     let content_changed = new_hash != existing.file_hash;
-    let file_path = new_path.to_string_lossy();
-    let title = new_path
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .unwrap_or_else(|| file_path.clone().into_owned());
+    let file_path = resolved_path.to_string_lossy();
+    let title = if same_file_in_place {
+        existing.title.clone()
+    } else {
+        new_path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| file_path.clone().into_owned())
+    };
 
     if content_changed {
         tx.execute(
@@ -2689,6 +2881,7 @@ fn relink_document_in_conn(
         document: get_document_in_conn(tx, document_id)?,
         content_changed,
         previous_file_hash: existing.file_hash,
+        removed_document_id,
     })
 }
 
@@ -5928,7 +6121,14 @@ mod tests {
 
         let other_txt = dir.path().join("other.txt");
         std::fs::write(&other_txt, "distinct other document").unwrap();
-        let _other_doc = db.register_document(&other_txt).unwrap();
+        let other_doc = db.register_document(&other_txt).unwrap();
+        db.create_bookmark(&CreateBookmarkInput {
+            document_id: other_doc.id.clone(),
+            anchor: txt_anchor(),
+            label: Some("Keep me".to_owned()),
+            expected_file_hash: None,
+        })
+        .unwrap();
         assert!(matches!(
             db.relink_document(&doc.id, &other_txt),
             Err(CoreError::InvalidGraph(_))
@@ -6187,11 +6387,18 @@ mod tests {
         assert_eq!(first.file_hash, first_hash);
 
         // Compute hash for `replacement_path` outside the DB, then simulate another
-        // registration winning the race with the same content before commit.
+        // registration winning the race with the same content (and its own record) before commit.
         let replacement_hash = hash_document_for_relink(first.format, &replacement_path).unwrap();
-        let _raced = db
+        let raced = db
             .register_document_with_hash(&replacement_path, &replacement_hash)
             .unwrap();
+        db.create_bookmark(&CreateBookmarkInput {
+            document_id: raced.id.clone(),
+            anchor: txt_anchor(),
+            label: Some("Protected".to_owned()),
+            expected_file_hash: None,
+        })
+        .unwrap();
 
         assert!(matches!(
             db.relink_document_with_hash(&first.id, &replacement_path, &replacement_hash),
@@ -8226,5 +8433,277 @@ mod tests {
             None
         );
         assert_eq!(db.list_bookmarks().unwrap()[0].source_file_hash, None);
+    }
+
+    /// Issue #214: re-registering a known path whose bytes changed in place must
+    /// return the existing document with its stored hash intact (no duplicate),
+    /// so source verification reports `Changed` and `relink_document` preserves
+    /// all annotations, bookmarks, and cards.
+    #[test]
+    fn registering_known_path_with_changed_bytes_reuses_document_and_preserves_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("reopen-edited.sqlite3")).unwrap();
+        let notes = dir.path().join("notes.md");
+        std::fs::write(&notes, "# Lecture 1\n\nOriginal paragraph.\n").unwrap();
+
+        let original = db.register_document(&notes).unwrap();
+        let notebook = db.create_notebook("Study").unwrap();
+        let excerpt = db
+            .create_excerpt(&excerpt_input(&original.id, &notebook.id, None))
+            .unwrap();
+        let bookmark = db
+            .create_bookmark(&CreateBookmarkInput {
+                document_id: original.id.clone(),
+                anchor: txt_anchor(),
+                label: Some("Line 1".to_owned()),
+                expected_file_hash: Some(original.file_hash.clone()),
+            })
+            .unwrap();
+
+        // Edit the file in place (same path, new bytes).
+        std::fs::write(
+            &notes,
+            "# Lecture 1\n\nEdited paragraph with extra notes.\n",
+        )
+        .unwrap();
+
+        let reopened = db.register_document(&notes).unwrap();
+        assert_eq!(reopened.id, original.id);
+        assert_eq!(
+            reopened.file_hash, original.file_hash,
+            "stored hash must stay unchanged so source verification shows the recovery screen"
+        );
+        assert_eq!(db.list_documents().unwrap().len(), 1);
+
+        let status = db.verify_document_source(&original.id).unwrap();
+        assert_eq!(status.state, DocumentSourceState::Changed);
+
+        // Confirming in-place relink updates the hash and keeps all user records.
+        let relinked = db.relink_document(&original.id, &notes).unwrap();
+        assert!(relinked.content_changed);
+        assert_eq!(relinked.removed_document_id, None);
+        assert_eq!(relinked.previous_file_hash, original.file_hash);
+        assert_eq!(
+            Some(relinked.document.file_hash.as_str()),
+            status.current_file_hash.as_deref()
+        );
+        let graph = db.load_notebook_graph(&notebook.id).unwrap();
+        assert_eq!(graph.annotations.len(), 1);
+        assert_eq!(graph.annotations[0].id, excerpt.annotation.id);
+        assert_eq!(graph.cards.len(), 1);
+        assert_eq!(db.list_bookmarks().unwrap()[0].id, bookmark.id);
+    }
+
+    /// Issue #214: when a library already has a colliding document on relink,
+    /// an empty duplicate (no highlights, bookmarks, or cards) is removed in the
+    /// same transaction, whereas a duplicate holding any records (including
+    /// soft-deleted undoable rows) is never removed and reports which entry
+    /// holds the file.
+    #[test]
+    fn relink_collision_removes_empty_duplicate_and_rejects_duplicate_with_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("relink-collision.sqlite3")).unwrap();
+        let notes = dir.path().join("notes.md");
+        std::fs::write(&notes, "version one").unwrap();
+
+        let original = db.register_document(&notes).unwrap();
+        let notebook = db.create_notebook("Study").unwrap();
+        let excerpt = db
+            .create_excerpt(&excerpt_input(&original.id, &notebook.id, None))
+            .unwrap();
+
+        // 1. Seed a pre-fix empty duplicate at the same path holding v2's hash.
+        std::fs::write(&notes, "version two").unwrap();
+        let hash_v2 = hash_file(&notes).unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO documents (id, title, file_path, file_hash, format, encoding)
+                 VALUES ('empty-dup', 'notes', ?1, ?2, 'txt', 'utf-8')",
+                params![notes.to_string_lossy(), hash_v2],
+            )
+            .unwrap();
+        assert_eq!(db.list_documents().unwrap().len(), 2);
+
+        // Registering again prefers the annotated original over the empty duplicate.
+        let picked = db.register_document(&notes).unwrap();
+        assert_eq!(picked.id, "empty-dup"); // exact hash match still finds hash_v2
+
+        // "Use updated file" on the original removes the empty duplicate atomically.
+        let relinked = db.relink_document(&original.id, &notes).unwrap();
+        assert!(relinked.content_changed);
+        assert_eq!(relinked.document.id, original.id);
+        assert_eq!(relinked.document.file_hash, hash_v2);
+        assert_eq!(relinked.removed_document_id.as_deref(), Some("empty-dup"));
+        assert_eq!(db.list_documents().unwrap().len(), 1);
+        assert_eq!(
+            db.load_notebook_graph(&notebook.id).unwrap().annotations[0].id,
+            excerpt.annotation.id
+        );
+
+        // 2. Duplicate holding its own highlight/card is NEVER removed and names the entry.
+        let copy = dir.path().join("annotated-copy.md");
+        std::fs::write(&copy, "version three").unwrap();
+        let annotated_dup = db.register_document(&copy).unwrap();
+        db.create_annotation(&CreateAnnotationInput {
+            document_id: annotated_dup.id.clone(),
+            notebook_id: notebook.id.clone(),
+            anchor: txt_anchor(),
+            excerpt_text: Some("version".to_owned()),
+            excerpt_image_png: None,
+            note: None,
+            color: "#fde047".to_owned(),
+            style: AnnotationStyle::Highlight,
+            location_label: None,
+            expected_file_hash: None,
+        })
+        .unwrap();
+
+        let err = db.relink_document(&original.id, &copy).unwrap_err();
+        match err {
+            CoreError::InvalidGraph(message) => {
+                assert!(
+                    message.contains("annotated-copy"),
+                    "error must name which entry holds the file: {message}"
+                );
+            }
+            other => panic!("expected InvalidGraph, got {other:?}"),
+        }
+        assert_eq!(db.list_documents().unwrap().len(), 2);
+        assert_eq!(db.get_document(&original.id).unwrap().file_hash, hash_v2);
+
+        // 3. Soft-deleted (undoable) highlight also protects the duplicate from deletion.
+        let soft_deleted_path = dir.path().join("undoable-copy.md");
+        std::fs::write(&soft_deleted_path, "version four").unwrap();
+        let soft_dup = db.register_document(&soft_deleted_path).unwrap();
+        let ann = db
+            .create_annotation(&CreateAnnotationInput {
+                document_id: soft_dup.id.clone(),
+                notebook_id: notebook.id.clone(),
+                anchor: txt_anchor(),
+                excerpt_text: Some("version".to_owned()),
+                excerpt_image_png: None,
+                note: None,
+                color: "#fde047".to_owned(),
+                style: AnnotationStyle::Highlight,
+                location_label: None,
+                expected_file_hash: None,
+            })
+            .unwrap();
+        db.delete_annotation(&ann.id).unwrap();
+
+        let soft_err = db
+            .relink_document(&original.id, &soft_deleted_path)
+            .unwrap_err();
+        assert!(matches!(soft_err, CoreError::InvalidGraph(_)));
+        assert!(db.get_document(&soft_dup.id).is_ok());
+
+        // 4. Duplicate holding a bookmark is also protected.
+        let bookmarked_path = dir.path().join("bookmarked-copy.md");
+        std::fs::write(&bookmarked_path, "version five").unwrap();
+        let bm_dup = db.register_document(&bookmarked_path).unwrap();
+        db.create_bookmark(&CreateBookmarkInput {
+            document_id: bm_dup.id.clone(),
+            anchor: txt_anchor(),
+            label: Some("Saved place".to_owned()),
+            expected_file_hash: None,
+        })
+        .unwrap();
+        let bm_err = db
+            .relink_document(&original.id, &bookmarked_path)
+            .unwrap_err();
+        assert!(matches!(bm_err, CoreError::InvalidGraph(_)));
+        assert!(db.get_document(&bm_dup.id).is_ok());
+    }
+
+    /// Issue #227: registering or relinking through relative or chained symlinks
+    /// stores the canonical target path while preserving the user-picked symlink
+    /// stem as the document title, and `normalize_symlink_document_paths` repairs
+    /// pre-existing symlink rows on startup.
+    #[cfg(unix)]
+    #[test]
+    fn relative_and_chained_symlinks_canonicalize_path_and_preserve_title() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("archive");
+        let readings = dir.path().join("readings");
+        std::fs::create_dir_all(&archive).unwrap();
+        std::fs::create_dir_all(&readings).unwrap();
+
+        let target_pdf = archive.join("2026-final.pdf");
+        std::fs::write(&target_pdf, b"%PDF-1.4\noriginal").unwrap();
+        let canonical_target = std::fs::canonicalize(&target_pdf).unwrap();
+
+        let rel_link = readings.join("paper.pdf");
+        symlink("../archive/2026-final.pdf", &rel_link).unwrap();
+        let chained_link = readings.join("alias.pdf");
+        symlink("paper.pdf", &chained_link).unwrap();
+
+        let mut db = Database::open(&dir.path().join("symlinks.sqlite3")).unwrap();
+        let doc = db.register_document(&rel_link).unwrap();
+        assert_eq!(doc.title, "paper");
+        assert_eq!(PathBuf::from(&doc.file_path), canonical_target);
+        assert!(!Path::new(&doc.file_path).is_symlink());
+        assert_eq!(
+            db.verify_document_source(&doc.id).unwrap().state,
+            DocumentSourceState::Ok
+        );
+
+        // Editing the target and opening through a chained relative symlink reuses
+        // the same document (#214 + #227) and keeps the stored hash for recovery.
+        std::fs::write(&target_pdf, b"%PDF-1.4\nupdated").unwrap();
+        let reopened = db.register_document(&chained_link).unwrap();
+        assert_eq!(reopened.id, doc.id);
+        assert_eq!(reopened.file_hash, doc.file_hash);
+        assert_eq!(
+            db.verify_document_source(&doc.id).unwrap().state,
+            DocumentSourceState::Changed
+        );
+
+        // Confirming in place keeps the friendly symlink title ("paper").
+        let confirmed = db
+            .relink_document(&doc.id, Path::new(&doc.file_path))
+            .unwrap();
+        assert!(confirmed.content_changed);
+        assert_eq!(confirmed.document.title, "paper");
+        assert_eq!(
+            PathBuf::from(&confirmed.document.file_path),
+            canonical_target
+        );
+
+        // Relinking to a new relative symlink canonicalizes the new target and uses its stem.
+        let target_v2 = archive.join("2026-v2.pdf");
+        std::fs::write(&target_v2, b"%PDF-1.4\nversion-2").unwrap();
+        let canonical_v2 = std::fs::canonicalize(&target_v2).unwrap();
+        let rel_v2 = readings.join("paper-v2.pdf");
+        symlink("../archive/2026-v2.pdf", &rel_v2).unwrap();
+
+        let relinked = db.relink_document(&doc.id, &rel_v2).unwrap();
+        assert_eq!(relinked.document.title, "paper-v2");
+        assert_eq!(PathBuf::from(&relinked.document.file_path), canonical_v2);
+        assert!(!Path::new(&relinked.document.file_path).is_symlink());
+
+        // Pre-existing relative symlink rows are healed on startup by `normalize_symlink_document_paths`.
+        let legacy_epub_target = archive.join("book-real.epub");
+        std::fs::write(&legacy_epub_target, b"PK\x03\x04epub").unwrap();
+        let legacy_epub_link = readings.join("book-link.epub");
+        symlink("../archive/book-real.epub", &legacy_epub_link).unwrap();
+        let legacy_hash = hash_file(&legacy_epub_target).unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO documents (id, title, file_path, file_hash, format, encoding)
+                 VALUES ('legacy-symlink', 'book-link', ?1, ?2, 'epub', 'utf-8')",
+                params![legacy_epub_link.to_string_lossy(), legacy_hash],
+            )
+            .unwrap();
+
+        assert_eq!(db.normalize_symlink_document_paths().unwrap(), 1);
+        let healed = db.get_document("legacy-symlink").unwrap();
+        assert_eq!(healed.title, "book-link");
+        assert_eq!(healed.file_hash, legacy_hash);
+        assert_eq!(
+            PathBuf::from(&healed.file_path),
+            std::fs::canonicalize(&legacy_epub_target).unwrap()
+        );
     }
 }

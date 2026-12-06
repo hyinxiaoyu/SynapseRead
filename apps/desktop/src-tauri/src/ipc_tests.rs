@@ -2088,7 +2088,17 @@ fn database_commands_complete_while_file_hashing_is_in_progress() {
         entered_rx
             .recv_timeout(timeout)
             .expect("relink collision hasher should start");
-        register_and_grant(h.app.handle(), &colliding_path).unwrap();
+        let colliding_doc = register_and_grant(h.app.handle(), &colliding_path).unwrap();
+        h.ok(
+            "create_bookmark",
+            json!({
+                "input": {
+                    "documentId": colliding_doc.id,
+                    "anchor": { "format": "txt", "startByteOffset": 0, "endByteOffset": 5, "lineIndex": 0 },
+                    "label": "Keep colliding doc",
+                }
+            }),
+        );
         release_tx.send(()).unwrap();
 
         let err = worker
@@ -3390,4 +3400,198 @@ fn export_notebook_markdown_command_handles_success_cancel_and_errors() {
         .unwrap_err();
     let io_wire = serde_json::to_value(&io_err).unwrap();
     assert_eq!(io_wire["code"], "io");
+}
+
+/// Issue #214: reopening a registered file edited in place (via Open or drop)
+/// returns the existing document with its original hash intact, and relinking
+/// removes empty duplicates while protecting duplicates that hold records.
+#[test]
+fn reopening_edited_file_and_relink_collisions_over_ipc() {
+    let h = Harness::new();
+    let doc = h.register("notes.md", "original notes");
+    let doc_id = doc["id"].as_str().unwrap();
+    let original_hash = doc["fileHash"].as_str().unwrap();
+    let notebook = h.ok("create_notebook", json!({ "title": "Study" }));
+    let excerpt = h.excerpt(&doc, &notebook, None);
+
+    // Edit in place and reopen via both `register_and_grant` (Open) and `register_dropped_paths` (drop).
+    let notes_path = h.dir.path().join("notes.md");
+    std::fs::write(&notes_path, "edited notes v2").unwrap();
+
+    let reopened_pick = register_and_grant(h.app.handle(), &notes_path).unwrap();
+    assert_eq!(reopened_pick.id, doc_id);
+    assert_eq!(reopened_pick.file_hash, original_hash);
+
+    let dropped = register_dropped_paths(h.app.handle(), std::slice::from_ref(&notes_path));
+    assert!(dropped.errors.is_empty());
+    assert_eq!(dropped.documents.len(), 1);
+    assert_eq!(dropped.documents[0].id, doc_id);
+    assert_eq!(dropped.documents[0].file_hash, original_hash);
+
+    let docs = h.ok("list_documents", json!({}));
+    assert_eq!(docs.as_array().unwrap().len(), 1);
+
+    let status = h.ok("verify_document_source", json!({ "documentId": doc_id }));
+    assert_eq!(status["state"], "changed");
+
+    // "Use updated file" keeps the highlight and card.
+    let confirmed = h.ok(
+        "relink_document",
+        json!({ "documentId": doc_id, "confirmInPlace": true }),
+    );
+    assert_eq!(confirmed["contentChanged"], true);
+    assert!(confirmed.get("removedDocumentId").is_none());
+    let graph = h.ok(
+        "load_notebook_graph",
+        json!({ "notebookId": notebook["id"] }),
+    );
+    assert_eq!(graph["annotations"][0]["id"], excerpt["annotation"]["id"]);
+    assert_eq!(graph["cards"][0]["id"], excerpt["card"]["id"]);
+
+    // Relink colliding with an empty duplicate succeeds and removes the empty row.
+    let empty_copy_path = h.dir.path().join("empty-copy.md");
+    std::fs::write(&empty_copy_path, "edited notes v3").unwrap();
+    let empty_dup = register_and_grant(h.app.handle(), &empty_copy_path).unwrap();
+    std::fs::write(&notes_path, "edited notes v3").unwrap();
+
+    let recovered = h.ok(
+        "relink_document",
+        json!({ "documentId": doc_id, "confirmInPlace": true }),
+    );
+    assert_eq!(recovered["document"]["id"], doc_id);
+    assert_eq!(recovered["removedDocumentId"], empty_dup.id);
+    let docs_after_empty = h.ok("list_documents", json!({}));
+    assert_eq!(docs_after_empty.as_array().unwrap().len(), 1);
+
+    // Relink colliding with a duplicate that holds its own records is rejected and names it.
+    let protected_path = h.dir.path().join("protected-copy.md");
+    std::fs::write(&protected_path, "edited notes v4").unwrap();
+    let protected_doc = register_and_grant(h.app.handle(), &protected_path).unwrap();
+    h.ok(
+        "create_annotation",
+        json!({
+            "input": {
+                "documentId": protected_doc.id,
+                "notebookId": notebook["id"],
+                "anchor": { "format": "txt", "startByteOffset": 0, "endByteOffset": 6, "lineIndex": 0 },
+                "excerptText": "edited",
+                "excerptImagePng": null,
+                "note": null,
+                "color": "#fde047",
+                "style": "highlight",
+            }
+        }),
+    );
+    std::fs::write(&notes_path, "edited notes v4").unwrap();
+
+    let err = h
+        .call(
+            "relink_document",
+            json!({ "documentId": doc_id, "confirmInPlace": true }),
+        )
+        .unwrap_err();
+    assert_eq!(err["code"], "invalid_graph");
+    assert!(
+        err["message"].as_str().unwrap().contains("protected-copy"),
+        "error should name the entry holding the file: {err}"
+    );
+    assert_eq!(
+        h.ok("list_documents", json!({})).as_array().unwrap().len(),
+        2
+    );
+}
+
+/// Issue #227: opening, dropping, relinking, or relaunching a PDF or EPUB
+/// through a relative symlink must pass `asset_protocol_scope().is_allowed`
+/// without hitting Tauri's `read_link` HTTP 403 bug.
+#[cfg(unix)]
+#[test]
+fn relative_symlink_pdf_and_epub_register_relink_and_startup_grant_asset_scope() {
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("archive");
+    let readings = dir.path().join("readings");
+    std::fs::create_dir_all(&archive).unwrap();
+    std::fs::create_dir_all(&readings).unwrap();
+
+    // 1. Same-directory relative symlink (`ln -s target.pdf link.pdf`) via `register_and_grant`.
+    let target_pdf = readings.join("target.pdf");
+    std::fs::write(&target_pdf, b"%PDF-1.4\nsame-dir").unwrap();
+    let link_pdf = readings.join("link.pdf");
+    symlink("target.pdf", &link_pdf).unwrap();
+
+    // 2. Parent-relative symlink (`ln -s ../archive/target.epub link.epub`) via drag-and-drop.
+    let target_epub = archive.join("target.epub");
+    std::fs::write(&target_epub, b"PK\x03\x04epub-bytes").unwrap();
+    let link_epub = readings.join("link.epub");
+    symlink("../archive/target.epub", &link_epub).unwrap();
+
+    // 3. Replacement relative symlink for `relink_and_grant`.
+    let replacement_pdf = archive.join("replacement.pdf");
+    std::fs::write(&replacement_pdf, b"%PDF-1.4\nreplacement").unwrap();
+    let relink_pdf = readings.join("relinked.pdf");
+    symlink("../archive/replacement.pdf", &relink_pdf).unwrap();
+
+    let h = Harness::in_dir(dir);
+
+    let pdf_doc = register_and_grant(h.app.handle(), &link_pdf).unwrap();
+    assert_eq!(pdf_doc.title, "link");
+    assert!(!Path::new(&pdf_doc.file_path).is_symlink());
+    assert!(
+        h.app.asset_protocol_scope().is_allowed(&pdf_doc.file_path),
+        "same-dir relative symlink PDF must be allowed by asset protocol scope"
+    );
+
+    let dropped = register_dropped_paths(h.app.handle(), std::slice::from_ref(&link_epub));
+    assert!(dropped.errors.is_empty());
+    assert_eq!(dropped.documents.len(), 1);
+    let epub_doc = &dropped.documents[0];
+    assert_eq!(epub_doc.title, "link");
+    assert!(!Path::new(&epub_doc.file_path).is_symlink());
+    assert!(
+        h.app.asset_protocol_scope().is_allowed(&epub_doc.file_path),
+        "parent-relative symlink EPUB must be allowed by asset protocol scope"
+    );
+
+    let relinked = relink_and_grant(h.app.handle(), &pdf_doc.id, &relink_pdf).unwrap();
+    assert_eq!(relinked.document.title, "relinked");
+    assert!(!Path::new(&relinked.document.file_path).is_symlink());
+    assert!(
+        h.app
+            .asset_protocol_scope()
+            .is_allowed(&relinked.document.file_path),
+        "relinked relative symlink PDF must be allowed by asset protocol scope"
+    );
+
+    // 4. Subsequent app launch (`grant_all`): both newly registered canonical rows
+    // and pre-existing relative-symlink rows (for example a file replaced by a
+    // relative symlink between sessions) become allowed without HTTP 403.
+    let legacy_pdf = archive.join("legacy.pdf");
+    std::fs::write(&legacy_pdf, b"%PDF-1.4\nlegacy").unwrap();
+    let legacy_link = readings.join("legacy-link.pdf");
+    std::fs::write(&legacy_link, b"%PDF-1.4\nlegacy").unwrap();
+    let legacy_doc = register_and_grant(h.app.handle(), &legacy_link).unwrap();
+    assert_eq!(legacy_doc.file_path, legacy_link.to_string_lossy());
+    std::fs::remove_file(&legacy_link).unwrap();
+    symlink("../archive/legacy.pdf", &legacy_link).unwrap();
+
+    let relaunched = Harness::in_dir(h.dir);
+    let state = relaunched.app.state::<AppState>();
+    grant_all(&relaunched.app, &state).unwrap();
+    let listed = relaunched.ok("list_documents", json!({}));
+    let docs = listed.as_array().unwrap();
+    assert_eq!(docs.len(), 3);
+    for doc in docs {
+        let path = doc["filePath"].as_str().unwrap();
+        assert!(
+            !Path::new(path).is_symlink(),
+            "startup grant_all should leave no raw symlink paths: {path}"
+        );
+        assert!(
+            relaunched.app.asset_protocol_scope().is_allowed(path),
+            "reopened document must be allowed on subsequent launch: {path}"
+        );
+    }
 }
