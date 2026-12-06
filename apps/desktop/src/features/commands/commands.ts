@@ -230,14 +230,64 @@ function keyCode(key: string): string | null {
   }
 }
 
+/** Shifted characters produced by punctuation keys on standard layouts (e.g. ⇧⌘[ emits `{`). */
+const SHIFTED_PUNCTUATION: Record<string, string> = {
+  '[': '{',
+  ']': '}',
+  '=': '+',
+};
+
+/**
+ * Printable ASCII characters owned by letter, digit, or punctuation bindings that
+ * must stay logical rather than falling back to physical `DigitN` (e.g. AZERTY
+ * `Digit6` produces `-` for Zoom Out, Programmer Dvorak `Digit2` produces `[`).
+ */
+const DIGIT_FALLBACK_BLOCKED_KEY = /^[a-z0-9=+\-[\]/]$/i;
+
+function isPrintableAscii(value: string): boolean {
+  if (value.length !== 1) return false;
+  const code = value.charCodeAt(0);
+  return code >= 0x20 && code <= 0x7e;
+}
+
 function keyMatches(event: KeyboardEvent, key: string): boolean {
   if (key === 'Plus') return event.key === '+' || event.code === 'NumpadAdd';
   if (key === 'Space') return event.key === ' ' || event.code === 'Space';
   const code = keyCode(key);
-  if (code !== null && event.code === code) return true;
-  // Layouts that move a key keep its character; tests often send `key` alone.
-  if (event.altKey && key.length === 1) return false;
-  return event.key.toLowerCase() === key.toLowerCase();
+
+  if (key.length === 1) {
+    // When Option/Alt is held, macOS turns letters and digits into composed or
+    // alternate characters (e.g. ⌥S → `ß`, German ⌥5 → `[`), so match the physical key.
+    if (event.altKey) {
+      return code !== null && event.code === code;
+    }
+    // Prefer the layout's logical character whenever the key produces printable ASCII,
+    // so non-QWERTY layouts (AZERTY, QWERTZ, Dvorak, Colemak) do not misfire on `event.code` (#222).
+    if (isPrintableAscii(event.key)) {
+      if (event.key.toLowerCase() === key.toLowerCase()) return true;
+      if (event.shiftKey && SHIFTED_PUNCTUATION[key] === event.key) return true;
+      // Traditional AZERTY (and similar layouts) place unshifted symbols such as `&`,
+      // `"`, `'`, `(`, `_` on the number row. Allow bounded `DigitN` fallback for digit
+      // bindings as long as `event.key` is not itself a letter, digit, or bound punctuation.
+      if (
+        /^[0-9]$/.test(key) &&
+        !event.shiftKey &&
+        code !== null &&
+        event.code === code &&
+        !DIGIT_FALLBACK_BLOCKED_KEY.test(event.key)
+      ) {
+        return true;
+      }
+      return false;
+    }
+    // Non-Latin layouts and IMEs (e.g. Cyrillic `я`, Greek, Arabic, `Process`, `Dead`)
+    // fall back to the physical key.
+    return code !== null && event.code === code;
+  }
+
+  // Special / named keys (arrows, PageUp/PageDown, Function keys, Enter, Backspace, etc.).
+  if (event.key.toLowerCase() === key.toLowerCase()) return true;
+  return code !== null && event.code === code;
 }
 
 export function shortcutMatches(event: KeyboardEvent, accelerator: string): boolean {
