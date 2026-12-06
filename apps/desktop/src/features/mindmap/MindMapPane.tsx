@@ -31,12 +31,7 @@ import { Button } from '@/components/ui/button';
 import { copyTextToClipboard, formatCardMarkdown } from '@/lib/markdownExport';
 import { commandDefinition, commandTooltip, formatShortcut } from '@/features/commands/commands';
 import { ESCAPE_LAYER, useEscapeLayer } from '@/features/commands/escape';
-import {
-  hasOpenModalDialog,
-  isEditableShortcutTarget,
-  runCommand,
-  useCommands,
-} from '@/features/commands/registry';
+import { isEditableShortcutTarget, runCommand, useCommands } from '@/features/commands/registry';
 import { cardAriaLabel, edgeAriaLabel, mindMapAriaLabelConfig } from '@/features/mindmap/a11y';
 import { type CardFlowNode, type CardLinkRole, CardNode } from '@/features/mindmap/CardNode';
 import { type LinkCandidate, LinkCardPicker } from '@/features/mindmap/LinkCardPicker';
@@ -954,6 +949,34 @@ export function MindMapPane({
     return contextMenu;
   }, [open, contextMenu, edges]);
 
+  // While the link context menu is open, route `edit.deleteCard` for its
+  // Delete Link item through the command registry using the menu's recorded
+  // edgeId, keeping other menus and modal dialogs blocked (#221, ADR 0006).
+  useCommands(
+    {
+      'edit.deleteCard': {
+        run: () => {
+          if (!activeEdgeMenu) return;
+          const edgeId = activeEdgeMenu.edgeId;
+          closeContextMenu();
+          setSelectedEdgeIds((current) => {
+            if (!current.has(edgeId)) return current;
+            const next = new Set(current);
+            next.delete(edgeId);
+            selectedEdgeIdsRef.current = next;
+            return next;
+          });
+          void removeEdge(edgeId);
+        },
+        enabled: true,
+        title: 'Delete Link',
+        keyboardScope: () =>
+          sectionRef.current?.querySelector('[data-command-delete-link]') ?? null,
+      },
+    },
+    activeEdgeMenu !== null,
+  );
+
   const activePaneMenu =
     open && contextMenu?.kind === 'pane' && notebook !== null ? contextMenu : null;
 
@@ -1308,15 +1331,7 @@ export function MindMapPane({
           x={activeEdgeMenu.x}
           y={activeEdgeMenu.y}
           onDelete={() => {
-            const edgeId = activeEdgeMenu.edgeId;
-            closeContextMenu();
-            setSelectedEdgeIds((current) => {
-              if (!current.has(edgeId)) return current;
-              const next = new Set(current);
-              next.delete(edgeId);
-              return next;
-            });
-            void removeEdge(edgeId);
+            runCommand('edit.deleteCard', 'toolbar');
           }}
           onClose={closeContextMenu}
         />
@@ -1600,17 +1615,9 @@ function EdgeContextMenu({
       <button
         type="button"
         role="menuitem"
+        data-command-delete-link=""
         className="flex w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-xs text-destructive hover:bg-accent focus:bg-accent focus:outline-none"
         onClick={onDelete}
-        onKeyDown={(event) => {
-          if (event.defaultPrevented || event.nativeEvent.isComposing) return;
-          if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
-          if (event.key !== 'Backspace' && event.key !== 'Delete') return;
-          if (hasOpenModalDialog()) return;
-          event.preventDefault();
-          event.stopPropagation();
-          onDelete();
-        }}
       >
         <Trash2 className="size-3.5 shrink-0" />
         <span className="flex-1">Delete Link</span>

@@ -240,6 +240,12 @@ function blocksShortcut(event: KeyboardEvent, definition: CommandDefinition): bo
     );
   }
   if (event.key === 'Backspace' || event.key === 'Delete') {
+    if (
+      definition.id === 'edit.deleteCard' &&
+      element.closest('[data-command-delete-link]') !== null
+    ) {
+      return false;
+    }
     return element.closest(CARD_ACTION_BLOCKERS) !== null;
   }
   const widgets =

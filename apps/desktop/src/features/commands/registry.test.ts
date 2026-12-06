@@ -566,6 +566,24 @@ describe('MindMap card action keys (#116, #119)', () => {
       edge.dispatchEvent(key({ key: 'Delete', code: 'Delete', bubbles: true }));
       expect(editCard).toHaveBeenCalledTimes(1);
       expect(deleteCard).toHaveBeenCalledTimes(4);
+
+      // Inside a menu: generic menuitems remain blocked, while an explicit
+      // `data-command-delete-link` item allows `edit.deleteCard` through the registry.
+      const menu = document.createElement('div');
+      menu.setAttribute('role', 'menu');
+      const genericItem = document.createElement('button');
+      genericItem.setAttribute('role', 'menuitem');
+      const deleteLinkItem = document.createElement('button');
+      deleteLinkItem.setAttribute('role', 'menuitem');
+      deleteLinkItem.setAttribute('data-command-delete-link', '');
+      menu.append(genericItem, deleteLinkItem);
+      flow.append(menu);
+      genericItem.dispatchEvent(key({ key: 'Backspace', code: 'Backspace', bubbles: true }));
+      genericItem.dispatchEvent(key({ key: 'Delete', code: 'Delete', bubbles: true }));
+      expect(deleteCard).toHaveBeenCalledTimes(4);
+      deleteLinkItem.dispatchEvent(key({ key: 'Backspace', code: 'Backspace', bubbles: true }));
+      deleteLinkItem.dispatchEvent(key({ key: 'Delete', code: 'Delete', bubbles: true }));
+      expect(deleteCard).toHaveBeenCalledTimes(6);
     } finally {
       flow.remove();
       input.remove();

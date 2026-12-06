@@ -2434,60 +2434,76 @@ describe('MindMapPane', () => {
       });
 
       withMeasuredCanvas(() => {
-        const edge2Group = document.querySelector(
-          `.react-flow__edge[data-id="${edge2.id}"]`,
-        ) as SVGGElement;
-        fireEvent.contextMenu(edge2Group, { clientX: 220, clientY: 140 });
-        const edgeMenu = screen.getByTestId('edge-context-menu');
-        const deleteLinkItem = within(edgeMenu).getByRole('menuitem', { name: /Delete Link/i });
-        expect(document.activeElement).toBe(deleteLinkItem);
-
-        // Modal dialog blocks Backspace/Delete even inside EdgeContextMenu.
-        const modal = document.createElement('div');
-        modal.setAttribute('role', 'dialog');
-        modal.setAttribute('aria-modal', 'true');
-        document.body.append(modal);
+        const ran = vi.fn();
+        const stopObserving = onCommandRun(ran);
         try {
+          const edge2Group = document.querySelector(
+            `.react-flow__edge[data-id="${edge2.id}"]`,
+          ) as SVGGElement;
+          fireEvent.contextMenu(edge2Group, { clientX: 220, clientY: 140 });
+          const edgeMenu = screen.getByTestId('edge-context-menu');
+          const deleteLinkItem = within(edgeMenu).getByRole('menuitem', { name: /Delete Link/i });
+          expect(document.activeElement).toBe(deleteLinkItem);
+
+          // Modal dialog blocks Backspace/Delete even inside EdgeContextMenu.
+          const modal = document.createElement('div');
+          modal.setAttribute('role', 'dialog');
+          modal.setAttribute('aria-modal', 'true');
+          document.body.append(modal);
+          try {
+            fireEvent.keyDown(deleteLinkItem, { key: 'Backspace', code: 'Backspace' });
+            fireEvent.keyDown(deleteLinkItem, { key: 'Delete', code: 'Delete' });
+            expect(removeEdge).not.toHaveBeenCalled();
+            expect(ran).not.toHaveBeenCalled();
+          } finally {
+            modal.remove();
+          }
+
+          // Pressing Backspace on the focused Delete Link item routes through the
+          // command registry once and deletes edge-2 (not edge-1).
           fireEvent.keyDown(deleteLinkItem, { key: 'Backspace', code: 'Backspace' });
-          fireEvent.keyDown(deleteLinkItem, { key: 'Delete', code: 'Delete' });
-          expect(removeEdge).not.toHaveBeenCalled();
+          expect(ran).toHaveBeenCalledTimes(1);
+          expect(ran).toHaveBeenLastCalledWith('edit.deleteCard', 'keyboard');
+          expect(removeEdge).toHaveBeenCalledTimes(1);
+          expect(removeEdge).toHaveBeenCalledWith(edge2.id);
+          expect(screen.queryByTestId('edge-context-menu')).toBeNull();
+          expect(useStudySyncStore.getState().edges.map((e) => e.id)).toEqual([edge1.id]);
+
+          ran.mockClear();
+          fireEvent.keyDown(window, { key: 'z', code: 'KeyZ', metaKey: true });
+          expect(undoRemoveEdge).toHaveBeenCalledWith(1);
+
+          // Delete key also routes through the command registry once for edge-1.
+          ran.mockClear();
+          const edge1Group = document.querySelector(
+            `.react-flow__edge[data-id="${edge1.id}"]`,
+          ) as SVGGElement;
+          fireEvent.contextMenu(edge1Group, { clientX: 200, clientY: 100 });
+          const edge1DeleteItem = within(screen.getByTestId('edge-context-menu')).getByRole(
+            'menuitem',
+            { name: /Delete Link/i },
+          );
+          fireEvent.keyDown(edge1DeleteItem, { key: 'Delete', code: 'Delete' });
+          expect(ran).toHaveBeenCalledTimes(1);
+          expect(ran).toHaveBeenLastCalledWith('edit.deleteCard', 'keyboard');
+          expect(removeEdge).toHaveBeenCalledTimes(2);
+          expect(removeEdge).toHaveBeenLastCalledWith(edge1.id);
+
+          // CardContextMenu remains blocked from bare Backspace/Delete.
+          ran.mockClear();
+          fireEvent.contextMenu(cardElement('a'), { clientX: 80, clientY: 80 });
+          const cardDeleteItem = within(screen.getByTestId('card-context-menu')).getByRole(
+            'menuitem',
+            { name: /Delete Card/i },
+          );
+          cardDeleteItem.focus();
+          fireEvent.keyDown(cardDeleteItem, { key: 'Backspace', code: 'Backspace' });
+          fireEvent.keyDown(cardDeleteItem, { key: 'Delete', code: 'Delete' });
+          expect(removeCard).not.toHaveBeenCalled();
+          expect(ran).not.toHaveBeenCalled();
         } finally {
-          modal.remove();
+          stopObserving();
         }
-
-        // Pressing Backspace on the focused Delete Link item deletes edge-2 (not edge-1).
-        fireEvent.keyDown(deleteLinkItem, { key: 'Backspace', code: 'Backspace' });
-        expect(removeEdge).toHaveBeenCalledTimes(1);
-        expect(removeEdge).toHaveBeenCalledWith(edge2.id);
-        expect(screen.queryByTestId('edge-context-menu')).toBeNull();
-        expect(useStudySyncStore.getState().edges.map((e) => e.id)).toEqual([edge1.id]);
-
-        fireEvent.keyDown(window, { key: 'z', code: 'KeyZ', metaKey: true });
-        expect(undoRemoveEdge).toHaveBeenCalledWith(1);
-
-        // Delete key also works on EdgeContextMenu for edge-1.
-        const edge1Group = document.querySelector(
-          `.react-flow__edge[data-id="${edge1.id}"]`,
-        ) as SVGGElement;
-        fireEvent.contextMenu(edge1Group, { clientX: 200, clientY: 100 });
-        const edge1DeleteItem = within(screen.getByTestId('edge-context-menu')).getByRole(
-          'menuitem',
-          { name: /Delete Link/i },
-        );
-        fireEvent.keyDown(edge1DeleteItem, { key: 'Delete', code: 'Delete' });
-        expect(removeEdge).toHaveBeenCalledTimes(2);
-        expect(removeEdge).toHaveBeenLastCalledWith(edge1.id);
-
-        // CardContextMenu remains blocked from bare Backspace/Delete.
-        fireEvent.contextMenu(cardElement('a'), { clientX: 80, clientY: 80 });
-        const cardDeleteItem = within(screen.getByTestId('card-context-menu')).getByRole(
-          'menuitem',
-          { name: /Delete Card/i },
-        );
-        cardDeleteItem.focus();
-        fireEvent.keyDown(cardDeleteItem, { key: 'Backspace', code: 'Backspace' });
-        fireEvent.keyDown(cardDeleteItem, { key: 'Delete', code: 'Delete' });
-        expect(removeCard).not.toHaveBeenCalled();
       });
     });
   });
