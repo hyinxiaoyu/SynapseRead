@@ -209,4 +209,18 @@ export async function keyboardFlow(page) {
     `document.activeElement?.hasAttribute('data-roving-row')`,
     'Return in Highlights & Notes to stay in the list',
   );
+
+  // Issue #222: AZERTY ⌘Z (`key: 'z', code: 'KeyW'`) must undo the deletion
+  // rather than closing the active tab via physical `KeyW`.
+  await page.press('Backspace');
+  await page.waitFor(
+    `document.querySelectorAll('[data-testid="navigator-sidebar"] [data-testid="annotation-color-chip"]').length === 0`,
+    'Backspace on the highlight row to delete the highlight',
+  );
+  await page.press('z', 'KeyW', META);
+  await page.waitFor(
+    `document.querySelectorAll('[data-testid="navigator-sidebar"] [data-testid="annotation-color-chip"]').length === 1 &&
+     document.querySelectorAll('[aria-label="Open documents"] [role="tab"]').length === 2`,
+    'AZERTY ⌘Z to undo highlight deletion without closing the active tab',
+  );
 }
