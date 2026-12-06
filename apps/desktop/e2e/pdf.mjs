@@ -1188,3 +1188,239 @@ export async function pdfZoomFlow(page) {
     'reopening at the pinched zoom',
   );
 }
+
+/** Builds a valid multi-page Helvetica PDF with custom page sizes (in points) and text runs. */
+function buildMixedSizePdf(pages) {
+  const esc = (text) => text.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
+  const objects = [];
+  // 1: Catalog, 2: Pages, 3: Helvetica font, then pairs of (Page, Content) per page.
+  const kids = [];
+  const pageObjects = [];
+  let nextId = 4;
+  for (const spec of pages) {
+    const pageId = nextId;
+    const contentId = nextId + 1;
+    nextId += 2;
+    kids.push(`${pageId} 0 R`);
+    const stream = spec.runs
+      .map((run) => `BT /F1 ${run.size ?? 18} Tf ${run.x} ${run.y} Td (${esc(run.text)}) Tj ET`)
+      .join('\n');
+    pageObjects.push(
+      `${pageId} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${spec.width} ${spec.height}] /Resources << /Font << /F1 3 0 R >> >> /Contents ${contentId} 0 R >>\nendobj\n`,
+    );
+    pageObjects.push(
+      `${contentId} 0 obj\n<< /Length ${Buffer.byteLength(stream, 'utf8')} >>\nstream\n${stream}\nendstream\nendobj\n`,
+    );
+  }
+  objects.push('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n');
+  objects.push(
+    `2 0 obj\n<< /Type /Pages /Kids [${kids.join(' ')}] /Count ${pages.length} >>\nendobj\n`,
+  );
+  objects.push(
+    '3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n',
+  );
+  objects.push(...pageObjects);
+  let out = '%PDF-1.4\n';
+  const offsets = [0];
+  for (const obj of objects) {
+    offsets.push(Buffer.byteLength(out, 'utf8'));
+    out += obj;
+  }
+  const xrefPos = Buffer.byteLength(out, 'utf8');
+  out += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (let index = 1; index < offsets.length; index += 1) {
+    out += `${String(offsets[index]).padStart(10, '0')} 00000 n \n`;
+  }
+  out += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefPos}\n%%EOF\n`;
+  return Buffer.from(out, 'utf8');
+}
+
+/**
+ * Real-browser regression for #220 and #226:
+ * 1. Back restores both horizontal and vertical reading positions after rotated zoomed Find
+ *    (same-page and cross-spread, keeping one history entry per search trip).
+ * 2. Jumping from a short spread (440x220) to a tall spread (850x1100) in Two pages at Actual
+ *    size and 180° brings the active highlight into the viewport on the first navigation.
+ */
+export async function pdfRotatedNavigationFlow(page, server) {
+  const viewer = `[...document.querySelectorAll('[data-testid="pdf-viewer"]')].find((e) => e.checkVisibility({ visibilityProperty: true }))`;
+  const control = (testId) =>
+    `document.querySelector('[data-testid="unified-toolbar"] [data-testid="${testId}"]')`;
+  const pageField = `document.querySelector('[data-testid="unified-toolbar"] input[aria-label="Page number"]')?.value`;
+  const overlayInViewport = (pageIndex) => `(() => {
+    const scroller = ${visibleScroller};
+    const mark = ${viewer}?.querySelector('[data-page-index="${pageIndex}"] [data-annotation-id="__search_active__"]');
+    if (!scroller || !mark) return null;
+    const s = scroller.getBoundingClientRect();
+    const r = mark.getBoundingClientRect();
+    return {
+      inVertical: r.top >= s.top - 1 && r.bottom <= s.bottom + 1,
+      inHorizontal: r.left >= s.left - 1 && r.right <= s.right + 1,
+      scrollTop: Math.round(scroller.scrollTop),
+      scrollLeft: Math.round(scroller.scrollLeft),
+      markTop: Math.round(r.top),
+      markBottom: Math.round(r.bottom),
+      viewTop: Math.round(s.top),
+      viewBottom: Math.round(s.bottom),
+    };
+  })()`;
+
+  // ---- Part 1: Back restores horizontal + vertical reading position on sample.pdf ----
+  await openPdf(page);
+  await page.hideSidebar();
+  await page.waitFor(
+    `[...document.querySelectorAll(${JSON.stringify(TEXT)})].some((e) => e.textContent.includes('quick brown fox'))`,
+    'sample.pdf text layer',
+  );
+  await page.evaluate(`${control('pdf-mode-single')}.click()`);
+  await page.waitFor(`${viewer}?.dataset.displayMode === 'single'`, 'single-page mode');
+  await page.evaluate(`${control('pdf-rotate-button')}.click()`);
+  await page.evaluate(`${control('pdf-rotate-button')}.click()`);
+  await page.waitFor(`${viewer}?.dataset.rotation === '180'`, '180° rotation');
+  await page.clickButton('Actual size');
+  await page.waitFor(
+    `document.querySelector('[data-testid="pdf-zoom-level"]')?.textContent === '100%'`,
+    '100% zoom',
+  );
+  for (let step = 0; step < 8; step += 1) {
+    await page.evaluate(
+      `document.querySelector('[data-testid="unified-toolbar"] button[aria-label="Zoom in"]')?.click()`,
+    );
+  }
+  await page.waitFor(
+    `document.querySelector('[data-testid="pdf-zoom-level"]')?.textContent === '300%'`,
+    '300% zoom',
+  );
+
+  // Pan to (scrollLeft=42, scrollTop=60) and let scroll events settle.
+  await page.evaluate(`(() => {
+    const s = ${visibleScroller};
+    s.scrollLeft = 42;
+    s.scrollTop = 60;
+  })()`);
+  await page.waitFor(
+    `Math.abs(${visibleScroller}.scrollLeft - 42) <= 1 && Math.abs(${visibleScroller}.scrollTop - 60) <= 1`,
+    'initial pan to (42, 60)',
+  );
+  await new Promise((done) => setTimeout(done, 100));
+
+  await page.setInputValue('[data-testid="search-input"]', 'quick brown fox');
+  await page.waitFor(statusIs('1 of 1'), 'Find match at 180° 300%');
+  const singleMatch = await page.waitFor(
+    `(() => {
+      const m = ${overlayInViewport(0)};
+      return m && m.inVertical && m.inHorizontal && m.scrollTop > 500 && m.scrollLeft > 400 ? m : null;
+    })()`,
+    'rotated 180° match scrolled into view on both axes',
+  );
+  assert(
+    singleMatch.inVertical && singleMatch.inHorizontal,
+    `rotated match must be visible: ${JSON.stringify(singleMatch)}`,
+  );
+  await page.waitFor(
+    `${viewer}?.querySelector('[data-testid="reader-back-chip"]')?.textContent === 'Back to page 1'`,
+    'Back chip after same-page rotated Find',
+  );
+
+  // Clicking Back must restore BOTH scrollTop=60 and scrollLeft=42.
+  await page.evaluate(`${viewer}.querySelector('[data-testid="reader-back-chip"]').click()`);
+  await page.waitFor(
+    `Math.abs(${visibleScroller}.scrollTop - 60) <= 2 && Math.abs(${visibleScroller}.scrollLeft - 42) <= 2`,
+    'Back to restore both vertical (60) and horizontal (42) scroll positions',
+  );
+
+  // Forward returns to the match on both axes.
+  await page.clickButton('Go forward');
+  await page.waitFor(
+    `Math.abs(${visibleScroller}.scrollTop - ${singleMatch.scrollTop}) <= 2 && Math.abs(${visibleScroller}.scrollLeft - ${singleMatch.scrollLeft}) <= 2`,
+    'Forward to restore both vertical and horizontal match offsets',
+  );
+  await page.leaveSearch();
+
+  // ---- Part 2: Short spread (440x220) -> tall spread (850x1100) in Two pages, Actual size, 180° ----
+  await page.evaluate(closeActiveTab);
+  await page.waitFor(`!${viewer}`, 'sample.pdf tab to close');
+
+  const mixedPdf = buildMixedSizePdf([
+    { width: 440, height: 220, runs: [{ x: 36, y: 170, text: 'Short spread left' }] },
+    { width: 440, height: 220, runs: [{ x: 36, y: 170, text: 'Short spread right' }] },
+    {
+      width: 850,
+      height: 1100,
+      runs: [
+        // Near unrotated top-left -> sits near bottom-right at 180° (y ≈ 1020 px).
+        { x: 72, y: 1020, text: 'Tall page top target' },
+        { x: 72, y: 540, text: 'Tall page middle target' },
+      ],
+    },
+  ]);
+  server.addAssetOverride((relative) => {
+    if (
+      relative.endsWith('.pdf') &&
+      !relative.includes('footnotes') &&
+      !relative.includes('labels')
+    ) {
+      return mixedPdf;
+    }
+    return null;
+  });
+
+  // Reopen sample.pdf with our mixed-size PDF bytes, configure Two pages + Actual size + 180°
+  // while the toolbar is wide, then narrow the viewport to 800x860 (~800x768 PDF pane) so 220px
+  // fits vertically (maxScrollTop=0) while 1100px overflows vertically and both spreads (892px,
+  // 850px) overflow horizontally.
+  await openPdf(page);
+  await page.hideSidebar();
+  await page.waitFor(
+    `[...document.querySelectorAll(${JSON.stringify(TEXT)})].some((e) => e.textContent.includes('Short spread left'))`,
+    'mixed-size PDF text layer',
+  );
+  await page.evaluate(`${control('pdf-mode-two-page')}.click()`);
+  await page.waitFor(`${viewer}?.dataset.displayMode === 'two-page'`, 'two-page mode');
+  await page.clickButton('Actual size');
+  await page.waitFor(`${viewer}?.dataset.zoomMode === 'actual-size'`, 'actual-size zoom');
+  while ((await page.evaluate(`${viewer}?.dataset.rotation`)) !== '180') {
+    await page.evaluate(`${control('pdf-rotate-button')}.click()`);
+  }
+  await page.waitFor(`${viewer}?.dataset.rotation === '180'`, '180° rotation on mixed-size PDF');
+  await page.setViewport(800, 860);
+  await page.waitForReaderLayout();
+
+  // Pan the short spread horizontally to scrollLeft=36 before searching so Back can be verified.
+  await page.evaluate(`${visibleScroller}.scrollLeft = 36`);
+  await page.waitFor(
+    `Math.abs(${visibleScroller}.scrollLeft - 36) <= 1 && ${visibleScroller}.scrollTop === 0`,
+    'short spread positioned at (36, 0)',
+  );
+  await new Promise((done) => setTimeout(done, 100));
+
+  // First Find must jump to page 3 AND scroll both vertically and horizontally so the active
+  // overlay sits inside the viewport immediately (no second Next match click needed).
+  await page.setInputValue('[data-testid="search-input"]', 'Tall page');
+  await page.waitFor(statusIs('1 of 2'), 'first match on tall page 3');
+  await page.waitFor(`${pageField} === '3'`, 'turn to page 3 spread');
+  const firstHit = await page.waitFor(overlayInViewport(2), 'active search highlight on page 3');
+  assert(
+    firstHit.scrollTop > 0 && firstHit.inVertical && firstHit.inHorizontal,
+    `first cross-spread Find from short spread to tall spread must bring active highlight into viewport: ${JSON.stringify(firstHit)}`,
+  );
+  await page.waitFor(
+    `${viewer}?.querySelector('[data-testid="reader-back-chip"]')?.textContent === 'Back to page 1'`,
+    'Back chip after cross-spread Find',
+  );
+
+  // Step to match 2 on page 3: one-entry-per-search keeps Back pointing to page 1 at (36, 0).
+  await page.clickButton('Next match');
+  await page.waitFor(statusIs('2 of 2'), 'second match on tall page 3');
+  const secondHit = await page.waitFor(overlayInViewport(2), 'second match overlay on page 3');
+  assert(
+    secondHit.inVertical && secondHit.inHorizontal,
+    `second match must be visible: ${JSON.stringify(secondHit)}`,
+  );
+  await page.evaluate(`${viewer}.querySelector('[data-testid="reader-back-chip"]').click()`);
+  await page.waitFor(`${pageField} === '1'`, 'cross-spread Back to return to spread 1');
+  await page.waitFor(
+    `Math.abs(${visibleScroller}.scrollLeft - 36) <= 2 && ${visibleScroller}.scrollTop === 0`,
+    'cross-spread Back to restore horizontal scrollLeft=36 and scrollTop=0',
+  );
+}

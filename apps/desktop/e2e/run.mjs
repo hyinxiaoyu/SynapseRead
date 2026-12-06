@@ -18,7 +18,7 @@ import { mindmapFlow } from './mindmap.mjs';
 import { ownCardsFlow } from './ownCards.mjs';
 import { pagingFlow } from './paging.mjs';
 import { pagingModesFlow } from './pagingModes.mjs';
-import { pdfFlow, pdfLayoutFlow, pdfZoomFlow } from './pdf.mjs';
+import { pdfFlow, pdfLayoutFlow, pdfRotatedNavigationFlow, pdfZoomFlow } from './pdf.mjs';
 import { recentListFlow } from './recentList.mjs';
 import { scrollPagingFlow } from './scrollPaging.mjs';
 import { tabLabelsFlow } from './tabLabels.mjs';
@@ -38,6 +38,7 @@ const FLOWS = {
   txt: txtFlow,
   pdf: pdfFlow,
   'pdf-layout': pdfLayoutFlow,
+  'pdf-rotated-nav': pdfRotatedNavigationFlow,
   'pdf-zoom': pdfZoomFlow,
   epub: epubFlow,
   'epub-code-blocks': epubCodeBlocksFlow,

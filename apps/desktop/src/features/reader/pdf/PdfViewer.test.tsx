@@ -53,6 +53,8 @@ const engineState = vi.hoisted(() => ({
   overrideRuns: new Map<number, PdfPageText['runs']>(),
   /** Optional raw PdfPageText override (e.g. failed or partial glyph measurement, #181). */
   overridePageText: new Map<number, PdfPageText>(),
+  /** Optional page size overrides for mixed-spread layout tests (#220, #226). */
+  overridePageSizes: new Map<number, { width: number; height: number }>(),
 }));
 
 function withDefaultCharRects(runs: PdfPageText['runs']): PdfPageText['runs'] {
@@ -136,7 +138,8 @@ vi.mock('./pdfEngine', () => ({
         };
       },
       pageSize: async (index: number) =>
-        index === 3 ? { width: 306, height: 400 } : { width: 612, height: 800 },
+        engineState.overridePageSizes.get(index) ??
+        (index === 3 ? { width: 306, height: 400 } : { width: 612, height: 800 }),
       ...(engineState.useFastSearchText
         ? {
             getPageSearchText: async (pageIndex: number): Promise<PdfPageText> => {
@@ -324,6 +327,7 @@ describe('PdfViewer', () => {
     engineState.extraRuns = new Map();
     engineState.overrideRuns = new Map();
     engineState.overridePageText = new Map();
+    engineState.overridePageSizes = new Map();
     engineState.outline = [
       {
         id: 'outline-0',
@@ -4422,6 +4426,199 @@ describe('PdfViewer', () => {
     pane.scrollTop = 0;
     act(() => store.getState().jumpToNode(topLeftNode!.id));
     await waitFor(() => expect(pane.scrollTop).toBeCloseTo(expected270Top, 0));
+
+    viewer.unmount();
+  });
+
+  it('applies vertical and horizontal jumps after a taller destination spread commits (#220, #226)', async () => {
+    // Pages 1-2 form a short spread (440x220 each); page 3 is a tall spread (850x1100).
+    engineState.overridePageSizes.set(0, { width: 440, height: 220 });
+    engineState.overridePageSizes.set(1, { width: 440, height: 220 });
+    engineState.overridePageSizes.set(2, { width: 850, height: 1100 });
+    engineState.overrideRuns.set(2, [
+      {
+        text: 'Tall spread top target',
+        rect: { x: 0.08, y: 0.05, width: 0.25, height: 0.03 },
+      },
+    ]);
+
+    const { store, documentId } = await setup();
+    await act(async () => {
+      store.getState().setSelection({
+        documentId,
+        anchor: {
+          format: 'pdf',
+          pageIndex: 2,
+          rects: [{ x: 0.08, y: 0.05, width: 0.25, height: 0.03 }],
+        },
+        text: 'Tall spread top target',
+        imagePng: null,
+      });
+      await store.getState().excerptSelection();
+    });
+    const tallNodeId = store.getState().nodes[0]?.id as string;
+
+    const viewer = render(<Harness store={store} documentId={documentId} />);
+    await pageElement(0);
+    const pane = await scroller();
+    const contentEl = pane.firstElementChild as HTMLElement;
+
+    // Simulate real browser clamping of scrollTop/scrollLeft against the currently committed
+    // content box size (which still belongs to the outgoing spread until React commits).
+    let clampedTop = 0;
+    let clampedLeft = 0;
+    Object.defineProperty(pane, 'scrollTop', {
+      configurable: true,
+      get: () => clampedTop,
+      set: (value: number) => {
+        const height = parseFloat(contentEl.style.height) || 0;
+        const maxTop = Math.max(0, height - pane.clientHeight);
+        clampedTop = Math.min(Math.max(0, value), maxTop);
+      },
+    });
+    Object.defineProperty(pane, 'scrollLeft', {
+      configurable: true,
+      get: () => clampedLeft,
+      set: (value: number) => {
+        const widthPx = contentEl.style.width.endsWith('px')
+          ? parseFloat(contentEl.style.width)
+          : pane.clientWidth;
+        const maxLeft = Math.max(0, widthPx - pane.clientWidth);
+        clampedLeft = Math.min(Math.max(0, value), maxLeft);
+      },
+    });
+
+    // Two pages at Actual size, rotated 180°: outgoing spread is 892x220 (maxScrollTop=0),
+    // incoming spread (page 3) is 850x1100 (maxScrollTop=500 with VIEWPORT_PX=600).
+    fireEvent.click(screen.getByTestId('pdf-mode-two-page'));
+    fireEvent.click(screen.getByRole('button', { name: 'Actual size' }));
+    fireEvent.click(screen.getByTestId('pdf-rotate-button'));
+    fireEvent.click(screen.getByTestId('pdf-rotate-button'));
+    expect(screen.getByTestId('pdf-viewer')).toHaveAttribute('data-rotation', '180');
+    const pageInput = screen.getByLabelText('Page number') as HTMLInputElement;
+    expect(pageInput).toHaveValue('1');
+    expect(pane.scrollTop).toBe(0);
+
+    // 1. First Find from short spread -> tall spread must apply both vertical and horizontal scroll
+    // after page 3 commits (not remain clamped at 0 against the outgoing 220px spread).
+    // At 180°, y=0.05..0.08 maps to y'=0.92..0.95 (top=1012), clamped to maxScrollTop=500.
+    // x=0.08..0.33 maps to x'=0.67..0.92 on an 850px page, panning horizontally right.
+    fireEvent.keyDown(window, { key: 'f', metaKey: true });
+    const searchInput = await screen.findByTestId('search-input');
+    fireEvent.change(searchInput, { target: { value: 'Tall spread top target' } });
+    await waitFor(() => expect(screen.getByTestId('search-status')).toHaveTextContent('1 of 1'));
+    await waitFor(() => expect(pageInput).toHaveValue('3'));
+    expect(pane.scrollTop).toBeCloseTo(1100 - VIEWPORT_PX, 0);
+    expect(pane.scrollLeft).toBeGreaterThan(0);
+
+    // 2. Sidebar highlight jump from short spread -> tall spread shares the same post-commit path.
+    fireEvent.click(screen.getByRole('button', { name: 'Clear search' }));
+    fireEvent.click(screen.getByTestId('reader-back-chip'));
+    await waitFor(() => expect(pageInput).toHaveValue('1'));
+    expect(pane.scrollTop).toBe(0);
+
+    fireEvent.keyDown(window, { key: '4', code: 'Digit4', altKey: true, metaKey: true });
+    const sidebarJump = await screen.findByTestId('annotation-jump-button');
+    fireEvent.click(sidebarJump);
+    await waitFor(() => expect(pageInput).toHaveValue('3'));
+    expect(pane.scrollTop).toBeCloseTo(1100 - VIEWPORT_PX, 0);
+    expect(pane.scrollLeft).toBeGreaterThan(0);
+
+    // 3. MindMap Jump to source from short spread -> tall spread also lands at the post-commit offsets.
+    fireEvent.click(screen.getByRole('button', { name: 'Return to previous location' }));
+    await waitFor(() => expect(pageInput).toHaveValue('1'));
+    expect(pane.scrollTop).toBe(0);
+
+    act(() => store.getState().jumpToNode(tallNodeId));
+    await waitFor(() => expect(pageInput).toHaveValue('3'));
+    expect(pane.scrollTop).toBeCloseTo(1100 - VIEWPORT_PX, 0);
+    expect(pane.scrollLeft).toBeGreaterThan(0);
+
+    viewer.unmount();
+  });
+
+  it('restores both vertical and horizontal reading position on Back for same-page and cross-spread jumps (#226)', async () => {
+    engineState.overrideRuns.set(0, [
+      {
+        text: 'Same page top-left match',
+        rect: { x: 0.1, y: 0.08, width: 0.2, height: 0.03 },
+      },
+    ]);
+    engineState.overrideRuns.set(2, [
+      {
+        text: 'Cross spread match alpha',
+        rect: { x: 0.1, y: 0.08, width: 0.2, height: 0.03 },
+      },
+    ]);
+    engineState.overrideRuns.set(4, [
+      {
+        text: 'Cross spread match beta',
+        rect: { x: 0.1, y: 0.08, width: 0.2, height: 0.03 },
+      },
+    ]);
+
+    const { store, documentId } = await setup();
+    const viewer = render(<Harness store={store} documentId={documentId} />);
+    await pageElement(0);
+    const pane = await scroller();
+    const pageInput = screen.getByLabelText('Page number') as HTMLInputElement;
+
+    // Single page, 180°, 300% zoom: pan to (scrollLeft=42, scrollTop=60).
+    fireEvent.click(screen.getByTestId('pdf-mode-single'));
+    fireEvent.click(screen.getByRole('button', { name: 'Actual size' }));
+    for (let i = 0; i < 8; i += 1) {
+      fireEvent.click(screen.getByRole('button', { name: 'Zoom in' }));
+    }
+    expect(screen.getByTestId('pdf-zoom-level')).toHaveTextContent('300%');
+    fireEvent.click(screen.getByTestId('pdf-rotate-button'));
+    fireEvent.click(screen.getByTestId('pdf-rotate-button'));
+    expect(screen.getByTestId('pdf-viewer')).toHaveAttribute('data-rotation', '180');
+
+    pane.scrollLeft = 42;
+    await scrollTo(60);
+
+    // Same-page Find pans right and down; Back restores both (42, 60) and Forward returns.
+    fireEvent.keyDown(window, { key: 'f', metaKey: true });
+    const searchInput = await screen.findByTestId('search-input');
+    fireEvent.change(searchInput, { target: { value: 'Same page top-left match' } });
+    await waitFor(() => expect(screen.getByTestId('search-status')).toHaveTextContent('1 of 1'));
+    expect(pane.scrollTop).toBeGreaterThan(1000);
+    expect(pane.scrollLeft).toBeGreaterThan(500);
+    const jumpedTop = pane.scrollTop;
+    const jumpedLeft = pane.scrollLeft;
+
+    fireEvent.click(screen.getByTestId('reader-back-chip'));
+    expect(pane.scrollTop).toBeCloseTo(60, 0);
+    expect(pane.scrollLeft).toBeCloseTo(42, 0);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Go forward' }));
+    expect(pane.scrollTop).toBeCloseTo(jumpedTop, 0);
+    expect(pane.scrollLeft).toBeCloseTo(jumpedLeft, 0);
+
+    // Cross-spread search in Two pages mode with multiple matches:
+    // keeps one history entry per search and restores both axes on Back.
+    fireEvent.click(screen.getByRole('button', { name: 'Clear search' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Return to previous location' }));
+    fireEvent.click(screen.getByTestId('pdf-mode-two-page'));
+    expect(pageInput).toHaveValue('1');
+    pane.scrollLeft = 42;
+    await scrollTo(60);
+
+    fireEvent.change(searchInput, { target: { value: 'Cross spread match' } });
+    await waitFor(() => expect(screen.getByTestId('search-status')).toHaveTextContent('1 of 2'));
+    await waitFor(() => expect(pageInput).toHaveValue('3'));
+    expect(screen.getByTestId('reader-back-chip')).toHaveTextContent('Back to page 1');
+
+    // Step to the second match on spread [4]; Back still returns straight to page 1 at (42, 60).
+    fireEvent.keyDown(searchInput, { key: 'Enter' });
+    await waitFor(() => expect(screen.getByTestId('search-status')).toHaveTextContent('2 of 2'));
+    await waitFor(() => expect(pageInput).toHaveValue('5'));
+    expect(screen.getByTestId('reader-back-chip')).toHaveTextContent('Back to page 1');
+
+    fireEvent.click(screen.getByTestId('reader-back-chip'));
+    await waitFor(() => expect(pageInput).toHaveValue('1'));
+    expect(pane.scrollTop).toBeCloseTo(60, 0);
+    expect(pane.scrollLeft).toBeCloseTo(42, 0);
 
     viewer.unmount();
   });
