@@ -114,6 +114,38 @@ export function rotateNormalizedRect(rect: NormalizedRect, rotation: PdfRotation
   }
 }
 
+export interface NormalizedBounds {
+  minX: number;
+  maxRight: number;
+  minY: number;
+  maxBottom: number;
+}
+
+/**
+ * Bounding box of canonical (`0°`) normalized rectangles after rotating them
+ * clockwise into the displayed page frame.
+ */
+export function rotatedRectBounds(
+  rects: readonly NormalizedRect[],
+  rotation: PdfRotation,
+): NormalizedBounds | null {
+  if (rects.length === 0) return null;
+  let minX = Infinity;
+  let maxRight = -Infinity;
+  let minY = Infinity;
+  let maxBottom = -Infinity;
+  for (const rawRect of rects) {
+    const rect = rotateNormalizedRect(rawRect, rotation);
+    const right = round(clampUnit(rect.x + rect.width));
+    const bottom = round(clampUnit(rect.y + rect.height));
+    if (rect.x < minX) minX = rect.x;
+    if (right > maxRight) maxRight = right;
+    if (rect.y < minY) minY = rect.y;
+    if (bottom > maxBottom) maxBottom = bottom;
+  }
+  return { minX, maxRight, minY, maxBottom };
+}
+
 /**
  * Where a noted highlight's marker sits on the page as shown: the top right of
  * the last line box it covers, measured on the unrotated page.

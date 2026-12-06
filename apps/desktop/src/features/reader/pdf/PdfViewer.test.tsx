@@ -4267,4 +4267,162 @@ describe('PdfViewer', () => {
 
     viewer.unmount();
   });
+
+  it('uses rotated coordinates for Find, highlight jumps, and MindMap jumps at 180°, 90°, and 270° (#226)', async () => {
+    engineState.overrideRuns.set(0, [
+      {
+        text: 'Canonical top-left target',
+        rect: { x: 0.1, y: 0.08, width: 0.2, height: 0.03 },
+        hasEOL: true,
+      },
+      {
+        text: 'Canonical top-right target',
+        rect: { x: 0.75, y: 0.1, width: 0.15, height: 0.03 },
+        hasEOL: true,
+      },
+      {
+        text: 'Canonical bottom target',
+        rect: { x: 0.1, y: 0.85, width: 0.3, height: 0.03 },
+      },
+    ]);
+
+    const { store, documentId } = await setup();
+    // Create two excerpts (which are both highlights in the sidebar and MindMap cards)
+    // using canonical 0° coordinates.
+    await act(async () => {
+      store.getState().setSelection({
+        documentId,
+        anchor: {
+          format: 'pdf',
+          pageIndex: 0,
+          rects: [{ x: 0.1, y: 0.08, width: 0.2, height: 0.03 }],
+        },
+        text: 'Canonical top-left target',
+        imagePng: null,
+      });
+      await store.getState().excerptSelection();
+      store.getState().setSelection({
+        documentId,
+        anchor: {
+          format: 'pdf',
+          pageIndex: 0,
+          rects: [{ x: 0.75, y: 0.1, width: 0.15, height: 0.03 }],
+        },
+        text: 'Canonical top-right target',
+        imagePng: null,
+      });
+      await store.getState().excerptSelection();
+    });
+
+    const [topLeftNode, topRightNode] = store.getState().nodes;
+    const viewer = render(<Harness store={store} documentId={documentId} />);
+    await pageElement(0);
+    const pane = await scroller();
+
+    // Switch to Single page and zoom in to 200% so the page overflows both vertically and horizontally.
+    fireEvent.click(screen.getByTestId('pdf-mode-single'));
+    fireEvent.click(screen.getByRole('button', { name: 'Actual size' }));
+    for (let i = 0; i < 4; i += 1) {
+      fireEvent.click(screen.getByRole('button', { name: 'Zoom in' }));
+    }
+    expect(screen.getByTestId('pdf-zoom-level')).toHaveTextContent('200%');
+
+    // ---- 180° rotation: page is 1224 x 1600 (612x800 * 2) ----
+    fireEvent.click(screen.getByTestId('pdf-rotate-button'));
+    fireEvent.click(screen.getByTestId('pdf-rotate-button'));
+    expect(screen.getByTestId('pdf-viewer')).toHaveAttribute('data-rotation', '180');
+    pane.scrollTop = 0;
+    pane.scrollLeft = 0;
+
+    // 180° Find: canonical top-left (y=0.08..0.11, x=0.10..0.30) sits at rotated y'=0.89..0.92, x'=0.70..0.90.
+    // Must scroll down and right from (0, 0) instead of treating y=0.08 as already visible.
+    fireEvent.keyDown(window, { key: 'f', metaKey: true });
+    const searchInput = await screen.findByTestId('search-input');
+    fireEvent.change(searchInput, { target: { value: 'Canonical top-left target' } });
+    await waitFor(() => expect(screen.getByTestId('search-status')).toHaveTextContent('1 of 1'));
+    const expected180Top = 0.89 * (800 * 2) - VIEWPORT_PX / 3;
+    expect(pane.scrollTop).toBeCloseTo(expected180Top, 0);
+    expect(pane.scrollLeft).toBeGreaterThan(0);
+
+    // 180° Find: canonical bottom (y=0.85..0.88, x=0.10..0.40) sits at rotated y'=0.12..0.15, x'=0.60..0.90.
+    // When already scrolled to the rotated top-right where it is visible, Find must skip scrolling.
+    pane.scrollTop = 0;
+    pane.scrollLeft = 600;
+    fireEvent.change(searchInput, { target: { value: 'Canonical bottom target' } });
+    await waitFor(() => expect(screen.getByTestId('search-status')).toHaveTextContent('1 of 1'));
+    expect(pane.scrollTop).toBe(0);
+    expect(pane.scrollLeft).toBe(600);
+
+    // 180° findSearchStart: from halfway down the rotated page (fraction 0.5), searching "target"
+    // must pick Match 1 (rotated y'=0.89 >= 0.5), not Match 3 (canonical y=0.85, rotated y'=0.12 < 0.5).
+    await scrollTo(0.5 * (800 * 2));
+    fireEvent.change(searchInput, { target: { value: 'target' } });
+    await waitFor(() => expect(screen.getByTestId('search-status')).toHaveTextContent('1 of 3'));
+    fireEvent.click(screen.getByRole('button', { name: 'Clear search' }));
+
+    // 180° Highlights & Notes sidebar jump: clicking the top-left highlight scrolls to rotated bottom (y'=0.89).
+    pane.scrollTop = 0;
+    pane.scrollLeft = 0;
+    fireEvent.keyDown(window, { key: '4', code: 'Digit4', altKey: true, metaKey: true });
+    const sidebarItems = await screen.findAllByTestId('annotation-jump-button');
+    fireEvent.click(sidebarItems[0] as HTMLElement);
+    expect(pane.scrollTop).toBeCloseTo(expected180Top, 0);
+    expect(pane.scrollLeft).toBeGreaterThan(0);
+
+    // 180° MindMap Jump to source: jumps to rotated bottom (y'=0.89) and aligns horizontally.
+    pane.scrollTop = 0;
+    pane.scrollLeft = 0;
+    act(() => store.getState().jumpToNode(topLeftNode!.id));
+    await waitFor(() => expect(pane.scrollTop).toBeCloseTo(expected180Top, 0));
+    expect(pane.scrollLeft).toBeGreaterThan(0);
+
+    // ---- 90° rotation: page is 1600 x 1224 (800x612 * 2) ----
+    // Rotate 180 -> 270 -> 0 -> 90.
+    fireEvent.click(screen.getByTestId('pdf-rotate-button'));
+    fireEvent.click(screen.getByTestId('pdf-rotate-button'));
+    fireEvent.click(screen.getByTestId('pdf-rotate-button'));
+    expect(screen.getByTestId('pdf-viewer')).toHaveAttribute('data-rotation', '90');
+
+    // Canonical top-right (x=0.75..0.90, y=0.10..0.13) at 90° sits at rotated x'=0.87..0.90, y'=0.75..0.90.
+    const expected90Top = 0.75 * (612 * 2) - VIEWPORT_PX / 3;
+    pane.scrollTop = 0;
+    pane.scrollLeft = 0;
+    fireEvent.change(searchInput, { target: { value: 'Canonical top-right target' } });
+    await waitFor(() => expect(screen.getByTestId('search-status')).toHaveTextContent('1 of 1'));
+    expect(pane.scrollTop).toBeCloseTo(expected90Top, 0);
+    expect(pane.scrollLeft).toBeGreaterThan(0);
+    fireEvent.click(screen.getByRole('button', { name: 'Clear search' }));
+
+    // 90° sidebar highlight jump & MindMap jump to top-right highlight.
+    pane.scrollTop = 0;
+    pane.scrollLeft = 0;
+    fireEvent.click(screen.getAllByTestId('annotation-jump-button')[1] as HTMLElement);
+    expect(pane.scrollTop).toBeCloseTo(expected90Top, 0);
+    expect(pane.scrollLeft).toBeGreaterThan(0);
+
+    pane.scrollTop = 0;
+    pane.scrollLeft = 0;
+    act(() => store.getState().jumpToNode(topRightNode!.id));
+    await waitFor(() => expect(pane.scrollTop).toBeCloseTo(expected90Top, 0));
+    expect(pane.scrollLeft).toBeGreaterThan(0);
+
+    // ---- 270° rotation: page is 1600 x 1224 (800x612 * 2) ----
+    fireEvent.click(screen.getByTestId('pdf-rotate-button'));
+    fireEvent.click(screen.getByTestId('pdf-rotate-button'));
+    expect(screen.getByTestId('pdf-viewer')).toHaveAttribute('data-rotation', '270');
+
+    // Canonical top-left (x=0.10..0.30, y=0.08..0.11) at 270° sits at rotated x'=0.08..0.11, y'=0.70..0.90.
+    const expected270Top = 0.7 * (612 * 2) - VIEWPORT_PX / 3;
+    pane.scrollTop = 0;
+    pane.scrollLeft = 0;
+    fireEvent.change(searchInput, { target: { value: 'Canonical top-left target' } });
+    await waitFor(() => expect(screen.getByTestId('search-status')).toHaveTextContent('1 of 1'));
+    expect(pane.scrollTop).toBeCloseTo(expected270Top, 0);
+
+    pane.scrollTop = 0;
+    act(() => store.getState().jumpToNode(topLeftNode!.id));
+    await waitFor(() => expect(pane.scrollTop).toBeCloseTo(expected270Top, 0));
+
+    viewer.unmount();
+  });
 });
