@@ -873,10 +873,19 @@ export function MindMapPane({
       keyboardScope: cardDeleteKeyboardScope,
     },
   });
-  // Route link deletion through the command registry with `canvasKeyboardScope`
+  const activeEdgeMenu = useMemo(() => {
+    if (!open || !contextMenu || contextMenu.kind !== 'edge') return null;
+    const edge = edges.find((candidate) => candidate.id === contextMenu.edgeId);
+    if (!edge) return null;
+    return contextMenu;
+  }, [open, contextMenu, edges]);
+
+  // Route link deletion through the command registry with `edgeDeleteKeyboardScope`
   // instead of React Flow's document-level `deleteKeyCode`, so Backspace/Delete
-  // never deletes a selected link from the reader, a collapsed MindMap, or
-  // behind a modal dialog (#221).
+  // never deletes a selected link from the reader, canvas controls, a collapsed
+  // MindMap, or behind a modal dialog (#221). Inactive while the link context
+  // menu owns `edit.deleteCard`, so moving focus to a card and back to the menu
+  // cannot re-register this layer above the menu's handler.
   useCommands(
     {
       'edit.deleteCard': {
@@ -898,7 +907,7 @@ export function MindMapPane({
         keyboardScope: edgeDeleteKeyboardScope,
       },
     },
-    open && hasSelectedEdge && activeFocusedNode === undefined,
+    open && hasSelectedEdge && activeFocusedNode === undefined && activeEdgeMenu === null,
   );
   // Register Undo Delete Card / Undo Delete Link as active-gated layers so deleting
   // on the canvas always lands above an already-open reader tab's handler (#116, #183, #186).
@@ -941,13 +950,6 @@ export function MindMapPane({
     if (!card) return null;
     return { ...contextMenu, card };
   }, [open, contextMenu, nodes, cards]);
-
-  const activeEdgeMenu = useMemo(() => {
-    if (!open || !contextMenu || contextMenu.kind !== 'edge') return null;
-    const edge = edges.find((candidate) => candidate.id === contextMenu.edgeId);
-    if (!edge) return null;
-    return contextMenu;
-  }, [open, contextMenu, edges]);
 
   // While the link context menu is open, route `edit.deleteCard` for its
   // Delete Link item through the command registry using the menu's recorded

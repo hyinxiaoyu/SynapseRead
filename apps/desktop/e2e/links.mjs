@@ -684,7 +684,8 @@ export async function linksFlow(page) {
     'Ctrl+Z to restore nesting edge after canvas delete',
   );
 
-  // 6f. EdgeContextMenu Delete Link item responds to Backspace for its targeted edge
+  // 6f. EdgeContextMenu Delete Link item responds to Backspace/Delete for its
+  //     targeted edge — even after focus moves to a card and returns to the menu —
   //     and restores that exact edge on Undo.
   await rightClickEdge(page, crossLabel1);
   await page.waitFor(
@@ -692,18 +693,56 @@ export async function linksFlow(page) {
      document.activeElement?.textContent?.includes('Delete Link')`,
     'Delete Link menuitem to be focused when edge context menu opens',
   );
+  await page.evaluate(`document.querySelector('.react-flow__node')?.focus()`);
+  await page.waitFor(
+    `Boolean(document.activeElement?.classList.contains('react-flow__node'))`,
+    'focus to move from edge context menu to a card',
+  );
+  await page.evaluate(
+    `document.querySelector('[data-testid="edge-context-menu"] [data-command-delete-link]')?.focus()`,
+  );
+  await page.waitFor(
+    `Boolean(document.activeElement?.hasAttribute('data-command-delete-link'))`,
+    'focus to return from card to Delete Link menuitem',
+  );
   await page.press('Backspace');
   await page.waitFor(
     `document.querySelectorAll('.react-flow__edge').length === 2 &&
      !document.querySelector(${JSON.stringify(`.react-flow__edge[aria-label="${crossLabel1}"]`)}) &&
      !document.querySelector('[data-testid="edge-context-menu"]') &&
      Boolean(document.querySelector('[data-testid="link-deleted-notice"]'))`,
-    'Backspace on EdgeContextMenu Delete Link to delete targeted cross-link',
+    'Backspace on EdgeContextMenu Delete Link to delete targeted cross-link after card focus round-trip',
   );
   await page.press('z', 'KeyZ', CTRL);
   await page.waitFor(
     `document.querySelectorAll('.react-flow__edge').length === 3 &&
      Boolean(document.querySelector(${JSON.stringify(`.react-flow__edge[aria-label="${crossLabel1}"]`)}))`,
     'Ctrl+Z to restore the exact cross-link deleted via EdgeContextMenu Backspace',
+  );
+
+  // Closing the edge context menu with Escape restores normal canvas Backspace deletion.
+  await rightClickEdge(page, crossLabel1);
+  await page.press('Escape');
+  await page.waitFor(
+    `!document.querySelector('[data-testid="edge-context-menu"]')`,
+    'Escape to close edge context menu',
+  );
+  await page.evaluate(`(() => {
+    const edge = [...document.querySelectorAll('.react-flow__edge')].find(
+      (el) => el.getAttribute('aria-label') === ${JSON.stringify(crossLabel1)},
+    );
+    edge?.focus();
+  })()`);
+  await page.press('Delete');
+  await page.waitFor(
+    `document.querySelectorAll('.react-flow__edge').length === 2 &&
+     Boolean(document.querySelector('[data-testid="link-deleted-notice"]'))`,
+    'Delete on selected edge after closing EdgeContextMenu to remove link',
+  );
+  await page.press('z', 'KeyZ', CTRL);
+  await page.waitFor(
+    `document.querySelectorAll('.react-flow__edge').length === 3 &&
+     Boolean(document.querySelector(${JSON.stringify(`.react-flow__edge[aria-label="${crossLabel1}"]`)}))`,
+    'Ctrl+Z to restore cross-link after post-menu canvas Delete',
   );
 }

@@ -2459,6 +2459,17 @@ describe('MindMapPane', () => {
             modal.remove();
           }
 
+          // Moving focus from the edge context menu to a card and back (across separate
+          // React commits) must not let the canvas link-delete layer re-register above
+          // the menu handler.
+          act(() => {
+            cardElement('a').focus();
+          });
+          act(() => {
+            deleteLinkItem.focus();
+          });
+          expect(document.activeElement).toBe(deleteLinkItem);
+
           // Pressing Backspace on the focused Delete Link item routes through the
           // command registry once and deletes edge-2 (not edge-1).
           fireEvent.keyDown(deleteLinkItem, { key: 'Backspace', code: 'Backspace' });
@@ -2473,7 +2484,7 @@ describe('MindMapPane', () => {
           fireEvent.keyDown(window, { key: 'z', code: 'KeyZ', metaKey: true });
           expect(undoRemoveEdge).toHaveBeenCalledWith(1);
 
-          // Delete key also routes through the command registry once for edge-1.
+          // Delete key also routes through the command registry once after a card focus round-trip.
           ran.mockClear();
           const edge1Group = document.querySelector(
             `.react-flow__edge[data-id="${edge1.id}"]`,
@@ -2483,6 +2494,12 @@ describe('MindMapPane', () => {
             'menuitem',
             { name: /Delete Link/i },
           );
+          act(() => {
+            cardElement('a').focus();
+          });
+          act(() => {
+            edge1DeleteItem.focus();
+          });
           fireEvent.keyDown(edge1DeleteItem, { key: 'Delete', code: 'Delete' });
           expect(ran).toHaveBeenCalledTimes(1);
           expect(ran).toHaveBeenLastCalledWith('edit.deleteCard', 'keyboard');
