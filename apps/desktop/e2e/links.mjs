@@ -538,4 +538,101 @@ export async function linksFlow(page) {
     childAfterRestore.ariaLabel.includes('nested under ‘quick brown fox’'),
     `restoring nesting edge should re-attach parent relationship, got aria-label: ${childAfterRestore.ariaLabel}`,
   );
+
+  // 6. Issue #221: a selected MindMap link must not be deleted by Backspace/Delete
+  //    from the Reader, behind a modal dialog, or while the MindMap is collapsed.
+  await page.click(await edgeMidpoint(page, crossLabel2));
+  await page.waitFor(
+    `[...document.querySelectorAll('.react-flow__edge')].some((el) => el.getAttribute('aria-label') === ${JSON.stringify(crossLabel2)} && el.classList.contains('selected'))`,
+    'clicking edge midpoint to select cross-link before #221 checks',
+  );
+
+  // 6a. Reader has focus -> Backspace/Delete leaves the selected link intact.
+  const readerSpot = await page.evaluate(`(() => {
+    const r = document.querySelector('[data-testid="txt-scroll"]')?.getBoundingClientRect();
+    return r ? { x: r.left + r.width / 2, y: r.top + Math.min(80, r.height / 2) } : null;
+  })()`);
+  assert(readerSpot, 'expected TXT reader scroll container rect');
+  await page.click(readerSpot);
+  await page.waitFor(
+    `Boolean(document.activeElement?.closest('[data-testid="txt-scroll"]'))`,
+    'focus to move into TXT reader before Backspace/Delete',
+  );
+  await page.press('Backspace');
+  await page.press('Delete');
+  await new Promise((done) => setTimeout(done, 250));
+  const afterReaderKeys = await page.evaluate(`({
+    edges: document.querySelectorAll('.react-flow__edge').length,
+    notice: Boolean(document.querySelector('[data-testid="link-deleted-notice"]')),
+  })`);
+  assert(
+    afterReaderKeys.edges === 3 && !afterReaderKeys.notice,
+    `Backspace/Delete in Reader must not delete selected link: ${JSON.stringify(afterReaderKeys)}`,
+  );
+
+  // 6b. Modal dialog open -> Backspace/Delete behind modal leaves the link intact.
+  await page.press('/', 'Slash', CTRL);
+  await page.waitFor(
+    `Boolean(document.querySelector('[data-testid="keyboard-shortcuts-dialog"]'))`,
+    'Keyboard Shortcuts modal to open',
+  );
+  await page.press('Backspace');
+  await page.press('Delete');
+  await page.press('Escape');
+  await page.waitFor(
+    `!document.querySelector('[data-testid="keyboard-shortcuts-dialog"]')`,
+    'Keyboard Shortcuts modal to close on Escape',
+  );
+  const afterModalKeys = await page.evaluate(
+    `document.querySelectorAll('.react-flow__edge').length`,
+  );
+  assert(
+    afterModalKeys === 3,
+    `Backspace/Delete behind modal must not delete selected link (edges: ${afterModalKeys})`,
+  );
+
+  // 6c. Collapse MindMap -> Backspace/Delete while hidden leaves the link intact
+  //     and clears the stale edge selection.
+  await page.clickButton('Hide MindMap');
+  await page.waitFor(
+    `Boolean(document.querySelector('button[aria-label="Show MindMap"]'))`,
+    'MindMap to collapse',
+  );
+  await page.click(readerSpot);
+  await page.press('Backspace');
+  await page.press('Delete');
+  await new Promise((done) => setTimeout(done, 250));
+
+  await page.clickButton('Show MindMap');
+  await page.waitFor(
+    `Boolean(document.querySelector('button[aria-label="Hide MindMap"]')) &&
+     document.querySelectorAll('.react-flow__edge').length === 3`,
+    'MindMap to reopen with all 3 edges intact',
+  );
+  const selectedAfterReopen = await page.evaluate(
+    `document.querySelectorAll('.react-flow__edge.selected').length`,
+  );
+  assert(
+    selectedAfterReopen === 0,
+    `collapsing MindMap must clear edge selection, found ${selectedAfterReopen} selected`,
+  );
+
+  // 6d. Re-selecting the edge by clicking it and pressing Backspace still deletes
+  //     the link and offers Undo.
+  await page.click(await edgeMidpoint(page, crossLabel2));
+  await page.waitFor(
+    `[...document.querySelectorAll('.react-flow__edge')].some((el) => el.getAttribute('aria-label') === ${JSON.stringify(crossLabel2)} && el.classList.contains('selected'))`,
+    're-clicking edge midpoint to select it',
+  );
+  await page.press('Backspace');
+  await page.waitFor(
+    `document.querySelectorAll('.react-flow__edge').length === 2 &&
+     Boolean(document.querySelector('[data-testid="link-deleted-notice"]'))`,
+    'Backspace after clicking edge to delete link and show notice',
+  );
+  await page.press('z', 'KeyZ', CTRL);
+  await page.waitFor(
+    `document.querySelectorAll('.react-flow__edge').length === 3`,
+    'Ctrl+Z to restore link after mouse-select Backspace delete',
+  );
 }

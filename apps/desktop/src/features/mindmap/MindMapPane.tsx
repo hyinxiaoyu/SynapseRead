@@ -21,6 +21,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -105,6 +106,13 @@ function focusedCanvasNodeId(container: HTMLElement | null): string | null {
   return active.closest<HTMLElement>('.react-flow__node[data-id]')?.dataset.id ?? null;
 }
 
+function isFocusedCanvasEdge(container: HTMLElement | null): boolean {
+  if (!container) return false;
+  const active = document.activeElement;
+  if (!(active instanceof Element) || !container.contains(active)) return false;
+  return active.closest('.react-flow__edge') !== null;
+}
+
 /**
  * The store owns graph state; React Flow is a controlled view of it. Measured
  * sizes, edge selection, and the card context menu are purely presentational,
@@ -161,6 +169,49 @@ export function MindMapPane({
   } | null>(null);
   const [measured, setMeasured] = useState<Record<string, Measured>>({});
   const [selectedEdgeIds, setSelectedEdgeIds] = useState<ReadonlySet<string>>(new Set());
+  const [prevOpen, setPrevOpen] = useState(open);
+  const [prevSelectedNodeId, setPrevSelectedNodeId] = useState(selectedNodeId);
+  const [prevEdges, setPrevEdges] = useState(edges);
+
+  // Clear edge selection when MindMap collapses, when a card is selected, or when
+  // a selected edge disappears (e.g. its card was deleted) so Backspace/Delete
+  // never acts on a hidden link and Undo never resurrects a stale selection (#221).
+  if (open !== prevOpen) {
+    setPrevOpen(open);
+    if (!open && selectedEdgeIds.size > 0) {
+      setSelectedEdgeIds(new Set());
+    }
+  }
+  if (selectedNodeId !== prevSelectedNodeId) {
+    setPrevSelectedNodeId(selectedNodeId);
+    if (selectedNodeId !== null && selectedEdgeIds.size > 0) {
+      setSelectedEdgeIds(new Set());
+    }
+  }
+  if (edges !== prevEdges) {
+    setPrevEdges(edges);
+    if (selectedEdgeIds.size > 0) {
+      const existingIds = new Set(edges.map((edge) => edge.id));
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of selectedEdgeIds) {
+        if (existingIds.has(id)) next.add(id);
+        else changed = true;
+      }
+      if (changed) {
+        setSelectedEdgeIds(next);
+      }
+    }
+  }
+
+  const selectedEdgeIdsRef = useRef<ReadonlySet<string>>(selectedEdgeIds);
+  useLayoutEffect(() => {
+    selectedEdgeIdsRef.current = selectedEdgeIds;
+  }, [selectedEdgeIds]);
+  const clearSelectedEdges = useCallback(() => {
+    selectedEdgeIdsRef.current = new Set();
+    setSelectedEdgeIds((current) => (current.size === 0 ? current : new Set()));
+  }, []);
   const [focusedNodeId, setFocusedNodeId] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<CanvasMenuState | null>(null);
   const [copyFeedback, setCopyFeedback] = useState<{
@@ -617,10 +668,11 @@ export function MindMapPane({
       // excerpt already selected it (React Flow skips `onNodesChange` for already-selected nodes).
       if (nodeEl.dataset.id) {
         clickSequenceRef.current = null;
+        clearSelectedEdges();
         selectNode(nodeEl.dataset.id);
       }
     },
-    [isAnyNodeDragging, selectNode],
+    [clearSelectedEdges, isAnyNodeDragging, selectNode],
   );
 
   const onNodesChange = useCallback(
@@ -664,6 +716,7 @@ export function MindMapPane({
           // deselections; keep those visual-only so dragging or editing never alters the
           // nesting target (#127).
           if (change.selected) {
+            clearSelectedEdges();
             setSelectedNode(change.id);
           } else if (useStudySyncStore.getState().selectedNodeId === change.id) {
             setSelectedNode(null);
@@ -674,7 +727,14 @@ export function MindMapPane({
         reportNodeSizes(sizeUpdates);
       }
     },
-    [dragNode, markNodeDragging, reportNodeSizes, scheduleLayoutCommit, setSelectedNode],
+    [
+      clearSelectedEdges,
+      dragNode,
+      markNodeDragging,
+      reportNodeSizes,
+      scheduleLayoutCommit,
+      setSelectedNode,
+    ],
   );
 
   const onEdgesChange = useCallback(
@@ -739,11 +799,15 @@ export function MindMapPane({
       : undefined;
   };
 
-  // Bare Return and Backspace act on a card only when pressed on the canvas; in
-  // the reader, sidebar, or toolbar they belong there, whatever card an excerpt
-  // just selected (#123). The context menu, Inspector, and Edit menu still reach
-  // the selected card.
+  // Bare Return and Backspace act on a card or link only when pressed on the
+  // canvas; in the reader, sidebar, or toolbar they belong there, whatever card
+  // an excerpt just selected (#123, #221). The context menu, Inspector, and Edit
+  // menu still reach the selected card/link.
   const canvasKeyboardScope = () => (open ? sectionRef.current : null);
+  // While keyboard focus sits on an unselected edge, Backspace/Delete must not
+  // fall through to deleting a previously selected card.
+  const cardDeleteKeyboardScope = () =>
+    open && !isFocusedCanvasEdge(sectionRef.current) ? sectionRef.current : null;
 
   useCommands({
     'edit.newCard': {
@@ -786,9 +850,36 @@ export function MindMapPane({
       enabled:
         (open && activeFocusedNode !== undefined) ||
         ((open || inspectorOpen) && selectedNode !== undefined),
-      keyboardScope: canvasKeyboardScope,
+      keyboardScope: cardDeleteKeyboardScope,
     },
   });
+  // Route link deletion through the command registry with `canvasKeyboardScope`
+  // instead of React Flow's document-level `deleteKeyCode`, so Backspace/Delete
+  // never deletes a selected link from the reader, a collapsed MindMap, or
+  // behind a modal dialog (#221).
+  useCommands(
+    {
+      'edit.deleteCard': {
+        run: () => {
+          const selectedIds = selectedEdgeIdsRef.current;
+          const targetIds = useStudySyncStore
+            .getState()
+            .edges.filter((edge) => selectedIds.has(edge.id))
+            .map((edge) => edge.id);
+          if (targetIds.length === 0) return;
+          closeContextMenu();
+          clearSelectedEdges();
+          for (const edgeId of targetIds) {
+            void removeEdge(edgeId);
+          }
+        },
+        enabled: true,
+        title: 'Delete Link',
+        keyboardScope: canvasKeyboardScope,
+      },
+    },
+    open && hasSelectedEdge && activeFocusedNode === undefined,
+  );
   // Register Undo Delete Card / Undo Delete Link as active-gated layers so deleting
   // on the canvas always lands above an already-open reader tab's handler (#116, #183, #186).
   useCommands(
@@ -870,7 +961,7 @@ export function MindMapPane({
           const { selectedNodeId: selected, nestingTargetNodeId } = useStudySyncStore.getState();
           if (selected === null && nestingTargetNodeId === null && !hasSelectedEdge) return false;
           clickSequenceRef.current = null;
-          if (hasSelectedEdge) setSelectedEdgeIds(new Set());
+          if (hasSelectedEdge) clearSelectedEdges();
           if (selected !== null || nestingTargetNodeId !== null) selectNode(null);
           return true;
         }
@@ -927,7 +1018,7 @@ export function MindMapPane({
             completeLinking(node.id);
             return;
           }
-          if (hasSelectedEdge) setSelectedEdgeIds(new Set());
+          if (hasSelectedEdge) clearSelectedEdges();
           // Only the start of a browser click sequence (`detail === 1`, or synthetic `0`)
           // sets the nesting target. Capture the prior target and mutation nonce so the
           // paired `dblclick` rolls back only this sequence, with no fixed timeout (#127).
@@ -964,8 +1055,25 @@ export function MindMapPane({
         onNodeContextMenu={(event, node) => {
           event.preventDefault();
           cancelLinking();
+          clearSelectedEdges();
           setSelectedNode(node.id);
           setContextMenu({ kind: 'card', nodeId: node.id, x: event.clientX, y: event.clientY });
+        }}
+        onEdgeClick={(event) => {
+          closeContextMenu();
+          if (activeLinkingSourceNode) {
+            cancelLinking();
+          }
+          // Clicking an SVG edge path does not consistently move focus to the
+          // focusable `<g class="react-flow__edge">` in WebKit; focus it so
+          // scoped Backspace/Delete and Escape work immediately after a click (#221).
+          const edgeElement =
+            event.target instanceof Element
+              ? event.target.closest<SVGElement | HTMLElement>('.react-flow__edge')
+              : null;
+          if (edgeElement && document.activeElement !== edgeElement) {
+            edgeElement.focus({ preventScroll: true });
+          }
         }}
         onEdgeContextMenu={(event, edge) => {
           event.preventDefault();
@@ -981,7 +1089,7 @@ export function MindMapPane({
             cancelLinking();
             return;
           }
-          if (hasSelectedEdge) setSelectedEdgeIds(new Set());
+          if (hasSelectedEdge) clearSelectedEdges();
           selectNode(null);
         }}
         onPaneContextMenu={(event) => {
@@ -1036,9 +1144,10 @@ export function MindMapPane({
         minZoom={MIN_REVEAL_ZOOM}
         maxZoom={2.5}
         multiSelectionKeyCode={null}
-        // Only let React Flow claim Backspace/Delete while an edge is selected;
-        // card deletion routes through the command registry (`edit.deleteCard`).
-        deleteKeyCode={hasSelectedEdge ? ['Backspace', 'Delete'] : null}
+        // Both card and link deletion route through the command registry (`edit.deleteCard`)
+        // with `canvasKeyboardScope`, so Backspace/Delete never fires globally from the
+        // reader, a collapsed MindMap, or behind a modal dialog (#123, #221).
+        deleteKeyCode={null}
       >
         <svg aria-hidden="true" className="pointer-events-none absolute size-0 overflow-hidden">
           <defs>

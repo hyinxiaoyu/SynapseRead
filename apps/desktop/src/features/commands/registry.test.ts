@@ -554,7 +554,9 @@ describe('MindMap card action keys (#116, #119)', () => {
       expect(editCard).toHaveBeenCalledTimes(1);
       expect(deleteCard).toHaveBeenCalledTimes(2);
 
-      // On a MindMap edge inside .react-flow: bare Enter, Backspace, and Delete stay the edge's.
+      // On a MindMap edge inside .react-flow: bare Enter stays React Flow's edge
+      // selection key, while Backspace/Delete route through the command registry so
+      // MindMap's scoped link-deletion handler owns them (#221).
       const edge = document.createElement('g');
       edge.className = 'react-flow__edge';
       edge.tabIndex = 0;
@@ -563,7 +565,7 @@ describe('MindMap card action keys (#116, #119)', () => {
       edge.dispatchEvent(key({ key: 'Backspace', code: 'Backspace', bubbles: true }));
       edge.dispatchEvent(key({ key: 'Delete', code: 'Delete', bubbles: true }));
       expect(editCard).toHaveBeenCalledTimes(1);
-      expect(deleteCard).toHaveBeenCalledTimes(2);
+      expect(deleteCard).toHaveBeenCalledTimes(4);
     } finally {
       flow.remove();
       input.remove();

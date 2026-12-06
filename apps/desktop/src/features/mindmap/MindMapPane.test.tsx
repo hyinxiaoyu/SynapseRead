@@ -1642,121 +1642,123 @@ describe('MindMapPane', () => {
     });
   });
 
-  describe('card links, quick linking, edge menu, and undo (#183)', () => {
-    function withMeasuredCanvas(run: () => void) {
-      const OriginalResizeObserver = globalThis.ResizeObserver;
-      const originalDOMMatrixReadOnly = globalThis.DOMMatrixReadOnly;
-      const originalOffsetWidth = Object.getOwnPropertyDescriptor(
-        HTMLElement.prototype,
-        'offsetWidth',
-      );
-      const originalOffsetHeight = Object.getOwnPropertyDescriptor(
-        HTMLElement.prototype,
-        'offsetHeight',
-      );
-      const observers: Array<{
+  function withMeasuredCanvas(
+    run: (view: ReturnType<typeof render>, flushMeasure: () => void) => void,
+  ) {
+    const OriginalResizeObserver = globalThis.ResizeObserver;
+    const originalDOMMatrixReadOnly = globalThis.DOMMatrixReadOnly;
+    const originalOffsetWidth = Object.getOwnPropertyDescriptor(
+      HTMLElement.prototype,
+      'offsetWidth',
+    );
+    const originalOffsetHeight = Object.getOwnPropertyDescriptor(
+      HTMLElement.prototype,
+      'offsetHeight',
+    );
+    const observers: Array<{
+      callback: ResizeObserverCallback;
+      targets: Element[];
+      instance: ResizeObserver;
+    }> = [];
+    class MeasuringResizeObserver implements ResizeObserver {
+      private entry: {
         callback: ResizeObserverCallback;
         targets: Element[];
         instance: ResizeObserver;
-      }> = [];
-      class MeasuringResizeObserver implements ResizeObserver {
-        private entry: {
-          callback: ResizeObserverCallback;
-          targets: Element[];
-          instance: ResizeObserver;
-        };
-        constructor(callback: ResizeObserverCallback) {
-          this.entry = { callback, targets: [], instance: this };
-          observers.push(this.entry);
-        }
-        observe(target: Element) {
-          this.entry.targets.push(target);
-        }
-        unobserve() {}
-        disconnect() {}
-      }
-      globalThis.ResizeObserver = MeasuringResizeObserver;
-      if (typeof globalThis.DOMMatrixReadOnly === 'undefined') {
-        globalThis.DOMMatrixReadOnly = class {
-          m22 = 1;
-        } as unknown as typeof DOMMatrixReadOnly;
-      }
-      Object.defineProperty(HTMLElement.prototype, 'offsetWidth', {
-        configurable: true,
-        get() {
-          if (this.classList.contains('react-flow')) return PANE.width;
-          if (this.classList.contains('react-flow__node')) return 240;
-          if (this.classList.contains('react-flow__handle')) return 24;
-          return 0;
-        },
-      });
-      Object.defineProperty(HTMLElement.prototype, 'offsetHeight', {
-        configurable: true,
-        get() {
-          if (this.classList.contains('react-flow')) return PANE.height;
-          if (this.classList.contains('react-flow__node')) return 96;
-          if (this.classList.contains('react-flow__handle')) return 24;
-          return 0;
-        },
-      });
-      vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (
-        this: HTMLElement,
-      ) {
-        if (this.classList.contains('react-flow')) {
-          return DOMRect.fromRect({ x: 0, y: 0, ...PANE });
-        }
-        if (this.classList.contains('react-flow__node')) {
-          return DOMRect.fromRect({ x: 0, y: 0, width: 240, height: 96 });
-        }
-        if (this.classList.contains('react-flow__handle')) {
-          const isRight = this.classList.contains('react-flow__handle-right');
-          return DOMRect.fromRect({ x: isRight ? 228 : -12, y: 36, width: 24, height: 24 });
-        }
-        return DOMRect.fromRect({ x: 0, y: 0, width: 0, height: 0 });
-      });
-
-      const flushMeasure = () => {
-        act(() => {
-          for (const { callback, targets, instance } of observers) {
-            const entries = targets
-              .filter(
-                (target) =>
-                  target.classList.contains('react-flow__node') ||
-                  target.classList.contains('react-flow'),
-              )
-              .map((target) => {
-                const isFlow = target.classList.contains('react-flow');
-                const width = isFlow ? PANE.width : 240;
-                const height = isFlow ? PANE.height : 96;
-                return {
-                  target,
-                  contentRect: DOMRect.fromRect({ x: 0, y: 0, width, height }),
-                  borderBoxSize: [{ inlineSize: width, blockSize: height }],
-                  contentBoxSize: [{ inlineSize: width, blockSize: height }],
-                  devicePixelContentBoxSize: [{ inlineSize: width, blockSize: height }],
-                } as ResizeObserverEntry;
-              });
-            if (entries.length > 0) callback(entries, instance);
-          }
-        });
       };
+      constructor(callback: ResizeObserverCallback) {
+        this.entry = { callback, targets: [], instance: this };
+        observers.push(this.entry);
+      }
+      observe(target: Element) {
+        this.entry.targets.push(target);
+      }
+      unobserve() {}
+      disconnect() {}
+    }
+    globalThis.ResizeObserver = MeasuringResizeObserver;
+    if (typeof globalThis.DOMMatrixReadOnly === 'undefined') {
+      globalThis.DOMMatrixReadOnly = class {
+        m22 = 1;
+      } as unknown as typeof DOMMatrixReadOnly;
+    }
+    Object.defineProperty(HTMLElement.prototype, 'offsetWidth', {
+      configurable: true,
+      get() {
+        if (this.classList.contains('react-flow')) return PANE.width;
+        if (this.classList.contains('react-flow__node')) return 240;
+        if (this.classList.contains('react-flow__handle')) return 24;
+        return 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, 'offsetHeight', {
+      configurable: true,
+      get() {
+        if (this.classList.contains('react-flow')) return PANE.height;
+        if (this.classList.contains('react-flow__node')) return 96;
+        if (this.classList.contains('react-flow__handle')) return 24;
+        return 0;
+      },
+    });
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      if (this.classList.contains('react-flow')) {
+        return DOMRect.fromRect({ x: 0, y: 0, ...PANE });
+      }
+      if (this.classList.contains('react-flow__node')) {
+        return DOMRect.fromRect({ x: 0, y: 0, width: 240, height: 96 });
+      }
+      if (this.classList.contains('react-flow__handle')) {
+        const isRight = this.classList.contains('react-flow__handle-right');
+        return DOMRect.fromRect({ x: isRight ? 228 : -12, y: 36, width: 24, height: 24 });
+      }
+      return DOMRect.fromRect({ x: 0, y: 0, width: 0, height: 0 });
+    });
 
-      try {
-        render(<MindMapPane open />);
-        flushMeasure();
-        run();
-      } finally {
-        globalThis.ResizeObserver = OriginalResizeObserver;
-        globalThis.DOMMatrixReadOnly = originalDOMMatrixReadOnly;
-        if (originalOffsetWidth) {
-          Object.defineProperty(HTMLElement.prototype, 'offsetWidth', originalOffsetWidth);
+    const flushMeasure = () => {
+      act(() => {
+        for (const { callback, targets, instance } of observers) {
+          const entries = targets
+            .filter(
+              (target) =>
+                target.classList.contains('react-flow__node') ||
+                target.classList.contains('react-flow'),
+            )
+            .map((target) => {
+              const isFlow = target.classList.contains('react-flow');
+              const width = isFlow ? PANE.width : 240;
+              const height = isFlow ? PANE.height : 96;
+              return {
+                target,
+                contentRect: DOMRect.fromRect({ x: 0, y: 0, width, height }),
+                borderBoxSize: [{ inlineSize: width, blockSize: height }],
+                contentBoxSize: [{ inlineSize: width, blockSize: height }],
+                devicePixelContentBoxSize: [{ inlineSize: width, blockSize: height }],
+              } as ResizeObserverEntry;
+            });
+          if (entries.length > 0) callback(entries, instance);
         }
-        if (originalOffsetHeight) {
-          Object.defineProperty(HTMLElement.prototype, 'offsetHeight', originalOffsetHeight);
-        }
+      });
+    };
+
+    try {
+      const view = render(<MindMapPane open />);
+      flushMeasure();
+      run(view, flushMeasure);
+    } finally {
+      globalThis.ResizeObserver = OriginalResizeObserver;
+      globalThis.DOMMatrixReadOnly = originalDOMMatrixReadOnly;
+      if (originalOffsetWidth) {
+        Object.defineProperty(HTMLElement.prototype, 'offsetWidth', originalOffsetWidth);
+      }
+      if (originalOffsetHeight) {
+        Object.defineProperty(HTMLElement.prototype, 'offsetHeight', originalOffsetHeight);
       }
     }
+  }
 
+  describe('card links, quick linking, edge menu, and undo (#183)', () => {
     it('renders distinct nesting vs cross-link classes and arrowhead markers (unselected & selected)', () => {
       const parent = node('a', 40, 40);
       const child: MindMapNode = { ...node('b', 360, 40), parentNodeId: 'a' };
@@ -1980,14 +1982,19 @@ describe('MindMapPane', () => {
           `.react-flow__edge[data-id="${edge.id}"]`,
         ) as SVGGElement;
 
-        // Focused edge keeps Enter / Backspace / Delete from triggering card edit/delete.
+        // Focused unselected edge keeps Backspace / Delete / Enter from triggering card actions.
         edgeGroup.focus();
-        fireEvent.keyDown(edgeGroup, { key: 'Enter', code: 'Enter' });
         fireEvent.keyDown(edgeGroup, { key: 'Backspace', code: 'Backspace' });
+        fireEvent.keyDown(edgeGroup, { key: 'Delete', code: 'Delete' });
+        fireEvent.keyDown(edgeGroup, { key: 'Enter', code: 'Enter' });
         expect(inspectNode).not.toHaveBeenCalled();
         expect(removeCard).not.toHaveBeenCalled();
+        expect(removeEdge).not.toHaveBeenCalled();
+        expect(edgeGroup.classList.contains('selected')).toBe(true);
+        fireEvent.keyDown(edgeGroup, { key: 'Escape', code: 'Escape' });
+        expect(edgeGroup.classList.contains('selected')).toBe(false);
 
-        // Esc clears edge selection.
+        // Esc clears edge selection after click.
         fireEvent.click(edgeGroup);
         expect(edgeGroup.classList.contains('selected')).toBe(true);
         fireEvent.keyDown(edgeGroup, { key: 'Escape', code: 'Escape' });
@@ -2105,6 +2112,215 @@ describe('MindMapPane', () => {
       expect(screen.getByTestId('mindmap-copy-status')).toHaveTextContent(
         'Could not copy to clipboard',
       );
+    });
+  });
+
+  describe('link deletion keyboard scope (#221)', () => {
+    function setupLinkedCanvas() {
+      const edge: MindMapEdge = {
+        id: 'edge-1',
+        notebookId: notebook.id,
+        sourceNodeId: 'a',
+        targetNodeId: 'b',
+        label: null,
+      };
+      const removeEdge = vi.fn(async (edgeId: string) => {
+        useStudySyncStore.setState((state) => ({
+          edges: state.edges.filter((candidate) => candidate.id !== edgeId),
+          undoableDeletions: [{ opId: 1, kind: 'edge', targetId: edgeId }],
+          deletionOrder: [...state.deletionOrder, 'edge'],
+        }));
+      });
+      const removeCard = vi.fn(async (cardId: string) => {
+        useStudySyncStore.setState((state) => {
+          const removedIds = new Set(
+            state.nodes.filter((n) => n.cardId === cardId).map((n) => n.id),
+          );
+          return {
+            cards: state.cards.filter((c) => c.id !== cardId),
+            nodes: state.nodes.filter((n) => n.cardId !== cardId),
+            edges: state.edges.filter(
+              (e) => !removedIds.has(e.sourceNodeId) && !removedIds.has(e.targetNodeId),
+            ),
+          };
+        });
+      });
+      seed([node('a', 40, 40), node('b', 360, 40)], {
+        edges: [edge],
+        removeEdge,
+        removeCard,
+      });
+      return { edge, removeEdge, removeCard };
+    }
+
+    it('keeps a selected link intact when Backspace or Delete is pressed outside the MindMap or behind a modal', () => {
+      const { edge, removeEdge } = setupLinkedCanvas();
+      withMeasuredCanvas(() => {
+        const edgeGroup = document.querySelector(
+          `.react-flow__edge[data-id="${edge.id}"]`,
+        ) as SVGGElement;
+        fireEvent.click(edgeGroup);
+        expect(edgeGroup.classList.contains('selected')).toBe(true);
+        expect(document.activeElement).toBe(edgeGroup);
+
+        // Reader page, Bookmarks/Highlights sidebar (`data-arrow-keys`), Inspector, and toolbar.
+        const readerPage = document.createElement('div');
+        readerPage.setAttribute('role', 'document');
+        readerPage.tabIndex = 0;
+        const sidebarList = document.createElement('ol');
+        sidebarList.setAttribute('data-arrow-keys', '');
+        const sidebarRow = document.createElement('button');
+        sidebarList.append(sidebarRow);
+        const toolbarButton = document.createElement('button');
+        document.body.append(readerPage, sidebarList, toolbarButton);
+        try {
+          for (const target of [readerPage, sidebarRow, toolbarButton, document.body]) {
+            target.focus();
+            for (const keyName of ['Backspace', 'Delete']) {
+              const event = new KeyboardEvent('keydown', {
+                key: keyName,
+                code: keyName,
+                bubbles: true,
+                cancelable: true,
+              });
+              target.dispatchEvent(event);
+              expect(event.defaultPrevented, `${keyName} on ${target.tagName}`).toBe(false);
+            }
+          }
+          expect(removeEdge).not.toHaveBeenCalled();
+
+          // A modal dialog blocks Backspace/Delete even when dispatched from inside the canvas.
+          const modal = document.createElement('div');
+          modal.setAttribute('role', 'dialog');
+          modal.setAttribute('aria-modal', 'true');
+          const modalButton = document.createElement('button');
+          modal.append(modalButton);
+          document.body.append(modal);
+          try {
+            modalButton.focus();
+            for (const target of [modalButton, edgeGroup]) {
+              for (const keyName of ['Backspace', 'Delete']) {
+                target.dispatchEvent(
+                  new KeyboardEvent('keydown', {
+                    key: keyName,
+                    code: keyName,
+                    bubbles: true,
+                    cancelable: true,
+                  }),
+                );
+              }
+            }
+            expect(removeEdge).not.toHaveBeenCalled();
+          } finally {
+            modal.remove();
+          }
+
+          // Once back on the focused edge with no modal open, Backspace deletes the link.
+          edgeGroup.focus();
+          fireEvent.keyDown(edgeGroup, { key: 'Backspace', code: 'Backspace' });
+          expect(removeEdge).toHaveBeenCalledTimes(1);
+          expect(removeEdge).toHaveBeenCalledWith(edge.id);
+          expect(commandState('edit.undoDelete')).toMatchObject({
+            enabled: true,
+            title: 'Undo Delete Link',
+          });
+        } finally {
+          readerPage.remove();
+          sidebarList.remove();
+          toolbarButton.remove();
+        }
+      });
+    });
+
+    it('also deletes a selected link with Delete when the edge has focus', () => {
+      const { edge, removeEdge } = setupLinkedCanvas();
+      withMeasuredCanvas(() => {
+        const edgeGroup = document.querySelector(
+          `.react-flow__edge[data-id="${edge.id}"]`,
+        ) as SVGGElement;
+        fireEvent.click(edgeGroup);
+        expect(edgeGroup.classList.contains('selected')).toBe(true);
+
+        fireEvent.keyDown(edgeGroup, { key: 'Delete', code: 'Delete' });
+        expect(removeEdge).toHaveBeenCalledTimes(1);
+        expect(removeEdge).toHaveBeenCalledWith(edge.id);
+      });
+    });
+
+    it('clears edge selection when MindMap collapses and prevents Backspace/Delete while hidden', () => {
+      const { edge, removeEdge } = setupLinkedCanvas();
+      withMeasuredCanvas((view) => {
+        const edgeGroup = document.querySelector(
+          `.react-flow__edge[data-id="${edge.id}"]`,
+        ) as SVGGElement;
+        fireEvent.click(edgeGroup);
+        expect(edgeGroup.classList.contains('selected')).toBe(true);
+
+        // Collapse MindMap (stays mounted with open=false).
+        view.rerender(<MindMapPane open={false} />);
+        expect(edgeGroup.classList.contains('selected')).toBe(false);
+
+        fireEvent.keyDown(edgeGroup, { key: 'Backspace', code: 'Backspace' });
+        fireEvent.keyDown(document.body, { key: 'Backspace', code: 'Backspace' });
+        fireEvent.keyDown(document.body, { key: 'Delete', code: 'Delete' });
+        expect(removeEdge).not.toHaveBeenCalled();
+
+        // Reopening MindMap does not resurrect the cleared edge selection.
+        view.rerender(<MindMapPane open />);
+        const reopenedEdge = document.querySelector(
+          `.react-flow__edge[data-id="${edge.id}"]`,
+        ) as SVGGElement;
+        expect(reopenedEdge.classList.contains('selected')).toBe(false);
+        reopenedEdge.focus();
+        fireEvent.keyDown(reopenedEdge, { key: 'Backspace', code: 'Backspace' });
+        expect(removeEdge).not.toHaveBeenCalled();
+      });
+    });
+
+    it('clears edge selection on card right-click and when a linked card is deleted so Undo does not resurrect it', () => {
+      const { edge, removeEdge } = setupLinkedCanvas();
+      withMeasuredCanvas((_view, flushMeasure) => {
+        const edgeGroup = document.querySelector(
+          `.react-flow__edge[data-id="${edge.id}"]`,
+        ) as SVGGElement;
+        fireEvent.click(edgeGroup);
+        expect(edgeGroup.classList.contains('selected')).toBe(true);
+
+        // Right-clicking a card clears edge selection.
+        fireEvent.contextMenu(cardElement('a'), { clientX: 80, clientY: 80 });
+        expect(edgeGroup.classList.contains('selected')).toBe(false);
+        expect(screen.getByTestId('card-context-menu')).toBeInTheDocument();
+
+        // Re-select the edge, then delete a referenced card from the store and restore it (Undo).
+        fireEvent.click(edgeGroup);
+        expect(edgeGroup.classList.contains('selected')).toBe(true);
+
+        const savedState = {
+          cards: useStudySyncStore.getState().cards,
+          nodes: useStudySyncStore.getState().nodes,
+          edges: useStudySyncStore.getState().edges,
+        };
+        act(() => {
+          useStudySyncStore.setState({
+            cards: savedState.cards.filter((c) => c.id !== 'card-a'),
+            nodes: savedState.nodes.filter((n) => n.id !== 'a'),
+            edges: [],
+          });
+        });
+        act(() => {
+          useStudySyncStore.setState(savedState);
+        });
+        flushMeasure();
+
+        const restoredEdge = document.querySelector(
+          `.react-flow__edge[data-id="${edge.id}"]`,
+        ) as SVGGElement;
+        expect(restoredEdge).not.toBeNull();
+        expect(restoredEdge.classList.contains('selected')).toBe(false);
+        restoredEdge.focus();
+        fireEvent.keyDown(restoredEdge, { key: 'Backspace', code: 'Backspace' });
+        expect(removeEdge).not.toHaveBeenCalled();
+      });
     });
   });
 });
