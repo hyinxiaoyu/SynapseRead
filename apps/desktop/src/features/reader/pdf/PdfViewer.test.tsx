@@ -34,6 +34,7 @@ import { WHEEL_ZOOM_IDLE_MS } from './usePinchZoom';
 // `pnpm e2e` drives the real one. Everything above that seam here is real.
 const engineState = vi.hoisted(() => ({
   usesRealWorker: true,
+  pageCount: 5,
   opened: 0,
   destroyed: 0,
   outline: [] as PdfOutlineItem[],
@@ -53,6 +54,8 @@ const engineState = vi.hoisted(() => ({
   overrideRuns: new Map<number, PdfPageText['runs']>(),
   /** Optional raw PdfPageText override (e.g. failed or partial glyph measurement, #181). */
   overridePageText: new Map<number, PdfPageText>(),
+  /** Optional page size overrides for mixed-spread layout tests (#220, #226). */
+  overridePageSizes: new Map<number, { width: number; height: number }>(),
 }));
 
 function withDefaultCharRects(runs: PdfPageText['runs']): PdfPageText['runs'] {
@@ -80,7 +83,9 @@ vi.mock('./pdfEngine', () => ({
     engineState.opened += 1;
     const done = () => ({ promise: Promise.resolve(), cancel() {} });
     return {
-      pageCount: 5,
+      get pageCount() {
+        return engineState.pageCount;
+      },
       get usesRealWorker() {
         return engineState.usesRealWorker;
       },
@@ -136,7 +141,8 @@ vi.mock('./pdfEngine', () => ({
         };
       },
       pageSize: async (index: number) =>
-        index === 3 ? { width: 306, height: 400 } : { width: 612, height: 800 },
+        engineState.overridePageSizes.get(index) ??
+        (index === 3 ? { width: 306, height: 400 } : { width: 612, height: 800 }),
       ...(engineState.useFastSearchText
         ? {
             getPageSearchText: async (pageIndex: number): Promise<PdfPageText> => {
@@ -310,6 +316,7 @@ const scrollTo = async (top: number) => {
 describe('PdfViewer', () => {
   beforeEach(() => {
     engineState.usesRealWorker = true;
+    engineState.pageCount = 5;
     engineState.opened = 0;
     engineState.destroyed = 0;
     engineState.pageTextGate = null;
@@ -324,6 +331,7 @@ describe('PdfViewer', () => {
     engineState.extraRuns = new Map();
     engineState.overrideRuns = new Map();
     engineState.overridePageText = new Map();
+    engineState.overridePageSizes = new Map();
     engineState.outline = [
       {
         id: 'outline-0',
@@ -4187,6 +4195,492 @@ describe('PdfViewer', () => {
     await waitFor(() => expect(screen.getByTestId('search-status')).toHaveTextContent('1 of 1'));
     expect(engineState.pageSearchTextCalls).toBe(5);
     expect(engineState.pageTextCalls).toBe(1);
+    viewer.unmount();
+  });
+
+  it('turns spreads on PDF Find in two-page mode with and without cover page alone (#220)', async () => {
+    const { store, documentId } = await setup();
+    const viewer = render(<Harness store={store} documentId={documentId} />);
+    await pageElement(0);
+
+    // Switch to Two pages + Fit page (spreads: [0, 1], [2, 3], [4]).
+    fireEvent.click(screen.getByTestId('pdf-mode-two-page'));
+    fireEvent.click(screen.getByRole('button', { name: 'Fit page' }));
+    const pageInput = screen.getByLabelText('Page number') as HTMLInputElement;
+    expect(pageInput).toHaveValue('1');
+
+    fireEvent.keyDown(window, { key: 'f', metaKey: true });
+    const searchInput = await screen.findByTestId('search-input');
+
+    // A match already visible on page 2 of spread [0, 1] does not trigger an unnecessary jump.
+    fireEvent.change(searchInput, { target: { value: 'First line of page 1' } });
+    await waitFor(() => expect(screen.getByTestId('search-status')).toHaveTextContent('1 of 1'));
+    expect(pageInput).toHaveValue('1');
+    expect(screen.queryByTestId('reader-back-chip')).toBeNull();
+    expect(
+      document.querySelector(`[data-page-index="1"] [data-annotation-id="${SEARCH_HIGHLIGHT_ID}"]`),
+    ).not.toBeNull();
+
+    // Searching for a match on page 5 turns to spread [4], highlights it, and offers one Back chip.
+    fireEvent.change(searchInput, { target: { value: 'Fox' } });
+    await waitFor(() => expect(screen.getByTestId('search-status')).toHaveTextContent('1 of 1'));
+    await waitFor(() => expect(pageInput).toHaveValue('5'));
+    expect(
+      document.querySelector(`[data-page-index="4"] [data-annotation-id="${SEARCH_HIGHLIGHT_ID}"]`),
+    ).not.toBeNull();
+    expect(screen.getByTestId('reader-back-chip')).toHaveTextContent('Back to page 1');
+    fireEvent.click(screen.getByTestId('reader-back-chip'));
+    expect(pageInput).toHaveValue('1');
+
+    // Stepping across spreads via Enter / Cmd+G / Shift+Cmd+G / Search Results works in two-page mode.
+    fireEvent.change(searchInput, { target: { value: 'First line of page' } });
+    await waitFor(() => expect(screen.getByTestId('search-status')).toHaveTextContent('1 of 5'));
+    expect(pageInput).toHaveValue('1');
+
+    // Match 2 is on page 2 (same spread [0, 1]), Match 3 is on page 3 (spread [2, 3]).
+    fireEvent.keyDown(searchInput, { key: 'Enter' });
+    await waitFor(() => expect(screen.getByTestId('search-status')).toHaveTextContent('2 of 5'));
+    fireEvent.keyDown(window, { key: 'g', metaKey: true });
+    await waitFor(() => expect(screen.getByTestId('search-status')).toHaveTextContent('3 of 5'));
+    await waitFor(() => expect(pageInput).toHaveValue('3'));
+    expect(screen.getByTestId('reader-back-chip')).toHaveTextContent('Back to page 1');
+
+    // Shift+Cmd+G steps back to page 2 on spread [0, 1].
+    fireEvent.keyDown(window, { key: 'g', metaKey: true, shiftKey: true });
+    await waitFor(() => expect(screen.getByTestId('search-status')).toHaveTextContent('2 of 5'));
+    await waitFor(() => expect(pageInput).toHaveValue('2'));
+
+    // Clicking the 5th item in Search Results jumps to spread [4] (page 5).
+    fireEvent.click(screen.getByRole('button', { name: 'Show search results' }));
+    const resultItems = screen.getAllByTestId('search-result-item');
+    fireEvent.click(resultItems[4] as HTMLElement);
+    await waitFor(() => expect(screen.getByTestId('search-status')).toHaveTextContent('5 of 5'));
+    await waitFor(() => expect(pageInput).toHaveValue('5'));
+
+    // Cover page alone ON (spreads: [0], [1, 2], [3, 4]) + zoomed Fit width:
+    // From page 1 alone, a match on page 2 is now on a different spread and must turn to it.
+    fireEvent.click(screen.getByRole('button', { name: 'Clear search' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Return to previous location' }));
+    expect(pageInput).toHaveValue('1');
+    fireEvent.click(screen.getByRole('button', { name: 'Fit width' }));
+    fireEvent.click(screen.getByTestId('pdf-cover-page-alone'));
+    expect(screen.getByTestId('pdf-viewer')).toHaveAttribute('data-cover-page-alone', 'true');
+
+    fireEvent.change(searchInput, { target: { value: 'First line of page 1' } });
+    await waitFor(() => expect(screen.getByTestId('search-status')).toHaveTextContent('1 of 1'));
+    await waitFor(() => expect(pageInput).toHaveValue('2'));
+    expect(
+      document.querySelector(`[data-page-index="1"] [data-annotation-id="${SEARCH_HIGHLIGHT_ID}"]`),
+    ).not.toBeNull();
+
+    viewer.unmount();
+  });
+
+  it('uses rotated coordinates for Find, highlight jumps, and MindMap jumps at 180°, 90°, and 270° (#226)', async () => {
+    engineState.overrideRuns.set(0, [
+      {
+        text: 'Canonical top-left target',
+        rect: { x: 0.1, y: 0.08, width: 0.2, height: 0.03 },
+        hasEOL: true,
+      },
+      {
+        text: 'Canonical top-right target',
+        rect: { x: 0.75, y: 0.1, width: 0.15, height: 0.03 },
+        hasEOL: true,
+      },
+      {
+        text: 'Canonical bottom target',
+        rect: { x: 0.1, y: 0.85, width: 0.3, height: 0.03 },
+      },
+    ]);
+
+    const { store, documentId } = await setup();
+    // Create two excerpts (which are both highlights in the sidebar and MindMap cards)
+    // using canonical 0° coordinates.
+    await act(async () => {
+      store.getState().setSelection({
+        documentId,
+        anchor: {
+          format: 'pdf',
+          pageIndex: 0,
+          rects: [{ x: 0.1, y: 0.08, width: 0.2, height: 0.03 }],
+        },
+        text: 'Canonical top-left target',
+        imagePng: null,
+      });
+      await store.getState().excerptSelection();
+      store.getState().setSelection({
+        documentId,
+        anchor: {
+          format: 'pdf',
+          pageIndex: 0,
+          rects: [{ x: 0.75, y: 0.1, width: 0.15, height: 0.03 }],
+        },
+        text: 'Canonical top-right target',
+        imagePng: null,
+      });
+      await store.getState().excerptSelection();
+    });
+
+    const [topLeftNode, topRightNode] = store.getState().nodes;
+    const viewer = render(<Harness store={store} documentId={documentId} />);
+    await pageElement(0);
+    const pane = await scroller();
+
+    // Switch to Single page and zoom in to 200% so the page overflows both vertically and horizontally.
+    fireEvent.click(screen.getByTestId('pdf-mode-single'));
+    fireEvent.click(screen.getByRole('button', { name: 'Actual size' }));
+    for (let i = 0; i < 4; i += 1) {
+      fireEvent.click(screen.getByRole('button', { name: 'Zoom in' }));
+    }
+    expect(screen.getByTestId('pdf-zoom-level')).toHaveTextContent('200%');
+
+    // ---- 180° rotation: page is 1224 x 1600 (612x800 * 2) ----
+    fireEvent.click(screen.getByTestId('pdf-rotate-button'));
+    fireEvent.click(screen.getByTestId('pdf-rotate-button'));
+    expect(screen.getByTestId('pdf-viewer')).toHaveAttribute('data-rotation', '180');
+    pane.scrollTop = 0;
+    pane.scrollLeft = 0;
+
+    // 180° Find: canonical top-left (y=0.08..0.11, x=0.10..0.30) sits at rotated y'=0.89..0.92, x'=0.70..0.90.
+    // Must scroll down and right from (0, 0) instead of treating y=0.08 as already visible.
+    fireEvent.keyDown(window, { key: 'f', metaKey: true });
+    const searchInput = await screen.findByTestId('search-input');
+    fireEvent.change(searchInput, { target: { value: 'Canonical top-left target' } });
+    await waitFor(() => expect(screen.getByTestId('search-status')).toHaveTextContent('1 of 1'));
+    const expected180Top = 0.89 * (800 * 2) - VIEWPORT_PX / 3;
+    expect(pane.scrollTop).toBeCloseTo(expected180Top, 0);
+    expect(pane.scrollLeft).toBeGreaterThan(0);
+
+    // 180° Find: canonical bottom (y=0.85..0.88, x=0.10..0.40) sits at rotated y'=0.12..0.15, x'=0.60..0.90.
+    // When already scrolled to the rotated top-right where it is visible, Find must skip scrolling.
+    pane.scrollTop = 0;
+    pane.scrollLeft = 600;
+    fireEvent.change(searchInput, { target: { value: 'Canonical bottom target' } });
+    await waitFor(() => expect(screen.getByTestId('search-status')).toHaveTextContent('1 of 1'));
+    expect(pane.scrollTop).toBe(0);
+    expect(pane.scrollLeft).toBe(600);
+
+    // 180° findSearchStart: from halfway down the rotated page (fraction 0.5), searching "target"
+    // must pick Match 1 (rotated y'=0.89 >= 0.5), not Match 3 (canonical y=0.85, rotated y'=0.12 < 0.5).
+    await scrollTo(0.5 * (800 * 2));
+    fireEvent.change(searchInput, { target: { value: 'target' } });
+    await waitFor(() => expect(screen.getByTestId('search-status')).toHaveTextContent('1 of 3'));
+    fireEvent.click(screen.getByRole('button', { name: 'Clear search' }));
+
+    // 180° Highlights & Notes sidebar jump: clicking the top-left highlight scrolls to rotated bottom (y'=0.89).
+    pane.scrollTop = 0;
+    pane.scrollLeft = 0;
+    fireEvent.keyDown(window, { key: '4', code: 'Digit4', altKey: true, metaKey: true });
+    const sidebarItems = await screen.findAllByTestId('annotation-jump-button');
+    fireEvent.click(sidebarItems[0] as HTMLElement);
+    expect(pane.scrollTop).toBeCloseTo(expected180Top, 0);
+    expect(pane.scrollLeft).toBeGreaterThan(0);
+
+    // 180° MindMap Jump to source: jumps to rotated bottom (y'=0.89) and aligns horizontally.
+    pane.scrollTop = 0;
+    pane.scrollLeft = 0;
+    act(() => store.getState().jumpToNode(topLeftNode!.id));
+    await waitFor(() => expect(pane.scrollTop).toBeCloseTo(expected180Top, 0));
+    expect(pane.scrollLeft).toBeGreaterThan(0);
+
+    // ---- 90° rotation: page is 1600 x 1224 (800x612 * 2) ----
+    // Rotate 180 -> 270 -> 0 -> 90.
+    fireEvent.click(screen.getByTestId('pdf-rotate-button'));
+    fireEvent.click(screen.getByTestId('pdf-rotate-button'));
+    fireEvent.click(screen.getByTestId('pdf-rotate-button'));
+    expect(screen.getByTestId('pdf-viewer')).toHaveAttribute('data-rotation', '90');
+
+    // Canonical top-right (x=0.75..0.90, y=0.10..0.13) at 90° sits at rotated x'=0.87..0.90, y'=0.75..0.90.
+    const expected90Top = 0.75 * (612 * 2) - VIEWPORT_PX / 3;
+    pane.scrollTop = 0;
+    pane.scrollLeft = 0;
+    fireEvent.change(searchInput, { target: { value: 'Canonical top-right target' } });
+    await waitFor(() => expect(screen.getByTestId('search-status')).toHaveTextContent('1 of 1'));
+    expect(pane.scrollTop).toBeCloseTo(expected90Top, 0);
+    expect(pane.scrollLeft).toBeGreaterThan(0);
+    fireEvent.click(screen.getByRole('button', { name: 'Clear search' }));
+
+    // 90° sidebar highlight jump & MindMap jump to top-right highlight.
+    pane.scrollTop = 0;
+    pane.scrollLeft = 0;
+    fireEvent.click(screen.getAllByTestId('annotation-jump-button')[1] as HTMLElement);
+    expect(pane.scrollTop).toBeCloseTo(expected90Top, 0);
+    expect(pane.scrollLeft).toBeGreaterThan(0);
+
+    pane.scrollTop = 0;
+    pane.scrollLeft = 0;
+    act(() => store.getState().jumpToNode(topRightNode!.id));
+    await waitFor(() => expect(pane.scrollTop).toBeCloseTo(expected90Top, 0));
+    expect(pane.scrollLeft).toBeGreaterThan(0);
+
+    // ---- 270° rotation: page is 1600 x 1224 (800x612 * 2) ----
+    fireEvent.click(screen.getByTestId('pdf-rotate-button'));
+    fireEvent.click(screen.getByTestId('pdf-rotate-button'));
+    expect(screen.getByTestId('pdf-viewer')).toHaveAttribute('data-rotation', '270');
+
+    // Canonical top-left (x=0.10..0.30, y=0.08..0.11) at 270° sits at rotated x'=0.08..0.11, y'=0.70..0.90.
+    const expected270Top = 0.7 * (612 * 2) - VIEWPORT_PX / 3;
+    pane.scrollTop = 0;
+    pane.scrollLeft = 0;
+    fireEvent.change(searchInput, { target: { value: 'Canonical top-left target' } });
+    await waitFor(() => expect(screen.getByTestId('search-status')).toHaveTextContent('1 of 1'));
+    expect(pane.scrollTop).toBeCloseTo(expected270Top, 0);
+
+    pane.scrollTop = 0;
+    act(() => store.getState().jumpToNode(topLeftNode!.id));
+    await waitFor(() => expect(pane.scrollTop).toBeCloseTo(expected270Top, 0));
+
+    viewer.unmount();
+  });
+
+  it('applies vertical and horizontal jumps after a taller destination spread commits (#220, #226)', async () => {
+    // Pages 1-2 form a short spread (440x220 each); page 3 is a tall spread (850x1100).
+    engineState.overridePageSizes.set(0, { width: 440, height: 220 });
+    engineState.overridePageSizes.set(1, { width: 440, height: 220 });
+    engineState.overridePageSizes.set(2, { width: 850, height: 1100 });
+    engineState.overrideRuns.set(2, [
+      {
+        text: 'Tall spread top target',
+        rect: { x: 0.08, y: 0.05, width: 0.25, height: 0.03 },
+      },
+    ]);
+
+    const { store, documentId } = await setup();
+    await act(async () => {
+      store.getState().setSelection({
+        documentId,
+        anchor: {
+          format: 'pdf',
+          pageIndex: 2,
+          rects: [{ x: 0.08, y: 0.05, width: 0.25, height: 0.03 }],
+        },
+        text: 'Tall spread top target',
+        imagePng: null,
+      });
+      await store.getState().excerptSelection();
+    });
+    const tallNodeId = store.getState().nodes[0]?.id as string;
+
+    const viewer = render(<Harness store={store} documentId={documentId} />);
+    await pageElement(0);
+    const pane = await scroller();
+    const contentEl = pane.firstElementChild as HTMLElement;
+
+    // Simulate real browser clamping of scrollTop/scrollLeft against the currently committed
+    // content box size (which still belongs to the outgoing spread until React commits).
+    let clampedTop = 0;
+    let clampedLeft = 0;
+    Object.defineProperty(pane, 'scrollTop', {
+      configurable: true,
+      get: () => clampedTop,
+      set: (value: number) => {
+        const height = parseFloat(contentEl.style.height) || 0;
+        const maxTop = Math.max(0, height - pane.clientHeight);
+        clampedTop = Math.min(Math.max(0, value), maxTop);
+      },
+    });
+    Object.defineProperty(pane, 'scrollLeft', {
+      configurable: true,
+      get: () => clampedLeft,
+      set: (value: number) => {
+        const widthPx = contentEl.style.width.endsWith('px')
+          ? parseFloat(contentEl.style.width)
+          : pane.clientWidth;
+        const maxLeft = Math.max(0, widthPx - pane.clientWidth);
+        clampedLeft = Math.min(Math.max(0, value), maxLeft);
+      },
+    });
+
+    // Two pages at Actual size, rotated 180°: outgoing spread is 892x220 (maxScrollTop=0),
+    // incoming spread (page 3) is 850x1100 (maxScrollTop=500 with VIEWPORT_PX=600).
+    fireEvent.click(screen.getByTestId('pdf-mode-two-page'));
+    fireEvent.click(screen.getByRole('button', { name: 'Actual size' }));
+    fireEvent.click(screen.getByTestId('pdf-rotate-button'));
+    fireEvent.click(screen.getByTestId('pdf-rotate-button'));
+    expect(screen.getByTestId('pdf-viewer')).toHaveAttribute('data-rotation', '180');
+    const pageInput = screen.getByLabelText('Page number') as HTMLInputElement;
+    expect(pageInput).toHaveValue('1');
+    expect(pane.scrollTop).toBe(0);
+
+    // 1. First Find from short spread -> tall spread must apply both vertical and horizontal scroll
+    // after page 3 commits (not remain clamped at 0 against the outgoing 220px spread).
+    // At 180°, y=0.05..0.08 maps to y'=0.92..0.95 (top=1012), clamped to maxScrollTop=500.
+    // x=0.08..0.33 maps to x'=0.67..0.92 on an 850px page, panning horizontally right.
+    fireEvent.keyDown(window, { key: 'f', metaKey: true });
+    const searchInput = await screen.findByTestId('search-input');
+    fireEvent.change(searchInput, { target: { value: 'Tall spread top target' } });
+    await waitFor(() => expect(screen.getByTestId('search-status')).toHaveTextContent('1 of 1'));
+    await waitFor(() => expect(pageInput).toHaveValue('3'));
+    expect(pane.scrollTop).toBeCloseTo(1100 - VIEWPORT_PX, 0);
+    expect(pane.scrollLeft).toBeGreaterThan(0);
+
+    // 2. Sidebar highlight jump from short spread -> tall spread shares the same post-commit path.
+    fireEvent.click(screen.getByRole('button', { name: 'Clear search' }));
+    fireEvent.click(screen.getByTestId('reader-back-chip'));
+    await waitFor(() => expect(pageInput).toHaveValue('1'));
+    expect(pane.scrollTop).toBe(0);
+
+    fireEvent.keyDown(window, { key: '4', code: 'Digit4', altKey: true, metaKey: true });
+    const sidebarJump = await screen.findByTestId('annotation-jump-button');
+    fireEvent.click(sidebarJump);
+    await waitFor(() => expect(pageInput).toHaveValue('3'));
+    expect(pane.scrollTop).toBeCloseTo(1100 - VIEWPORT_PX, 0);
+    expect(pane.scrollLeft).toBeGreaterThan(0);
+
+    // 3. MindMap Jump to source from short spread -> tall spread also lands at the post-commit offsets.
+    fireEvent.click(screen.getByRole('button', { name: 'Return to previous location' }));
+    await waitFor(() => expect(pageInput).toHaveValue('1'));
+    expect(pane.scrollTop).toBe(0);
+
+    act(() => store.getState().jumpToNode(tallNodeId));
+    await waitFor(() => expect(pageInput).toHaveValue('3'));
+    expect(pane.scrollTop).toBeCloseTo(1100 - VIEWPORT_PX, 0);
+    expect(pane.scrollLeft).toBeGreaterThan(0);
+
+    viewer.unmount();
+  });
+
+  it('restores both vertical and horizontal reading position on Back for same-page and cross-spread jumps (#226)', async () => {
+    engineState.overrideRuns.set(0, [
+      {
+        text: 'Same page top-left match',
+        rect: { x: 0.1, y: 0.08, width: 0.2, height: 0.03 },
+      },
+    ]);
+    engineState.overrideRuns.set(2, [
+      {
+        text: 'Cross spread match alpha',
+        rect: { x: 0.1, y: 0.08, width: 0.2, height: 0.03 },
+      },
+    ]);
+    engineState.overrideRuns.set(4, [
+      {
+        text: 'Cross spread match beta',
+        rect: { x: 0.1, y: 0.08, width: 0.2, height: 0.03 },
+      },
+    ]);
+
+    const { store, documentId } = await setup();
+    const viewer = render(<Harness store={store} documentId={documentId} />);
+    await pageElement(0);
+    const pane = await scroller();
+    const pageInput = screen.getByLabelText('Page number') as HTMLInputElement;
+
+    // Single page, 180°, 300% zoom: pan to (scrollLeft=42, scrollTop=60).
+    fireEvent.click(screen.getByTestId('pdf-mode-single'));
+    fireEvent.click(screen.getByRole('button', { name: 'Actual size' }));
+    for (let i = 0; i < 8; i += 1) {
+      fireEvent.click(screen.getByRole('button', { name: 'Zoom in' }));
+    }
+    expect(screen.getByTestId('pdf-zoom-level')).toHaveTextContent('300%');
+    fireEvent.click(screen.getByTestId('pdf-rotate-button'));
+    fireEvent.click(screen.getByTestId('pdf-rotate-button'));
+    expect(screen.getByTestId('pdf-viewer')).toHaveAttribute('data-rotation', '180');
+
+    pane.scrollLeft = 42;
+    await scrollTo(60);
+
+    // Same-page Find pans right and down; Back restores both (42, 60) and Forward returns.
+    fireEvent.keyDown(window, { key: 'f', metaKey: true });
+    const searchInput = await screen.findByTestId('search-input');
+    fireEvent.change(searchInput, { target: { value: 'Same page top-left match' } });
+    await waitFor(() => expect(screen.getByTestId('search-status')).toHaveTextContent('1 of 1'));
+    expect(pane.scrollTop).toBeGreaterThan(1000);
+    expect(pane.scrollLeft).toBeGreaterThan(500);
+    const jumpedTop = pane.scrollTop;
+    const jumpedLeft = pane.scrollLeft;
+
+    fireEvent.click(screen.getByTestId('reader-back-chip'));
+    expect(pane.scrollTop).toBeCloseTo(60, 0);
+    expect(pane.scrollLeft).toBeCloseTo(42, 0);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Go forward' }));
+    expect(pane.scrollTop).toBeCloseTo(jumpedTop, 0);
+    expect(pane.scrollLeft).toBeCloseTo(jumpedLeft, 0);
+
+    // Cross-spread search in Two pages mode with multiple matches:
+    // keeps one history entry per search and restores both axes on Back.
+    fireEvent.click(screen.getByRole('button', { name: 'Clear search' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Return to previous location' }));
+    fireEvent.click(screen.getByTestId('pdf-mode-two-page'));
+    expect(pageInput).toHaveValue('1');
+    pane.scrollLeft = 42;
+    await scrollTo(60);
+
+    fireEvent.change(searchInput, { target: { value: 'Cross spread match' } });
+    await waitFor(() => expect(screen.getByTestId('search-status')).toHaveTextContent('1 of 2'));
+    await waitFor(() => expect(pageInput).toHaveValue('3'));
+    expect(screen.getByTestId('reader-back-chip')).toHaveTextContent('Back to page 1');
+
+    // Step to the second match on spread [4]; Back still returns straight to page 1 at (42, 60).
+    fireEvent.keyDown(searchInput, { key: 'Enter' });
+    await waitFor(() => expect(screen.getByTestId('search-status')).toHaveTextContent('2 of 2'));
+    await waitFor(() => expect(pageInput).toHaveValue('5'));
+    expect(screen.getByTestId('reader-back-chip')).toHaveTextContent('Back to page 1');
+
+    fireEvent.click(screen.getByTestId('reader-back-chip'));
+    await waitFor(() => expect(pageInput).toHaveValue('1'));
+    expect(pane.scrollTop).toBeCloseTo(60, 0);
+    expect(pane.scrollLeft).toBeCloseTo(42, 0);
+
+    viewer.unmount();
+  });
+
+  it('defers horizontal alignment in Continuous mode until an unmounted wide page mounts (#226)', async () => {
+    engineState.pageCount = 9;
+    for (let i = 0; i < 8; i += 1) {
+      engineState.overridePageSizes.set(i, { width: 440, height: 220 });
+    }
+    engineState.overridePageSizes.set(8, { width: 1650, height: 1100 });
+    engineState.overrideRuns.set(8, [
+      {
+        // Canonical x=30/1650, y=(1100-800)/1100 -> at 180° sits near the far right edge.
+        text: 'Wide continuous target',
+        rect: { x: 30 / 1650, y: 300 / 1100, width: 160 / 1650, height: 20 / 1100 },
+      },
+    ]);
+
+    const { store, documentId } = await setup();
+    const viewer = render(<Harness store={store} documentId={documentId} />);
+    await pageElement(0);
+    const pane = await scroller();
+    const contentEl = pane.firstElementChild as HTMLElement;
+
+    // Simulate real browser clamping of scrollLeft against the currently committed column width.
+    let clampedLeft = 0;
+    Object.defineProperty(pane, 'scrollLeft', {
+      configurable: true,
+      get: () => clampedLeft,
+      set: (value: number) => {
+        const widthPx = contentEl.style.width.endsWith('px')
+          ? parseFloat(contentEl.style.width)
+          : pane.clientWidth;
+        const maxLeft = Math.max(0, widthPx - pane.clientWidth);
+        clampedLeft = Math.min(Math.max(0, value), maxLeft);
+      },
+    });
+
+    // Continuous mode at Actual size and 180°: pages 1-8 are 440px wide, so column width is 100%
+    // and page 9 (1650px wide) is outside the initial virtualized window.
+    fireEvent.click(screen.getByRole('button', { name: 'Actual size' }));
+    fireEvent.click(screen.getByTestId('pdf-rotate-button'));
+    fireEvent.click(screen.getByTestId('pdf-rotate-button'));
+    expect(screen.getByTestId('pdf-viewer')).toHaveAttribute('data-display-mode', 'continuous');
+    expect(screen.getByTestId('pdf-viewer')).toHaveAttribute('data-rotation', '180');
+    expect(document.querySelector('[data-continuous-row="8"]')).toBeNull();
+    expect(contentEl.style.width).toBe('100%');
+
+    // First Find must jump vertically to page 9 AND apply scrollLeft once row 8 mounts and widens the column.
+    fireEvent.keyDown(window, { key: 'f', metaKey: true });
+    const searchInput = await screen.findByTestId('search-input');
+    fireEvent.change(searchInput, { target: { value: 'Wide continuous target' } });
+    await waitFor(() => expect(screen.getByTestId('search-status')).toHaveTextContent('1 of 1'));
+    await waitFor(() => expect(document.querySelector('[data-continuous-row="8"]')).not.toBeNull());
+    expect(screen.getByLabelText('Page number')).toHaveValue('9');
+    expect(pane.scrollTop).toBeGreaterThan(8 * (220 + GAP_PX));
+    expect(pane.scrollLeft).toBeGreaterThan(500);
+
     viewer.unmount();
   });
 });

@@ -151,8 +151,10 @@ import {
 import {
   mergeLineRects,
   normalizeBoxes,
+  type NormalizedBounds,
   type PdfRotation,
   rotateNormalizedRect,
+  rotatedRectBounds,
   unrotateNormalizedRect,
   noteMarkerPoint,
 } from './pdfGeometry';
@@ -401,11 +403,14 @@ const DISPLAY_MODES: readonly SegmentedOption<PdfDisplayMode>[] = [
 ];
 
 const isSamePdfLocation = (a: PdfReturnLocation, b: PdfReturnLocation) =>
-  a.pageIndex === b.pageIndex && Math.abs(a.fraction - b.fraction) <= 0.02;
+  a.pageIndex === b.pageIndex &&
+  Math.abs(a.fraction - b.fraction) <= 0.02 &&
+  Math.abs((a.scrollLeft ?? 0) - (b.scrollLeft ?? 0)) <= 2;
 
 interface PdfReturnLocation {
   pageIndex: number;
   fraction: number;
+  scrollLeft?: number;
 }
 
 export type { PdfSearchMatch };
@@ -1112,6 +1117,12 @@ function PdfPages({
   // Focuses after the commit that reveals a hidden toolbar, as the other readers' box.
   const { inputRef: pageInputRef, focus: goToPage } = useGoToField();
   const pendingZoomTarget = useRef<PdfReturnLocation | null>(null);
+  const pendingScrollRef = useRef<{
+    row: number;
+    pageIndex: number;
+    top?: number;
+    left?: number;
+  } | null>(null);
   /**
    * A pinch's anchor: the point of a page that was under the pointer, as fractions
    * of the page in its displayed (rotated) frame, and where the pointer was. The
@@ -1568,6 +1579,7 @@ function PdfPages({
     [virtualizer, pageHeight, paged, pagesInRow],
   );
   const currentReturnLocation = useCallback((): PdfReturnLocation => {
+    const scrollLeft = pendingScrollRef.current?.left ?? scrollRef.current?.scrollLeft ?? 0;
     if (
       programmaticScrollRef.current &&
       Math.abs(lastScrollTop.current - programmaticScrollRef.current.scrollTop) <= 2
@@ -1575,9 +1587,11 @@ function PdfPages({
       // Where the viewer was sent, exactly; geometry may still be settling.
       const anchor = layoutAnchor.current;
       const { pageIndex } = programmaticScrollRef.current;
-      return anchor?.pageIndex === pageIndex ? anchor : { pageIndex, fraction: 0 };
+      return anchor?.pageIndex === pageIndex
+        ? { ...anchor, scrollLeft }
+        : { pageIndex, fraction: 0, scrollLeft };
     }
-    return locationAt(lastScrollTop.current, effectivePageIndex());
+    return { ...locationAt(lastScrollTop.current, effectivePageIndex()), scrollLeft };
   }, [effectivePageIndex, locationAt]);
 
   const reportCursor = useCallback(() => {
@@ -1662,18 +1676,64 @@ function PdfPages({
    * later report and layout change returns to.
    */
   const scrollToPageOffset = useCallback(
-    (pageIndex: number, offset: number, options?: { preserveCurl?: boolean }) => {
+    (
+      pageIndex: number,
+      offset: number,
+      options?: { preserveCurl?: boolean; scrollLeft?: number },
+    ) => {
+      pendingScrollRef.current = null;
       // A jump the reader asked for wins over a turn still sliding to its own page:
       // its completion would otherwise land on the page this one is leaving.
       cancelActiveSlide();
       clearContinuousFade();
       if (!options?.preserveCurl) cancelActiveCurl();
+      const targetRow = rowOfPage(pageIndex);
+      const rowChangingInPaged = paged && targetRow !== renderedRowRef.current;
       setCurrentPageIndex(pageIndex);
       programmaticScrollRef.current = { pageIndex, scrollTop: offset };
       scrollToOffset(offset);
-      const actualScrollTop = scrollRef.current?.scrollTop ?? offset;
-      lastScrollTop.current = actualScrollTop;
-      programmaticScrollRef.current = { pageIndex, scrollTop: actualScrollTop };
+      const scroller = scrollRef.current;
+      if (options?.scrollLeft !== undefined && scroller) {
+        scroller.scrollLeft = options.scrollLeft;
+      }
+      if (rowChangingInPaged) {
+        // In paged mode, the DOM still holds the outgoing spread's scroll extent
+        // until React commits `currentRow`, so the browser may clamp the writes
+        // above against the outgoing height/width. Re-apply both axes together
+        // once the destination spread has committed (#220, #226).
+        pendingScrollRef.current = {
+          row: targetRow,
+          pageIndex,
+          top: offset,
+          ...(options?.scrollLeft !== undefined ? { left: options.scrollLeft } : {}),
+        };
+        lastScrollTop.current = offset;
+      } else {
+        const actualScrollTop = scroller?.scrollTop ?? offset;
+        lastScrollTop.current = actualScrollTop;
+        programmaticScrollRef.current = { pageIndex, scrollTop: actualScrollTop };
+        if (!paged && options?.scrollLeft !== undefined && scroller) {
+          // In continuous mode, an unmounted wide page has not yet expanded the
+          // virtualized column's `innerMinWidth`, so the synchronous write above
+          // is clamped against the outgoing viewport width. Re-apply `scrollLeft`
+          // once the target row mounts and the column reflects its width (#226).
+          const expectedMinWidth = Math.ceil(rowWidth(targetRow) + SIDE_PADDING_PX * 2);
+          const rowMounted = Boolean(
+            scroller.querySelector(`[data-continuous-row="${targetRow}"]`),
+          );
+          if (
+            !rowMounted ||
+            (Math.abs(scroller.scrollLeft - options.scrollLeft) > 1 &&
+              scroller.scrollWidth < expectedMinWidth - 1)
+          ) {
+            pendingScrollRef.current = {
+              row: targetRow,
+              pageIndex,
+              left: options.scrollLeft,
+            };
+          }
+        }
+      }
       const height = pageHeight(pageIndex);
       const fraction = height > 0 ? (offset - offsetWithin(pageIndex, 0)) / height : 0;
       layoutAnchor.current = { pageIndex, fraction: Math.min(Math.max(fraction, 0), 0.99) };
@@ -1688,6 +1748,9 @@ function PdfPages({
       clearContinuousFade,
       offsetWithin,
       pageHeight,
+      paged,
+      rowOfPage,
+      rowWidth,
       scheduleCursorReport,
       scrollToOffset,
       setCurrentPageIndex,
@@ -1699,6 +1762,7 @@ function PdfPages({
 
   const applyZoom = useCallback(
     (nextMode: PdfZoomMode, nextScale?: number) => {
+      pendingScrollRef.current = null;
       settleActiveSlide();
       scrubbingRef.current = false;
       pendingZoomTarget.current = currentReturnLocation();
@@ -1744,6 +1808,7 @@ function PdfPages({
       const height = pageHeight(pageIndex);
       const fractionY =
         height > 0 ? Math.min(1, Math.max(0, (point.y - (item?.start ?? 0)) / height)) : 0;
+      pendingScrollRef.current = null;
       pendingZoomTarget.current = null;
       pendingPointerAnchor.current = { pageIndex, fractionX, fractionY, pointer };
       // One render at the new scale and page: the content's minimum width, which
@@ -1786,6 +1851,7 @@ function PdfPages({
   const applyDisplayMode = useCallback(
     (nextMode: PdfDisplayMode) => {
       if (nextMode === displayMode) return;
+      pendingScrollRef.current = null;
       settleActiveSlide();
       scrubbingRef.current = false;
       pendingZoomTarget.current = currentReturnLocation();
@@ -1795,6 +1861,7 @@ function PdfPages({
   );
 
   const toggleCoverPageAlone = useCallback(() => {
+    pendingScrollRef.current = null;
     settleActiveSlide();
     scrubbingRef.current = false;
     pendingZoomTarget.current = currentReturnLocation();
@@ -1803,6 +1870,7 @@ function PdfPages({
 
   const rotateBy = useCallback(
     (degrees: 90 | -90) => {
+      pendingScrollRef.current = null;
       settleActiveSlide();
       scrubbingRef.current = false;
       pendingZoomTarget.current = currentReturnLocation();
@@ -1975,15 +2043,25 @@ function PdfPages({
   const handleReturnBack = () => {
     backChip.dismiss();
     const target = history.goBack(currentReturnLocation());
-    if (target)
-      scrollToPageOffset(target.pageIndex, offsetWithin(target.pageIndex, target.fraction));
+    if (target) {
+      scrollToPageOffset(
+        target.pageIndex,
+        offsetWithin(target.pageIndex, target.fraction),
+        target.scrollLeft !== undefined ? { scrollLeft: target.scrollLeft } : undefined,
+      );
+    }
   };
 
   const handleForward = () => {
     backChip.dismiss();
     const target = history.goForward(currentReturnLocation());
-    if (target)
-      scrollToPageOffset(target.pageIndex, offsetWithin(target.pageIndex, target.fraction));
+    if (target) {
+      scrollToPageOffset(
+        target.pageIndex,
+        offsetWithin(target.pageIndex, target.fraction),
+        target.scrollLeft !== undefined ? { scrollLeft: target.scrollLeft } : undefined,
+      );
+    }
   };
 
   // ---- Anchor verification after content-changing relinks (#181) -----------
@@ -2302,6 +2380,7 @@ function PdfPages({
       Math.abs(nextScrollTop - programmaticScrollRef.current.scrollTop) <= 2;
     // A programmatic scroll already recorded its exact target.
     if (!isProgrammatic) {
+      pendingScrollRef.current = null;
       if (paged && Math.abs(nextScrollTop - prevScrollTop) > 0.5) {
         lastScrollStreamAtRef.current = Date.now();
       }
@@ -2371,6 +2450,46 @@ function PdfPages({
   const [annotationPulsingId, setAnnotationPulsingId] = useState<string | null>(null);
   const annotationPulseTimerRef = useRef<number | null>(null);
 
+  const horizontalBounds = useCallback(
+    (pageIndex: number, minX: number, maxRight: number): { left: number; right: number } => {
+      const rowIndex = rowOfPage(pageIndex);
+      const pages = pagesInRow(rowIndex);
+      let pageLeft = rowLeft(rowIndex);
+      for (const page of pages) {
+        if (page === pageIndex) break;
+        pageLeft += pageWidth(page) + PAGE_GAP_PX;
+      }
+      const pw = pageWidth(pageIndex);
+      return {
+        left: pageLeft + minX * pw,
+        right: pageLeft + maxRight * pw,
+      };
+    },
+    [pageWidth, pagesInRow, rowLeft, rowOfPage],
+  );
+
+  const horizontalScrollTarget = useCallback(
+    (pageIndex: number, bounds: NormalizedBounds): number | undefined => {
+      const scroller = scrollRef.current;
+      if (!scroller) return undefined;
+      const targetRow = rowOfPage(pageIndex);
+      const overflowsHorizontally =
+        rowWidth(targetRow) > contentWidth + 1 || scroller.scrollWidth > scroller.clientWidth + 1;
+      if (!overflowsHorizontally) return undefined;
+      const { left, right } = horizontalBounds(pageIndex, bounds.minX, bounds.maxRight);
+      const viewWidth = scroller.clientWidth;
+      if (viewWidth <= 0) return undefined;
+      if (left >= scroller.scrollLeft && right <= scroller.scrollLeft + viewWidth) {
+        return undefined;
+      }
+      const targetWidth = right - left;
+      return targetWidth <= viewWidth
+        ? Math.max(0, (left + right - viewWidth) / 2)
+        : Math.max(0, left - SIDE_PADDING_PX);
+    },
+    [contentWidth, horizontalBounds, rowOfPage, rowWidth],
+  );
+
   const navigateToAnnotation = useCallback(
     (annotation: Annotation) => {
       const status = annotationStatusOf(annotation);
@@ -2386,18 +2505,28 @@ function PdfPages({
       }
       setMissedJump(false);
       setPassageChangedNotice(null);
-      const targetFraction = pdfAnchor.rects[0]?.y ?? 0;
+      const rotatedBounds = rotatedRectBounds(pdfAnchor.rects, rotation);
+      const targetFraction = rotatedBounds?.minY ?? 0;
+      const targetScrollLeft = rotatedBounds
+        ? horizontalScrollTarget(pdfAnchor.pageIndex, rotatedBounds)
+        : undefined;
       const previous = currentReturnLocation();
       if (
         previous.pageIndex !== pdfAnchor.pageIndex ||
-        Math.abs(previous.fraction - targetFraction) > 0.02
+        Math.abs(previous.fraction - targetFraction) > 0.02 ||
+        (targetScrollLeft !== undefined &&
+          Math.abs((previous.scrollLeft ?? 0) - targetScrollLeft) > 2)
       ) {
         pushHistory(previous);
       }
       const pageStart = offsetWithin(pdfAnchor.pageIndex, 0);
       const top = offsetWithin(pdfAnchor.pageIndex, targetFraction);
       const currentViewportHeight = scrollRef.current?.clientHeight ?? 0;
-      scrollToPageOffset(pdfAnchor.pageIndex, Math.max(top - currentViewportHeight / 3, pageStart));
+      scrollToPageOffset(
+        pdfAnchor.pageIndex,
+        Math.max(top - currentViewportHeight / 3, pageStart),
+        targetScrollLeft !== undefined ? { scrollLeft: targetScrollLeft } : undefined,
+      );
       if (annotationPulseTimerRef.current !== null)
         window.clearTimeout(annotationPulseTimerRef.current);
       setAnnotationPulsingId(annotation.id);
@@ -2411,7 +2540,9 @@ function PdfPages({
       pushHistory,
       currentReturnLocation,
       engine.pageCount,
+      horizontalScrollTarget,
       offsetWithin,
+      rotation,
       scrollToPageOffset,
     ],
   );
@@ -2502,58 +2633,51 @@ function PdfPages({
     (matches: readonly PdfSearchMatch[]): number => {
       const here = currentReturnLocation();
       return matches.findIndex((match) => {
-        const y = match.rects[0]?.y ?? 0;
+        const y = rotatedRectBounds(match.rects, rotation)?.minY ?? 0;
         return (
           match.pageIndex > here.pageIndex ||
           (match.pageIndex === here.pageIndex && y >= here.fraction)
         );
       });
     },
-    [currentReturnLocation],
+    [currentReturnLocation, rotation],
   );
 
   const isSearchMatchOnScreen = useCallback(
     (match: PdfSearchMatch): boolean => {
       const scroller = scrollRef.current;
-      if (!scroller || match.rects.length === 0) return false;
-      if (displayMode === 'single' && match.pageIndex !== currentPageIndex) return false;
-      const minY = Math.min(...match.rects.map((rect) => rect.y));
-      const maxBottom = Math.max(...match.rects.map((rect) => rect.y + rect.height));
-      const top = offsetWithin(match.pageIndex, minY);
-      const bottom = offsetWithin(match.pageIndex, maxBottom);
+      if (!scroller) return false;
+      const rotatedBounds = rotatedRectBounds(match.rects, rotation);
+      if (!rotatedBounds) return false;
+      if (
+        paged &&
+        (activeSlideRef.current !== null ||
+          rowOfPage(match.pageIndex) !== rowOfPage(committedPageRef.current))
+      ) {
+        return false;
+      }
+      const top = offsetWithin(match.pageIndex, rotatedBounds.minY);
+      const bottom = offsetWithin(match.pageIndex, rotatedBounds.maxBottom);
       if (top < scroller.scrollTop || bottom > scroller.scrollTop + scroller.clientHeight) {
         return false;
       }
-      if (scroller.scrollWidth > scroller.clientWidth + 1) {
-        const rowIndex = rowOfPage(match.pageIndex);
-        const pages = pagesInRow(rowIndex);
-        const rowLeft = Math.max(SIDE_PADDING_PX, (width - rowWidth(rowIndex)) / 2);
-        let pageLeft = rowLeft;
-        for (const page of pages) {
-          if (page === match.pageIndex) break;
-          pageLeft += pageWidth(page) + PAGE_GAP_PX;
-        }
-        const pw = pageWidth(match.pageIndex);
-        const minX = Math.min(...match.rects.map((rect) => rect.x));
-        const maxRight = Math.max(...match.rects.map((rect) => rect.x + rect.width));
-        const left = pageLeft + minX * pw;
-        const right = pageLeft + maxRight * pw;
+      const rowIndex = rowOfPage(match.pageIndex);
+      if (
+        scroller.scrollWidth > scroller.clientWidth + 1 ||
+        rowWidth(rowIndex) > contentWidth + 1
+      ) {
+        const { left, right } = horizontalBounds(
+          match.pageIndex,
+          rotatedBounds.minX,
+          rotatedBounds.maxRight,
+        );
         if (left < scroller.scrollLeft || right > scroller.scrollLeft + scroller.clientWidth) {
           return false;
         }
       }
       return true;
     },
-    [
-      currentPageIndex,
-      displayMode,
-      offsetWithin,
-      pageWidth,
-      pagesInRow,
-      rowOfPage,
-      rowWidth,
-      width,
-    ],
+    [contentWidth, horizontalBounds, offsetWithin, paged, rotation, rowOfPage, rowWidth],
   );
 
   const navigateToSearchMatch = useCallback(
@@ -2562,10 +2686,18 @@ function PdfPages({
         const previous = currentReturnLocation();
         // One history entry per search, not one per match.
         if (searchTrip(trip, previous)) offerBackChip(`Back to page ${previous.pageIndex + 1}`);
+        const rotatedBounds = rotatedRectBounds(match.rects, rotation);
+        const targetScrollLeft = rotatedBounds
+          ? horizontalScrollTarget(match.pageIndex, rotatedBounds)
+          : undefined;
         const pageStart = offsetWithin(match.pageIndex, 0);
-        const top = offsetWithin(match.pageIndex, match.rects[0]?.y ?? 0);
+        const top = offsetWithin(match.pageIndex, rotatedBounds?.minY ?? 0);
         const currentViewportHeight = scrollRef.current?.clientHeight ?? 0;
-        scrollToPageOffset(match.pageIndex, Math.max(top - currentViewportHeight / 3, pageStart));
+        scrollToPageOffset(
+          match.pageIndex,
+          Math.max(top - currentViewportHeight / 3, pageStart),
+          targetScrollLeft !== undefined ? { scrollLeft: targetScrollLeft } : undefined,
+        );
       }
       if (searchPulseTimerRef.current !== null) window.clearTimeout(searchPulseTimerRef.current);
       setSearchPulsing(true);
@@ -2578,7 +2710,9 @@ function PdfPages({
       isSearchMatchOnScreen,
       offerBackChip,
       currentReturnLocation,
+      horizontalScrollTarget,
       offsetWithin,
+      rotation,
       scrollToPageOffset,
       searchTrip,
     ],
@@ -2676,28 +2810,31 @@ function PdfPages({
   const lastHandledJumpNonce = useRef<number | null>(null);
   useLayoutEffect(() => {
     if (!jumpReady || !jumpAnchor || jumpNonce === null) return;
+    const rotatedBounds = jumpIsBookmark ? null : rotatedRectBounds(jumpAnchor.rects, rotation);
+    const targetFraction = rotatedBounds?.minY ?? jumpAnchor.rects[0]?.y ?? 0;
+    const targetScrollLeft = rotatedBounds
+      ? horizontalScrollTarget(jumpAnchor.pageIndex, rotatedBounds)
+      : undefined;
     if (lastHandledJumpNonce.current !== jumpNonce) {
       lastHandledJumpNonce.current = jumpNonce;
       const previous = currentReturnLocation();
-      const targetFraction = jumpAnchor.rects[0]?.y ?? 0;
       if (
         previous.pageIndex !== jumpAnchor.pageIndex ||
-        Math.abs(previous.fraction - targetFraction) > 0.02
+        Math.abs(previous.fraction - targetFraction) > 0.02 ||
+        (targetScrollLeft !== undefined &&
+          Math.abs((previous.scrollLeft ?? 0) - targetScrollLeft) > 2)
       ) {
         pushHistory(previous);
       }
     }
-    cancelActiveSlide();
-    clearContinuousFade();
-    cancelActiveCurl();
     scrubbingRef.current = false;
-    setCurrentPageIndex(jumpAnchor.pageIndex);
-    const top = offsetWithin(jumpAnchor.pageIndex, jumpAnchor.rects[0]?.y ?? 0);
-    programmaticScrollRef.current = {
-      pageIndex: jumpAnchor.pageIndex,
-      scrollTop: Math.max(top - (viewportHeight ?? 0) / 3, 0),
-    };
-    scrollToOffset(Math.max(top - (viewportHeight ?? 0) / 3, 0));
+    const top = offsetWithin(jumpAnchor.pageIndex, targetFraction);
+    const targetScrollTop = Math.max(top - (viewportHeight ?? 0) / 3, 0);
+    scrollToPageOffset(
+      jumpAnchor.pageIndex,
+      targetScrollTop,
+      targetScrollLeft !== undefined ? { scrollLeft: targetScrollLeft } : undefined,
+    );
     // Only a new jump, or the layout it depends on, should move the page.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [jumpNonce, jumpReady, contentWidth]);
@@ -2994,6 +3131,7 @@ function PdfPages({
         direction,
       });
       if (!scroller || nextTop === null) return;
+      pendingScrollRef.current = null;
       backChip.dismiss();
       scrubbingRef.current = false;
       settleActiveSlide();
@@ -3481,6 +3619,10 @@ function PdfPages({
   /** The rows the virtualizer renders in a continuous mode. */
   const virtualItems = paged ? [] : virtualizer.getVirtualItems();
   const virtualItemsKey = virtualItems.map((item) => item.index).join(',');
+  const mountedContinuousRows = useMemo(
+    () => (virtualItemsKey ? virtualItemsKey.split(',').map(Number) : []),
+    [virtualItemsKey],
+  );
   useLayoutEffect(() => {
     if (paged || effectiveTransition === 'none' || prefersReducedMotion()) {
       clearContinuousFade();
@@ -3524,6 +3666,42 @@ function PdfPages({
     width > 0 && columnWidth > contentWidth + 1
       ? `${Math.ceil(columnWidth + SIDE_PADDING_PX * 2)}px`
       : '100%';
+
+  useLayoutEffect(() => {
+    const pending = pendingScrollRef.current;
+    if (!pending) return;
+    if (paged) {
+      if (pending.row !== currentRow) return;
+    } else if (
+      !mountedContinuousRows.includes(pending.row) ||
+      columnWidth < rowWidth(pending.row) - 1
+    ) {
+      return;
+    }
+    pendingScrollRef.current = null;
+    const scroller = scrollRef.current;
+    if (!scroller) return;
+    if (pending.top !== undefined) {
+      scroller.scrollTop = pending.top;
+      const actualScrollTop = scroller.scrollTop;
+      lastScrollTop.current = actualScrollTop;
+      programmaticScrollRef.current = {
+        pageIndex: pending.pageIndex,
+        scrollTop: actualScrollTop,
+      };
+    }
+    if (pending.left !== undefined) {
+      scroller.scrollLeft = pending.left;
+    }
+  }, [
+    paged,
+    currentRow,
+    columnWidth,
+    columnHeight,
+    innerMinWidth,
+    mountedContinuousRows,
+    rowWidth,
+  ]);
 
   return (
     <div

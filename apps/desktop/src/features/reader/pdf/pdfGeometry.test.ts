@@ -6,6 +6,7 @@ import {
   normalizeBoxes,
   noteMarkerPoint,
   rotateNormalizedRect,
+  rotatedRectBounds,
   unrotateNormalizedRect,
 } from './pdfGeometry';
 
@@ -124,5 +125,40 @@ describe('noteMarkerPoint', () => {
 
   it('has nowhere to go without a line', () => {
     expect(noteMarkerPoint([], 0)).toBeNull();
+  });
+});
+
+describe('rotatedRectBounds', () => {
+  const rects = [
+    { x: 0.5, y: 0.1, width: 0.4, height: 0.03 },
+    { x: 0.1, y: 0.14, width: 0.3, height: 0.03 },
+  ];
+
+  it('computes visual bounds across rotations for multi-line rects', () => {
+    expect(rotatedRectBounds([], 90)).toBeNull();
+    expect(rotatedRectBounds(rects, 0)).toEqual({
+      minX: 0.1,
+      maxRight: 0.9,
+      minY: 0.1,
+      maxBottom: 0.17,
+    });
+    expect(rotatedRectBounds(rects, 90)).toEqual({
+      minX: 0.83,
+      maxRight: 0.9,
+      minY: 0.1,
+      maxBottom: 0.9,
+    });
+    expect(rotatedRectBounds(rects, 180)).toEqual({
+      minX: 0.1,
+      maxRight: 0.9,
+      minY: 0.83,
+      maxBottom: 0.9,
+    });
+    expect(rotatedRectBounds(rects, 270)).toEqual({
+      minX: 0.1,
+      maxRight: 0.17,
+      minY: 0.1,
+      maxBottom: 0.9,
+    });
   });
 });
