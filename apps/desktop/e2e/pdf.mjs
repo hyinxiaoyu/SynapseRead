@@ -703,6 +703,33 @@ export async function pdfFlow(page) {
     `document.querySelector('[data-testid="pdf-viewer"]')?.dataset.displayMode === 'two-page' && document.querySelector('[data-page-index="1"]') !== null`,
     'PDF two-page display mode',
   );
+  // Find in Two pages (Fit page) turns to a match on a later spread (#220).
+  await page.clickButton('Fit page');
+  await page.waitFor(
+    `document.querySelector('[data-testid="pdf-viewer"]')?.dataset.zoomMode === 'fit-page'`,
+    'Fit page zoom mode before Two pages Find',
+  );
+  await page.setInputValue('[data-testid="search-input"]', '汉字');
+  await page.waitFor(statusIs('1 of 1'), 'Two pages Find match on page 5');
+  await page.waitFor(`${pageField} === '5'`, 'Two pages Find to turn to spread containing page 5');
+  await page.waitFor(
+    `document.querySelector('[data-page-index="4"] [data-annotation-id="__search_active__"]')`,
+    'Two pages Find active highlight on page 5',
+  );
+  await page.waitFor(
+    `document.querySelector('[data-testid="pdf-viewer"] [data-testid="reader-back-chip"]')?.textContent.includes('Back to page 1')`,
+    'Two pages Find Back chip',
+  );
+  await page.evaluate(
+    `document.querySelector('[data-testid="pdf-viewer"] [data-testid="reader-back-chip"]').click()`,
+  );
+  await page.waitFor(`${pageField} === '1'`, 'Two pages Find Back chip to return to page 1');
+  await page.leaveSearch();
+  await page.clickButton('Fit width');
+  await page.waitFor(
+    `document.querySelector('[data-testid="pdf-viewer"]')?.dataset.zoomMode === 'fit-width'`,
+    'Fit width zoom mode restored after Two pages Find',
+  );
   await page.evaluate(
     `document.querySelector('[data-testid="unified-toolbar"] [data-testid="pdf-rotate-button"]').click()`,
   );

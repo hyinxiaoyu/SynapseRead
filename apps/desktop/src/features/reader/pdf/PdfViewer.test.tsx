@@ -4189,4 +4189,82 @@ describe('PdfViewer', () => {
     expect(engineState.pageTextCalls).toBe(1);
     viewer.unmount();
   });
+
+  it('turns spreads on PDF Find in two-page mode with and without cover page alone (#220)', async () => {
+    const { store, documentId } = await setup();
+    const viewer = render(<Harness store={store} documentId={documentId} />);
+    await pageElement(0);
+
+    // Switch to Two pages + Fit page (spreads: [0, 1], [2, 3], [4]).
+    fireEvent.click(screen.getByTestId('pdf-mode-two-page'));
+    fireEvent.click(screen.getByRole('button', { name: 'Fit page' }));
+    const pageInput = screen.getByLabelText('Page number') as HTMLInputElement;
+    expect(pageInput).toHaveValue('1');
+
+    fireEvent.keyDown(window, { key: 'f', metaKey: true });
+    const searchInput = await screen.findByTestId('search-input');
+
+    // A match already visible on page 2 of spread [0, 1] does not trigger an unnecessary jump.
+    fireEvent.change(searchInput, { target: { value: 'First line of page 1' } });
+    await waitFor(() => expect(screen.getByTestId('search-status')).toHaveTextContent('1 of 1'));
+    expect(pageInput).toHaveValue('1');
+    expect(screen.queryByTestId('reader-back-chip')).toBeNull();
+    expect(
+      document.querySelector(`[data-page-index="1"] [data-annotation-id="${SEARCH_HIGHLIGHT_ID}"]`),
+    ).not.toBeNull();
+
+    // Searching for a match on page 5 turns to spread [4], highlights it, and offers one Back chip.
+    fireEvent.change(searchInput, { target: { value: 'Fox' } });
+    await waitFor(() => expect(screen.getByTestId('search-status')).toHaveTextContent('1 of 1'));
+    await waitFor(() => expect(pageInput).toHaveValue('5'));
+    expect(
+      document.querySelector(`[data-page-index="4"] [data-annotation-id="${SEARCH_HIGHLIGHT_ID}"]`),
+    ).not.toBeNull();
+    expect(screen.getByTestId('reader-back-chip')).toHaveTextContent('Back to page 1');
+    fireEvent.click(screen.getByTestId('reader-back-chip'));
+    expect(pageInput).toHaveValue('1');
+
+    // Stepping across spreads via Enter / Cmd+G / Shift+Cmd+G / Search Results works in two-page mode.
+    fireEvent.change(searchInput, { target: { value: 'First line of page' } });
+    await waitFor(() => expect(screen.getByTestId('search-status')).toHaveTextContent('1 of 5'));
+    expect(pageInput).toHaveValue('1');
+
+    // Match 2 is on page 2 (same spread [0, 1]), Match 3 is on page 3 (spread [2, 3]).
+    fireEvent.keyDown(searchInput, { key: 'Enter' });
+    await waitFor(() => expect(screen.getByTestId('search-status')).toHaveTextContent('2 of 5'));
+    fireEvent.keyDown(window, { key: 'g', metaKey: true });
+    await waitFor(() => expect(screen.getByTestId('search-status')).toHaveTextContent('3 of 5'));
+    await waitFor(() => expect(pageInput).toHaveValue('3'));
+    expect(screen.getByTestId('reader-back-chip')).toHaveTextContent('Back to page 1');
+
+    // Shift+Cmd+G steps back to page 2 on spread [0, 1].
+    fireEvent.keyDown(window, { key: 'g', metaKey: true, shiftKey: true });
+    await waitFor(() => expect(screen.getByTestId('search-status')).toHaveTextContent('2 of 5'));
+    await waitFor(() => expect(pageInput).toHaveValue('2'));
+
+    // Clicking the 5th item in Search Results jumps to spread [4] (page 5).
+    fireEvent.click(screen.getByRole('button', { name: 'Show search results' }));
+    const resultItems = screen.getAllByTestId('search-result-item');
+    fireEvent.click(resultItems[4] as HTMLElement);
+    await waitFor(() => expect(screen.getByTestId('search-status')).toHaveTextContent('5 of 5'));
+    await waitFor(() => expect(pageInput).toHaveValue('5'));
+
+    // Cover page alone ON (spreads: [0], [1, 2], [3, 4]) + zoomed Fit width:
+    // From page 1 alone, a match on page 2 is now on a different spread and must turn to it.
+    fireEvent.click(screen.getByRole('button', { name: 'Clear search' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Return to previous location' }));
+    expect(pageInput).toHaveValue('1');
+    fireEvent.click(screen.getByRole('button', { name: 'Fit width' }));
+    fireEvent.click(screen.getByTestId('pdf-cover-page-alone'));
+    expect(screen.getByTestId('pdf-viewer')).toHaveAttribute('data-cover-page-alone', 'true');
+
+    fireEvent.change(searchInput, { target: { value: 'First line of page 1' } });
+    await waitFor(() => expect(screen.getByTestId('search-status')).toHaveTextContent('1 of 1'));
+    await waitFor(() => expect(pageInput).toHaveValue('2'));
+    expect(
+      document.querySelector(`[data-page-index="1"] [data-annotation-id="${SEARCH_HIGHLIGHT_ID}"]`),
+    ).not.toBeNull();
+
+    viewer.unmount();
+  });
 });

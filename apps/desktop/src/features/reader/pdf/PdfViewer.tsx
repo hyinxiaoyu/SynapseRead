@@ -2516,7 +2516,13 @@ function PdfPages({
     (match: PdfSearchMatch): boolean => {
       const scroller = scrollRef.current;
       if (!scroller || match.rects.length === 0) return false;
-      if (displayMode === 'single' && match.pageIndex !== currentPageIndex) return false;
+      if (
+        paged &&
+        (activeSlideRef.current !== null ||
+          rowOfPage(match.pageIndex) !== rowOfPage(committedPageRef.current))
+      ) {
+        return false;
+      }
       const minY = Math.min(...match.rects.map((rect) => rect.y));
       const maxBottom = Math.max(...match.rects.map((rect) => rect.y + rect.height));
       const top = offsetWithin(match.pageIndex, minY);
@@ -2527,8 +2533,7 @@ function PdfPages({
       if (scroller.scrollWidth > scroller.clientWidth + 1) {
         const rowIndex = rowOfPage(match.pageIndex);
         const pages = pagesInRow(rowIndex);
-        const rowLeft = Math.max(SIDE_PADDING_PX, (width - rowWidth(rowIndex)) / 2);
-        let pageLeft = rowLeft;
+        let pageLeft = rowLeft(rowIndex);
         for (const page of pages) {
           if (page === match.pageIndex) break;
           pageLeft += pageWidth(page) + PAGE_GAP_PX;
@@ -2544,16 +2549,7 @@ function PdfPages({
       }
       return true;
     },
-    [
-      currentPageIndex,
-      displayMode,
-      offsetWithin,
-      pageWidth,
-      pagesInRow,
-      rowOfPage,
-      rowWidth,
-      width,
-    ],
+    [offsetWithin, pageWidth, paged, pagesInRow, rowLeft, rowOfPage],
   );
 
   const navigateToSearchMatch = useCallback(
