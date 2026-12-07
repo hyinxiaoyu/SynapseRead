@@ -29,6 +29,9 @@ import {
   type DocumentContentReader,
   type DocumentSourceStatus,
   type DroppedDocumentError,
+  type DuplicatePdfLayoutChoice,
+  type DuplicatePdfLayoutConflict,
+  type DuplicatePdfLayoutResolution,
   INITIAL_LAN_SHARE_SNAPSHOT,
   type IpcError,
   type JumpRequest,
@@ -181,6 +184,15 @@ export interface DropFeedback {
   nonce: number;
 }
 
+export interface PendingRelinkLayoutConflict {
+  conflict: DuplicatePdfLayoutConflict;
+  confirmInPlace: boolean;
+  /** True when a prior confirmation saw a stale file, duplicate, or layout and was refreshed (#214). */
+  refreshedAfterChange?: boolean;
+  /** Set while a layout confirmation request for this conflict is in flight (#214). */
+  submittingChoice?: DuplicatePdfLayoutChoice;
+}
+
 export interface StudySyncState {
   status: LoadStatus;
   /** Latest non-drop failure, shown to the user until dismissed. */
@@ -193,6 +205,10 @@ export interface StudySyncState {
 
   documents: StudyDocument[];
   documentSourceStatuses: Record<string, DocumentSourceStatus>;
+  /** Pending duplicate PDF layout choices awaiting explicit user selection on relink (#214). */
+  pendingRelinkLayoutConflicts: Record<string, PendingRelinkLayoutConflict>;
+  /** Documents with a `relinkDocument` request currently in flight (#214). */
+  relinkingDocumentIds: Record<string, boolean>;
   relinkedNonceByDocumentId: Record<string, number>;
   /**
    * Reader-reported anchor verification results per document after a
@@ -302,7 +318,9 @@ export interface StudySyncState {
   relinkDocument(
     documentId: string,
     confirmInPlace?: boolean,
+    duplicateLayoutResolution?: DuplicatePdfLayoutResolution,
   ): Promise<RelinkDocumentResult | null>;
+  cancelRelinkLayoutConflict(documentId: string): void;
   dropFiles(files: readonly File[], options?: DropFilesOptions): Promise<void>;
   activateDocument(documentId: string): void;
   closeDocument(documentId: string): void;
@@ -1303,6 +1321,7 @@ export function createStudySyncStore(backend: StudyBackend) {
       });
     };
 
+    const removedDocumentIds = new Set<string>();
     const sourceVerifySeqs = new Map<string, number>();
     const nextSourceVerifySeq = (documentId: string): number => {
       const next = (sourceVerifySeqs.get(documentId) ?? 0) + 1;
@@ -1313,6 +1332,7 @@ export function createStudySyncStore(backend: StudyBackend) {
     const checkDocumentSource = async (
       documentId: string,
     ): Promise<DocumentSourceStatus | null> => {
+      if (removedDocumentIds.has(documentId)) return null;
       if (!get().documents.some((doc) => doc.id === documentId)) return null;
       const lockEpoch = getDocumentLockEpoch(documentId);
       const verifySeq = nextSourceVerifySeq(documentId);
@@ -1320,6 +1340,7 @@ export function createStudySyncStore(backend: StudyBackend) {
       await guarded(async () => {
         status = await backend.verifyDocumentSource(documentId);
         if (
+          removedDocumentIds.has(documentId) ||
           isDocumentLocked(documentId) ||
           getDocumentLockEpoch(documentId) !== lockEpoch ||
           sourceVerifySeqs.get(documentId) !== verifySeq
@@ -1338,6 +1359,37 @@ export function createStudySyncStore(backend: StudyBackend) {
         }
       });
       return status;
+    };
+
+    /**
+     * Re-verifies a document's on-disk source without clearing the current
+     * store `error` banner (used after a discarded relink/confirmation so the
+     * recovery view reflects the file's latest state, #214).
+     */
+    const reverifyDocumentSourceSilently = async (documentId: string): Promise<void> => {
+      if (removedDocumentIds.has(documentId)) return;
+      if (!get().documents.some((doc) => doc.id === documentId)) return;
+      const lockEpoch = getDocumentLockEpoch(documentId);
+      const verifySeq = nextSourceVerifySeq(documentId);
+      try {
+        const status = await backend.verifyDocumentSource(documentId);
+        if (
+          removedDocumentIds.has(documentId) ||
+          isDocumentLocked(documentId) ||
+          getDocumentLockEpoch(documentId) !== lockEpoch ||
+          sourceVerifySeqs.get(documentId) !== verifySeq
+        ) {
+          return;
+        }
+        set((state) => ({
+          documentSourceStatuses: {
+            ...state.documentSourceStatuses,
+            [documentId]: status,
+          },
+        }));
+      } catch {
+        // Keep the original relink error surfaced; ignore follow-up verify failure.
+      }
     };
 
     let dropFeedbackNonce = 0;
@@ -1382,6 +1434,7 @@ export function createStudySyncStore(backend: StudyBackend) {
       epochsAtStart?: ReadonlyMap<string, number>,
       seqsAtStart?: ReadonlyMap<string, number>,
       recentOverlappedIds?: ReadonlySet<string>,
+      verifiedStatuses?: ReadonlyMap<string, DocumentSourceStatus>,
     ): Set<string> => {
       const committedIds = new Set<string>();
       set((state) => {
@@ -1391,6 +1444,9 @@ export function createStudySyncStore(backend: StudyBackend) {
         const relinkedNonceByDocumentId = { ...state.relinkedNonceByDocumentId };
         const unlockedOpened: StudyDocument[] = [];
         for (const document of opened) {
+          if (removedDocumentIds.has(document.id)) {
+            continue;
+          }
           if (isDocumentLocked(document.id)) {
             if (!documents.some((d) => d.id === document.id)) {
               documents = [...documents, document];
@@ -1438,7 +1494,7 @@ export function createStudySyncStore(backend: StudyBackend) {
           if (!openDocumentIds.includes(document.id)) {
             openDocumentIds = [...openDocumentIds, document.id];
           }
-          documentSourceStatuses[document.id] = {
+          documentSourceStatuses[document.id] = verifiedStatuses?.get(document.id) ?? {
             documentId: document.id,
             state: 'ok',
             currentFileHash: document.fileHash,
@@ -1463,9 +1519,30 @@ export function createStudySyncStore(backend: StudyBackend) {
       });
       for (const id of committedIds) {
         nextDocumentRefreshSeq(id);
+        nextSourceVerifySeq(id);
       }
       if (committedIds.size > 0) persistSession();
       return committedIds;
+    };
+
+    const verifyKnownOpenedDocuments = async (
+      candidates: readonly StudyDocument[],
+      knownIds: ReadonlySet<string>,
+    ): Promise<Map<string, DocumentSourceStatus>> => {
+      const toVerify = candidates.filter(
+        (doc) => knownIds.has(doc.id) && !isDocumentLocked(doc.id),
+      );
+      const verifiedStatuses = new Map<string, DocumentSourceStatus>();
+      if (toVerify.length === 0) return verifiedStatuses;
+      const results = await Promise.all(
+        toVerify.map((doc) => backend.verifyDocumentSource(doc.id).catch(() => null)),
+      );
+      for (const status of results) {
+        if (status) {
+          verifiedStatuses.set(status.documentId, status);
+        }
+      }
+      return verifiedStatuses;
     };
 
     const collectRecentOverlappedIds = (
@@ -1496,31 +1573,42 @@ export function createStudySyncStore(backend: StudyBackend) {
       recentActiveAtStart?: ReadonlyMap<string, number>,
     ) => {
       if (opened.length === 0) return;
-      const hasSeqConflict = opened.some(
-        (doc) =>
-          !isDocumentLocked(doc.id) &&
-          getDocumentLockEpoch(doc.id) === (epochsAtStart.get(doc.id) ?? 0) &&
-          getDocumentRefreshSeq(doc.id) !== (seqsAtStart.get(doc.id) ?? 0),
-      );
+      const knownIds = new Set(get().documents.map((doc) => doc.id));
+      const checkSeqConflict = () =>
+        opened.some(
+          (doc) =>
+            !isDocumentLocked(doc.id) &&
+            getDocumentLockEpoch(doc.id) === (epochsAtStart.get(doc.id) ?? 0) &&
+            getDocumentRefreshSeq(doc.id) !== (seqsAtStart.get(doc.id) ?? 0),
+        );
+      let hasSeqConflict = checkSeqConflict();
       if (!hasSeqConflict) {
-        const overlappedIds = collectRecentOverlappedIds(
-          opened,
-          recentSeqsAtStart,
-          recentActiveAtStart,
-        );
-        const committedIds = applyOpenedDocuments(
-          opened,
-          epochsAtStart,
-          seqsAtStart,
-          overlappedIds,
-        );
-        const toReconcile = [...overlappedIds].filter(
-          (id) => committedIds.has(id) || (!isDocumentLocked(id) && recentNeedsReconcile.has(id)),
-        );
-        if (toReconcile.length > 0) {
-          await reconcileDocumentRecentState(toReconcile);
+        // Re-opening an already-registered path whose bytes changed on disk
+        // returns the existing record with its original hash (#214); verify
+        // known documents before applying so the recovery screen shows directly.
+        const verifiedStatuses = await verifyKnownOpenedDocuments(opened, knownIds);
+        hasSeqConflict = checkSeqConflict();
+        if (!hasSeqConflict) {
+          const overlappedIds = collectRecentOverlappedIds(
+            opened,
+            recentSeqsAtStart,
+            recentActiveAtStart,
+          );
+          const committedIds = applyOpenedDocuments(
+            opened,
+            epochsAtStart,
+            seqsAtStart,
+            overlappedIds,
+            verifiedStatuses,
+          );
+          const toReconcile = [...overlappedIds].filter(
+            (id) => committedIds.has(id) || (!isDocumentLocked(id) && recentNeedsReconcile.has(id)),
+          );
+          if (toReconcile.length > 0) {
+            await reconcileDocumentRecentState(toReconcile);
+          }
+          return;
         }
-        return;
       }
       // Another non-lock open, drop, or refresh completed while this picker or
       // drop was awaiting. Re-read the authoritative DB rows under fresh
@@ -1536,16 +1624,23 @@ export function createStudySyncStore(backend: StudyBackend) {
           reconcileSeqs.set(doc.id, nextDocumentRefreshSeq(doc.id));
         }
       }
-      const allDocuments = await backend.listDocuments();
+      const [allDocuments, verifiedStatuses] = await Promise.all([
+        backend.listDocuments(),
+        verifyKnownOpenedDocuments(opened, knownIds),
+      ]);
       const byId = new Map(allDocuments.map((doc) => [doc.id, doc]));
-      const resolved = opened
-        .filter(
-          (doc) =>
-            !isDocumentLocked(doc.id) &&
-            reconcileSeqs.has(doc.id) &&
-            getDocumentRefreshSeq(doc.id) === reconcileSeqs.get(doc.id),
-        )
-        .map((doc) => byId.get(doc.id) ?? doc);
+      const resolved = opened.flatMap((doc) => {
+        if (
+          removedDocumentIds.has(doc.id) ||
+          isDocumentLocked(doc.id) ||
+          !reconcileSeqs.has(doc.id) ||
+          getDocumentRefreshSeq(doc.id) !== reconcileSeqs.get(doc.id)
+        ) {
+          return [];
+        }
+        const authoritative = byId.get(doc.id);
+        return authoritative ? [authoritative] : [];
+      });
       if (resolved.length === 0) return;
       const overlappedIds = collectRecentOverlappedIds(
         resolved,
@@ -1557,6 +1652,7 @@ export function createStudySyncStore(backend: StudyBackend) {
         epochsAtStart,
         reconcileSeqs,
         overlappedIds,
+        verifiedStatuses,
       );
       const toReconcile = [...overlappedIds].filter(
         (id) => committedIds.has(id) || (!isDocumentLocked(id) && recentNeedsReconcile.has(id)),
@@ -1576,16 +1672,17 @@ export function createStudySyncStore(backend: StudyBackend) {
           ? ((nextFallbackNativeDropSeq = Math.max(nextFallbackNativeDropSeq, batchSeq)), batchSeq)
           : ++nextFallbackNativeDropSeq;
       commitDropFeedback(dropped.length, dropErrors, { source: 'native', seq: resolvedSeq });
-      if (dropped.length === 0) return;
+      const liveDropped = dropped.filter((doc) => !removedDocumentIds.has(doc.id));
+      if (liveDropped.length === 0) return;
       const knownIds = new Set(get().documents.map((doc) => doc.id));
-      const hasUnlockedKnownDocument = dropped.some(
+      const hasUnlockedKnownDocument = liveDropped.some(
         (doc) => knownIds.has(doc.id) && !isDocumentLocked(doc.id),
       );
       if (!hasUnlockedKnownDocument) {
         // Either all dropped docs are brand new, or every known doc is currently
         // locked (so applyOpenedDocuments skips locked known docs without bumping
         // any refresh sequence and without interfering with in-lock refreshes).
-        applyOpenedDocuments(dropped);
+        applyOpenedDocuments(liveDropped);
         return;
       }
       // Native drop push events carry no request id and may race with sync or
@@ -1596,7 +1693,7 @@ export function createStudySyncStore(backend: StudyBackend) {
       // during a sync lock would invalidate the sync's own `refreshDocument`.
       const epochsAtStart = new Map(documentLockEpochs);
       const seqsAtStart = new Map<string, number>();
-      for (const doc of dropped) {
+      for (const doc of liveDropped) {
         if (!isDocumentLocked(doc.id)) {
           seqsAtStart.set(doc.id, nextDocumentRefreshSeq(doc.id));
         }
@@ -1604,16 +1701,27 @@ export function createStudySyncStore(backend: StudyBackend) {
       const recentSeqsAtStart = new Map(recentDocSeq);
       const recentActiveAtStart = new Map(recentActiveOps);
       void guarded(async () => {
-        const allDocuments = await backend.listDocuments();
+        // Verify every known dropped document BEFORE activating its tab, even
+        // when `filePath` changed (e.g. reopened via a directory alias or
+        // canonicalized real path after an in-place edit, #214), so the reader
+        // never briefly mounts updated bytes under stale anchors.
+        const [allDocuments, verifiedStatuses] = await Promise.all([
+          backend.listDocuments(),
+          verifyKnownOpenedDocuments(liveDropped, knownIds),
+        ]);
         const byId = new Map(allDocuments.map((doc) => [doc.id, doc]));
-        const resolved = dropped
-          .filter(
-            (doc) =>
-              !isDocumentLocked(doc.id) &&
-              seqsAtStart.has(doc.id) &&
-              getDocumentRefreshSeq(doc.id) === seqsAtStart.get(doc.id),
-          )
-          .map((doc) => byId.get(doc.id) ?? doc);
+        const resolved = liveDropped.flatMap((doc) => {
+          if (
+            removedDocumentIds.has(doc.id) ||
+            isDocumentLocked(doc.id) ||
+            !seqsAtStart.has(doc.id) ||
+            getDocumentRefreshSeq(doc.id) !== seqsAtStart.get(doc.id)
+          ) {
+            return [];
+          }
+          const authoritative = byId.get(doc.id);
+          return authoritative ? [authoritative] : [];
+        });
         if (resolved.length === 0) return;
         const overlappedIds = collectRecentOverlappedIds(
           resolved,
@@ -1625,6 +1733,7 @@ export function createStudySyncStore(backend: StudyBackend) {
           epochsAtStart,
           seqsAtStart,
           overlappedIds,
+          verifiedStatuses,
         );
         const toReconcile = [...overlappedIds].filter(
           (id) => committedIds.has(id) || (!isDocumentLocked(id) && recentNeedsReconcile.has(id)),
@@ -1826,6 +1935,8 @@ export function createStudySyncStore(backend: StudyBackend) {
       },
       documents: [],
       documentSourceStatuses: {},
+      pendingRelinkLayoutConflicts: {},
+      relinkingDocumentIds: {},
       relinkedNonceByDocumentId: {},
       anchorVerificationByDocumentId: {},
       openDocumentIds: [],
@@ -2109,16 +2220,85 @@ export function createStudySyncStore(backend: StudyBackend) {
         return checkDocumentSource(documentId);
       },
 
-      async relinkDocument(documentId, confirmInPlace = false) {
+      cancelRelinkLayoutConflict(documentId) {
+        if (get().relinkingDocumentIds[documentId]) return;
+        set((state) => {
+          const pending = state.pendingRelinkLayoutConflicts[documentId];
+          if (!pending || pending.submittingChoice !== undefined) return state;
+          const next = { ...state.pendingRelinkLayoutConflicts };
+          delete next[documentId];
+          return { pendingRelinkLayoutConflicts: next };
+        });
+      },
+
+      async relinkDocument(documentId, confirmInPlace = false, duplicateLayoutResolution) {
         if (!get().documents.some((doc) => doc.id === documentId)) return null;
+        if (get().relinkingDocumentIds[documentId]) return null;
+        set((state) => {
+          const pending = state.pendingRelinkLayoutConflicts[documentId];
+          return {
+            relinkingDocumentIds: {
+              ...state.relinkingDocumentIds,
+              [documentId]: true,
+            },
+            ...(duplicateLayoutResolution !== undefined && pending
+              ? {
+                  pendingRelinkLayoutConflicts: {
+                    ...state.pendingRelinkLayoutConflicts,
+                    [documentId]: {
+                      ...pending,
+                      submittingChoice: duplicateLayoutResolution.choice,
+                    },
+                  },
+                }
+              : {}),
+          };
+        });
         const op = beginRecentOp(documentId);
         let relinked: RelinkDocumentResult | null = null;
+        let relinkFailed = false;
         try {
           await guarded(async () => {
-            const result = await backend.relinkDocument(documentId, confirmInPlace);
+            let result: RelinkDocumentResult | null;
+            try {
+              result =
+                duplicateLayoutResolution === undefined
+                  ? await backend.relinkDocument(documentId, confirmInPlace)
+                  : await backend.relinkDocument(
+                      documentId,
+                      confirmInPlace,
+                      duplicateLayoutResolution,
+                    );
+            } catch (err) {
+              relinkFailed = true;
+              set((state) => {
+                if (!(documentId in state.pendingRelinkLayoutConflicts)) return state;
+                const next = { ...state.pendingRelinkLayoutConflicts };
+                delete next[documentId];
+                return { pendingRelinkLayoutConflicts: next };
+              });
+              throw err;
+            }
             if (!result) return;
             relinked = result;
+            if (result.layoutConflict) {
+              const conflict = result.layoutConflict;
+              set((state) => ({
+                pendingRelinkLayoutConflicts: {
+                  ...state.pendingRelinkLayoutConflicts,
+                  [documentId]: {
+                    conflict,
+                    confirmInPlace,
+                    ...(duplicateLayoutResolution !== undefined
+                      ? { refreshedAfterChange: true }
+                      : {}),
+                  },
+                },
+              }));
+              return;
+            }
             nextDocumentRefreshSeq(documentId);
+            nextSourceVerifySeq(documentId);
             nextDocumentTitleSeq(documentId);
             if (result.contentChanged) {
               documentContentEpochs.set(
@@ -2128,21 +2308,78 @@ export function createStudySyncStore(backend: StudyBackend) {
             }
             const applyRecentDirectly = op.isUncontested();
             if (!applyRecentDirectly) op.markOverlapIfNeeded();
+            const removedId = result.removedDocumentId ?? null;
+            if (removedId !== null) {
+              removedDocumentIds.add(removedId);
+              nextDocumentRefreshSeq(removedId);
+              nextSourceVerifySeq(removedId);
+              nextDocumentTitleSeq(removedId);
+              bumpRecentDocSeq(removedId);
+              recentNeedsReconcile.delete(removedId);
+            }
+            let sessionChanged = false;
             set((state) => {
-              const nextVerifications = result.contentChanged
-                ? (() => {
-                    const copy = { ...state.anchorVerificationByDocumentId };
-                    delete copy[documentId];
-                    return copy;
-                  })()
-                : state.anchorVerificationByDocumentId;
+              const nextPendingConflicts = { ...state.pendingRelinkLayoutConflicts };
+              delete nextPendingConflicts[documentId];
+              if (removedId !== null) {
+                delete nextPendingConflicts[removedId];
+              }
+              const nextVerifications = { ...state.anchorVerificationByDocumentId };
+              if (result.contentChanged) {
+                delete nextVerifications[documentId];
+              }
+              if (removedId !== null) {
+                delete nextVerifications[removedId];
+              }
+              const nextSourceStatuses: Record<string, DocumentSourceStatus> = {
+                ...state.documentSourceStatuses,
+                [documentId]: {
+                  documentId,
+                  state: 'ok',
+                  currentFileHash: result.document.fileHash,
+                  fileSizeBytes: null,
+                },
+              };
+              const nextRelinkedNonces: Record<string, number> = {
+                ...state.relinkedNonceByDocumentId,
+                [documentId]: (state.relinkedNonceByDocumentId[documentId] ?? 0) + 1,
+              };
+              const nextPdfLayouts = { ...state.pdfLayouts };
+              if (result.resolvedPdfLayout) {
+                nextPdfLayouts[documentId] = result.resolvedPdfLayout;
+              }
+              let nextOpenDocumentIds = state.openDocumentIds;
+              let nextClosedDocumentIds = state.closedDocumentIds;
+              let nextActiveDocumentId = state.activeDocumentId;
+              if (removedId !== null) {
+                delete nextSourceStatuses[removedId];
+                delete nextRelinkedNonces[removedId];
+                delete nextPdfLayouts[removedId];
+                nextOpenDocumentIds = state.openDocumentIds.filter((id) => id !== removedId);
+                nextClosedDocumentIds = state.closedDocumentIds.filter((id) => id !== removedId);
+                if (nextActiveDocumentId === removedId) {
+                  nextActiveDocumentId = nextOpenDocumentIds.includes(documentId)
+                    ? documentId
+                    : (nextOpenDocumentIds.at(-1) ?? null);
+                }
+                sessionChanged =
+                  nextOpenDocumentIds.length !== state.openDocumentIds.length ||
+                  nextActiveDocumentId !== state.activeDocumentId;
+              }
               return {
-                documents: state.documents.map((doc) => {
-                  if (doc.id !== documentId) return doc;
-                  return applyRecentDirectly
-                    ? result.document
-                    : { ...result.document, ...pickRecentFields(doc) };
-                }),
+                documents: state.documents
+                  .filter((doc) => doc.id !== removedId)
+                  .map((doc) => {
+                    if (doc.id !== documentId) return doc;
+                    return applyRecentDirectly
+                      ? result.document
+                      : { ...result.document, ...pickRecentFields(doc) };
+                  }),
+                pendingRelinkLayoutConflicts: nextPendingConflicts,
+                openDocumentIds: nextOpenDocumentIds,
+                closedDocumentIds: nextClosedDocumentIds,
+                activeDocumentId: nextActiveDocumentId,
+                pdfLayouts: nextPdfLayouts,
                 ...(result.contentChanged
                   ? {
                       annotations: state.annotations.map((ann) =>
@@ -2166,26 +2403,50 @@ export function createStudySyncStore(backend: StudyBackend) {
                       ),
                       anchorVerificationByDocumentId: nextVerifications,
                     }
-                  : {}),
-                documentSourceStatuses: {
-                  ...state.documentSourceStatuses,
-                  [documentId]: {
-                    documentId,
-                    state: 'ok',
-                    currentFileHash: result.document.fileHash,
-                    fileSizeBytes: null,
-                  },
-                },
-                relinkedNonceByDocumentId: {
-                  ...state.relinkedNonceByDocumentId,
-                  [documentId]: (state.relinkedNonceByDocumentId[documentId] ?? 0) + 1,
-                },
-                selection: state.selection?.documentId === documentId ? null : state.selection,
+                  : removedId !== null
+                    ? { anchorVerificationByDocumentId: nextVerifications }
+                    : {}),
+                documentSourceStatuses: nextSourceStatuses,
+                relinkedNonceByDocumentId: nextRelinkedNonces,
+                selection:
+                  state.selection?.documentId === documentId ||
+                  (removedId !== null && state.selection?.documentId === removedId)
+                    ? null
+                    : state.selection,
               };
             });
+            if (sessionChanged) persistSession();
           });
         } finally {
+          set((state) => {
+            const hasBusy = documentId in state.relinkingDocumentIds;
+            const pending = state.pendingRelinkLayoutConflicts[documentId];
+            const hasSubmitting = pending?.submittingChoice !== undefined;
+            if (!hasBusy && !hasSubmitting) return state;
+            const nextRelinking = { ...state.relinkingDocumentIds };
+            delete nextRelinking[documentId];
+            if (hasSubmitting && pending) {
+              const restPending: PendingRelinkLayoutConflict = {
+                conflict: pending.conflict,
+                confirmInPlace: pending.confirmInPlace,
+                ...(pending.refreshedAfterChange !== undefined
+                  ? { refreshedAfterChange: pending.refreshedAfterChange }
+                  : {}),
+              };
+              return {
+                relinkingDocumentIds: nextRelinking,
+                pendingRelinkLayoutConflicts: {
+                  ...state.pendingRelinkLayoutConflicts,
+                  [documentId]: restPending,
+                },
+              };
+            }
+            return { relinkingDocumentIds: nextRelinking };
+          });
           await op.finish();
+        }
+        if (relinkFailed) {
+          await reverifyDocumentSourceSilently(documentId);
         }
         return relinked;
       },

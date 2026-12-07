@@ -1958,4 +1958,378 @@ describe('memory backend card delete and restore', () => {
     await backend.deleteCard(peer.card.id);
     await expect(backend.restoreEdge(replacement.id)).rejects.toMatchObject({ code: 'not_found' });
   });
+
+  it('reuses a registered document with its original hash when edited in place and handles relink collisions (#214)', async () => {
+    let notesBytes = new TextEncoder().encode('original notes');
+    let stagedBytes = new TextEncoder().encode('version three');
+    const backend = createMemoryBackend({
+      library: {
+        '/docs/notes.md': async () => notesBytes,
+        '/docs/staged.md': async () => stagedBytes,
+        '/docs/a.pdf': new TextEncoder().encode('%PDF-1.4\na'),
+        '/docs/b.pdf': new TextEncoder().encode('%PDF-1.4\nb'),
+      },
+    });
+    const nb = await backend.createNotebook('Study');
+    const original = (await backend.pickDocument())!;
+    const highlight = await backend.createAnnotation({
+      documentId: original.id,
+      notebookId: nb.id,
+      anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 8, lineIndex: 0 },
+      excerptText: 'original',
+      excerptImagePng: null,
+      note: null,
+      color: '#fde047',
+      style: 'highlight',
+    });
+
+    // Register the remaining library files so the picker wraps around back to `/docs/notes.md`.
+    const stagedDup = (await backend.pickDocument())!;
+    const pdfA = (await backend.pickDocument())!;
+    const pdfB = (await backend.pickDocument())!;
+    await backend.savePdfLayout(pdfB.id, {
+      displayMode: 'continuous',
+      zoomMode: 'fit-width',
+      scale: 1,
+      rotation: 90,
+      coverPageAlone: false,
+    });
+
+    // Edit `/docs/notes.md` in place and open it again via pickDocument.
+    notesBytes = new TextEncoder().encode('edited notes v2');
+    const reopened = (await backend.pickDocument())!;
+    expect(reopened.id).toBe(original.id);
+    expect(reopened.fileHash).toBe(original.fileHash);
+    expect(await backend.listDocuments()).toHaveLength(4);
+    expect((await backend.verifyDocumentSource(original.id)).state).toBe('changed');
+
+    // Confirming in place keeps the highlight and updates the hash.
+    const confirmed = (await backend.relinkDocument(original.id, true))!;
+    expect(confirmed.contentChanged).toBe(true);
+    expect(confirmed.removedDocumentId).toBeUndefined();
+    expect((await backend.loadNotebookGraph(nb.id)).annotations[0]?.id).toBe(highlight.id);
+
+    // Colliding with an independent document at another path is rejected and preserves it & its PDF layout.
+    notesBytes = new TextEncoder().encode('version three');
+    await expect(backend.relinkDocument(original.id, true)).rejects.toMatchObject({
+      code: 'invalid_graph',
+      message: expect.stringContaining('staged'),
+    });
+    expect((await backend.listDocuments()).map((d) => d.id)).toContain(stagedDup.id);
+
+    // Relinking independent `a.pdf` to `b.pdf` (with 90° rotation) is rejected and preserves `b.pdf` + layout.
+    // Advance picker to `/docs/b.pdf` for non-in-place relink.
+    await backend.pickDocument(); // /docs/staged.md
+    await backend.pickDocument(); // /docs/a.pdf
+    await expect(backend.relinkDocument(pdfA.id, false)).rejects.toMatchObject({
+      code: 'invalid_graph',
+      message: expect.stringContaining('"b"'),
+    });
+    expect((await backend.getPdfLayout(pdfB.id)).rotation).toBe(90);
+
+    // Legacy same-source empty duplicate at `/docs/notes.md`: move `stagedDup`'s hash onto `/docs/notes.md`
+    // via a same-hash registration, then verify reopening selects `original` and confirm-in-place cleans `stagedDup`.
+    stagedBytes = new TextEncoder().encode('version three');
+    const movedOntoNotes = (await backend.pickDocument())!; // wraps to /docs/notes.md (same hash as stagedDup)
+    expect(movedOntoNotes.id).toBe(stagedDup.id);
+    expect(movedOntoNotes.filePath).toBe('/docs/notes.md');
+
+    // Now both `original` (with highlight) and `stagedDup` (empty) share `/docs/notes.md`.
+    // Keep `/docs/staged.md` on distinct bytes while advancing the picker back to `/docs/notes.md`,
+    // then verify reopening `/docs/notes.md` selects `original` (old hash) and confirm-in-place removes `stagedDup`.
+    stagedBytes = new TextEncoder().encode('distinct staged bytes');
+    await backend.pickDocument(); // staged
+    await backend.pickDocument(); // a.pdf
+    await backend.pickDocument(); // b.pdf
+    const reopenedLegacy = (await backend.pickDocument())!; // notes.md
+    expect(reopenedLegacy.id).toBe(original.id);
+    expect(reopenedLegacy.fileHash).toBe(confirmed.document.fileHash);
+    expect((await backend.verifyDocumentSource(original.id)).state).toBe('changed');
+
+    const recovered = (await backend.relinkDocument(original.id, true))!;
+    expect(recovered.document.id).toBe(original.id);
+    expect(recovered.removedDocumentId).toBe(stagedDup.id);
+    expect((await backend.listDocuments()).map((d) => d.id)).not.toContain(stagedDup.id);
+
+    // Differing PDF layouts on a same-source unrecorded duplicate (both inherited-then-B-rotated
+    // and default-then-manually-set-to-two-page) pause with `layoutConflict` so the reader can
+    // cancel or explicitly choose `keep-original` / `keep-duplicate`.
+    let pdfPaperBytes = new TextEncoder().encode('%PDF-1.4\npaper-v1');
+    let pdfTempBytes = new TextEncoder().encode('%PDF-1.4\npaper-v2');
+    let pdfManualBytes = new TextEncoder().encode('%PDF-1.4\npaper-v3');
+    const pdfBackend = createMemoryBackend({
+      library: {
+        '/docs/paper.pdf': async () => pdfPaperBytes,
+        '/docs/other.pdf': new TextEncoder().encode('%PDF-1.4\nother'),
+        '/docs/temp-v2.pdf': async () => pdfTempBytes,
+        '/docs/temp-v3.pdf': async () => pdfManualBytes,
+      },
+    });
+    const paper = (await pdfBackend.pickDocument())!;
+    expect(await pdfBackend.getPdfLayout(paper.id)).toMatchObject({ displayMode: 'continuous' });
+    const paperBookmark = await pdfBackend.createBookmark({
+      documentId: paper.id,
+      anchor: {
+        format: 'pdf',
+        pageIndex: 0,
+        rects: [{ x: 0.1, y: 0.1, width: 0.2, height: 0.05 }],
+      },
+      label: 'Page 1',
+      expectedFileHash: paper.fileHash,
+    });
+    const otherPdf = (await pdfBackend.pickDocument())!;
+    await pdfBackend.savePdfLayout(otherPdf.id, {
+      displayMode: 'two-page',
+      zoomMode: 'fit-width',
+      scale: 1,
+      rotation: 0,
+      coverPageAlone: false,
+    });
+
+    // Timing 1: `dupV2` inherits two-page from `otherPdf`, then `otherPdf` saves 90° rotation.
+    const dupV2 = (await pdfBackend.pickDocument())!; // temp-v2.pdf
+    const dupV3 = (await pdfBackend.pickDocument())!; // temp-v3.pdf
+    pdfPaperBytes = new TextEncoder().encode('%PDF-1.4\npaper-v2');
+    const movedV2 = (await pdfBackend.pickDocument())!; // paper.pdf -> associates dupV2
+    expect(movedV2.id).toBe(dupV2.id);
+    expect((await pdfBackend.getPdfLayout(dupV2.id)).displayMode).toBe('two-page');
+    await pdfBackend.savePdfLayout(otherPdf.id, {
+      displayMode: 'two-page',
+      zoomMode: 'fit-width',
+      scale: 1,
+      rotation: 90,
+      coverPageAlone: false,
+    });
+
+    // Reopening prefers bookmarked `paper` (`changed`); confirm without choice pauses with conflict.
+    pdfTempBytes = new TextEncoder().encode('%PDF-1.4\ntemp-v2-other');
+    await pdfBackend.pickDocument(); // other.pdf
+    await pdfBackend.pickDocument(); // temp-v2.pdf
+    await pdfBackend.pickDocument(); // temp-v3.pdf
+    const reopenedPaper = (await pdfBackend.pickDocument())!; // paper.pdf
+    expect(reopenedPaper.id).toBe(paper.id);
+    expect(reopenedPaper.fileHash).toBe(paper.fileHash);
+    expect((await pdfBackend.verifyDocumentSource(paper.id)).state).toBe('changed');
+
+    const pausedV2 = (await pdfBackend.relinkDocument(paper.id, true))!;
+    expect(pausedV2.layoutConflict).toMatchObject({
+      originalFileHash: paper.fileHash,
+      duplicateDocumentId: dupV2.id,
+      originalLayout: { displayMode: 'continuous' },
+      duplicateLayout: { displayMode: 'two-page' },
+    });
+    // Cancel leaves both rows and both layouts intact.
+    expect((await pdfBackend.listDocuments()).map((d) => d.id)).toContain(dupV2.id);
+    expect((await pdfBackend.getPdfLayout(dupV2.id)).displayMode).toBe('two-page');
+
+    const conflictV2 = pausedV2.layoutConflict!;
+    const confirmedKeepOriginal = (await pdfBackend.relinkDocument(paper.id, true, {
+      choice: 'keep-original',
+      originalFileHash: conflictV2.originalFileHash,
+      targetFileHash: conflictV2.targetFileHash,
+      duplicateDocumentId: conflictV2.duplicateDocumentId,
+      originalLayout: conflictV2.originalLayout,
+      duplicateLayout: conflictV2.duplicateLayout,
+    }))!;
+    expect(confirmedKeepOriginal.layoutConflict).toBeUndefined();
+    expect(confirmedKeepOriginal.removedDocumentId).toBe(dupV2.id);
+    expect((await pdfBackend.getPdfLayout(paper.id)).displayMode).toBe('continuous');
+    expect((await pdfBackend.listBookmarks()).some((b) => b.id === paperBookmark.id)).toBe(true);
+
+    // Timing 2: `dupV3` starts on default layout, then `otherPdf` switches to two-page,
+    // and user manually switches `dupV3` to two-page as well -> must pause (never silently delete)
+    // and `keep-duplicate` preserves two-page on `paper` along with ID and bookmark.
+    pdfPaperBytes = new TextEncoder().encode('%PDF-1.4\npaper-v3');
+    await pdfBackend.pickDocument(); // other.pdf
+    await pdfBackend.pickDocument(); // temp-v2.pdf
+    await pdfBackend.pickDocument(); // temp-v3.pdf
+    const movedV3 = (await pdfBackend.pickDocument())!; // paper.pdf -> associates dupV3
+    expect(movedV3.id).toBe(dupV3.id);
+    await pdfBackend.savePdfLayout(dupV3.id, {
+      displayMode: 'continuous',
+      zoomMode: 'fit-width',
+      scale: 1,
+      rotation: 0,
+      coverPageAlone: false,
+    });
+    await pdfBackend.savePdfLayout(otherPdf.id, {
+      displayMode: 'two-page',
+      zoomMode: 'fit-width',
+      scale: 1,
+      rotation: 0,
+      coverPageAlone: false,
+    });
+    await pdfBackend.savePdfLayout(dupV3.id, {
+      displayMode: 'two-page',
+      zoomMode: 'fit-width',
+      scale: 1,
+      rotation: 0,
+      coverPageAlone: false,
+    });
+    pdfManualBytes = new TextEncoder().encode('%PDF-1.4\ntemp-v3-other');
+    await pdfBackend.pickDocument(); // other.pdf
+    await pdfBackend.pickDocument(); // temp-v2.pdf
+    await pdfBackend.pickDocument(); // temp-v3.pdf
+    const reopenedWithManual = (await pdfBackend.pickDocument())!; // paper.pdf
+    expect(reopenedWithManual.id).toBe(paper.id);
+
+    const pausedV3 = (await pdfBackend.relinkDocument(paper.id, true))!;
+    expect(pausedV3.layoutConflict).toMatchObject({
+      originalFileHash: confirmedKeepOriginal.document.fileHash,
+      duplicateDocumentId: dupV3.id,
+      originalLayout: { displayMode: 'continuous' },
+      duplicateLayout: { displayMode: 'two-page' },
+    });
+    const conflictV3 = pausedV3.layoutConflict!;
+    const confirmedKeepDuplicate = (await pdfBackend.relinkDocument(paper.id, true, {
+      choice: 'keep-duplicate',
+      originalFileHash: conflictV3.originalFileHash,
+      targetFileHash: conflictV3.targetFileHash,
+      duplicateDocumentId: conflictV3.duplicateDocumentId,
+      originalLayout: conflictV3.originalLayout,
+      duplicateLayout: conflictV3.duplicateLayout,
+    }))!;
+    expect(confirmedKeepDuplicate.layoutConflict).toBeUndefined();
+    expect(confirmedKeepDuplicate.removedDocumentId).toBe(dupV3.id);
+    expect(confirmedKeepDuplicate.resolvedPdfLayout?.displayMode).toBe('two-page');
+    expect((await pdfBackend.getPdfLayout(paper.id)).displayMode).toBe('two-page');
+    expect((await pdfBackend.listBookmarks()).some((b) => b.id === paperBookmark.id)).toBe(true);
+  });
+
+  it('rejects stale PDF layout conflict resolutions without deleting another duplicate or applying unseen layouts (#214)', async () => {
+    const bytesA = new TextEncoder().encode('%PDF-1.4\nversion-a');
+    const bytesB = new TextEncoder().encode('%PDF-1.4\nversion-b');
+    const bytesC = new TextEncoder().encode('%PDF-1.4\nversion-c');
+    let paperBytes = bytesA;
+    let seedBBytes = bytesB;
+    const seedCBytes = bytesC;
+    const backend = createMemoryBackend({
+      library: {
+        '/docs/paper.pdf': () => Promise.resolve(paperBytes),
+        '/docs/seed-b.pdf': () => Promise.resolve(seedBBytes),
+        '/docs/seed-c.pdf': () => Promise.resolve(seedCBytes),
+      },
+    });
+
+    const original = (await backend.pickDocument())!; // paper.pdf (A)
+    const dupB = (await backend.pickDocument())!; // seed-b.pdf (B)
+    const dupC = (await backend.pickDocument())!; // seed-c.pdf (C)
+
+    // Associate both empty duplicates with `/docs/paper.pdf` and save distinct layouts.
+    paperBytes = bytesB;
+    expect((await backend.pickDocument())!.id).toBe(dupB.id); // paper.pdf -> dupB
+    await backend.savePdfLayout(dupB.id, {
+      displayMode: 'two-page',
+      zoomMode: 'fit-width',
+      scale: 1,
+      rotation: 0,
+      coverPageAlone: false,
+    });
+    seedBBytes = new TextEncoder().encode('%PDF-1.4\nseed-b-other');
+    await backend.pickDocument(); // seed-b.pdf
+    await backend.pickDocument(); // seed-c.pdf
+    paperBytes = bytesC;
+    expect((await backend.pickDocument())!.id).toBe(dupC.id); // paper.pdf -> dupC
+    await backend.savePdfLayout(dupC.id, {
+      displayMode: 'continuous',
+      zoomMode: 'fit-width',
+      scale: 1,
+      rotation: 90,
+      coverPageAlone: false,
+    });
+
+    // Give `original` a bookmark so it is the protected original record.
+    await backend.createBookmark({
+      documentId: original.id,
+      anchor: {
+        format: 'pdf',
+        pageIndex: 0,
+        rects: [{ x: 0.1, y: 0.1, width: 0.2, height: 0.05 }],
+      },
+      label: 'Original bookmark',
+    });
+
+    // 1) File on disk is B -> pauses with B's conflict snapshot.
+    paperBytes = bytesB;
+    const pausedB = (await backend.relinkDocument(original.id, true))!;
+    const conflictB = pausedB.layoutConflict!;
+    expect(conflictB.duplicateDocumentId).toBe(dupB.id);
+    expect(conflictB.duplicateLayout.displayMode).toBe('two-page');
+
+    // 2) File on disk changes to C while dialog is open -> submitting stale B snapshot
+    //    writes nothing and re-presents C's fresh conflict.
+    paperBytes = bytesC;
+    const refreshedC = (await backend.relinkDocument(original.id, true, {
+      choice: 'keep-duplicate',
+      originalFileHash: conflictB.originalFileHash,
+      targetFileHash: conflictB.targetFileHash,
+      duplicateDocumentId: conflictB.duplicateDocumentId,
+      originalLayout: conflictB.originalLayout,
+      duplicateLayout: conflictB.duplicateLayout,
+    }))!;
+    expect(refreshedC.contentChanged).toBe(false);
+    expect(refreshedC.removedDocumentId).toBeUndefined();
+    const conflictC = refreshedC.layoutConflict!;
+    expect(conflictC.duplicateDocumentId).toBe(dupC.id);
+    expect(conflictC.duplicateLayout.rotation).toBe(90);
+    expect((await backend.listDocuments()).map((d) => d.id)).toEqual(
+      expect.arrayContaining([original.id, dupB.id, dupC.id]),
+    );
+    expect((await backend.getPdfLayout(original.id)).rotation).toBe(0);
+
+    // 3) Same duplicate (`dupC`), but `dupC`'s layout mutates from 90° to 180° ->
+    //    stale C snapshot writes nothing and re-presents updated 180° conflict.
+    await backend.savePdfLayout(dupC.id, {
+      displayMode: 'continuous',
+      zoomMode: 'fit-width',
+      scale: 1,
+      rotation: 180,
+      coverPageAlone: false,
+    });
+    const refreshedC2 = (await backend.relinkDocument(original.id, true, {
+      choice: 'keep-duplicate',
+      originalFileHash: conflictC.originalFileHash,
+      targetFileHash: conflictC.targetFileHash,
+      duplicateDocumentId: conflictC.duplicateDocumentId,
+      originalLayout: conflictC.originalLayout,
+      duplicateLayout: conflictC.duplicateLayout,
+    }))!;
+    expect(refreshedC2.contentChanged).toBe(false);
+    const conflictC2 = refreshedC2.layoutConflict!;
+    expect(conflictC2.duplicateDocumentId).toBe(dupC.id);
+    expect(conflictC2.duplicateLayout.rotation).toBe(180);
+    expect((await backend.listDocuments()).some((d) => d.id === dupC.id)).toBe(true);
+
+    // 4) File changes to brand-new bytes D (no duplicate) -> stale resolution rejects without writing.
+    paperBytes = new TextEncoder().encode('%PDF-1.4\nversion-d');
+    await expect(
+      backend.relinkDocument(original.id, true, {
+        choice: 'keep-duplicate',
+        originalFileHash: conflictC2.originalFileHash,
+        targetFileHash: conflictC2.targetFileHash,
+        duplicateDocumentId: conflictC2.duplicateDocumentId,
+        originalLayout: conflictC2.originalLayout,
+        duplicateLayout: conflictC2.duplicateLayout,
+      }),
+    ).rejects.toMatchObject({ code: 'invalid_graph' });
+    expect((await backend.listDocuments()).find((d) => d.id === original.id)?.fileHash).toBe(
+      original.fileHash,
+    );
+
+    // 5) Restore C and submit fresh `conflictC2` snapshot -> commits cleanly.
+    paperBytes = bytesC;
+    const committed = (await backend.relinkDocument(original.id, true, {
+      choice: 'keep-duplicate',
+      originalFileHash: conflictC2.originalFileHash,
+      targetFileHash: conflictC2.targetFileHash,
+      duplicateDocumentId: conflictC2.duplicateDocumentId,
+      originalLayout: conflictC2.originalLayout,
+      duplicateLayout: conflictC2.duplicateLayout,
+    }))!;
+    expect(committed.layoutConflict).toBeUndefined();
+    expect(committed.removedDocumentId).toBe(dupC.id);
+    expect((await backend.getPdfLayout(original.id)).rotation).toBe(180);
+    expect((await backend.listDocuments()).some((d) => d.id === dupC.id)).toBe(false);
+    expect((await backend.listDocuments()).some((d) => d.id === dupB.id)).toBe(true);
+  });
 });

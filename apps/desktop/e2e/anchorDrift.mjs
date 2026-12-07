@@ -387,4 +387,44 @@ export async function anchorDriftFlow(page, server) {
       }
     })()`);
   }
+
+  // 7. Reopening an edited-in-place file via Open… (#214) must reuse the existing
+  //    document (no empty duplicate tab), show the "has changed on disk" recovery
+  //    screen immediately, and allow "Use updated file" to keep highlights & cards
+  //    and run #181 anchor verification.
+  mutateTxt = true;
+  await page.openUntil(
+    `document.querySelector('[data-testid="source-recovery-dialog"]')?.checkVisibility({ visibilityProperty: true })`,
+    'source recovery dialog after reopening edited sample.txt via Open',
+  );
+  const sampleTabCount = await page.evaluate(
+    `${tabs}.filter((tab) => tab.textContent?.trim().startsWith('sample') && !tab.textContent?.includes('-')).length`,
+  );
+  // Only `sample.txt`, `sample.pdf`, `sample.epub`, `sample.md` (at most 1 txt copy — specifically
+  // no duplicate `sample.txt` tab with the same title added beyond the 4 distinct formats).
+  const exactSampleTitleTabs = await page.evaluate(
+    `${tabs}.filter((tab) => tab.textContent?.trim() === 'sample.txt').length`,
+  );
+  assert(
+    exactSampleTitleTabs <= 1 && sampleTabCount <= 4,
+    `reopening edited sample.txt via Open must not create a duplicate tab (exact=${exactSampleTitleTabs}, sample=${sampleTabCount})`,
+  );
+  const reopenRecoveryText = await page.evaluate(
+    `document.querySelector('[data-testid="source-recovery-dialog"]').textContent`,
+  );
+  assert(
+    reopenRecoveryText.includes('has changed on disk') &&
+      reopenRecoveryText.includes('3 highlights') &&
+      reopenRecoveryText.includes('1 card'),
+    `reopen recovery screen must keep saved record counts: ${reopenRecoveryText}`,
+  );
+  await page.clickButton('Use updated file');
+  await page.waitFor(
+    `[...document.querySelectorAll(${JSON.stringify(SEGMENT)})].some((e) => e.textContent.includes('Inserted preface line after annotating.'))`,
+    'updated TXT content to render after reopening via Open and confirming',
+  );
+  await page.waitFor(
+    `${visibleTxtViewer}?.querySelector('[data-testid="anchor-review-notice"]')?.checkVisibility({ visibilityProperty: true })`,
+    'anchor review notice to run after reopening via Open and confirming (#214)',
+  );
 }

@@ -4708,8 +4708,7 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
 
     // Once the authoritative DB record resolves, the tab opens directly on the new path.
     resolveList(existingDocs.map((d) => (d.id === epubId ? movedEpub : d)));
-    await Promise.resolve();
-    await Promise.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 0));
 
     expect(nativeStore.getState().openDocumentIds).toContain(epubId);
     expect(nativeStore.getState().activeDocumentId).toBe(epubId);
@@ -4765,8 +4764,7 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
 
     // Second response arrives first -> opens directly on the latest path.
     resolveSecond(existingDocs.map((d) => (d.id === epubId ? secondMoved : d)));
-    await Promise.resolve();
-    await Promise.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 0));
 
     expect(nativeStore.getState().openDocumentIds).toContain(epubId);
     expect(nativeStore.getState().documents.find((d) => d.id === epubId)?.filePath).toBe(
@@ -4776,8 +4774,7 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
 
     // Earlier response arrives late -> must be discarded without regressing filePath.
     resolveFirst(existingDocs.map((d) => (d.id === epubId ? firstMoved : d)));
-    await Promise.resolve();
-    await Promise.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 0));
 
     expect(nativeStore.getState().documents.find((d) => d.id === epubId)?.filePath).toBe(
       '/moved-second/b.epub',
@@ -4944,8 +4941,7 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
     // 2) Prior native drop finishes while the file picker dialog is still open,
     // advancing the document's refresh sequence.
     resolveDropList(existingDocs.map((d) => (d.id === epubId ? dropOldPath : d)));
-    await Promise.resolve();
-    await Promise.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 0));
     expect(nativeStore.getState().documents.find((d) => d.id === epubId)?.filePath).toBe(
       '/drop-old/b.epub',
     );
@@ -7917,6 +7913,433 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
           await assertConsistent([{ id: created.id, label: 'Fresh Label', anchor: anchorB }]);
         }
       }
+    });
+  });
+
+  describe('reopening edited files and empty-duplicate relink recovery (#214)', () => {
+    it('reopens an edited-in-place file directly on the changed recovery state via Open and drop, and drops removed empty duplicates on relink', async () => {
+      let notesBytes = new TextEncoder().encode('original notes line');
+      let stagedBytes = new TextEncoder().encode('version three');
+      const customBackend = createMemoryBackend({
+        library: {
+          '/docs/notes.md': async () => notesBytes,
+          '/docs/staged.md': async () => stagedBytes,
+        },
+      });
+      const customStore = createStudySyncStore(customBackend);
+      await customStore.getState().initialize();
+
+      // Open `/docs/notes.md` and `/docs/staged.md`.
+      await customStore.getState().openDocument();
+      const notesId = customStore.getState().activeDocumentId as string;
+      const originalHash = customStore.getState().documents.find((d) => d.id === notesId)!.fileHash;
+      await customStore.getState().openDocument();
+      const stagedDupId = customStore.getState().activeDocumentId as string;
+
+      // Add a highlight on notes so it has user records.
+      customStore.getState().setSelection({
+        documentId: notesId,
+        anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 8, lineIndex: 0 },
+        text: 'original',
+        imagePng: null,
+        sourceFileHash: originalHash,
+      });
+      await customStore.getState().createAnnotationFromSelection();
+      expect(customStore.getState().annotations).toHaveLength(1);
+
+      // Edit `/docs/notes.md` in place and reopen it via Open (picker wraps back to notes.md).
+      notesBytes = new TextEncoder().encode('edited notes line v2');
+      await customStore.getState().openDocument();
+
+      expect(customStore.getState().documents).toHaveLength(2);
+      expect(customStore.getState().activeDocumentId).toBe(notesId);
+      expect(customStore.getState().documentSourceStatuses[notesId]?.state).toBe('changed');
+      expect(customStore.getState().documents.find((d) => d.id === notesId)?.fileHash).toBe(
+        originalHash,
+      );
+
+      // Dropping an edited copy of an already-dropped file also opens directly on `changed`.
+      const fileV1 = new File(['drop alpha'], 'dropped-notes.md', { type: 'text/markdown' });
+      await customStore.getState().dropFiles([fileV1]);
+      const droppedId = customStore.getState().activeDocumentId as string;
+      const fileV2 = new File(['drop beta edited'], 'dropped-notes.md', {
+        type: 'text/markdown',
+      });
+      await customStore.getState().dropFiles([fileV2]);
+      expect(customStore.getState().activeDocumentId).toBe(droppedId);
+      expect(customStore.getState().documentSourceStatuses[droppedId]?.state).toBe('changed');
+      expect(customStore.getState().documents).toHaveLength(3);
+
+      // Move `stagedDup` onto `/docs/notes.md` (same path + empty) to simulate a legacy duplicate,
+      // then relink `notesId` in place: removes `stagedDupId` from the store & open tabs.
+      notesBytes = new TextEncoder().encode('version three');
+      stagedBytes = new TextEncoder().encode('version three');
+      await customStore.getState().openDocument(); // staged.md (advances picker)
+      await customStore.getState().openDocument(); // notes.md -> associates stagedDupId with /docs/notes.md
+      expect(customStore.getState().documents.find((d) => d.id === stagedDupId)?.filePath).toBe(
+        '/docs/notes.md',
+      );
+
+      const relinked = await customStore.getState().relinkDocument(notesId, true);
+      expect(relinked?.removedDocumentId).toBe(stagedDupId);
+      expect(customStore.getState().documents.some((d) => d.id === stagedDupId)).toBe(false);
+      expect(customStore.getState().openDocumentIds).not.toContain(stagedDupId);
+      expect(customStore.getState().documentSourceStatuses[notesId]?.state).toBe('ok');
+      expect(customStore.getState().annotations).toHaveLength(1);
+    });
+
+    it('preserves an independent PDF document, its 90° layout, and its open tab when relink collides (#214)', async () => {
+      const pdfBackend = createMemoryBackend({
+        library: {
+          '/docs/a.pdf': new TextEncoder().encode('%PDF-1.4\na'),
+          '/docs/b.pdf': new TextEncoder().encode('%PDF-1.4\nb'),
+        },
+      });
+      const pdfStore = createStudySyncStore(pdfBackend);
+      await pdfStore.getState().initialize();
+
+      await pdfStore.getState().openDocument(); // a.pdf
+      const aId = pdfStore.getState().activeDocumentId as string;
+      await pdfStore.getState().openDocument(); // b.pdf
+      const bId = pdfStore.getState().activeDocumentId as string;
+      await pdfStore.getState().savePdfLayout(bId, {
+        displayMode: 'continuous',
+        zoomMode: 'fit-width',
+        scale: 1,
+        rotation: 90,
+        coverPageAlone: false,
+      });
+
+      // Next pick in picker wraps to a.pdf, then b.pdf: advance once so relink picks b.pdf.
+      await pdfBackend.pickDocument();
+      const relinkResult = await pdfStore.getState().relinkDocument(aId, false);
+      expect(relinkResult).toBeNull();
+      expect(pdfStore.getState().error).toMatch(/"b"/);
+      expect(pdfStore.getState().documents.some((d) => d.id === bId)).toBe(true);
+      expect(pdfStore.getState().openDocumentIds).toContain(bId);
+      expect(pdfStore.getState().pdfLayouts[bId]?.rotation).toBe(90);
+      expect((await pdfBackend.getPdfLayout(bId)).rotation).toBe(90);
+    });
+
+    it('discards an in-flight native drop whose duplicate was removed by relinkDocument (#214)', async () => {
+      let emitDrop: ((event: FileDropEvent) => void) | undefined;
+      let notesBytes = new TextEncoder().encode('original notes');
+      const baseBackend = createMemoryBackend({
+        library: {
+          '/docs/notes.md': async () => notesBytes,
+          '/docs/staged.md': new TextEncoder().encode('updated notes v2'),
+        },
+      });
+      const nativeBackend: StudyBackend = {
+        ...baseBackend,
+        onFileDrop(listener) {
+          emitDrop = listener;
+          return () => undefined;
+        },
+      };
+      const nativeStore = createStudySyncStore(nativeBackend);
+      await nativeStore.getState().initialize();
+
+      await nativeStore.getState().openDocument(); // notes.md
+      const notesId = nativeStore.getState().activeDocumentId as string;
+      const originalHash = nativeStore.getState().documents.find((d) => d.id === notesId)!.fileHash;
+      nativeStore.getState().setSelection({
+        documentId: notesId,
+        anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 8, lineIndex: 0 },
+        text: 'original',
+        imagePng: null,
+        sourceFileHash: originalHash,
+      });
+      await nativeStore.getState().createAnnotationFromSelection();
+
+      // Seed same-source legacy empty duplicate at `/docs/notes.md`.
+      await nativeStore.getState().openDocument(); // staged.md
+      const dupId = nativeStore.getState().activeDocumentId as string;
+      notesBytes = new TextEncoder().encode('updated notes v2');
+      await nativeStore.getState().openDocument(); // notes.md -> associates dupId with /docs/notes.md
+      const dupSnapshot = nativeStore.getState().documents.find((d) => d.id === dupId)!;
+      expect(dupSnapshot.filePath).toBe('/docs/notes.md');
+      nativeStore.getState().closeDocument(dupId);
+
+      // Suspend two native drops on `listDocuments()`:
+      // 1) Stale pre-delete snapshot containing `dupSnapshot`
+      // 2) Authoritative post-delete list omitting `dupId`
+      const preDeleteList = await nativeBackend.listDocuments();
+      let resolveStaleDrop!: (docs: StudyDocument[]) => void;
+      let resolvePostDeleteDrop!: (docs: StudyDocument[]) => void;
+      const listSpy = vi
+        .spyOn(nativeBackend, 'listDocuments')
+        .mockImplementationOnce(
+          () =>
+            new Promise<StudyDocument[]>((resolve) => {
+              resolveStaleDrop = resolve;
+            }),
+        )
+        .mockImplementationOnce(
+          () =>
+            new Promise<StudyDocument[]>((resolve) => {
+              resolvePostDeleteDrop = resolve;
+            }),
+        );
+
+      emitDrop?.({ type: 'drop', documents: [dupSnapshot], errors: [] });
+      emitDrop?.({ type: 'drop', documents: [dupSnapshot], errors: [] });
+
+      // Complete relink while both drops are suspended -> backend deletes `dupId`.
+      const relinked = await nativeStore.getState().relinkDocument(notesId, true);
+      expect(relinked?.removedDocumentId).toBe(dupId);
+      const postDeleteList = await baseBackend.listDocuments();
+      expect(postDeleteList.some((d) => d.id === dupId)).toBe(false);
+
+      // Release both delayed drop responses.
+      resolveStaleDrop(preDeleteList);
+      resolvePostDeleteDrop(postDeleteList);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      // `dupId` must NEVER reappear in documents, open tabs, active tab, or persisted session.
+      expect(nativeStore.getState().documents.some((d) => d.id === dupId)).toBe(false);
+      expect(nativeStore.getState().openDocumentIds).not.toContain(dupId);
+      expect(nativeStore.getState().activeDocumentId).not.toBe(dupId);
+      const persisted = await nativeBackend.getWorkspaceSession();
+      expect(persisted.openDocumentIds).not.toContain(dupId);
+      expect(persisted.activeDocumentId).not.toBe(dupId);
+
+      listSpy.mockRestore();
+    });
+
+    it('verifies source before activating a known native-dropped document reopened via an equivalent path (#214)', async () => {
+      let emitDrop: ((event: FileDropEvent) => void) | undefined;
+      const baseBackend = createMemoryBackend({
+        library: {
+          '/alias/notes.md': new TextEncoder().encode('original notes'),
+          '/alias/clean.md': new TextEncoder().encode('unchanged notes'),
+        },
+      });
+      const nativeBackend: StudyBackend = {
+        ...baseBackend,
+        onFileDrop(listener) {
+          emitDrop = listener;
+          return () => undefined;
+        },
+      };
+      const nativeStore = createStudySyncStore(nativeBackend);
+      await nativeStore.getState().initialize();
+
+      await nativeStore.getState().openDocument(); // /alias/notes.md
+      const notesId = nativeStore.getState().activeDocumentId as string;
+      const notesOrig = nativeStore.getState().documents.find((d) => d.id === notesId)!;
+      await nativeStore.getState().openDocument(); // /alias/clean.md
+      const cleanId = nativeStore.getState().activeDocumentId as string;
+      const cleanOrig = nativeStore.getState().documents.find((d) => d.id === cleanId)!;
+
+      // Close both tabs so reopening via equivalent real path must open them fresh.
+      nativeStore.getState().closeDocument(notesId);
+      nativeStore.getState().closeDocument(cleanId);
+
+      // 1) Edited file reopened via canonical real path (`/real/notes.md` != `/alias/notes.md`):
+      //    backend returns same id, old hash, updated canonical path. Suspend verifyDocumentSource
+      //    and assert the tab is never activated or marked `ok` before verification settles on `changed`.
+      const notesAtRealPath: StudyDocument = { ...notesOrig, filePath: '/real/notes.md' };
+      const allDocs = await baseBackend.listDocuments();
+      const listSpy = vi
+        .spyOn(nativeBackend, 'listDocuments')
+        .mockResolvedValueOnce(allDocs.map((d) => (d.id === notesId ? notesAtRealPath : d)));
+
+      let resolveVerify!: (
+        status: Awaited<ReturnType<StudyBackend['verifyDocumentSource']>>,
+      ) => void;
+      const verifySpy = vi.spyOn(nativeBackend, 'verifyDocumentSource').mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveVerify = resolve;
+          }),
+      );
+
+      const observedWhenOpen: Array<string | undefined> = [];
+      const unsubscribe = nativeStore.subscribe((state) => {
+        if (state.openDocumentIds.includes(notesId)) {
+          observedWhenOpen.push(state.documentSourceStatuses[notesId]?.state);
+        }
+      });
+
+      emitDrop?.({ type: 'drop', documents: [notesAtRealPath], errors: [] });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      // While verification is pending, the tab must not open or flash `ok`.
+      expect(nativeStore.getState().openDocumentIds).not.toContain(notesId);
+      expect(nativeStore.getState().activeDocumentId).not.toBe(notesId);
+      expect(observedWhenOpen).toEqual([]);
+
+      resolveVerify({
+        documentId: notesId,
+        state: 'changed',
+        currentFileHash: 'edited-hash-v2',
+        fileSizeBytes: 24,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      unsubscribe();
+
+      expect(nativeStore.getState().openDocumentIds).toContain(notesId);
+      expect(nativeStore.getState().activeDocumentId).toBe(notesId);
+      expect(nativeStore.getState().documents.find((d) => d.id === notesId)?.filePath).toBe(
+        '/real/notes.md',
+      );
+      expect(nativeStore.getState().documentSourceStatuses[notesId]?.state).toBe('changed');
+      expect(observedWhenOpen).toEqual(['changed']);
+
+      // 2) Control case: unchanged file reopened via equivalent real path enters the reader cleanly as `ok`.
+      const cleanAtRealPath: StudyDocument = { ...cleanOrig, filePath: '/real/clean.md' };
+      listSpy.mockResolvedValueOnce(allDocs.map((d) => (d.id === cleanId ? cleanAtRealPath : d)));
+      verifySpy.mockResolvedValueOnce({
+        documentId: cleanId,
+        state: 'ok',
+        currentFileHash: cleanOrig.fileHash,
+        fileSizeBytes: 15,
+      });
+
+      emitDrop?.({ type: 'drop', documents: [cleanAtRealPath], errors: [] });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(nativeStore.getState().openDocumentIds).toContain(cleanId);
+      expect(nativeStore.getState().activeDocumentId).toBe(cleanId);
+      expect(nativeStore.getState().documents.find((d) => d.id === cleanId)?.filePath).toBe(
+        '/real/clean.md',
+      );
+      expect(nativeStore.getState().documentSourceStatuses[cleanId]?.state).toBe('ok');
+      expect(nativeStore.getState().relinkedNonceByDocumentId[cleanId]).toBe(1);
+
+      listSpy.mockRestore();
+      verifySpy.mockRestore();
+    });
+
+    it('lets the user cancel or choose which PDF layout to keep when merging a legacy duplicate (#214)', async () => {
+      let paperBytes = new TextEncoder().encode('%PDF-1.4\npaper-v1');
+      let tempBytes = new TextEncoder().encode('%PDF-1.4\npaper-v2');
+      const pdfBackend = createMemoryBackend({
+        library: {
+          '/docs/paper.pdf': async () => paperBytes,
+          '/docs/other.pdf': new TextEncoder().encode('%PDF-1.4\nother'),
+          '/docs/temp.pdf': async () => tempBytes,
+        },
+      });
+      const pdfStore = createStudySyncStore(pdfBackend);
+      await pdfStore.getState().initialize();
+
+      await pdfStore.getState().openDocument(); // paper.pdf
+      const paperId = pdfStore.getState().activeDocumentId as string;
+      const paperOriginalHash = pdfStore
+        .getState()
+        .documents.find((d) => d.id === paperId)!.fileHash;
+      await pdfStore.getState().loadPdfLayout(paperId);
+      const bm = (await pdfStore.getState().addBookmark(
+        paperId,
+        {
+          format: 'pdf',
+          pageIndex: 0,
+          rects: [{ x: 0.1, y: 0.1, width: 0.2, height: 0.05 }],
+        },
+        'Page 1',
+        paperOriginalHash,
+      ))!;
+
+      await pdfStore.getState().openDocument(); // other.pdf
+      const otherId = pdfStore.getState().activeDocumentId as string;
+      await pdfStore.getState().savePdfLayout(otherId, {
+        displayMode: 'two-page',
+        zoomMode: 'fit-width',
+        scale: 1,
+        rotation: 0,
+        coverPageAlone: false,
+      });
+
+      // Seed same-source legacy duplicate holding v2 and inheriting two-page, then rotate `other.pdf`.
+      await pdfStore.getState().openDocument(); // temp.pdf
+      const dupId = pdfStore.getState().activeDocumentId as string;
+      paperBytes = new TextEncoder().encode('%PDF-1.4\npaper-v2');
+      await pdfStore.getState().openDocument(); // wraps to paper.pdf -> associates dupId with /docs/paper.pdf
+      await pdfStore.getState().loadPdfLayout(dupId);
+      expect(pdfStore.getState().pdfLayouts[dupId]?.displayMode).toBe('two-page');
+      await pdfStore.getState().savePdfLayout(otherId, {
+        displayMode: 'two-page',
+        zoomMode: 'fit-width',
+        scale: 1,
+        rotation: 90,
+        coverPageAlone: false,
+      });
+
+      // Reopen `/docs/paper.pdf`: selects bookmarked `paperId` on `changed`.
+      tempBytes = new TextEncoder().encode('%PDF-1.4\ntemp-other');
+      await pdfStore.getState().openDocument(); // other.pdf
+      await pdfStore.getState().openDocument(); // temp.pdf
+      await pdfStore.getState().openDocument(); // paper.pdf
+      expect(pdfStore.getState().activeDocumentId).toBe(paperId);
+      expect(pdfStore.getState().documentSourceStatuses[paperId]?.state).toBe('changed');
+
+      // 1) Initial relink pauses with `pendingRelinkLayoutConflicts[paperId]` and touches nothing.
+      const paused = await pdfStore.getState().relinkDocument(paperId, true);
+      expect(paused?.layoutConflict?.duplicateDocumentId).toBe(dupId);
+      expect(
+        pdfStore.getState().pendingRelinkLayoutConflicts[paperId]?.conflict.duplicateLayout
+          .displayMode,
+      ).toBe('two-page');
+      expect(pdfStore.getState().documentSourceStatuses[paperId]?.state).toBe('changed');
+      expect(pdfStore.getState().documents.some((d) => d.id === dupId)).toBe(true);
+
+      // 2) Cancel clears the pending prompt while leaving both documents and layouts untouched.
+      pdfStore.getState().cancelRelinkLayoutConflict(paperId);
+      expect(pdfStore.getState().pendingRelinkLayoutConflicts[paperId]).toBeUndefined();
+      expect(pdfStore.getState().documents.some((d) => d.id === dupId)).toBe(true);
+      expect(pdfStore.getState().pdfLayouts[paperId]?.displayMode).toBe('continuous');
+      expect(pdfStore.getState().pdfLayouts[dupId]?.displayMode).toBe('two-page');
+
+      // 3) If the duplicate's layout mutates while the dialog is open, confirming the stale
+      //    snapshot refreshes `pendingRelinkLayoutConflicts[paperId]` with zero writes.
+      const staleConflict = paused!.layoutConflict!;
+      await pdfStore.getState().savePdfLayout(dupId, {
+        displayMode: 'two-page',
+        zoomMode: 'fit-width',
+        scale: 1,
+        rotation: 90,
+        coverPageAlone: false,
+      });
+      const refreshed = await pdfStore.getState().relinkDocument(paperId, true, {
+        choice: 'keep-duplicate',
+        originalFileHash: staleConflict.originalFileHash,
+        targetFileHash: staleConflict.targetFileHash,
+        duplicateDocumentId: staleConflict.duplicateDocumentId,
+        originalLayout: staleConflict.originalLayout,
+        duplicateLayout: staleConflict.duplicateLayout,
+      });
+      expect(refreshed?.layoutConflict?.duplicateLayout.rotation).toBe(90);
+      expect(pdfStore.getState().pendingRelinkLayoutConflicts[paperId]?.refreshedAfterChange).toBe(
+        true,
+      );
+      expect(pdfStore.getState().documents.some((d) => d.id === dupId)).toBe(true);
+      expect(pdfStore.getState().pdfLayouts[paperId]?.displayMode).toBe('continuous');
+
+      // 4) Choosing `keep-duplicate` bound to the fresh snapshot commits atomically, updates
+      //    `paperId`'s layout to two-page + 90°, removes `dupId` from store & tabs, and keeps
+      //    `paperId`'s ID and bookmark.
+      const freshConflict = refreshed!.layoutConflict!;
+      const resolved = await pdfStore.getState().relinkDocument(paperId, true, {
+        choice: 'keep-duplicate',
+        originalFileHash: freshConflict.originalFileHash,
+        targetFileHash: freshConflict.targetFileHash,
+        duplicateDocumentId: freshConflict.duplicateDocumentId,
+        originalLayout: freshConflict.originalLayout,
+        duplicateLayout: freshConflict.duplicateLayout,
+      });
+      expect(resolved?.layoutConflict).toBeUndefined();
+      expect(resolved?.removedDocumentId).toBe(dupId);
+      expect(pdfStore.getState().pendingRelinkLayoutConflicts[paperId]).toBeUndefined();
+      expect(pdfStore.getState().documents.some((d) => d.id === dupId)).toBe(false);
+      expect(pdfStore.getState().openDocumentIds).not.toContain(dupId);
+      expect(pdfStore.getState().pdfLayouts[paperId]?.displayMode).toBe('two-page');
+      expect(pdfStore.getState().pdfLayouts[paperId]?.rotation).toBe(90);
+      expect((await pdfBackend.getPdfLayout(paperId)).displayMode).toBe('two-page');
+      expect((await pdfBackend.getPdfLayout(paperId)).rotation).toBe(90);
+      expect(pdfStore.getState().bookmarks.some((b) => b.id === bm.id)).toBe(true);
+      expect(pdfStore.getState().documentSourceStatuses[paperId]?.state).toBe('ok');
     });
   });
 });

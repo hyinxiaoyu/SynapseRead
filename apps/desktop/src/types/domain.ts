@@ -89,10 +89,47 @@ export interface DocumentSourceStatus {
   fileSizeBytes: number | null;
 }
 
+export type DuplicatePdfLayoutChoice = 'keep-original' | 'keep-duplicate';
+
+export interface DuplicatePdfLayoutConflict {
+  /** Stored `fileHash` of the original document when the conflict was presented. */
+  originalFileHash: string;
+  /** Content hash of the target file being relinked when the conflict was presented. */
+  targetFileHash: string;
+  duplicateDocumentId: string;
+  duplicateTitle: string;
+  originalLayout: PdfLayout;
+  duplicateLayout: PdfLayout;
+}
+
+/**
+ * Snapshot-bound layout conflict resolution sent when confirming a duplicate
+ * PDF layout choice. Core verifies every field inside the same transaction so
+ * a stale dialog can never delete a different duplicate or apply a layout the
+ * user never saw (#214).
+ */
+export interface DuplicatePdfLayoutResolution {
+  choice: DuplicatePdfLayoutChoice;
+  originalFileHash: string;
+  targetFileHash: string;
+  duplicateDocumentId: string;
+  originalLayout: PdfLayout;
+  duplicateLayout: PdfLayout;
+}
+
 export interface RelinkDocumentResult {
   document: StudyDocument;
   contentChanged: boolean;
   previousFileHash: string;
+  /** Id of an empty duplicate document removed in the same transaction (#214). */
+  removedDocumentId?: string | null;
+  /**
+   * Present when relinking paused without writing because a same-source
+   * unrecorded PDF duplicate holds a different layout (#214).
+   */
+  layoutConflict?: DuplicatePdfLayoutConflict | null;
+  /** Committed PDF layout when resolving a duplicate layout conflict (#214). */
+  resolvedPdfLayout?: PdfLayout | null;
 }
 
 /** A single dropped path that could not be opened (#130). */

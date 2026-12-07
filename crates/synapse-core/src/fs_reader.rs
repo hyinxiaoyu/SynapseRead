@@ -14,9 +14,12 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{BufReader, Read};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -575,8 +578,117 @@ fn read_full<R: Read>(reader: &mut R, buffer: &mut [u8]) -> CoreResult<usize> {
 
 /// SHA-256 of a file's content as lowercase hex; read incrementally so hashing
 /// a large document does not load it into memory.
-pub fn hash_file(path: &Path) -> CoreResult<String> {
-    let mut reader = BufReader::new(File::open(path)?);
+/// Window within which a filesystem's coarse `mtime` granularity may fail to
+/// distinguish an in-place same-length overwrite from the hashed version.
+const RACY_TIMESTAMP_WINDOW: Duration = Duration::from_secs(2);
+
+/// Result of checking `path`'s current file identity and version metadata
+/// against a previously computed [`HashedFile`], performing only an O(1)
+/// `stat` and never reading file contents (#214).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileVersionCheck {
+    /// Device/inode, size, and timestamps match and are outside the coarse
+    /// filesystem timestamp granularity window.
+    Verified,
+    /// Metadata matches, but `modified` falls inside the coarse filesystem
+    /// timestamp granularity window so metadata alone cannot rule out a
+    /// same-length in-place overwrite within the same clock tick. The caller
+    /// must release any database lock before re-reading content.
+    NeedsOffLockContentCheck,
+    /// The file was replaced, removed, resized, or its timestamps changed.
+    Changed,
+}
+
+/// Identity and version metadata captured from the exact file handle that was
+/// hashed, used to verify before a database commit that the path still points
+/// to that unchanged file version (#214).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileFingerprint {
+    pub len: u64,
+    pub modified: Option<SystemTime>,
+    #[cfg(unix)]
+    pub dev: u64,
+    #[cfg(unix)]
+    pub ino: u64,
+    #[cfg(unix)]
+    pub mtime: i64,
+    #[cfg(unix)]
+    pub mtime_nsec: i64,
+    #[cfg(unix)]
+    pub ctime: i64,
+    #[cfg(unix)]
+    pub ctime_nsec: i64,
+}
+
+impl FileFingerprint {
+    pub fn from_metadata(metadata: &std::fs::Metadata) -> Self {
+        Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            dev: metadata.dev(),
+            #[cfg(unix)]
+            ino: metadata.ino(),
+            #[cfg(unix)]
+            mtime: metadata.mtime(),
+            #[cfg(unix)]
+            mtime_nsec: metadata.mtime_nsec(),
+            #[cfg(unix)]
+            ctime: metadata.ctime(),
+            #[cfg(unix)]
+            ctime_nsec: metadata.ctime_nsec(),
+        }
+    }
+
+    pub fn from_path(path: &Path) -> CoreResult<Self> {
+        let metadata = std::fs::metadata(path)?;
+        if !metadata.is_file() {
+            return Err(CoreError::InvalidGraph(format!(
+                "document path is not a regular file: {}",
+                path.display()
+            )));
+        }
+        Ok(Self::from_metadata(&metadata))
+    }
+
+    fn is_within_racy_window(&self, now: SystemTime) -> bool {
+        match self.modified {
+            None => true,
+            Some(modified) => match now.duration_since(modified) {
+                Ok(age) => age <= RACY_TIMESTAMP_WINDOW,
+                Err(_) => true,
+            },
+        }
+    }
+}
+
+/// SHA-256 hex digest paired with the file identity and version metadata
+/// captured when the file was hashed outside any database lock (#214).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HashedFile {
+    pub hash: String,
+    pub fingerprint: FileFingerprint,
+}
+
+impl HashedFile {
+    /// Checks `path`'s current metadata against this hashed version using only
+    /// a single `stat` syscall — never reading file contents (#214).
+    pub fn check_path_metadata(&self, path: &Path) -> FileVersionCheck {
+        let Ok(current) = FileFingerprint::from_path(path) else {
+            return FileVersionCheck::Changed;
+        };
+        if current != self.fingerprint {
+            return FileVersionCheck::Changed;
+        }
+        if current.is_within_racy_window(SystemTime::now()) {
+            return FileVersionCheck::NeedsOffLockContentCheck;
+        }
+        FileVersionCheck::Verified
+    }
+}
+
+fn hash_open_file(file: &mut File) -> CoreResult<String> {
+    let mut reader = BufReader::new(file);
     let mut hasher = Sha256::new();
     let mut buffer = vec![0_u8; DEFAULT_CHUNK_BYTES];
     loop {
@@ -592,6 +704,41 @@ pub fn hash_file(path: &Path) -> CoreResult<String> {
         hex.push_str(&format!("{byte:02x}"));
     }
     Ok(hex)
+}
+
+/// Hashes `path` while capturing its identity and version metadata from the
+/// exact file handle that was read, retrying briefly if the file mutates
+/// mid-read (#214).
+pub fn hash_file_with_fingerprint(path: &Path) -> CoreResult<HashedFile> {
+    const MAX_ATTEMPTS: usize = 4;
+    for _ in 0..MAX_ATTEMPTS {
+        let mut file = File::open(path)?;
+        let before_meta = file.metadata()?;
+        if !before_meta.is_file() {
+            return Err(CoreError::InvalidGraph(format!(
+                "document path is not a regular file: {}",
+                path.display()
+            )));
+        }
+        let before = FileFingerprint::from_metadata(&before_meta);
+        let hash = hash_open_file(&mut file)?;
+        let after = FileFingerprint::from_metadata(&file.metadata()?);
+        let path_now = FileFingerprint::from_path(path)?;
+        if before == after && after == path_now {
+            return Ok(HashedFile {
+                hash,
+                fingerprint: after,
+            });
+        }
+    }
+    Err(CoreError::InvalidGraph(
+        "the file changed on disk while reading — please try again".to_owned(),
+    ))
+}
+
+pub fn hash_file(path: &Path) -> CoreResult<String> {
+    let mut file = File::open(path)?;
+    hash_open_file(&mut file)
 }
 
 #[cfg(test)]

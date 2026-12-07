@@ -18,6 +18,7 @@ import type {
   DocumentSourceStatus,
   DroppedDocumentError,
   DroppedDocumentsPayload,
+  DuplicatePdfLayoutResolution,
   LanImportConnectInput,
   LanImportExecuteInput,
   LanImportExecutionReport,
@@ -121,6 +122,7 @@ export interface StudyBackend extends DocumentContentReader {
   relinkDocument(
     documentId: string,
     confirmInPlace?: boolean,
+    duplicateLayoutResolution?: DuplicatePdfLayoutResolution,
   ): Promise<RelinkDocumentResult | null>;
   getWorkspaceSession(): Promise<WorkspaceSession>;
   saveWorkspaceSession(session: WorkspaceSession): Promise<WorkspaceSession>;
