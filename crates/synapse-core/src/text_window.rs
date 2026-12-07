@@ -39,6 +39,7 @@ const SEARCH_CHUNK_BYTES: usize = INDEX_CHUNK_BYTES;
 const MAX_HEADINGS: usize = 10_000;
 const MAX_HEADING_CHARS: usize = 72;
 const MAX_CAPS_HEADING_CHARS: usize = 48;
+const MAX_HEADING_BUF_BYTES: usize = 256;
 pub const DEFAULT_MAX_SEARCH_MATCHES: usize = 2_000;
 pub const MAX_READ_SLICE_BYTES: u64 = 64 * 1024;
 const SNIPPET_RADIUS_CHARS: usize = 36;
@@ -501,17 +502,13 @@ fn index_text_file(
                       next_byte: u64,
                       ended_by_newline: bool| {
         if ended_by_newline {
-            let candidate = if *current_line_is_whole && !*heading_overflow {
-                heading_buf.strip_suffix('\r').unwrap_or(heading_buf)
+            if *current_line_is_whole && !*heading_overflow {
+                let candidate = heading_buf.strip_suffix('\r').unwrap_or(heading_buf);
+                scanner.push(*row_index, *row_start_byte, candidate);
             } else {
-                ""
-            };
-            scanner.push(
-                *row_index,
-                *row_start_byte,
-                candidate,
-                *current_line_is_whole,
-            );
+                // Overflowed paragraphs and wrapped tails are prose, never blank lines (#224).
+                scanner.push_prose();
+            }
             *row_index += 1;
             *line_index += 1;
             *row_start_byte = next_byte;
@@ -521,7 +518,8 @@ fn index_text_file(
             *heading_overflow = false;
             push_checkpoint(checkpoints, *row_index, *row_start_byte, *line_index);
         } else {
-            scanner.push(*row_index, *row_start_byte, "", false);
+            // A row split at MAX_ROW_UNITS is always prose, never a blank line (#224).
+            scanner.push_prose();
             *row_index += 1;
             *row_start_byte = next_byte;
             *row_units = 0;
@@ -560,7 +558,7 @@ fn index_text_file(
                     let seg_len = seg_end - pos;
                     if row_units + seg_len <= MAX_ROW_UNITS {
                         if !heading_overflow {
-                            if heading_buf.len() + seg_len <= 160 {
+                            if heading_buf.len() + seg_len <= MAX_HEADING_BUF_BYTES {
                                 heading_buf.push_str(&chunk.text[pos..seg_end]);
                             } else {
                                 heading_overflow = true;
@@ -644,7 +642,7 @@ fn index_text_file(
                         );
                     }
                     if !heading_overflow {
-                        if heading_buf.len() + ch.len_utf8() <= 256 {
+                        if heading_buf.len() + ch.len_utf8() <= MAX_HEADING_BUF_BYTES {
                             heading_buf.push(ch);
                         } else {
                             heading_overflow = true;
@@ -656,12 +654,12 @@ fn index_text_file(
             }
 
             if chunk.is_last {
-                let candidate = if current_line_is_whole && !heading_overflow {
-                    heading_buf.strip_suffix('\r').unwrap_or(&heading_buf)
+                if current_line_is_whole && !heading_overflow {
+                    let candidate = heading_buf.strip_suffix('\r').unwrap_or(&heading_buf);
+                    scanner.push(row_index, row_start_byte, candidate);
                 } else {
-                    ""
-                };
-                scanner.push(row_index, row_start_byte, candidate, current_line_is_whole);
+                    scanner.push_prose();
+                }
             }
             Ok(())
         },
@@ -2709,13 +2707,28 @@ impl<'a> SpanCursor<'a> {
 }
 
 /// Lightweight heading scanner for large indexed TXT files.
-#[derive(Debug, Default)]
+///
+/// Mirrors `apps/desktop/src/features/reader/txt/headings.ts`: consecutive headings
+/// are buffered until prose settles them, stacked levels (`Part One` -> `Chapter 1`)
+/// stay joined, and repeated-level front-matter TOC blocks are suppressed.
+#[derive(Debug)]
 struct HeadingScanner {
     headings: Vec<HeadingCandidate>,
     pending_run: Vec<HeadingCandidate>,
-    saw_prose: bool,
-    had_blank_since_prose: bool,
-    pending_caps: Option<(u64, u64, String)>,
+    previous_blank: bool,
+    pending_caps: Option<HeadingCandidate>,
+}
+
+impl Default for HeadingScanner {
+    fn default() -> Self {
+        Self {
+            headings: Vec::new(),
+            pending_run: Vec::new(),
+            // Start of file counts as a blank line for all-caps headings, matching `headings.ts`.
+            previous_blank: true,
+            pending_caps: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2723,6 +2736,7 @@ struct HeadingCandidate {
     row: u64,
     start_byte: u64,
     label: String,
+    key: String,
     level: u8,
     numbered: bool,
     titled: bool,
@@ -2730,117 +2744,139 @@ struct HeadingCandidate {
 }
 
 impl HeadingScanner {
-    fn push(&mut self, row: u64, start_byte: u64, text: &str, whole_line: bool) {
+    fn push(&mut self, row: u64, start_byte: u64, text: &str) {
         let trimmed = text.trim();
-        if trimmed.is_empty() {
-            if let Some((c_row, c_byte, c_label)) = self.pending_caps.take() {
-                self.push_candidate(HeadingCandidate {
-                    row: c_row,
-                    start_byte: c_byte,
-                    label: c_label,
-                    level: 1,
-                    numbered: false,
-                    titled: false,
-                    joined: false,
-                });
+        let blank = trimmed.is_empty();
+
+        if let Some(caps) = self.pending_caps.take() {
+            if blank {
+                self.push_candidate(caps);
+            } else {
+                self.flush_run();
             }
-            self.had_blank_since_prose = true;
+        }
+
+        if blank {
+            self.previous_blank = true;
             return;
         }
 
-        if let Some((c_row, c_byte, c_label)) = self.pending_caps.take() {
-            if whole_line {
-                let _ = (c_row, c_byte, c_label);
-            }
-            self.saw_prose = true;
-            self.had_blank_since_prose = false;
-        }
+        let was_blank = self.previous_blank;
+        self.previous_blank = false;
 
-        if !whole_line || trimmed.chars().count() > MAX_HEADING_CHARS {
+        if trimmed.chars().count() > MAX_HEADING_CHARS {
             self.flush_run();
-            self.saw_prose = true;
-            self.had_blank_since_prose = false;
             return;
         }
 
-        if let Some((level, label, numbered)) = match_heading_line(trimmed) {
+        if let Some((level, label, key)) = match_heading_line(trimmed) {
             self.push_candidate(HeadingCandidate {
                 row,
                 start_byte,
                 label,
+                key,
                 level,
-                numbered,
+                numbered: true,
                 titled: false,
                 joined: false,
             });
             return;
         }
 
-        if let Some(last) = self.pending_run.last_mut()
-            && last.numbered
-            && !last.titled
-            && is_all_caps_title(trimmed)
-        {
-            let tidy = collapse_spaces(trimmed);
-            last.label = format!("{} — {}", last.label, tidy);
-            last.titled = true;
-            self.saw_prose = false;
-            return;
-        }
-
-        if self.had_blank_since_prose && is_all_caps_title(trimmed) {
-            self.pending_caps = Some((row, start_byte, collapse_spaces(trimmed)));
-            self.had_blank_since_prose = false;
-            return;
-        }
-
-        self.flush_run();
-        self.saw_prose = true;
-        self.had_blank_since_prose = false;
-    }
-
-    fn push_candidate(&mut self, mut candidate: HeadingCandidate) {
-        if self.headings.len() + self.pending_run.len() >= MAX_HEADINGS {
-            return;
-        }
-        if let Some(prev) = self.pending_run.last()
-            && !self.saw_prose
-        {
-            candidate.joined = true;
-            let _ = prev;
-        }
-        self.pending_run.push(candidate);
-        self.saw_prose = false;
-        self.had_blank_since_prose = false;
-    }
-
-    fn flush_run(&mut self) {
-        if self.pending_run.is_empty() {
-            return;
-        }
-        // A block of >= 3 consecutive non-joined headings with no prose is likely a TOC.
-        if self.pending_run.len() >= 3 && self.pending_run.iter().skip(1).all(|h| !h.joined) {
-            self.pending_run.clear();
-            return;
-        }
-        for item in self.pending_run.drain(..) {
-            if self.headings.len() < MAX_HEADINGS {
-                self.headings.push(item);
-            }
-        }
-    }
-
-    fn finish(&mut self) {
-        if let Some((c_row, c_byte, c_label)) = self.pending_caps.take() {
-            self.push_candidate(HeadingCandidate {
-                row: c_row,
-                start_byte: c_byte,
-                label: c_label,
+        if was_blank && is_all_caps_title(trimmed) {
+            let label = collapse_spaces(trimmed);
+            let key = heading_key(&label);
+            self.pending_caps = Some(HeadingCandidate {
+                row,
+                start_byte,
+                label,
+                key,
                 level: 1,
                 numbered: false,
                 titled: false,
                 joined: false,
             });
+            return;
+        }
+
+        self.flush_run();
+    }
+
+    fn push_prose(&mut self) {
+        self.pending_caps = None;
+        self.previous_blank = false;
+        self.flush_run();
+    }
+
+    fn push_candidate(&mut self, candidate: HeadingCandidate) {
+        if let Some(last) = self.pending_run.last_mut()
+            && !candidate.numbered
+            && last.numbered
+            && !last.titled
+        {
+            // `CHAPTER I` then `THE STORM`: one heading, titled.
+            last.titled = true;
+            if !has_title_separator(&last.label) {
+                last.label = format!("{}: {}", last.label, candidate.label);
+            }
+            return;
+        }
+        if self.headings.len() + self.pending_run.len() >= MAX_HEADINGS {
+            return;
+        }
+        self.pending_run.push(candidate);
+    }
+
+    /// Prose settles the buffered heading run, matching `headings.ts`'s `prose()`.
+    ///
+    /// A run with no repeated level (`Part One` then `Chapter 1`) stays whole with
+    /// subsequent entries marked `joined: true`. A run that repeats a level is a
+    /// table of contents; at most its tail heading the text that follows survives.
+    fn flush_run(&mut self) {
+        if self.pending_run.is_empty() {
+            return;
+        }
+        let run = std::mem::take(&mut self.pending_run);
+        let mut seen_levels = std::collections::HashSet::<u8>::new();
+        let mut first = run.len();
+        while first > 0 {
+            let level = run[first - 1].level;
+            if !seen_levels.insert(level) {
+                break;
+            }
+            first -= 1;
+        }
+        if first > 0 {
+            let mut listed_keys = run[..first]
+                .iter()
+                .map(|item| item.key.as_str())
+                .collect::<std::collections::HashSet<&str>>();
+            let mut listed_levels = run[..first]
+                .iter()
+                .map(|item| item.level)
+                .collect::<std::collections::HashSet<u8>>();
+            while first < run.len() {
+                let item = &run[first];
+                if listed_keys.contains(item.key.as_str()) || !listed_levels.contains(&item.level) {
+                    break;
+                }
+                listed_keys.insert(item.key.as_str());
+                listed_levels.insert(item.level);
+                first += 1;
+            }
+        }
+        for (index, mut item) in run.into_iter().skip(first).enumerate() {
+            if self.headings.len() >= MAX_HEADINGS {
+                break;
+            }
+            item.joined = index > 0;
+            self.headings.push(item);
+        }
+    }
+
+    fn finish(&mut self) {
+        if let Some(caps) = self.pending_caps.take() {
+            self.push_candidate(caps);
         }
         self.flush_run();
     }
@@ -2863,27 +2899,180 @@ fn collapse_spaces(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn has_title_separator(label: &str) -> bool {
+    for (idx, ch) in label.char_indices() {
+        if matches!(ch, ':' | '.' | '-' | '–' | '—') {
+            let rest = &label[idx + ch.len_utf8()..];
+            if !rest.trim_start().is_empty() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn heading_key(text: &str) -> String {
+    text.chars()
+        .map(|ch| {
+            if ch == '-' {
+                ' '
+            } else if ('０'..='９').contains(&ch) {
+                char::from_u32(ch as u32 - '０' as u32 + '0' as u32).unwrap_or(ch)
+            } else {
+                ch
+            }
+        })
+        .collect::<String>()
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn is_all_caps_title(line: &str) -> bool {
     let char_count = line.chars().count();
-    if char_count == 0 || char_count > MAX_CAPS_HEADING_CHARS {
+    if !(3..=MAX_CAPS_HEADING_CHARS).contains(&char_count) {
         return false;
     }
     if line.ends_with([',', ';', '!', '?', '…', '，', '；', '！', '？', '。', '、']) {
         return false;
     }
-    let mut has_upper = false;
+    let mut upper_count = 0_usize;
     for ch in line.chars() {
         if ch.is_lowercase() {
             return false;
         }
         if ch.is_uppercase() {
-            has_upper = true;
+            upper_count += 1;
         }
     }
-    has_upper
+    upper_count >= 2
 }
 
-fn match_heading_line(line: &str) -> Option<(u8, String, bool)> {
+fn chinese_number_value(text: &str) -> Option<u64> {
+    let mut total = 0_u64;
+    let mut section = 0_u64;
+    let mut digit: Option<u64> = None;
+    for ch in text.chars() {
+        let d = match ch {
+            '零' | '〇' => Some(0),
+            '一' | '壹' => Some(1),
+            '二' | '两' | '贰' => Some(2),
+            '三' | '叁' => Some(3),
+            '四' | '肆' => Some(4),
+            '五' | '伍' => Some(5),
+            '六' | '陆' => Some(6),
+            '七' | '柒' => Some(7),
+            '八' | '捌' => Some(8),
+            '九' | '玖' => Some(9),
+            _ => None,
+        };
+        if let Some(val) = d {
+            digit = Some(val);
+            continue;
+        }
+        let unit = match ch {
+            '十' | '拾' => Some(10),
+            '百' | '佰' => Some(100),
+            '千' | '仟' => Some(1000),
+            _ => None,
+        };
+        if let Some(u) = unit {
+            section += digit.unwrap_or(1) * u;
+            digit = None;
+            continue;
+        }
+        if ch == '万' {
+            total += (section + digit.unwrap_or(0)) * 10_000;
+            section = 0;
+            digit = None;
+            continue;
+        }
+        return None;
+    }
+    Some(total + section + digit.unwrap_or(0))
+}
+
+fn heading_numeral_value(numeral: &str) -> Option<u64> {
+    let normalized = heading_key(numeral);
+    if normalized.is_empty() {
+        return None;
+    }
+    if normalized.chars().all(|c| c.is_ascii_digit()) {
+        return normalized.parse::<u64>().ok();
+    }
+    if normalized
+        .chars()
+        .all(|c| matches!(c, 'i' | 'v' | 'x' | 'l' | 'c' | 'd' | 'm'))
+    {
+        let roman_val = |c: char| match c {
+            'i' => 1_i64,
+            'v' => 5,
+            'x' => 10,
+            'l' => 50,
+            'c' => 100,
+            'd' => 500,
+            'm' => 1000,
+            _ => 0,
+        };
+        let chars: Vec<char> = normalized.chars().collect();
+        let mut total = 0_i64;
+        for (i, &ch) in chars.iter().enumerate() {
+            let cur = roman_val(ch);
+            let next = chars.get(i + 1).copied().map(roman_val).unwrap_or(0);
+            total += if cur < next { -cur } else { cur };
+        }
+        return u64::try_from(total).ok();
+    }
+    let word_val = |word: &str| match word {
+        "one" | "first" => Some(1_u64),
+        "two" | "second" => Some(2),
+        "three" | "third" => Some(3),
+        "four" | "fourth" => Some(4),
+        "five" | "fifth" => Some(5),
+        "six" | "sixth" => Some(6),
+        "seven" | "seventh" => Some(7),
+        "eight" | "eighth" => Some(8),
+        "nine" | "ninth" => Some(9),
+        "ten" | "tenth" => Some(10),
+        "eleven" => Some(11),
+        "twelve" => Some(12),
+        "thirteen" => Some(13),
+        "fourteen" => Some(14),
+        "fifteen" => Some(15),
+        "sixteen" => Some(16),
+        "seventeen" => Some(17),
+        "eighteen" => Some(18),
+        "nineteen" => Some(19),
+        "twenty" => Some(20),
+        "thirty" => Some(30),
+        "forty" => Some(40),
+        "fifty" => Some(50),
+        "sixty" => Some(60),
+        "seventy" => Some(70),
+        "eighty" => Some(80),
+        "ninety" => Some(90),
+        _ => None,
+    };
+    let words: Vec<&str> = normalized.split_whitespace().collect();
+    if words
+        .iter()
+        .all(|&w| w == "hundred" || word_val(w).is_some())
+    {
+        let mut value = 0_u64;
+        for word in words {
+            if word == "hundred" {
+                value = value.max(1) * 100;
+            } else if let Some(v) = word_val(word) {
+                value += v;
+            }
+        }
+        return Some(value);
+    }
+    chinese_number_value(&normalized)
+}
+
+fn match_heading_line(line: &str) -> Option<(u8, String, String)> {
     if line.ends_with([',', ';', '，', '；', '。']) {
         return None;
     }
@@ -2901,6 +3090,7 @@ fn match_heading_line(line: &str) -> Option<(u8, String, bool)> {
             }
         }
         if saw_num {
+            let numeral = &rest_trimmed[..idx];
             let after_num = rest_trimmed[idx..].trim_start();
             if let Some(marker) = after_num.chars().next()
                 && matches!(
@@ -2913,7 +3103,12 @@ fn match_heading_line(line: &str) -> Option<(u8, String, bool)> {
                 } else {
                     1
                 };
-                return Some((level, collapse_spaces(line), true));
+                let canonical_marker = if marker == '節' { '节' } else { marker };
+                let num_key = heading_numeral_value(numeral)
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| heading_key(numeral));
+                let key = format!("第 {num_key} {canonical_marker}");
+                return Some((level, collapse_spaces(line), key));
             }
         }
     }
@@ -2930,23 +3125,25 @@ fn match_heading_line(line: &str) -> Option<(u8, String, bool)> {
                 || t.starts_with([':', '：', '、', '·', '—', '-', '－'])
                 || tail.starts_with(char::is_whitespace)
             {
-                return Some((1, collapse_spaces(line), false));
+                return Some((1, collapse_spaces(line), heading_key(prefix)));
             }
         }
     }
 
     // English numbered: Part / Book / Volume / Vol. / Chapter / Chap.
     let lower = line.to_ascii_lowercase();
-    let (level, after_kind) = if let Some(rest) = strip_word_prefix(&lower, "part")
-        .or_else(|| strip_word_prefix(&lower, "book"))
-        .or_else(|| strip_word_prefix(&lower, "volume"))
-        .or_else(|| strip_word_prefix(&lower, "vol."))
+    let (level, kind, after_kind) = if let Some(rest) = strip_word_prefix(&lower, "part") {
+        (0_u8, "part", rest)
+    } else if let Some(rest) = strip_word_prefix(&lower, "book") {
+        (0_u8, "book", rest)
+    } else if let Some(rest) =
+        strip_word_prefix(&lower, "volume").or_else(|| strip_word_prefix(&lower, "vol."))
     {
-        (0_u8, rest)
+        (0_u8, "volume", rest)
     } else if let Some(rest) =
         strip_word_prefix(&lower, "chapter").or_else(|| strip_word_prefix(&lower, "chap."))
     {
-        (1_u8, rest)
+        (1_u8, "chapter", rest)
     } else {
         let named = [
             "prologue",
@@ -2964,7 +3161,23 @@ fn match_heading_line(line: &str) -> Option<(u8, String, bool)> {
                     || rest.starts_with([':', '.', '-', '–', '—'])
                     || (word == "appendix" && rest.starts_with(char::is_whitespace)))
             {
-                return Some((1, collapse_spaces(line), false));
+                let key = if word == "appendix" {
+                    let suffix = rest
+                        .split_whitespace()
+                        .next()
+                        .map(|tok| tok.trim_end_matches([':', '.', '-', '–', '—']))
+                        .filter(|tok| {
+                            (1..=3).contains(&tok.len())
+                                && tok.chars().all(|c| c.is_ascii_alphanumeric())
+                        });
+                    match suffix {
+                        Some(tok) => format!("appendix {tok}"),
+                        None => "appendix".to_owned(),
+                    }
+                } else {
+                    word.to_owned()
+                };
+                return Some((1, collapse_spaces(line), key));
             }
         }
         return None;
@@ -2977,7 +3190,11 @@ fn match_heading_line(line: &str) -> Option<(u8, String, bool)> {
     }
     let clean_num = num_token.trim_end_matches(['.', ':', '-', '–', '—', ')']);
     if is_heading_numeral(clean_num) {
-        return Some((level, collapse_spaces(line), true));
+        let num_key = heading_numeral_value(clean_num)
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| heading_key(clean_num));
+        let key = format!("{kind} {num_key}");
+        return Some((level, collapse_spaces(line), key));
     }
     None
 }
@@ -4275,5 +4492,217 @@ mod tests {
             .unwrap();
         assert_eq!(ascii_eof.matches.len(), 1);
         eprintln!("ascii131m near-EOF hit: {:?}", t_ascii_eof.elapsed());
+    }
+
+    #[test]
+    fn heading_scanner_handles_long_ascii_and_cjk_paragraphs_without_collapsing_chapters() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = TextWindowSessionRegistry::new();
+        let decoders = DecoderRegistry::default();
+        let never = AtomicBool::new(false);
+
+        let long_ascii = "This is a normal novel paragraph that easily exceeds both the 160-byte and 256-byte heading buffer limits because real-world prose paragraphs contain several sentences of narrative text describing scenes, dialogue, and characters in rich detail over hundreds of bytes.";
+        assert!(long_ascii.len() > 260);
+        let long_cjk = "这是一段正常的中文小说正文段落，字数超过一百个汉字，因此在UTF-8编码下字节数轻松超过三百字节。窗口化大文本索引器必须把这样的正常段落识别为正文，而不是空行，这样后续章节才不会被错误地标记为joined并折叠在一起。";
+        assert!(long_cjk.len() > 300);
+
+        // 1. ASCII paragraphs (> 260 bytes) between chapters and after a Part+Chapter stack.
+        let ascii_path = dir.path().join("long_ascii.txt");
+        let ascii_body = format!(
+            "Part I\n\nChapter 1: Departure\n\n{long_ascii}\n\nChapter 2: Storm\n\n{long_ascii}\n\nChapter 3: Harbor\n\n{long_ascii}\n"
+        );
+        std::fs::write(&ascii_path, ascii_body.as_bytes()).unwrap();
+        let ascii_info = registry
+            .open_session(&ascii_path, None, &decoders, 10, &never)
+            .unwrap()
+            .unwrap();
+        let ascii_summary: Vec<(&str, u8, bool)> = ascii_info
+            .headings
+            .iter()
+            .map(|h| (h.label.as_str(), h.level, h.joined))
+            .collect();
+        assert_eq!(
+            ascii_summary,
+            vec![
+                ("Part I", 0, false),
+                ("Chapter 1: Departure", 1, true),
+                ("Chapter 2: Storm", 1, false),
+                ("Chapter 3: Harbor", 1, false),
+            ]
+        );
+
+        // 2. CJK paragraphs (> 300 UTF-8 bytes) between chapters.
+        let cjk_path = dir.path().join("long_cjk.txt");
+        let cjk_body = format!(
+            "第一卷 潜龙\n\n第一章 少年\n\n{long_cjk}\n\n第二章 远行\n\n{long_cjk}\n\n第三章 归来\n\n{long_cjk}\n"
+        );
+        std::fs::write(&cjk_path, cjk_body.as_bytes()).unwrap();
+        let cjk_info = registry
+            .open_session(&cjk_path, None, &decoders, 10, &never)
+            .unwrap()
+            .unwrap();
+        let cjk_summary: Vec<(&str, u8, bool)> = cjk_info
+            .headings
+            .iter()
+            .map(|h| (h.label.as_str(), h.level, h.joined))
+            .collect();
+        assert_eq!(
+            cjk_summary,
+            vec![
+                ("第一卷 潜龙", 0, false),
+                ("第一章 少年", 1, true),
+                ("第二章 远行", 1, false),
+                ("第三章 归来", 1, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn heading_scanner_does_not_promote_all_caps_adjacent_to_long_prose_or_wrapped_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = TextWindowSessionRegistry::new();
+        let decoders = DecoderRegistry::default();
+        let never = AtomicBool::new(false);
+
+        let long_ascii = "a".repeat(300);
+        let long_cjk = "风".repeat(120); // 360 UTF-8 bytes
+        let wrapped_ascii = "w".repeat(MAX_ROW_UNITS + 500);
+        let wrapped_cjk = "山".repeat(MAX_ROW_UNITS + 200);
+
+        let path = dir.path().join("all_caps_and_wrapped.txt");
+        let body = format!(
+            concat!(
+                "Chapter 1\n",
+                "\n",
+                "NOT A HEADING BEFORE LONG ASCII\n",
+                "{long_ascii}\n",
+                "\n",
+                "NOT A HEADING BEFORE LONG CJK\n",
+                "{long_cjk}\n",
+                "\n",
+                "NOT A HEADING BEFORE WRAPPED ASCII\n",
+                "{wrapped_ascii}\n",
+                "\n",
+                "Chapter 2\n",
+                "{wrapped_cjk}\n",
+                "\n",
+                "GENUINE STANDALONE HEADING\n",
+                "\n",
+                "{long_ascii}\n",
+                "\n",
+                "CHAPTER III\n",
+                "\n",
+                "THE RETURN\n",
+                "\n",
+                "{long_ascii}\n",
+            ),
+            long_ascii = long_ascii,
+            long_cjk = long_cjk,
+            wrapped_ascii = wrapped_ascii,
+            wrapped_cjk = wrapped_cjk,
+        );
+        std::fs::write(&path, body.as_bytes()).unwrap();
+
+        let info = registry
+            .open_session(&path, None, &decoders, 10, &never)
+            .unwrap()
+            .unwrap();
+        let summary: Vec<(&str, u8, bool)> = info
+            .headings
+            .iter()
+            .map(|h| (h.label.as_str(), h.level, h.joined))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("Chapter 1", 1, false),
+                ("Chapter 2", 1, false),
+                ("GENUINE STANDALONE HEADING", 1, false),
+                ("CHAPTER III: THE RETURN", 1, false),
+            ]
+        );
+
+        // Long paragraph at EOF without a trailing newline must still count as prose (not blank).
+        let eof_path = dir.path().join("all_caps_eof_long_prose.txt");
+        let eof_body = format!("Chapter 1\n\nNOT A HEADING AT EOF\n{long_ascii}");
+        std::fs::write(&eof_path, eof_body.as_bytes()).unwrap();
+        let eof_info = registry
+            .open_session(&eof_path, None, &decoders, 10, &never)
+            .unwrap()
+            .unwrap();
+        let eof_summary: Vec<(&str, bool)> = eof_info
+            .headings
+            .iter()
+            .map(|h| (h.label.as_str(), h.joined))
+            .collect();
+        assert_eq!(eof_summary, vec![("Chapter 1", false)]);
+    }
+
+    #[test]
+    fn heading_scanner_suppresses_front_matter_toc_blocks_matching_headings_ts() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = TextWindowSessionRegistry::new();
+        let decoders = DecoderRegistry::default();
+        let never = AtomicBool::new(false);
+
+        let long_prose = "It was a dark and stormy night across the northern coast, and the rain fell in relentless torrents against the lighthouse windows while the keeper tended the brass lamp and logged the passing vessels in the ledger.";
+        assert!(long_prose.len() > 200);
+
+        // 1. Front-matter TOC separated from the real chapters by a dedication paragraph.
+        let path1 = dir.path().join("toc_with_dedication.txt");
+        let body1 = format!(
+            "Chapter 1. Loomings\nChapter 2. The Carpet-Bag\nChapter 3. The Spouter-Inn\n\nFor my father, who never read past the first page.\n\nChapter 1. Loomings\n\n{long_prose}\n\nChapter 2. The Carpet-Bag\n\n{long_prose}\n"
+        );
+        std::fs::write(&path1, body1.as_bytes()).unwrap();
+        let info1 = registry
+            .open_session(&path1, None, &decoders, 10, &never)
+            .unwrap()
+            .unwrap();
+        let summary1: Vec<(u64, &str, bool)> = info1
+            .headings
+            .iter()
+            .map(|h| (h.row, h.label.as_str(), h.joined))
+            .collect();
+        assert_eq!(
+            summary1,
+            vec![
+                (6, "Chapter 1. Loomings", false),
+                (10, "Chapter 2. The Carpet-Bag", false),
+            ]
+        );
+
+        // 2. Front-matter TOC immediately followed by real Part+Chapter (with numeral equivalence).
+        let path2 = dir.path().join("toc_direct_into_body.txt");
+        let body2 = format!(
+            "Part 1\nChapter 1\nChapter 2\nChapter 3\n\nPART ONE\n\nCHAPTER I\n\n{long_prose}\n\nCHAPTER II\n\n{long_prose}\n"
+        );
+        std::fs::write(&path2, body2.as_bytes()).unwrap();
+        let info2 = registry
+            .open_session(&path2, None, &decoders, 10, &never)
+            .unwrap()
+            .unwrap();
+        let summary2: Vec<(u64, &str, u8, bool)> = info2
+            .headings
+            .iter()
+            .map(|h| (h.row, h.label.as_str(), h.level, h.joined))
+            .collect();
+        assert_eq!(
+            summary2,
+            vec![
+                (5, "PART ONE", 0, false),
+                (7, "CHAPTER I", 1, true),
+                (11, "CHAPTER II", 1, false),
+            ]
+        );
+
+        // 3. TOC block at EOF with no trailing prose is suppressed by finish().
+        let path3 = dir.path().join("toc_at_eof.txt");
+        let body3 = format!("{long_prose}\n\nChapter 1\nChapter 2\nChapter 3\n");
+        std::fs::write(&path3, body3.as_bytes()).unwrap();
+        let info3 = registry
+            .open_session(&path3, None, &decoders, 10, &never)
+            .unwrap()
+            .unwrap();
+        assert!(info3.headings.is_empty());
     }
 }
