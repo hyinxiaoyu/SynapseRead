@@ -1651,25 +1651,15 @@ export function createStudySyncStore(backend: StudyBackend) {
       }
       const recentSeqsAtStart = new Map(recentDocSeq);
       const recentActiveAtStart = new Map(recentActiveOps);
-      const existingPathById = new Map(get().documents.map((doc) => [doc.id, doc.filePath]));
-      const samePathKnownIds = new Set(
-        liveDropped
-          .filter(
-            (doc) =>
-              !isDocumentLocked(doc.id) &&
-              knownIds.has(doc.id) &&
-              existingPathById.get(doc.id) === doc.filePath,
-          )
-          .map((doc) => doc.id),
-      );
       void guarded(async () => {
-        const [allDocuments, verifiedStatuses] =
-          samePathKnownIds.size > 0
-            ? await Promise.all([
-                backend.listDocuments(),
-                verifyKnownOpenedDocuments(liveDropped, samePathKnownIds),
-              ])
-            : [await backend.listDocuments(), undefined];
+        // Verify every known dropped document BEFORE activating its tab, even
+        // when `filePath` changed (e.g. reopened via a directory alias or
+        // canonicalized real path after an in-place edit, #214), so the reader
+        // never briefly mounts updated bytes under stale anchors.
+        const [allDocuments, verifiedStatuses] = await Promise.all([
+          backend.listDocuments(),
+          verifyKnownOpenedDocuments(liveDropped, knownIds),
+        ]);
         const byId = new Map(allDocuments.map((doc) => [doc.id, doc]));
         const resolved = liveDropped.flatMap((doc) => {
           if (
@@ -1696,11 +1686,6 @@ export function createStudySyncStore(backend: StudyBackend) {
           overlappedIds,
           verifiedStatuses,
         );
-        for (const id of committedIds) {
-          if (knownIds.has(id) && !verifiedStatuses?.has(id)) {
-            void checkDocumentSource(id);
-          }
-        }
         const toReconcile = [...overlappedIds].filter(
           (id) => committedIds.has(id) || (!isDocumentLocked(id) && recentNeedsReconcile.has(id)),
         );

@@ -2584,25 +2584,34 @@ fn document_has_user_records(conn: &Connection, document_id: &str) -> CoreResult
     Ok(has_records)
 }
 
-/// Returns `true` when `duplicate_id` has a persisted PDF layout that differs
-/// from both the default layout and `existing_id`'s inherited layout (for
-/// example a saved rotation, cover-page toggle, or custom display/zoom), so
-/// auto-cleanup never silently drops a reader's per-document layout settings.
+/// Returns `true` when `duplicate_id` has a persisted PDF layout that cannot be
+/// attributed to automatic inheritance from `get_pdf_layout()` (such as a manual
+/// rotation, cover-page toggle, or display/zoom differing from defaults,
+/// `existing_id`'s inherited layout, and the immediately preceding saved layout
+/// in `pdf_document_layouts`), so auto-cleanup never silently drops a reader's
+/// per-document layout settings.
 fn document_has_custom_pdf_layout(
     conn: &Connection,
     duplicate_id: &str,
     existing_id: &str,
 ) -> CoreResult<bool> {
-    let dup_layout: Option<PdfLayout> = conn
+    let dup_row: Option<(PdfLayout, i64)> = conn
         .query_row(
-            &format!("{PDF_LAYOUT_SELECT} WHERE document_id = ?1"),
+            "SELECT display_mode, zoom_mode, scale, rotation, cover_page_alone, rowid
+             FROM pdf_document_layouts
+             WHERE document_id = ?1",
             [duplicate_id],
-            map_pdf_layout,
+            |row| Ok((map_pdf_layout(row)?, row.get(5)?)),
         )
         .optional()?;
-    let Some(dup_layout) = dup_layout else {
+    let Some((dup_layout, dup_rowid)) = dup_row else {
         return Ok(false);
     };
+    // `PdfLayout::inherited()` always resets rotation to 0 and cover_page_alone
+    // to false, so non-default values here prove an explicit per-file save.
+    if dup_layout.rotation != 0 || dup_layout.cover_page_alone {
+        return Ok(true);
+    }
     if dup_layout == PdfLayout::default() {
         return Ok(false);
     }
@@ -2618,13 +2627,27 @@ fn document_has_custom_pdf_layout(
     {
         return Ok(false);
     }
+    // `get_pdf_layout()` pins an inherited copy of whichever row had the highest
+    // `rowid` at the time the duplicate first opened.
+    let preceding_layout: Option<PdfLayout> = conn
+        .query_row(
+            &format!("{PDF_LAYOUT_SELECT} WHERE rowid < ?1 ORDER BY rowid DESC LIMIT 1"),
+            [dup_rowid],
+            map_pdf_layout,
+        )
+        .optional()?;
+    if let Some(preceding_layout) = preceding_layout
+        && dup_layout == preceding_layout.inherited()
+    {
+        return Ok(false);
+    }
     Ok(true)
 }
 
-/// Whether `duplicate` can be confirmed as a legacy same-source empty duplicate
-/// of `existing` (same path or canonical target, same format, no highlights,
-/// bookmarks, cards, or custom PDF layout settings).
-fn is_replaceable_same_source_empty_duplicate(
+/// Whether `duplicate` is a same-source duplicate of `existing` that holds no
+/// highlights, bookmarks, or cards of its own (used to prefer opening the
+/// annotated/bookmarked original regardless of PDF layout inheritance, #214).
+fn is_same_source_unrecorded_duplicate(
     conn: &Connection,
     duplicate: &Document,
     existing: &Document,
@@ -2638,13 +2661,25 @@ fn is_replaceable_same_source_empty_duplicate(
     ) {
         return Ok(false);
     }
-    if document_has_user_records(conn, &duplicate.id)? {
+    Ok(!document_has_user_records(conn, &duplicate.id)?)
+}
+
+/// Whether `duplicate` can be safely auto-removed during relink as a legacy
+/// same-source empty duplicate of `existing` (no highlights, bookmarks, cards,
+/// or custom PDF layout settings).
+fn is_replaceable_same_source_empty_duplicate(
+    conn: &Connection,
+    duplicate: &Document,
+    existing: &Document,
+) -> CoreResult<bool> {
+    if !is_same_source_unrecorded_duplicate(conn, duplicate, existing)? {
         return Ok(false);
     }
-    if document_has_custom_pdf_layout(conn, &duplicate.id, &existing.id)? {
-        return Ok(false);
-    }
-    Ok(true)
+    Ok(!document_has_custom_pdf_layout(
+        conn,
+        &duplicate.id,
+        &existing.id,
+    )?)
 }
 
 fn find_document_by_path_for_registration(
@@ -2750,7 +2785,7 @@ fn upsert_document_with_hash(
                 Some(&hash_doc.id),
                 true,
             )?
-            && is_replaceable_same_source_empty_duplicate(conn, &hash_doc, &original)?
+            && is_same_source_unrecorded_duplicate(conn, &hash_doc, &original)?
         {
             conn.execute(
                 "UPDATE documents
@@ -8875,25 +8910,103 @@ mod tests {
             rotated_layout
         );
 
-        //    (c) Same-source PDF duplicate with only an untouched default/inherited layout recovers cleanly.
+        //    (c) Original PDF keeps default layout + bookmark, another PDF `c.pdf` saves two-page,
+        //        and a same-source legacy duplicate auto-inherits two-page on first read without
+        //        touching the toolbar: reopening selects `doc_a` (`Changed`) and confirm-in-place
+        //        removes the auto-inherited duplicate cleanly while preserving `doc_a`'s bookmark.
+        let pdf_a_bm = db
+            .create_bookmark(&CreateBookmarkInput {
+                document_id: doc_a.id.clone(),
+                anchor: AnchorLocation::Pdf {
+                    page_index: 0,
+                    rects: vec![NormalizedRect {
+                        x: 0.1,
+                        y: 0.1,
+                        width: 0.2,
+                        height: 0.05,
+                    }],
+                    page_spans: None,
+                },
+                label: Some("Page 1".to_owned()),
+                expected_file_hash: Some(doc_a.file_hash.clone()),
+            })
+            .unwrap();
+        let default_a_layout = db.get_pdf_layout(&doc_a.id).unwrap();
+        assert_eq!(default_a_layout, PdfLayout::default());
+
+        let pdf_c = dir.path().join("c.pdf");
+        std::fs::write(&pdf_c, b"%PDF-1.4\npdf-c").unwrap();
+        let doc_c = db.register_document(&pdf_c).unwrap();
+        let two_page_layout = PdfLayout {
+            display_mode: PdfDisplayMode::TwoPage,
+            ..PdfLayout::default()
+        };
+        db.save_pdf_layout(&doc_c.id, &two_page_layout).unwrap();
+
         std::fs::write(&pdf_a, b"%PDF-1.4\npdf-a-v3").unwrap();
         let hash_a_v3 = hash_file(&pdf_a).unwrap();
         db.conn
             .execute(
                 "INSERT INTO documents (id, title, file_path, file_hash, format, encoding)
-                 VALUES ('pdf-a-empty-dup', 'a', ?1, ?2, 'pdf', 'utf-8')",
+                 VALUES ('pdf-a-inherited-dup', 'a', ?1, ?2, 'pdf', 'utf-8')",
                 params![pdf_a.to_string_lossy(), hash_a_v3],
             )
             .unwrap();
-        // Simulate ReaderPane auto-pinning the default/inherited layout when the duplicate opened.
-        let _ = db.get_pdf_layout(&doc_a.id).unwrap();
-        let _ = db.get_pdf_layout("pdf-a-empty-dup").unwrap();
+        // Simulate ReaderPane auto-inheriting two-page from `doc_c` when the duplicate first opened.
+        let inherited_dup_layout = db.get_pdf_layout("pdf-a-inherited-dup").unwrap();
+        assert_eq!(inherited_dup_layout.display_mode, PdfDisplayMode::TwoPage);
+
+        // Reopening `a.pdf` selects the bookmarked original (keeping old hash) -> `Changed`.
+        let reopened_pdf_a = db.register_document(&pdf_a).unwrap();
+        assert_eq!(reopened_pdf_a.id, doc_a.id);
+        assert_eq!(reopened_pdf_a.file_hash, doc_a.file_hash);
+        assert_eq!(
+            db.verify_document_source(&doc_a.id).unwrap().state,
+            DocumentSourceState::Changed
+        );
+
         let recovered_pdf = db.confirm_relink_in_place(&doc_a.id).unwrap();
         assert_eq!(recovered_pdf.document.id, doc_a.id);
         assert_eq!(recovered_pdf.document.file_hash, hash_a_v3);
         assert_eq!(
             recovered_pdf.removed_document_id.as_deref(),
-            Some("pdf-a-empty-dup")
+            Some("pdf-a-inherited-dup")
+        );
+        assert_eq!(db.get_pdf_layout(&doc_a.id).unwrap(), PdfLayout::default());
+        assert!(
+            db.list_bookmarks()
+                .unwrap()
+                .iter()
+                .any(|b| b.id == pdf_a_bm.id)
+        );
+
+        //    (d) Control case: when a same-source duplicate had a manually saved rotation
+        //        (on top of the inherited layout), reopening STILL prefers the bookmarked original
+        //        (decoupled from deletion safety), while confirm-in-place refuses silent deletion.
+        std::fs::write(&pdf_a, b"%PDF-1.4\npdf-a-v4").unwrap();
+        let hash_a_v4 = hash_file(&pdf_a).unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO documents (id, title, file_path, file_hash, format, encoding)
+                 VALUES ('pdf-a-manual-rot-dup', 'a', ?1, ?2, 'pdf', 'utf-8')",
+                params![pdf_a.to_string_lossy(), hash_a_v4],
+            )
+            .unwrap();
+        let manual_rotated = PdfLayout {
+            display_mode: PdfDisplayMode::TwoPage,
+            rotation: 90,
+            ..PdfLayout::default()
+        };
+        db.save_pdf_layout("pdf-a-manual-rot-dup", &manual_rotated)
+            .unwrap();
+        let reopened_with_manual_dup = db.register_document(&pdf_a).unwrap();
+        assert_eq!(reopened_with_manual_dup.id, doc_a.id);
+        assert_eq!(reopened_with_manual_dup.file_hash, hash_a_v3);
+        let manual_err = db.confirm_relink_in_place(&doc_a.id).unwrap_err();
+        assert!(matches!(manual_err, CoreError::InvalidGraph(_)));
+        assert_eq!(
+            db.get_pdf_layout("pdf-a-manual-rot-dup").unwrap(),
+            manual_rotated
         );
     }
 

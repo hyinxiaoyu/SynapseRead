@@ -2050,5 +2050,87 @@ describe('memory backend card delete and restore', () => {
     expect(recovered.document.id).toBe(original.id);
     expect(recovered.removedDocumentId).toBe(stagedDup.id);
     expect((await backend.listDocuments()).map((d) => d.id)).not.toContain(stagedDup.id);
+
+    // Auto-inherited PDF layout from another PDF (`b.pdf` -> two-page) must NOT block
+    // reopening or recovering a bookmarked original PDF with default layout, whereas a
+    // manually rotated duplicate IS still protected on confirm-in-place.
+    let pdfPaperBytes = new TextEncoder().encode('%PDF-1.4\npaper-v1');
+    let pdfTempBytes = new TextEncoder().encode('%PDF-1.4\npaper-v2');
+    let pdfManualBytes = new TextEncoder().encode('%PDF-1.4\npaper-v3');
+    const pdfBackend = createMemoryBackend({
+      library: {
+        '/docs/paper.pdf': async () => pdfPaperBytes,
+        '/docs/other.pdf': new TextEncoder().encode('%PDF-1.4\nother'),
+        '/docs/temp-v2.pdf': async () => pdfTempBytes,
+        '/docs/temp-v3.pdf': async () => pdfManualBytes,
+      },
+    });
+    const paper = (await pdfBackend.pickDocument())!;
+    expect(await pdfBackend.getPdfLayout(paper.id)).toMatchObject({ displayMode: 'continuous' });
+    await pdfBackend.createBookmark({
+      documentId: paper.id,
+      anchor: {
+        format: 'pdf',
+        pageIndex: 0,
+        rects: [{ x: 0.1, y: 0.1, width: 0.2, height: 0.05 }],
+      },
+      label: 'Page 1',
+      expectedFileHash: paper.fileHash,
+    });
+    const otherPdf = (await pdfBackend.pickDocument())!;
+    await pdfBackend.savePdfLayout(otherPdf.id, {
+      displayMode: 'two-page',
+      zoomMode: 'fit-width',
+      scale: 1,
+      rotation: 0,
+      coverPageAlone: false,
+    });
+
+    // Seed same-source legacy duplicate holding v2 and let it auto-inherit two-page from `otherPdf`.
+    const dupV2 = (await pdfBackend.pickDocument())!; // temp-v2.pdf
+    const dupV3 = (await pdfBackend.pickDocument())!; // temp-v3.pdf
+    pdfPaperBytes = new TextEncoder().encode('%PDF-1.4\npaper-v2');
+    const movedV2 = (await pdfBackend.pickDocument())!; // wraps to paper.pdf -> associates dupV2 with /docs/paper.pdf
+    expect(movedV2.id).toBe(dupV2.id);
+    expect((await pdfBackend.getPdfLayout(dupV2.id)).displayMode).toBe('two-page');
+
+    // Reopening `/docs/paper.pdf` prefers bookmarked `paper` (`changed`), and confirm-in-place removes `dupV2`.
+    pdfTempBytes = new TextEncoder().encode('%PDF-1.4\ntemp-v2-other');
+    await pdfBackend.pickDocument(); // other.pdf
+    await pdfBackend.pickDocument(); // temp-v2.pdf
+    await pdfBackend.pickDocument(); // temp-v3.pdf
+    const reopenedPaper = (await pdfBackend.pickDocument())!; // paper.pdf
+    expect(reopenedPaper.id).toBe(paper.id);
+    expect(reopenedPaper.fileHash).toBe(paper.fileHash);
+    expect((await pdfBackend.verifyDocumentSource(paper.id)).state).toBe('changed');
+    const confirmedPaper = (await pdfBackend.relinkDocument(paper.id, true))!;
+    expect(confirmedPaper.removedDocumentId).toBe(dupV2.id);
+    expect((await pdfBackend.getPdfLayout(paper.id)).displayMode).toBe('continuous');
+
+    // Control: a same-source duplicate with manually saved 90° rotation still reopens `paper`,
+    // while confirm-in-place refuses silent deletion and preserves the 90° layout.
+    pdfPaperBytes = new TextEncoder().encode('%PDF-1.4\npaper-v3');
+    await pdfBackend.pickDocument(); // other.pdf
+    await pdfBackend.pickDocument(); // temp-v2.pdf
+    await pdfBackend.pickDocument(); // temp-v3.pdf
+    const movedV3 = (await pdfBackend.pickDocument())!; // paper.pdf -> associates dupV3 with /docs/paper.pdf
+    expect(movedV3.id).toBe(dupV3.id);
+    await pdfBackend.savePdfLayout(dupV3.id, {
+      displayMode: 'two-page',
+      zoomMode: 'fit-width',
+      scale: 1,
+      rotation: 90,
+      coverPageAlone: false,
+    });
+    pdfManualBytes = new TextEncoder().encode('%PDF-1.4\ntemp-v3-other');
+    await pdfBackend.pickDocument(); // other.pdf
+    await pdfBackend.pickDocument(); // temp-v2.pdf
+    await pdfBackend.pickDocument(); // temp-v3.pdf
+    const reopenedWithManual = (await pdfBackend.pickDocument())!; // paper.pdf
+    expect(reopenedWithManual.id).toBe(paper.id);
+    await expect(pdfBackend.relinkDocument(paper.id, true)).rejects.toMatchObject({
+      code: 'invalid_graph',
+    });
+    expect((await pdfBackend.getPdfLayout(dupV3.id)).rotation).toBe(90);
   });
 });

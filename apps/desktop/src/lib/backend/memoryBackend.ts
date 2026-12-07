@@ -487,31 +487,47 @@ export function createMemoryBackendWithPreview({
     a.rotation === b.rotation &&
     a.coverPageAlone === b.coverPageAlone;
 
+  const inheritedPdfLayout = (source: PdfLayout): PdfLayout => ({
+    ...DEFAULT_PDF_LAYOUT,
+    displayMode: source.displayMode,
+    zoomMode: source.zoomMode,
+    scale: source.scale,
+  });
+
   const documentHasCustomPdfLayout = (duplicateId: string, existingId: string): boolean => {
     const dupLayout = pdfLayouts.get(duplicateId);
     if (!dupLayout) return false;
+    if (dupLayout.rotation !== 0 || dupLayout.coverPageAlone) return true;
     if (pdfLayoutsEqual(dupLayout, DEFAULT_PDF_LAYOUT)) return false;
     const existingLayout = pdfLayouts.get(existingId);
-    if (existingLayout) {
-      const inherited: PdfLayout = {
-        ...DEFAULT_PDF_LAYOUT,
-        displayMode: existingLayout.displayMode,
-        zoomMode: existingLayout.zoomMode,
-        scale: existingLayout.scale,
-      };
-      if (pdfLayoutsEqual(dupLayout, inherited)) return false;
+    if (existingLayout && pdfLayoutsEqual(dupLayout, inheritedPdfLayout(existingLayout))) {
+      return false;
+    }
+    const entries = [...pdfLayouts.entries()];
+    const dupIndex = entries.findIndex(([id]) => id === duplicateId);
+    if (dupIndex > 0) {
+      const prevEntry = entries[dupIndex - 1];
+      if (prevEntry && pdfLayoutsEqual(dupLayout, inheritedPdfLayout(prevEntry[1]))) {
+        return false;
+      }
     }
     return true;
   };
 
-  const isReplaceableSameSourceEmptyDuplicate = (
+  const isSameSourceUnrecordedDuplicate = (
     duplicate: StudyDocument,
     existing: StudyDocument,
   ): boolean =>
     duplicate.id !== existing.id &&
     duplicate.format === existing.format &&
     duplicate.filePath === existing.filePath &&
-    !documentHasUserRecords(duplicate.id) &&
+    !documentHasUserRecords(duplicate.id);
+
+  const isReplaceableSameSourceEmptyDuplicate = (
+    duplicate: StudyDocument,
+    existing: StudyDocument,
+  ): boolean =>
+    isSameSourceUnrecordedDuplicate(duplicate, existing) &&
     !documentHasCustomPdfLayout(duplicate.id, existing.id);
 
   const registerDocument = async (path: string): Promise<StudyDocument> => {
@@ -535,7 +551,7 @@ export function createMemoryBackendWithPreview({
             const createdCmp = a.createdAt.localeCompare(b.createdAt);
             return createdCmp !== 0 ? createdCmp : a.id.localeCompare(b.id);
           })[0];
-        if (original && isReplaceableSameSourceEmptyDuplicate(byHash, original)) {
+        if (original && isSameSourceUnrecordedDuplicate(byHash, original)) {
           const touchedOriginal: StudyDocument = {
             ...original,
             lastOpenedAt: monotonicNow(),

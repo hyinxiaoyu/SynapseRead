@@ -4708,8 +4708,7 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
 
     // Once the authoritative DB record resolves, the tab opens directly on the new path.
     resolveList(existingDocs.map((d) => (d.id === epubId ? movedEpub : d)));
-    await Promise.resolve();
-    await Promise.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 0));
 
     expect(nativeStore.getState().openDocumentIds).toContain(epubId);
     expect(nativeStore.getState().activeDocumentId).toBe(epubId);
@@ -4765,8 +4764,7 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
 
     // Second response arrives first -> opens directly on the latest path.
     resolveSecond(existingDocs.map((d) => (d.id === epubId ? secondMoved : d)));
-    await Promise.resolve();
-    await Promise.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 0));
 
     expect(nativeStore.getState().openDocumentIds).toContain(epubId);
     expect(nativeStore.getState().documents.find((d) => d.id === epubId)?.filePath).toBe(
@@ -4776,8 +4774,7 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
 
     // Earlier response arrives late -> must be discarded without regressing filePath.
     resolveFirst(existingDocs.map((d) => (d.id === epubId ? firstMoved : d)));
-    await Promise.resolve();
-    await Promise.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 0));
 
     expect(nativeStore.getState().documents.find((d) => d.id === epubId)?.filePath).toBe(
       '/moved-second/b.epub',
@@ -4944,8 +4941,7 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
     // 2) Prior native drop finishes while the file picker dialog is still open,
     // advancing the document's refresh sequence.
     resolveDropList(existingDocs.map((d) => (d.id === epubId ? dropOldPath : d)));
-    await Promise.resolve();
-    await Promise.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 0));
     expect(nativeStore.getState().documents.find((d) => d.id === epubId)?.filePath).toBe(
       '/drop-old/b.epub',
     );
@@ -8109,6 +8105,111 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
       expect(persisted.activeDocumentId).not.toBe(dupId);
 
       listSpy.mockRestore();
+    });
+
+    it('verifies source before activating a known native-dropped document reopened via an equivalent path (#214)', async () => {
+      let emitDrop: ((event: FileDropEvent) => void) | undefined;
+      const baseBackend = createMemoryBackend({
+        library: {
+          '/alias/notes.md': new TextEncoder().encode('original notes'),
+          '/alias/clean.md': new TextEncoder().encode('unchanged notes'),
+        },
+      });
+      const nativeBackend: StudyBackend = {
+        ...baseBackend,
+        onFileDrop(listener) {
+          emitDrop = listener;
+          return () => undefined;
+        },
+      };
+      const nativeStore = createStudySyncStore(nativeBackend);
+      await nativeStore.getState().initialize();
+
+      await nativeStore.getState().openDocument(); // /alias/notes.md
+      const notesId = nativeStore.getState().activeDocumentId as string;
+      const notesOrig = nativeStore.getState().documents.find((d) => d.id === notesId)!;
+      await nativeStore.getState().openDocument(); // /alias/clean.md
+      const cleanId = nativeStore.getState().activeDocumentId as string;
+      const cleanOrig = nativeStore.getState().documents.find((d) => d.id === cleanId)!;
+
+      // Close both tabs so reopening via equivalent real path must open them fresh.
+      nativeStore.getState().closeDocument(notesId);
+      nativeStore.getState().closeDocument(cleanId);
+
+      // 1) Edited file reopened via canonical real path (`/real/notes.md` != `/alias/notes.md`):
+      //    backend returns same id, old hash, updated canonical path. Suspend verifyDocumentSource
+      //    and assert the tab is never activated or marked `ok` before verification settles on `changed`.
+      const notesAtRealPath: StudyDocument = { ...notesOrig, filePath: '/real/notes.md' };
+      const allDocs = await baseBackend.listDocuments();
+      const listSpy = vi
+        .spyOn(nativeBackend, 'listDocuments')
+        .mockResolvedValueOnce(allDocs.map((d) => (d.id === notesId ? notesAtRealPath : d)));
+
+      let resolveVerify!: (
+        status: Awaited<ReturnType<StudyBackend['verifyDocumentSource']>>,
+      ) => void;
+      const verifySpy = vi.spyOn(nativeBackend, 'verifyDocumentSource').mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveVerify = resolve;
+          }),
+      );
+
+      const observedWhenOpen: Array<string | undefined> = [];
+      const unsubscribe = nativeStore.subscribe((state) => {
+        if (state.openDocumentIds.includes(notesId)) {
+          observedWhenOpen.push(state.documentSourceStatuses[notesId]?.state);
+        }
+      });
+
+      emitDrop?.({ type: 'drop', documents: [notesAtRealPath], errors: [] });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      // While verification is pending, the tab must not open or flash `ok`.
+      expect(nativeStore.getState().openDocumentIds).not.toContain(notesId);
+      expect(nativeStore.getState().activeDocumentId).not.toBe(notesId);
+      expect(observedWhenOpen).toEqual([]);
+
+      resolveVerify({
+        documentId: notesId,
+        state: 'changed',
+        currentFileHash: 'edited-hash-v2',
+        fileSizeBytes: 24,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      unsubscribe();
+
+      expect(nativeStore.getState().openDocumentIds).toContain(notesId);
+      expect(nativeStore.getState().activeDocumentId).toBe(notesId);
+      expect(nativeStore.getState().documents.find((d) => d.id === notesId)?.filePath).toBe(
+        '/real/notes.md',
+      );
+      expect(nativeStore.getState().documentSourceStatuses[notesId]?.state).toBe('changed');
+      expect(observedWhenOpen).toEqual(['changed']);
+
+      // 2) Control case: unchanged file reopened via equivalent real path enters the reader cleanly as `ok`.
+      const cleanAtRealPath: StudyDocument = { ...cleanOrig, filePath: '/real/clean.md' };
+      listSpy.mockResolvedValueOnce(allDocs.map((d) => (d.id === cleanId ? cleanAtRealPath : d)));
+      verifySpy.mockResolvedValueOnce({
+        documentId: cleanId,
+        state: 'ok',
+        currentFileHash: cleanOrig.fileHash,
+        fileSizeBytes: 15,
+      });
+
+      emitDrop?.({ type: 'drop', documents: [cleanAtRealPath], errors: [] });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(nativeStore.getState().openDocumentIds).toContain(cleanId);
+      expect(nativeStore.getState().activeDocumentId).toBe(cleanId);
+      expect(nativeStore.getState().documents.find((d) => d.id === cleanId)?.filePath).toBe(
+        '/real/clean.md',
+      );
+      expect(nativeStore.getState().documentSourceStatuses[cleanId]?.state).toBe('ok');
+      expect(nativeStore.getState().relinkedNonceByDocumentId[cleanId]).toBe(1);
+
+      listSpy.mockRestore();
+      verifySpy.mockRestore();
     });
   });
 });
