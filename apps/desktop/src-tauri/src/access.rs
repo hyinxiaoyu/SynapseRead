@@ -12,7 +12,8 @@ use synapse_core::db::{
     canonicalize_if_symlink, hash_document_for_registration, hash_document_for_relink,
 };
 use synapse_core::domain::{
-    Document, DocumentFormat, DroppedDocumentError, DroppedDocumentsPayload, RelinkDocumentResult,
+    Document, DocumentFormat, DroppedDocumentError, DroppedDocumentsPayload,
+    DuplicatePdfLayoutChoice, RelinkDocumentResult,
 };
 use synapse_core::fs_reader::hash_file;
 use tauri::{Manager, Runtime};
@@ -96,18 +97,49 @@ where
 ///
 /// The existing record is read under a brief lock, file hashing runs outside
 /// the lock, and commit rechecks format and hash uniqueness in a transaction.
+#[cfg(test)]
 pub fn relink_and_grant<R: Runtime>(
     app: &impl Manager<R>,
     document_id: &str,
     path: &Path,
 ) -> IpcResult<RelinkDocumentResult> {
-    relink_and_grant_with_hasher(app, document_id, path, hash_document_for_relink)
+    relink_and_grant_with_layout_choice(app, document_id, path, None)
 }
 
+pub fn relink_and_grant_with_layout_choice<R: Runtime>(
+    app: &impl Manager<R>,
+    document_id: &str,
+    path: &Path,
+    duplicate_layout_choice: Option<DuplicatePdfLayoutChoice>,
+) -> IpcResult<RelinkDocumentResult> {
+    relink_and_grant_with_hasher_and_layout_choice(
+        app,
+        document_id,
+        path,
+        duplicate_layout_choice,
+        hash_document_for_relink,
+    )
+}
+
+#[cfg(test)]
 pub(crate) fn relink_and_grant_with_hasher<R, F>(
     app: &impl Manager<R>,
     document_id: &str,
     path: &Path,
+    hasher: F,
+) -> IpcResult<RelinkDocumentResult>
+where
+    R: Runtime,
+    F: FnOnce(DocumentFormat, &Path) -> CoreResult<String>,
+{
+    relink_and_grant_with_hasher_and_layout_choice(app, document_id, path, None, hasher)
+}
+
+fn relink_and_grant_with_hasher_and_layout_choice<R, F>(
+    app: &impl Manager<R>,
+    document_id: &str,
+    path: &Path,
+    duplicate_layout_choice: Option<DuplicatePdfLayoutChoice>,
     hasher: F,
 ) -> IpcResult<RelinkDocumentResult>
 where
@@ -122,8 +154,15 @@ where
     let result = app
         .state::<AppState>()
         .database()?
-        .relink_document_with_hash(document_id, path, &new_hash)?;
-    grant_documents(app, std::slice::from_ref(&result.document))?;
+        .relink_document_with_hash_and_layout_choice(
+            document_id,
+            path,
+            &new_hash,
+            duplicate_layout_choice,
+        )?;
+    if result.layout_conflict.is_none() {
+        grant_documents(app, std::slice::from_ref(&result.document))?;
+    }
     Ok(result)
 }
 
@@ -133,13 +172,20 @@ where
 pub fn confirm_relink_in_place_and_grant<R: Runtime>(
     app: &impl Manager<R>,
     document_id: &str,
+    duplicate_layout_choice: Option<DuplicatePdfLayoutChoice>,
 ) -> IpcResult<RelinkDocumentResult> {
-    confirm_relink_in_place_and_grant_with_hasher(app, document_id, hash_file)
+    confirm_relink_in_place_and_grant_with_hasher(
+        app,
+        document_id,
+        duplicate_layout_choice,
+        hash_file,
+    )
 }
 
 pub(crate) fn confirm_relink_in_place_and_grant_with_hasher<R, F>(
     app: &impl Manager<R>,
     document_id: &str,
+    duplicate_layout_choice: Option<DuplicatePdfLayoutChoice>,
     mut hasher: F,
 ) -> IpcResult<RelinkDocumentResult>
 where
@@ -158,9 +204,16 @@ where
         if let Some(result) = app
             .state::<AppState>()
             .database()?
-            .confirm_relink_in_place_with_hash(document_id, &path, &new_hash)?
+            .confirm_relink_in_place_with_hash_and_layout_choice(
+                document_id,
+                &path,
+                &new_hash,
+                duplicate_layout_choice,
+            )?
         {
-            grant_documents(app, std::slice::from_ref(&result.document))?;
+            if result.layout_conflict.is_none() {
+                grant_documents(app, std::slice::from_ref(&result.document))?;
+            }
             return Ok(result);
         }
     }

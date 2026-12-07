@@ -978,14 +978,42 @@ function formatRecoveryRecordCounts(
   return `${parts.slice(0, -1).join(', ')}, and ${parts.at(-1)}`;
 }
 
+function describePdfLayout(layout: PdfLayout): string {
+  const mode =
+    layout.displayMode === 'two-page'
+      ? 'Two pages'
+      : layout.displayMode === 'single'
+        ? 'Single page'
+        : 'Continuous';
+  const zoom =
+    layout.zoomMode === 'fit-page'
+      ? 'Fit page'
+      : layout.zoomMode === 'actual-size'
+        ? '100%'
+        : layout.zoomMode === 'custom'
+          ? `${Math.round(layout.scale * 100)}%`
+          : 'Fit width';
+  const parts = [mode, zoom];
+  if (layout.rotation !== 0) {
+    parts.push(`${layout.rotation}°`);
+  }
+  if (layout.displayMode === 'two-page' && layout.coverPageAlone) {
+    parts.push('Cover page alone');
+  }
+  return parts.join(' · ');
+}
+
 function SourceRecoveryDialog({
   document,
   status,
   annotations,
   bookmarksCount,
   linkedCardsCount,
+  pendingLayoutConflict,
   onRelinkFile,
   onConfirmChangedInPlace,
+  onResolveLayoutConflict,
+  onCancelLayoutConflict,
   onCloseTab,
 }: {
   document: StudyDocument;
@@ -993,8 +1021,18 @@ function SourceRecoveryDialog({
   annotations: readonly Annotation[];
   bookmarksCount: number;
   linkedCardsCount: number;
+  pendingLayoutConflict: {
+    conflict: {
+      duplicateTitle: string;
+      originalLayout: PdfLayout;
+      duplicateLayout: PdfLayout;
+    };
+    confirmInPlace: boolean;
+  } | null;
   onRelinkFile: () => void;
   onConfirmChangedInPlace: () => void;
+  onResolveLayoutConflict: (choice: 'keep-original' | 'keep-duplicate') => void;
+  onCancelLayoutConflict: () => void;
   onCloseTab: () => void;
 }) {
   const isMissing = status.state === 'missing';
@@ -1031,26 +1069,69 @@ function SourceRecoveryDialog({
           Path: {document.filePath}
         </p>
       </div>
-      <div className="flex flex-wrap items-center justify-center gap-2">
-        <Button size="sm" data-testid="relink-file-button" onClick={onRelinkFile}>
-          <Link2 />
-          Relink file…
-        </Button>
-        {!isMissing && (
-          <Button
-            variant="secondary"
-            size="sm"
-            data-testid="confirm-changed-file-button"
-            onClick={onConfirmChangedInPlace}
-          >
-            <FileCheck />
-            Use updated file
+      {pendingLayoutConflict ? (
+        <div
+          data-testid="relink-layout-conflict-dialog"
+          className="w-full max-w-lg space-y-3 rounded-md border bg-muted/30 p-4 text-left text-xs"
+        >
+          <p className="font-medium text-foreground">
+            Choose which PDF layout to keep while merging “
+            {pendingLayoutConflict.conflict.duplicateTitle}”
+          </p>
+          <p className="text-muted-foreground">
+            An older empty copy of this file has a different PDF layout. Choose which layout to keep
+            on {displayTitle} before removing the empty copy, or cancel to leave both entries and
+            layouts untouched.
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              data-testid="relink-keep-original-layout"
+              onClick={() => onResolveLayoutConflict('keep-original')}
+            >
+              Keep original ({describePdfLayout(pendingLayoutConflict.conflict.originalLayout)})
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              data-testid="relink-keep-duplicate-layout"
+              onClick={() => onResolveLayoutConflict('keep-duplicate')}
+            >
+              Use copy’s layout ({describePdfLayout(pendingLayoutConflict.conflict.duplicateLayout)}
+              )
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              data-testid="relink-cancel-layout-choice"
+              onClick={onCancelLayoutConflict}
+            >
+              Cancel
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <div className="flex flex-wrap items-center justify-center gap-2">
+          <Button size="sm" data-testid="relink-file-button" onClick={onRelinkFile}>
+            <Link2 />
+            Relink file…
           </Button>
-        )}
-        <Button variant="outline" size="sm" onClick={onCloseTab}>
-          Close tab
-        </Button>
-      </div>
+          {!isMissing && (
+            <Button
+              variant="secondary"
+              size="sm"
+              data-testid="confirm-changed-file-button"
+              onClick={onConfirmChangedInPlace}
+            >
+              <FileCheck />
+              Use updated file
+            </Button>
+          )}
+          <Button variant="outline" size="sm" onClick={onCloseTab}>
+            Close tab
+          </Button>
+        </div>
+      )}
       {(annotations.length > 0 || bookmarksCount > 0) && (
         <div
           data-testid="preserved-notes-summary"
@@ -1121,6 +1202,10 @@ function DocumentTab({
     (state) => state.relinkedNonceByDocumentId[document.id] ?? 0,
   );
   const relinkDocument = useStudySyncStore((state) => state.relinkDocument);
+  const cancelRelinkLayoutConflict = useStudySyncStore((state) => state.cancelRelinkLayoutConflict);
+  const pendingLayoutConflict = useStudySyncStore(
+    (state) => state.pendingRelinkLayoutConflicts[document.id] ?? null,
+  );
   const verifyDocumentSource = useStudySyncStore((state) => state.verifyDocumentSource);
   const annotations = useStudySyncStore((state) => state.annotations);
   const hasUndoableAnnotation = useStudySyncStore(selectHasUndoableAnnotationDeletion);
@@ -1280,8 +1365,14 @@ function DocumentTab({
         annotations={documentAnnotations}
         bookmarksCount={bookmarks.length}
         linkedCardsCount={documentLinkedCardsCount}
+        pendingLayoutConflict={pendingLayoutConflict}
         onRelinkFile={() => void relinkDocument(document.id, false)}
         onConfirmChangedInPlace={() => void relinkDocument(document.id, true)}
+        onResolveLayoutConflict={(choice) => {
+          const confirmInPlace = pendingLayoutConflict?.confirmInPlace ?? true;
+          void relinkDocument(document.id, confirmInPlace, choice);
+        }}
+        onCancelLayoutConflict={() => cancelRelinkLayoutConflict(document.id)}
         onCloseTab={onCloseTab}
       />
     );

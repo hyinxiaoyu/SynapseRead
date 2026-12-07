@@ -10,15 +10,17 @@ use synapse_core::domain::{
     AnchorLocation, Annotation, AnnotationPatch, Bookmark, CardPatch, CreateAnnotationInput,
     CreateBookmarkInput, CreateCardForAnnotationInput, CreateCardInput, CreateExcerptInput,
     CreatedCard, CreatedExcerpt, DeletedCard, DeletedEdge, Document, DocumentSourceStatus,
-    MarkdownExportResult, MindMapEdge, NodeLayoutPatch, NoteCard, NotebookGraph, PdfLayout,
-    ReadingPreferences, ReanchorAnnotationInput, RelinkDocumentResult, RestoredAnnotation,
-    RestoredCard, RestoredEdge, StudyNotebook, Viewport, WorkspaceSession,
+    DuplicatePdfLayoutChoice, MarkdownExportResult, MindMapEdge, NodeLayoutPatch, NoteCard,
+    NotebookGraph, PdfLayout, ReadingPreferences, ReanchorAnnotationInput, RelinkDocumentResult,
+    RestoredAnnotation, RestoredCard, RestoredEdge, StudyNotebook, Viewport, WorkspaceSession,
 };
 use synapse_core::export::sanitize_export_filename;
 use tauri::{AppHandle, Manager, Runtime, State};
 use tauri_plugin_dialog::DialogExt;
 
-use crate::access::{confirm_relink_in_place_and_grant, register_and_grant, relink_and_grant};
+use crate::access::{
+    confirm_relink_in_place_and_grant, register_and_grant, relink_and_grant_with_layout_choice,
+};
 use crate::error::{IpcError, IpcResult};
 use crate::state::AppState;
 
@@ -367,28 +369,52 @@ pub async fn verify_document_source(
 pub async fn relink_document<R: Runtime>(
     document_id: String,
     confirm_in_place: Option<bool>,
+    duplicate_layout_choice: Option<DuplicatePdfLayoutChoice>,
     app: AppHandle<R>,
 ) -> IpcResult<Option<RelinkDocumentResult>> {
     tauri::async_runtime::spawn_blocking(move || {
         if confirm_in_place.unwrap_or(false) {
-            return confirm_relink_in_place_and_grant(&app, &document_id).map(Some);
+            return confirm_relink_in_place_and_grant(&app, &document_id, duplicate_layout_choice)
+                .map(Some);
         }
-        let existing = app
-            .state::<AppState>()
-            .database()?
-            .get_document(&document_id)?;
-        let picked = app
-            .dialog()
-            .file()
-            .add_filter("Documents", existing.format.extensions())
-            .blocking_pick_file();
-        let Some(picked) = picked else {
-            return Ok(None);
+        let path = if duplicate_layout_choice.is_some()
+            && let Some(stashed) = app
+                .state::<AppState>()
+                .take_pending_relink_path(&document_id)?
+        {
+            stashed
+        } else {
+            let existing = app
+                .state::<AppState>()
+                .database()?
+                .get_document(&document_id)?;
+            let picked = app
+                .dialog()
+                .file()
+                .add_filter("Documents", existing.format.extensions())
+                .blocking_pick_file();
+            let Some(picked) = picked else {
+                return Ok(None);
+            };
+            picked
+                .into_path()
+                .map_err(|error| IpcError::internal(error.to_string()))?
         };
-        let path = picked
-            .into_path()
-            .map_err(|error| IpcError::internal(error.to_string()))?;
-        relink_and_grant(&app, &document_id, &path).map(Some)
+        let result = relink_and_grant_with_layout_choice(
+            &app,
+            &document_id,
+            &path,
+            duplicate_layout_choice,
+        )?;
+        if result.layout_conflict.is_some() {
+            app.state::<AppState>()
+                .stash_pending_relink_path(&document_id, path)?;
+        } else {
+            let _ = app
+                .state::<AppState>()
+                .take_pending_relink_path(&document_id);
+        }
+        Ok(Some(result))
     })
     .await
     .map_err(|error| IpcError::internal(error.to_string()))?

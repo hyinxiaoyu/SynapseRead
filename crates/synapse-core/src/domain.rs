@@ -308,6 +308,26 @@ pub struct DocumentSourceStatus {
     pub file_size_bytes: Option<u64>,
 }
 
+/// How to resolve differing PDF layouts when relinking merges a same-source
+/// unrecorded legacy duplicate into the original document (#214).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DuplicatePdfLayoutChoice {
+    KeepOriginal,
+    KeepDuplicate,
+}
+
+/// Describes a differing PDF layout on a same-source unrecorded legacy duplicate
+/// so the reader can choose which layout to keep before merging (#214).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DuplicatePdfLayoutConflict {
+    pub duplicate_document_id: String,
+    pub duplicate_title: String,
+    pub original_layout: PdfLayout,
+    pub duplicate_layout: PdfLayout,
+}
+
 /// Result of explicitly relinking a document to a replacement file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -318,6 +338,13 @@ pub struct RelinkDocumentResult {
     /// Id of an empty duplicate document removed in the same transaction (#214).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub removed_document_id: Option<String>,
+    /// Present when relinking paused without modifying the database because a
+    /// same-source unrecorded PDF duplicate has a different layout (#214).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout_conflict: Option<DuplicatePdfLayoutConflict>,
+    /// The PDF layout committed for `document` when resolving a layout conflict (#214).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_pdf_layout: Option<PdfLayout>,
 }
 
 /// A single dropped path that could not be opened (#130).

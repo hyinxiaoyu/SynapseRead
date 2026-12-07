@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use synapse_core::CoreResult;
@@ -19,6 +20,8 @@ pub struct AppState {
     pub text_windows: Arc<TextWindowSessionRegistry>,
     /// Rust-owned LAN sync sharing/import runtime state (ADR 0008).
     pub lan: Arc<LanState>,
+    /// Native-picked replacement paths awaiting an explicit duplicate PDF layout choice (#214).
+    pending_relink_paths: Mutex<HashMap<String, PathBuf>>,
 }
 
 impl AppState {
@@ -33,7 +36,28 @@ impl AppState {
             streams: Arc::new(StreamCancellationRegistry::default()),
             text_windows: Arc::new(TextWindowSessionRegistry::default()),
             lan: Arc::new(lan),
+            pending_relink_paths: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn stash_pending_relink_path(
+        &self,
+        document_id: &str,
+        path: PathBuf,
+    ) -> Result<(), IpcError> {
+        self.pending_relink_paths
+            .lock()
+            .map_err(|_| IpcError::internal("pending relink lock poisoned"))?
+            .insert(document_id.to_owned(), path);
+        Ok(())
+    }
+
+    pub fn take_pending_relink_path(&self, document_id: &str) -> Result<Option<PathBuf>, IpcError> {
+        Ok(self
+            .pending_relink_paths
+            .lock()
+            .map_err(|_| IpcError::internal("pending relink lock poisoned"))?
+            .remove(document_id))
     }
 
     pub fn database(&self) -> Result<MutexGuard<'_, Database>, IpcError> {

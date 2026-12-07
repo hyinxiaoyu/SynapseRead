@@ -29,6 +29,8 @@ import {
   type DocumentContentReader,
   type DocumentSourceStatus,
   type DroppedDocumentError,
+  type DuplicatePdfLayoutChoice,
+  type DuplicatePdfLayoutConflict,
   INITIAL_LAN_SHARE_SNAPSHOT,
   type IpcError,
   type JumpRequest,
@@ -181,6 +183,11 @@ export interface DropFeedback {
   nonce: number;
 }
 
+export interface PendingRelinkLayoutConflict {
+  conflict: DuplicatePdfLayoutConflict;
+  confirmInPlace: boolean;
+}
+
 export interface StudySyncState {
   status: LoadStatus;
   /** Latest non-drop failure, shown to the user until dismissed. */
@@ -193,6 +200,8 @@ export interface StudySyncState {
 
   documents: StudyDocument[];
   documentSourceStatuses: Record<string, DocumentSourceStatus>;
+  /** Pending duplicate PDF layout choices awaiting explicit user selection on relink (#214). */
+  pendingRelinkLayoutConflicts: Record<string, PendingRelinkLayoutConflict>;
   relinkedNonceByDocumentId: Record<string, number>;
   /**
    * Reader-reported anchor verification results per document after a
@@ -302,7 +311,9 @@ export interface StudySyncState {
   relinkDocument(
     documentId: string,
     confirmInPlace?: boolean,
+    duplicateLayoutChoice?: DuplicatePdfLayoutChoice,
   ): Promise<RelinkDocumentResult | null>;
+  cancelRelinkLayoutConflict(documentId: string): void;
   dropFiles(files: readonly File[], options?: DropFilesOptions): Promise<void>;
   activateDocument(documentId: string): void;
   closeDocument(documentId: string): void;
@@ -1886,6 +1897,7 @@ export function createStudySyncStore(backend: StudyBackend) {
       },
       documents: [],
       documentSourceStatuses: {},
+      pendingRelinkLayoutConflicts: {},
       relinkedNonceByDocumentId: {},
       anchorVerificationByDocumentId: {},
       openDocumentIds: [],
@@ -2169,15 +2181,37 @@ export function createStudySyncStore(backend: StudyBackend) {
         return checkDocumentSource(documentId);
       },
 
-      async relinkDocument(documentId, confirmInPlace = false) {
+      cancelRelinkLayoutConflict(documentId) {
+        set((state) => {
+          if (!(documentId in state.pendingRelinkLayoutConflicts)) return state;
+          const next = { ...state.pendingRelinkLayoutConflicts };
+          delete next[documentId];
+          return { pendingRelinkLayoutConflicts: next };
+        });
+      },
+
+      async relinkDocument(documentId, confirmInPlace = false, duplicateLayoutChoice) {
         if (!get().documents.some((doc) => doc.id === documentId)) return null;
         const op = beginRecentOp(documentId);
         let relinked: RelinkDocumentResult | null = null;
         try {
           await guarded(async () => {
-            const result = await backend.relinkDocument(documentId, confirmInPlace);
+            const result =
+              duplicateLayoutChoice === undefined
+                ? await backend.relinkDocument(documentId, confirmInPlace)
+                : await backend.relinkDocument(documentId, confirmInPlace, duplicateLayoutChoice);
             if (!result) return;
             relinked = result;
+            if (result.layoutConflict) {
+              const conflict = result.layoutConflict;
+              set((state) => ({
+                pendingRelinkLayoutConflicts: {
+                  ...state.pendingRelinkLayoutConflicts,
+                  [documentId]: { conflict, confirmInPlace },
+                },
+              }));
+              return;
+            }
             nextDocumentRefreshSeq(documentId);
             nextSourceVerifySeq(documentId);
             nextDocumentTitleSeq(documentId);
@@ -2200,6 +2234,11 @@ export function createStudySyncStore(backend: StudyBackend) {
             }
             let sessionChanged = false;
             set((state) => {
+              const nextPendingConflicts = { ...state.pendingRelinkLayoutConflicts };
+              delete nextPendingConflicts[documentId];
+              if (removedId !== null) {
+                delete nextPendingConflicts[removedId];
+              }
               const nextVerifications = { ...state.anchorVerificationByDocumentId };
               if (result.contentChanged) {
                 delete nextVerifications[documentId];
@@ -2221,6 +2260,9 @@ export function createStudySyncStore(backend: StudyBackend) {
                 [documentId]: (state.relinkedNonceByDocumentId[documentId] ?? 0) + 1,
               };
               const nextPdfLayouts = { ...state.pdfLayouts };
+              if (result.resolvedPdfLayout) {
+                nextPdfLayouts[documentId] = result.resolvedPdfLayout;
+              }
               let nextOpenDocumentIds = state.openDocumentIds;
               let nextClosedDocumentIds = state.closedDocumentIds;
               let nextActiveDocumentId = state.activeDocumentId;
@@ -2248,6 +2290,7 @@ export function createStudySyncStore(backend: StudyBackend) {
                       ? result.document
                       : { ...result.document, ...pickRecentFields(doc) };
                   }),
+                pendingRelinkLayoutConflicts: nextPendingConflicts,
                 openDocumentIds: nextOpenDocumentIds,
                 closedDocumentIds: nextClosedDocumentIds,
                 activeDocumentId: nextActiveDocumentId,

@@ -3544,6 +3544,110 @@ fn reopening_edited_file_and_relink_collisions_over_ipc() {
         3
     );
 
+    // Same-source PDF duplicate with a differing layout pauses with `layoutConflict` over IPC
+    // until the reader chooses `keep-original` or `keep-duplicate`.
+    let pdf_a_path = h.dir.path().join("a.pdf");
+    let pdf_a_bm = h.ok(
+        "create_bookmark",
+        json!({
+            "input": {
+                "documentId": pdf_a_id,
+                "anchor": {
+                    "format": "pdf",
+                    "pageIndex": 0,
+                    "rects": [{ "x": 0.1, "y": 0.1, "width": 0.2, "height": 0.05 }]
+                },
+                "label": "PDF Page 1",
+            }
+        }),
+    );
+    h.ok(
+        "save_pdf_layout",
+        json!({
+            "documentId": pdf_a_id,
+            "layout": {
+                "displayMode": "continuous",
+                "zoomMode": "fit-width",
+                "scale": 1.0,
+                "rotation": 0,
+                "coverPageAlone": false
+            }
+        }),
+    );
+    let staged_pdf_v2 = h.dir.path().join("staged-a-v2.pdf");
+    std::fs::write(&staged_pdf_v2, b"%PDF-1.4\na-v2").unwrap();
+    let pdf_dup = register_and_grant(h.app.handle(), &staged_pdf_v2).unwrap();
+    std::fs::rename(&staged_pdf_v2, &pdf_a_path).unwrap();
+    let moved_pdf_dup = register_and_grant(h.app.handle(), &pdf_a_path).unwrap();
+    assert_eq!(moved_pdf_dup.id, pdf_dup.id);
+    h.ok(
+        "save_pdf_layout",
+        json!({
+            "documentId": pdf_dup.id,
+            "layout": {
+                "displayMode": "two-page",
+                "zoomMode": "fit-width",
+                "scale": 1.0,
+                "rotation": 0,
+                "coverPageAlone": false
+            }
+        }),
+    );
+
+    // 1) Without `duplicateLayoutChoice`, IPC pauses and returns `layoutConflict` without writing.
+    let paused_ipc = h.ok(
+        "relink_document",
+        json!({ "documentId": pdf_a_id, "confirmInPlace": true }),
+    );
+    assert_eq!(paused_ipc["contentChanged"], false);
+    assert_eq!(
+        paused_ipc["layoutConflict"]["duplicateDocumentId"],
+        pdf_dup.id
+    );
+    assert_eq!(
+        paused_ipc["layoutConflict"]["originalLayout"]["displayMode"],
+        "continuous"
+    );
+    assert_eq!(
+        paused_ipc["layoutConflict"]["duplicateLayout"]["displayMode"],
+        "two-page"
+    );
+    assert_eq!(
+        h.ok("list_documents", json!({})).as_array().unwrap().len(),
+        4
+    );
+
+    // 2) Confirming with `duplicateLayoutChoice: "keep-duplicate"` commits atomically, removes
+    //    `pdf_dup`, applies `two-page` to `pdf_a_id`, and preserves `pdf_a_bm`.
+    let resolved_ipc = h.ok(
+        "relink_document",
+        json!({
+            "documentId": pdf_a_id,
+            "confirmInPlace": true,
+            "duplicateLayoutChoice": "keep-duplicate"
+        }),
+    );
+    assert_eq!(resolved_ipc["contentChanged"], true);
+    assert_eq!(resolved_ipc["document"]["id"], pdf_a_id);
+    assert_eq!(resolved_ipc["removedDocumentId"], pdf_dup.id);
+    assert!(resolved_ipc.get("layoutConflict").is_none());
+    assert_eq!(resolved_ipc["resolvedPdfLayout"]["displayMode"], "two-page");
+    assert_eq!(
+        h.ok("get_pdf_layout", json!({ "documentId": pdf_a_id }))["displayMode"],
+        "two-page"
+    );
+    assert_eq!(
+        h.ok("list_documents", json!({})).as_array().unwrap().len(),
+        3
+    );
+    assert!(
+        h.ok("list_bookmarks", json!({}))
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["id"] == pdf_a_bm["id"])
+    );
+
     // Relink colliding with another independent document that holds records is rejected and names it.
     let protected_path = h.dir.path().join("protected-copy.md");
     std::fs::write(&protected_path, "edited notes v4").unwrap();

@@ -136,10 +136,11 @@ export function createTauriBackend(): StudyBackend {
       }),
     verifyDocumentSource: (documentId) =>
       invoke<DocumentSourceStatus>('verify_document_source', { documentId }),
-    relinkDocument: (documentId, confirmInPlace) =>
+    relinkDocument: (documentId, confirmInPlace, duplicateLayoutChoice) =>
       invoke<RelinkDocumentResult | null>('relink_document', {
         documentId,
         confirmInPlace: confirmInPlace ?? false,
+        duplicateLayoutChoice: duplicateLayoutChoice ?? null,
       }),
     getWorkspaceSession: () => invoke<WorkspaceSession>('get_workspace_session'),
     saveWorkspaceSession: (session) =>

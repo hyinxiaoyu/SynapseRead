@@ -89,12 +89,28 @@ export interface DocumentSourceStatus {
   fileSizeBytes: number | null;
 }
 
+export type DuplicatePdfLayoutChoice = 'keep-original' | 'keep-duplicate';
+
+export interface DuplicatePdfLayoutConflict {
+  duplicateDocumentId: string;
+  duplicateTitle: string;
+  originalLayout: PdfLayout;
+  duplicateLayout: PdfLayout;
+}
+
 export interface RelinkDocumentResult {
   document: StudyDocument;
   contentChanged: boolean;
   previousFileHash: string;
   /** Id of an empty duplicate document removed in the same transaction (#214). */
   removedDocumentId?: string | null;
+  /**
+   * Present when relinking paused without writing because a same-source
+   * unrecorded PDF duplicate holds a different layout (#214).
+   */
+  layoutConflict?: DuplicatePdfLayoutConflict | null;
+  /** Committed PDF layout when resolving a duplicate layout conflict (#214). */
+  resolvedPdfLayout?: PdfLayout | null;
 }
 
 /** A single dropped path that could not be opened (#130). */

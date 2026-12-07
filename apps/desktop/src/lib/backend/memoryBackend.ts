@@ -330,6 +330,8 @@ export function createMemoryBackendWithPreview({
   let readingPreferences: ReadingPreferences = { ...DEFAULT_READING_PREFERENCES };
   /** In save order: a save deletes and re-adds its entry, so the last is the latest. */
   const pdfLayouts = new Map<string, PdfLayout>();
+  /** Stashed picker target paths awaiting an explicit duplicate PDF layout choice (#214). */
+  const pendingRelinkPaths = new Map<string, string>();
   const sanitizePaneLayout = (layout?: WorkspacePaneLayout): WorkspacePaneLayout => {
     const source = layout ?? DEFAULT_WORKSPACE_PANE_LAYOUT;
     const clamp = (value: number | null, min: number) =>
@@ -487,31 +489,19 @@ export function createMemoryBackendWithPreview({
     a.rotation === b.rotation &&
     a.coverPageAlone === b.coverPageAlone;
 
-  const inheritedPdfLayout = (source: PdfLayout): PdfLayout => ({
-    ...DEFAULT_PDF_LAYOUT,
-    displayMode: source.displayMode,
-    zoomMode: source.zoomMode,
-    scale: source.scale,
-  });
-
-  const documentHasCustomPdfLayout = (duplicateId: string, existingId: string): boolean => {
-    const dupLayout = pdfLayouts.get(duplicateId);
-    if (!dupLayout) return false;
-    if (dupLayout.rotation !== 0 || dupLayout.coverPageAlone) return true;
-    if (pdfLayoutsEqual(dupLayout, DEFAULT_PDF_LAYOUT)) return false;
-    const existingLayout = pdfLayouts.get(existingId);
-    if (existingLayout && pdfLayoutsEqual(dupLayout, inheritedPdfLayout(existingLayout))) {
-      return false;
-    }
-    const entries = [...pdfLayouts.entries()];
-    const dupIndex = entries.findIndex(([id]) => id === duplicateId);
-    if (dupIndex > 0) {
-      const prevEntry = entries[dupIndex - 1];
-      if (prevEntry && pdfLayoutsEqual(dupLayout, inheritedPdfLayout(prevEntry[1]))) {
-        return false;
-      }
-    }
-    return true;
+  const differingDuplicatePdfLayouts = (
+    duplicate: StudyDocument,
+    existing: StudyDocument,
+  ): { originalLayout: PdfLayout; duplicateLayout: PdfLayout } | null => {
+    if (duplicate.format !== 'pdf' || existing.format !== 'pdf') return null;
+    const dupLayout = pdfLayouts.get(duplicate.id);
+    if (!dupLayout) return null;
+    const effectiveExisting = pdfLayouts.get(existing.id) ?? { ...DEFAULT_PDF_LAYOUT };
+    if (pdfLayoutsEqual(dupLayout, effectiveExisting)) return null;
+    return {
+      originalLayout: { ...effectiveExisting },
+      duplicateLayout: { ...dupLayout },
+    };
   };
 
   const isSameSourceUnrecordedDuplicate = (
@@ -522,13 +512,6 @@ export function createMemoryBackendWithPreview({
     duplicate.format === existing.format &&
     duplicate.filePath === existing.filePath &&
     !documentHasUserRecords(duplicate.id);
-
-  const isReplaceableSameSourceEmptyDuplicate = (
-    duplicate: StudyDocument,
-    existing: StudyDocument,
-  ): boolean =>
-    isSameSourceUnrecordedDuplicate(duplicate, existing) &&
-    !documentHasCustomPdfLayout(duplicate.id, existing.id);
 
   const registerDocument = async (path: string): Promise<StudyDocument> => {
     const { title, format } = parseExtensionFormat(path);
@@ -798,11 +781,13 @@ export function createMemoryBackendWithPreview({
       }
     },
 
-    async relinkDocument(documentId, confirmInPlace = false) {
+    async relinkDocument(documentId, confirmInPlace = false, duplicateLayoutChoice) {
       const existing = require(documents, documentId, 'document');
       let targetPath: string;
       if (confirmInPlace) {
         targetPath = existing.filePath;
+      } else if (duplicateLayoutChoice !== undefined && pendingRelinkPaths.has(documentId)) {
+        targetPath = pendingRelinkPaths.get(documentId)!;
       } else {
         const currentKeys = Object.keys(files);
         const picked = currentKeys[picks % currentKeys.length];
@@ -830,22 +815,49 @@ export function createMemoryBackendWithPreview({
         (doc) => doc.id !== documentId && doc.fileHash === newHash,
       );
       let removedDocumentId: string | null = null;
+      let resolvedPdfLayout: PdfLayout | null = null;
       if (collision) {
-        if (isReplaceableSameSourceEmptyDuplicate(collision, existing)) {
-          documents.delete(collision.id);
-          pdfLayouts.delete(collision.id);
-          removedDocumentId = collision.id;
-        } else {
-          const entryName = collision.displayTitle?.trim() || collision.title;
+        const entryName = collision.displayTitle?.trim() || collision.title;
+        if (!isSameSourceUnrecordedDuplicate(collision, existing)) {
           const sameSource = collision.filePath === existing.filePath;
           throw fail(
             'invalid_graph',
             sameSource
-              ? `that file is already registered as "${entryName}" in your library with its own highlights, bookmarks, cards, or reading settings`
+              ? `that file is already registered as "${entryName}" in your library with its own highlights, bookmarks, or cards`
               : `that file is already registered as "${entryName}" in your library`,
           );
         }
+        const differing = differingDuplicatePdfLayouts(collision, existing);
+        if (differing) {
+          if (duplicateLayoutChoice === undefined) {
+            if (!confirmInPlace) {
+              pendingRelinkPaths.set(documentId, targetPath);
+            }
+            return {
+              document: existing,
+              contentChanged: false,
+              previousFileHash: existing.fileHash,
+              layoutConflict: {
+                duplicateDocumentId: collision.id,
+                duplicateTitle: entryName,
+                originalLayout: differing.originalLayout,
+                duplicateLayout: differing.duplicateLayout,
+              },
+            };
+          }
+          const chosen =
+            duplicateLayoutChoice === 'keep-duplicate'
+              ? { ...differing.duplicateLayout }
+              : { ...differing.originalLayout };
+          pdfLayouts.delete(documentId);
+          pdfLayouts.set(documentId, chosen);
+          resolvedPdfLayout = { ...chosen };
+        }
+        documents.delete(collision.id);
+        pdfLayouts.delete(collision.id);
+        removedDocumentId = collision.id;
       }
+      pendingRelinkPaths.delete(documentId);
 
       const contentChanged = newHash !== existing.fileHash;
       const updated: StudyDocument = {
@@ -881,6 +893,7 @@ export function createMemoryBackendWithPreview({
         contentChanged,
         previousFileHash: existing.fileHash,
         ...(removedDocumentId !== null ? { removedDocumentId } : {}),
+        ...(resolvedPdfLayout !== null ? { resolvedPdfLayout } : {}),
       };
     },
 

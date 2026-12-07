@@ -8211,5 +8211,99 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
       listSpy.mockRestore();
       verifySpy.mockRestore();
     });
+
+    it('lets the user cancel or choose which PDF layout to keep when merging a legacy duplicate (#214)', async () => {
+      let paperBytes = new TextEncoder().encode('%PDF-1.4\npaper-v1');
+      let tempBytes = new TextEncoder().encode('%PDF-1.4\npaper-v2');
+      const pdfBackend = createMemoryBackend({
+        library: {
+          '/docs/paper.pdf': async () => paperBytes,
+          '/docs/other.pdf': new TextEncoder().encode('%PDF-1.4\nother'),
+          '/docs/temp.pdf': async () => tempBytes,
+        },
+      });
+      const pdfStore = createStudySyncStore(pdfBackend);
+      await pdfStore.getState().initialize();
+
+      await pdfStore.getState().openDocument(); // paper.pdf
+      const paperId = pdfStore.getState().activeDocumentId as string;
+      const paperOriginalHash = pdfStore
+        .getState()
+        .documents.find((d) => d.id === paperId)!.fileHash;
+      await pdfStore.getState().loadPdfLayout(paperId);
+      const bm = (await pdfStore.getState().addBookmark(
+        paperId,
+        {
+          format: 'pdf',
+          pageIndex: 0,
+          rects: [{ x: 0.1, y: 0.1, width: 0.2, height: 0.05 }],
+        },
+        'Page 1',
+        paperOriginalHash,
+      ))!;
+
+      await pdfStore.getState().openDocument(); // other.pdf
+      const otherId = pdfStore.getState().activeDocumentId as string;
+      await pdfStore.getState().savePdfLayout(otherId, {
+        displayMode: 'two-page',
+        zoomMode: 'fit-width',
+        scale: 1,
+        rotation: 0,
+        coverPageAlone: false,
+      });
+
+      // Seed same-source legacy duplicate holding v2 and inheriting two-page, then rotate `other.pdf`.
+      await pdfStore.getState().openDocument(); // temp.pdf
+      const dupId = pdfStore.getState().activeDocumentId as string;
+      paperBytes = new TextEncoder().encode('%PDF-1.4\npaper-v2');
+      await pdfStore.getState().openDocument(); // wraps to paper.pdf -> associates dupId with /docs/paper.pdf
+      await pdfStore.getState().loadPdfLayout(dupId);
+      expect(pdfStore.getState().pdfLayouts[dupId]?.displayMode).toBe('two-page');
+      await pdfStore.getState().savePdfLayout(otherId, {
+        displayMode: 'two-page',
+        zoomMode: 'fit-width',
+        scale: 1,
+        rotation: 90,
+        coverPageAlone: false,
+      });
+
+      // Reopen `/docs/paper.pdf`: selects bookmarked `paperId` on `changed`.
+      tempBytes = new TextEncoder().encode('%PDF-1.4\ntemp-other');
+      await pdfStore.getState().openDocument(); // other.pdf
+      await pdfStore.getState().openDocument(); // temp.pdf
+      await pdfStore.getState().openDocument(); // paper.pdf
+      expect(pdfStore.getState().activeDocumentId).toBe(paperId);
+      expect(pdfStore.getState().documentSourceStatuses[paperId]?.state).toBe('changed');
+
+      // 1) Initial relink pauses with `pendingRelinkLayoutConflicts[paperId]` and touches nothing.
+      const paused = await pdfStore.getState().relinkDocument(paperId, true);
+      expect(paused?.layoutConflict?.duplicateDocumentId).toBe(dupId);
+      expect(
+        pdfStore.getState().pendingRelinkLayoutConflicts[paperId]?.conflict.duplicateLayout
+          .displayMode,
+      ).toBe('two-page');
+      expect(pdfStore.getState().documentSourceStatuses[paperId]?.state).toBe('changed');
+      expect(pdfStore.getState().documents.some((d) => d.id === dupId)).toBe(true);
+
+      // 2) Cancel clears the pending prompt while leaving both documents and layouts untouched.
+      pdfStore.getState().cancelRelinkLayoutConflict(paperId);
+      expect(pdfStore.getState().pendingRelinkLayoutConflicts[paperId]).toBeUndefined();
+      expect(pdfStore.getState().documents.some((d) => d.id === dupId)).toBe(true);
+      expect(pdfStore.getState().pdfLayouts[paperId]?.displayMode).toBe('continuous');
+      expect(pdfStore.getState().pdfLayouts[dupId]?.displayMode).toBe('two-page');
+
+      // 3) Choosing `keep-duplicate` commits atomically, updates `paperId`'s layout to two-page,
+      //    removes `dupId` from store & tabs, and keeps `paperId`'s ID and bookmark.
+      const resolved = await pdfStore.getState().relinkDocument(paperId, true, 'keep-duplicate');
+      expect(resolved?.layoutConflict).toBeUndefined();
+      expect(resolved?.removedDocumentId).toBe(dupId);
+      expect(pdfStore.getState().pendingRelinkLayoutConflicts[paperId]).toBeUndefined();
+      expect(pdfStore.getState().documents.some((d) => d.id === dupId)).toBe(false);
+      expect(pdfStore.getState().openDocumentIds).not.toContain(dupId);
+      expect(pdfStore.getState().pdfLayouts[paperId]?.displayMode).toBe('two-page');
+      expect((await pdfBackend.getPdfLayout(paperId)).displayMode).toBe('two-page');
+      expect(pdfStore.getState().bookmarks.some((b) => b.id === bm.id)).toBe(true);
+      expect(pdfStore.getState().documentSourceStatuses[paperId]?.state).toBe('ok');
+    });
   });
 });
