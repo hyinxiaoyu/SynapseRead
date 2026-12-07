@@ -2470,6 +2470,66 @@ describe('ReaderPane tab commands', () => {
       }
     }
   });
+
+  it('dismisses the Recent documents menu on outside pointerdown, keeps inside clicks working, and restores focus on Escape (#229)', async () => {
+    await openDocuments(['alpha.txt', 'bravo.txt']);
+    const store = useStudySyncStore.getState;
+    const [alphaId] = store().openDocumentIds;
+    act(() => {
+      useStudySyncStore.setState((state) => ({
+        documents: state.documents.map((doc) => ({
+          ...doc,
+          lastOpenedAt: '2026-01-01T00:00:00Z',
+        })),
+      }));
+    });
+    render(<ReaderPane />);
+
+    const recentToggle = screen.getByTestId('recent-documents-toggle');
+    fireEvent.click(recentToggle);
+    const menu = screen.getByTestId('recent-documents-menu');
+    expect(menu).toBeInTheDocument();
+
+    // Pointer press inside the menu keeps it open so inner interactions (such as Remove from Recent) work.
+    const removeButtons = screen.getAllByTestId('recent-document-remove');
+    expect(removeButtons.length).toBe(2);
+    fireEvent.pointerDown(removeButtons[0]!);
+    expect(screen.getByTestId('recent-documents-menu')).toBeInTheDocument();
+    fireEvent.click(removeButtons[0]!);
+    await waitFor(() => expect(screen.getAllByTestId('recent-document-item')).toHaveLength(1));
+    expect(screen.getByTestId('recent-documents-menu')).toBeInTheDocument();
+
+    // Pressing Escape while focus is inside the menu closes it and restores focus to the Recent button.
+    const remainingItem = screen.getByTestId('recent-document-item');
+    remainingItem.focus();
+    expect(remainingItem).toHaveFocus();
+    press('Escape', 'Escape');
+    expect(screen.queryByTestId('recent-documents-menu')).not.toBeInTheDocument();
+    expect(recentToggle).toHaveFocus();
+
+    // Pointer press on the toggle itself while open does not prematurely dismiss before click toggles it closed.
+    fireEvent.click(recentToggle);
+    expect(screen.getByTestId('recent-documents-menu')).toBeInTheDocument();
+    fireEvent.pointerDown(recentToggle);
+    expect(screen.getByTestId('recent-documents-menu')).toBeInTheDocument();
+    fireEvent.click(recentToggle);
+    expect(screen.queryByTestId('recent-documents-menu')).not.toBeInTheDocument();
+
+    // Pointer press outside the menu (on the document viewer or another toolbar button) dismisses it.
+    fireEvent.click(recentToggle);
+    expect(screen.getByTestId('recent-documents-menu')).toBeInTheDocument();
+    const viewer = screen.getByTestId(`fake-viewer-${alphaId}`);
+    fireEvent.pointerDown(viewer);
+    expect(screen.queryByTestId('recent-documents-menu')).not.toBeInTheDocument();
+
+    fireEvent.click(recentToggle);
+    expect(screen.getByTestId('recent-documents-menu')).toBeInTheDocument();
+    const openButton = screen.getByRole('button', { name: 'Open' });
+    openButton.focus();
+    fireEvent.pointerDown(openButton);
+    expect(screen.queryByTestId('recent-documents-menu')).not.toBeInTheDocument();
+    expect(openButton).toHaveFocus();
+  });
 });
 
 describe('describeResumeLocation', () => {
