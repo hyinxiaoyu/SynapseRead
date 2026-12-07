@@ -24,7 +24,9 @@ use crate::domain::{
     SkippedBookmark, StudyNotebook, Viewport, WorkspacePaneLayout, WorkspaceSession,
     sanitize_import_title, sanitize_single_line, truncate_chars,
 };
-use crate::fs_reader::{HashedFile, UTF8_LABEL, hash_file, hash_file_with_fingerprint};
+use crate::fs_reader::{
+    FileVersionCheck, HashedFile, UTF8_LABEL, hash_file, hash_file_with_fingerprint,
+};
 use crate::library::{
     ManagedLibrary, PublishSharedLease, validate_extension, validate_file_hash,
     validated_extension_for_export,
@@ -520,31 +522,62 @@ impl Database {
     ) -> CoreResult<RelinkDocumentResult> {
         let existing = self.get_document(document_id)?;
         let hashed = hash_document_for_relink_with_fingerprint(existing.format, new_path)?;
-        self.relink_document_with_hashed_file_and_layout_resolution(
+        match self.relink_document_with_hashed_file(
             document_id,
             new_path,
             &hashed,
             duplicate_layout_resolution,
-        )
+            false,
+        )? {
+            RelinkCommitOutcome::Completed(result) => Ok(*result),
+            RelinkCommitOutcome::NeedsOffLockContentVerification => {
+                let reverified =
+                    hash_document_for_relink_with_fingerprint(existing.format, new_path)?;
+                if reverified != hashed {
+                    return Err(file_changed_during_confirm_error());
+                }
+                match self.relink_document_with_hashed_file(
+                    document_id,
+                    new_path,
+                    &hashed,
+                    duplicate_layout_resolution,
+                    true,
+                )? {
+                    RelinkCommitOutcome::Completed(result) => Ok(*result),
+                    RelinkCommitOutcome::PathChanged
+                    | RelinkCommitOutcome::NeedsOffLockContentVerification => {
+                        Err(file_changed_during_confirm_error())
+                    }
+                }
+            }
+            RelinkCommitOutcome::PathChanged => Err(file_changed_during_confirm_error()),
+        }
     }
 
     /// Commits a picker-selected document relink inside a transaction using a
-    /// [`HashedFile`] computed outside the database lock, verifying before any
-    /// write that `new_path` still points to the same file identity/version and
-    /// rechecking format compatibility and `file_hash` uniqueness (#214).
-    pub fn relink_document_with_hashed_file_and_layout_resolution(
+    /// [`HashedFile`] computed outside the database lock.
+    ///
+    /// Performs ONLY O(1) metadata checks inside the lock (never reads file
+    /// contents). When `content_reverified` is `false` and the file's `mtime`
+    /// falls inside the coarse filesystem timestamp window, returns
+    /// [`RelinkCommitOutcome::NeedsOffLockContentVerification`] with zero writes
+    /// so the caller can release the DB lock and verify contents off-lock (#214).
+    pub fn relink_document_with_hashed_file(
         &mut self,
         document_id: &str,
         new_path: &Path,
         hashed: &HashedFile,
         duplicate_layout_resolution: Option<&DuplicatePdfLayoutResolution>,
-    ) -> CoreResult<RelinkDocumentResult> {
+        content_reverified: bool,
+    ) -> CoreResult<RelinkCommitOutcome> {
         let _publish_lease = self.acquire_publish_shared_lock()?;
         ensure_existing_regular_file(new_path)?;
         let tx = self.conn.transaction()?;
         let existing = get_document_in_conn(&tx, document_id)?;
         let _format = validate_relink_format(existing.format, new_path)?;
-        verify_hashed_file_unchanged(new_path, hashed)?;
+        if !verify_hashed_file_metadata_in_lock(new_path, hashed, content_reverified)? {
+            return Ok(RelinkCommitOutcome::NeedsOffLockContentVerification);
+        }
         let result = relink_document_in_conn(
             &tx,
             document_id,
@@ -556,7 +589,7 @@ impl Database {
         if result.layout_conflict.is_none() {
             tx.commit()?;
         }
-        Ok(result)
+        Ok(RelinkCommitOutcome::Completed(Box::new(result)))
     }
 
     /// Confirms an in-place modification to a document's already-registered
@@ -581,40 +614,72 @@ impl Database {
         let existing = self.get_document(document_id)?;
         let path = PathBuf::from(&existing.file_path);
         let hashed = hash_file_with_fingerprint(&path)?;
-        self.confirm_relink_in_place_with_hashed_file_and_layout_resolution(
+        match self.confirm_relink_in_place_with_hashed_file(
             document_id,
             &path,
             &hashed,
             duplicate_layout_resolution,
-        )?
-        .ok_or_else(|| {
-            CoreError::InvalidGraph(
+            false,
+        )? {
+            RelinkCommitOutcome::Completed(result) => Ok(*result),
+            RelinkCommitOutcome::PathChanged => Err(CoreError::InvalidGraph(
                 "document path changed while confirming updated file".to_owned(),
-            )
-        })
+            )),
+            RelinkCommitOutcome::NeedsOffLockContentVerification => {
+                let reverified = hash_file_with_fingerprint(&path)?;
+                if reverified != hashed {
+                    return Err(file_changed_during_confirm_error());
+                }
+                match self.confirm_relink_in_place_with_hashed_file(
+                    document_id,
+                    &path,
+                    &hashed,
+                    duplicate_layout_resolution,
+                    true,
+                )? {
+                    RelinkCommitOutcome::Completed(result) => Ok(*result),
+                    RelinkCommitOutcome::PathChanged => Err(CoreError::InvalidGraph(
+                        "document path changed while confirming updated file".to_owned(),
+                    )),
+                    RelinkCommitOutcome::NeedsOffLockContentVerification => {
+                        Err(file_changed_during_confirm_error())
+                    }
+                }
+            }
+        }
     }
 
     /// Commits an in-place confirmation using a [`HashedFile`] computed outside
-    /// the database lock. Returns `Ok(None)` if `documents.file_path` changed
-    /// concurrently while hashing so the caller can retry against the updated
-    /// stored path; returns `Err(CoreError::InvalidGraph)` with zero writes if
-    /// the on-disk file at `expected_path` was replaced or modified after
-    /// hashing (#214, #227).
-    pub fn confirm_relink_in_place_with_hashed_file_and_layout_resolution(
+    /// the database lock.
+    ///
+    /// Performs ONLY O(1) metadata checks inside the lock (never reads file
+    /// contents):
+    /// - Returns [`RelinkCommitOutcome::PathChanged`] if `documents.file_path`
+    ///   changed concurrently while hashing so the caller can reload and retry.
+    /// - Returns [`RelinkCommitOutcome::NeedsOffLockContentVerification`] with
+    ///   zero writes when `content_reverified` is `false` and the file's
+    ///   `mtime` falls inside the coarse filesystem timestamp window so the
+    ///   caller can release the DB lock and re-read off-lock.
+    /// - Returns `Err(CoreError::InvalidGraph)` with zero writes if the on-disk
+    ///   file at `expected_path` was replaced or modified (#214, #227).
+    pub fn confirm_relink_in_place_with_hashed_file(
         &mut self,
         document_id: &str,
         expected_path: &Path,
         hashed: &HashedFile,
         duplicate_layout_resolution: Option<&DuplicatePdfLayoutResolution>,
-    ) -> CoreResult<Option<RelinkDocumentResult>> {
+        content_reverified: bool,
+    ) -> CoreResult<RelinkCommitOutcome> {
         let _publish_lease = self.acquire_publish_shared_lock()?;
         let tx = self.conn.transaction()?;
         let current = get_document_in_conn(&tx, document_id)?;
         if Path::new(&current.file_path) != expected_path {
-            return Ok(None);
+            return Ok(RelinkCommitOutcome::PathChanged);
         }
         ensure_existing_regular_file(expected_path)?;
-        verify_hashed_file_unchanged(expected_path, hashed)?;
+        if !verify_hashed_file_metadata_in_lock(expected_path, hashed, content_reverified)? {
+            return Ok(RelinkCommitOutcome::NeedsOffLockContentVerification);
+        }
         let result = relink_document_in_conn(
             &tx,
             document_id,
@@ -626,7 +691,7 @@ impl Database {
         if result.layout_conflict.is_none() {
             tx.commit()?;
         }
-        Ok(Some(result))
+        Ok(RelinkCommitOutcome::Completed(Box::new(result)))
     }
 
     // ---- LAN Sync Import / Export ----------------------------------------
@@ -2546,13 +2611,43 @@ pub fn hash_document_for_relink(
     hash_document_for_relink_with_fingerprint(expected_format, new_path).map(|hashed| hashed.hash)
 }
 
-fn verify_hashed_file_unchanged(path: &Path, hashed: &HashedFile) -> CoreResult<()> {
-    if !hashed.still_matches_path(path)? {
-        return Err(CoreError::InvalidGraph(
-            "the file changed on disk while confirming — please verify and try again".to_owned(),
-        ));
+/// Outcome of a lock-scoped relink commit attempt that uses an off-lock
+/// [`HashedFile`] and performs only O(1) metadata checks under the DB lock (#214).
+#[derive(Debug, Clone, PartialEq)]
+pub enum RelinkCommitOutcome {
+    /// Relink committed (or paused with a `layout_conflict` without writing).
+    Completed(Box<RelinkDocumentResult>),
+    /// Stored `documents.file_path` changed concurrently while hashing (in-place
+    /// confirmation only); caller should reload the path and re-hash.
+    PathChanged,
+    /// Metadata matched, but `mtime` falls inside the coarse filesystem
+    /// timestamp granularity window so metadata alone cannot rule out a
+    /// same-length in-place overwrite. Caller must release the DB lock, re-read
+    /// and verify file content off-lock, then retry with
+    /// `content_reverified = true`.
+    NeedsOffLockContentVerification,
+}
+
+fn file_changed_during_confirm_error() -> CoreError {
+    CoreError::InvalidGraph(
+        "the file changed on disk while confirming — please verify and try again".to_owned(),
+    )
+}
+
+/// Checks `path`'s current metadata against `hashed` using only a single `stat`
+/// (zero content reads). Returns `Ok(true)` if commit may proceed, `Ok(false)`
+/// if the caller must drop the DB lock and verify contents off-lock, or
+/// `Err(InvalidGraph)` if the file already changed.
+fn verify_hashed_file_metadata_in_lock(
+    path: &Path,
+    hashed: &HashedFile,
+    content_reverified: bool,
+) -> CoreResult<bool> {
+    match hashed.check_path_metadata(path) {
+        FileVersionCheck::Verified => Ok(true),
+        FileVersionCheck::NeedsOffLockContentCheck => Ok(content_reverified),
+        FileVersionCheck::Changed => Err(file_changed_during_confirm_error()),
     }
-    Ok(())
 }
 
 /// Checks whether `document`'s file on disk is present and matches its recorded
@@ -6700,37 +6795,58 @@ mod tests {
         .unwrap();
 
         assert!(matches!(
-            db.relink_document_with_hashed_file_and_layout_resolution(
+            db.relink_document_with_hashed_file(
                 &first.id,
                 &replacement_path,
                 &replacement_hashed,
-                None
+                None,
+                true,
             ),
             Err(CoreError::InvalidGraph(_))
         ));
         assert!(matches!(
-            db.relink_document_with_hashed_file_and_layout_resolution(
+            db.relink_document_with_hashed_file(
                 &first.id,
                 &wrong_format_path,
                 &replacement_hashed,
-                None
+                None,
+                true,
             ),
             Err(CoreError::UnsupportedFormat(_))
         ));
         // Original record remains untouched after failed relink commits.
         assert_eq!(db.get_document(&first.id).unwrap().file_hash, first_hash);
 
-        // Valid staged relink commits cleanly.
+        // Freshly written file with `content_reverified = false` requests an off-lock
+        // content verification without writing, then commits cleanly once reverified.
         let second_hashed =
             hash_document_for_relink_with_fingerprint(first.format, &second_path).unwrap();
-        let relinked = db
-            .relink_document_with_hashed_file_and_layout_resolution(
-                &first.id,
-                &second_path,
-                &second_hashed,
-                None,
-            )
+        let first_attempt = db
+            .relink_document_with_hashed_file(&first.id, &second_path, &second_hashed, None, false)
             .unwrap();
+        let relinked = match first_attempt {
+            RelinkCommitOutcome::Completed(result) => *result,
+            RelinkCommitOutcome::NeedsOffLockContentVerification => {
+                assert_eq!(db.get_document(&first.id).unwrap().file_hash, first_hash);
+                let reverified =
+                    hash_document_for_relink_with_fingerprint(first.format, &second_path).unwrap();
+                assert_eq!(reverified, second_hashed);
+                match db
+                    .relink_document_with_hashed_file(
+                        &first.id,
+                        &second_path,
+                        &second_hashed,
+                        None,
+                        true,
+                    )
+                    .unwrap()
+                {
+                    RelinkCommitOutcome::Completed(result) => *result,
+                    other => panic!("expected Completed after off-lock reverify, got {other:?}"),
+                }
+            }
+            other => panic!("unexpected relink outcome: {other:?}"),
+        };
         assert!(relinked.content_changed);
         assert_eq!(relinked.document.file_hash, second_hashed.hash);
         assert_eq!(relinked.document.title, "second");
@@ -9476,11 +9592,12 @@ mod tests {
         std::fs::rename(&replacement_tmp, &paper).unwrap();
 
         let atomic_err = db
-            .confirm_relink_in_place_with_hashed_file_and_layout_resolution(
+            .confirm_relink_in_place_with_hashed_file(
                 &original.id,
                 &paper,
                 &hashed_b_before_atomic,
                 Some(&resolution_b),
+                false,
             )
             .unwrap_err();
         assert!(
@@ -9501,24 +9618,31 @@ mod tests {
             Some(hash_c.as_str())
         );
 
-        // 2) Same-length in-place overwrite between off-lock hashing (B) and commit -> discard with zero writes.
+        // 2) Same-length in-place overwrite between off-lock hashing (B) and commit -> discard
+        //    with zero writes (either immediately via metadata change, or via off-lock re-read
+        //    when coarse filesystem ticks keep metadata equal).
         std::fs::write(&paper, bytes_b).unwrap();
         let hashed_b_before_inplace = hash_file_with_fingerprint(&paper).unwrap();
         assert_eq!(hashed_b_before_inplace.hash, hash_b);
         std::fs::write(&paper, bytes_c).unwrap();
 
-        let inplace_err = db
-            .confirm_relink_in_place_with_hashed_file_and_layout_resolution(
-                &original.id,
-                &paper,
-                &hashed_b_before_inplace,
-                Some(&resolution_b),
-            )
-            .unwrap_err();
-        assert!(
-            matches!(inplace_err, CoreError::InvalidGraph(_)),
-            "in-place overwrite after hashing must discard commit, got: {inplace_err:?}"
-        );
+        match db.confirm_relink_in_place_with_hashed_file(
+            &original.id,
+            &paper,
+            &hashed_b_before_inplace,
+            Some(&resolution_b),
+            false,
+        ) {
+            Err(CoreError::InvalidGraph(_)) => {}
+            Ok(RelinkCommitOutcome::NeedsOffLockContentVerification) => {
+                // Coarse clock tick left metadata equal: off-lock second read catches the overwrite!
+                let reverified = hash_file_with_fingerprint(&paper).unwrap();
+                assert_ne!(reverified, hashed_b_before_inplace);
+            }
+            other => {
+                panic!("in-place overwrite after hashing must never commit, got: {other:?}")
+            }
+        }
         assert_eq!(db.get_document(&original.id).unwrap().file_hash, hash_a);
         assert_eq!(
             db.get_pdf_layout(&original.id).unwrap(),
@@ -9533,21 +9657,29 @@ mod tests {
             Some(hash_c.as_str())
         );
 
-        // 3) Picker relink path (`relink_document_with_hashed_file_and_layout_resolution`) also
-        //    discards when the target file is atomically replaced or overwritten after hashing.
+        // 3) Picker relink path (`relink_document_with_hashed_file`) also discards when the
+        //    target file is overwritten after hashing.
         std::fs::write(&paper, bytes_b).unwrap();
         let hashed_b_picker =
             hash_document_for_relink_with_fingerprint(original.format, &paper).unwrap();
         std::fs::write(&paper, bytes_c).unwrap();
-        let picker_err = db
-            .relink_document_with_hashed_file_and_layout_resolution(
-                &original.id,
-                &paper,
-                &hashed_b_picker,
-                Some(&resolution_b),
-            )
-            .unwrap_err();
-        assert!(matches!(picker_err, CoreError::InvalidGraph(_)));
+        match db.relink_document_with_hashed_file(
+            &original.id,
+            &paper,
+            &hashed_b_picker,
+            Some(&resolution_b),
+            false,
+        ) {
+            Err(CoreError::InvalidGraph(_)) => {}
+            Ok(RelinkCommitOutcome::NeedsOffLockContentVerification) => {
+                let reverified =
+                    hash_document_for_relink_with_fingerprint(original.format, &paper).unwrap();
+                assert_ne!(reverified, hashed_b_picker);
+            }
+            other => {
+                panic!("picker overwrite after hashing must never commit, got: {other:?}")
+            }
+        }
         assert_eq!(db.get_document(&original.id).unwrap().file_hash, hash_a);
         assert!(db.get_document("dup-b").is_ok());
         assert_eq!(db.get_pdf_layout("dup-b").unwrap(), layout_b);

@@ -578,8 +578,26 @@ fn read_full<R: Read>(reader: &mut R, buffer: &mut [u8]) -> CoreResult<usize> {
 
 /// SHA-256 of a file's content as lowercase hex; read incrementally so hashing
 /// a large document does not load it into memory.
+/// Window within which a filesystem's coarse `mtime` granularity may fail to
+/// distinguish an in-place same-length overwrite from the hashed version.
 const RACY_TIMESTAMP_WINDOW: Duration = Duration::from_secs(2);
-const RACY_REHASH_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Result of checking `path`'s current file identity and version metadata
+/// against a previously computed [`HashedFile`], performing only an O(1)
+/// `stat` and never reading file contents (#214).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileVersionCheck {
+    /// Device/inode, size, and timestamps match and are outside the coarse
+    /// filesystem timestamp granularity window.
+    Verified,
+    /// Metadata matches, but `modified` falls inside the coarse filesystem
+    /// timestamp granularity window so metadata alone cannot rule out a
+    /// same-length in-place overwrite within the same clock tick. The caller
+    /// must release any database lock before re-reading content.
+    NeedsOffLockContentCheck,
+    /// The file was replaced, removed, resized, or its timestamps changed.
+    Changed,
+}
 
 /// Identity and version metadata captured from the exact file handle that was
 /// hashed, used to verify before a database commit that the path still points
@@ -653,31 +671,19 @@ pub struct HashedFile {
 }
 
 impl HashedFile {
-    /// Returns `true` only if `path` still refers to the exact file identity and
-    /// version that produced this digest.
-    ///
-    /// Fast path: compares device/inode/size/timestamps with a single `stat`.
-    /// Racy-window guard: when the file's mtime falls inside the coarse
-    /// filesystem timestamp window (2s) and size <= 16 MiB, also verifies bytes
-    /// so a same-length in-place overwrite within the same kernel clock tick
-    /// cannot slip past metadata equality.
-    pub fn still_matches_path(&self, path: &Path) -> CoreResult<bool> {
-        let current = match FileFingerprint::from_path(path) {
-            Ok(fp) => fp,
-            Err(_) => return Ok(false),
+    /// Checks `path`'s current metadata against this hashed version using only
+    /// a single `stat` syscall — never reading file contents (#214).
+    pub fn check_path_metadata(&self, path: &Path) -> FileVersionCheck {
+        let Ok(current) = FileFingerprint::from_path(path) else {
+            return FileVersionCheck::Changed;
         };
         if current != self.fingerprint {
-            return Ok(false);
+            return FileVersionCheck::Changed;
         }
-        if current.len <= RACY_REHASH_MAX_BYTES && current.is_within_racy_window(SystemTime::now())
-        {
-            let rehashed = match hash_file_with_fingerprint(path) {
-                Ok(hashed) => hashed,
-                Err(_) => return Ok(false),
-            };
-            return Ok(rehashed.hash == self.hash && rehashed.fingerprint == self.fingerprint);
+        if current.is_within_racy_window(SystemTime::now()) {
+            return FileVersionCheck::NeedsOffLockContentCheck;
         }
-        Ok(true)
+        FileVersionCheck::Verified
     }
 }
 

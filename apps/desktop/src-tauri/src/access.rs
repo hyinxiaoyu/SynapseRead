@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use synapse_core::CoreResult;
 use synapse_core::db::{
-    canonicalize_if_symlink, hash_document_for_registration,
+    RelinkCommitOutcome, canonicalize_if_symlink, hash_document_for_registration,
     hash_document_for_relink_with_fingerprint,
 };
 use synapse_core::domain::{
@@ -113,11 +113,12 @@ pub fn relink_and_grant_with_layout_resolution<R: Runtime>(
     path: &Path,
     duplicate_layout_resolution: Option<&DuplicatePdfLayoutResolution>,
 ) -> IpcResult<RelinkDocumentResult> {
-    relink_and_grant_with_hasher_and_layout_resolution(
+    relink_and_grant_with_hashers_and_layout_resolution(
         app,
         document_id,
         path,
         duplicate_layout_resolution,
+        hash_document_for_relink_with_fingerprint,
         hash_document_for_relink_with_fingerprint,
     )
 }
@@ -133,38 +134,103 @@ where
     R: Runtime,
     F: FnOnce(DocumentFormat, &Path) -> CoreResult<HashedFile>,
 {
-    relink_and_grant_with_hasher_and_layout_resolution(app, document_id, path, None, hasher)
+    relink_and_grant_with_hashers_and_layout_resolution(
+        app,
+        document_id,
+        path,
+        None,
+        hasher,
+        hash_document_for_relink_with_fingerprint,
+    )
 }
 
-fn relink_and_grant_with_hasher_and_layout_resolution<R, F>(
+#[cfg(test)]
+pub(crate) fn relink_and_grant_with_hashers<R, F1, F2>(
     app: &impl Manager<R>,
     document_id: &str,
     path: &Path,
     duplicate_layout_resolution: Option<&DuplicatePdfLayoutResolution>,
-    hasher: F,
+    hash_initial: F1,
+    hash_reverify: F2,
 ) -> IpcResult<RelinkDocumentResult>
 where
     R: Runtime,
-    F: FnOnce(DocumentFormat, &Path) -> CoreResult<HashedFile>,
+    F1: FnOnce(DocumentFormat, &Path) -> CoreResult<HashedFile>,
+    F2: FnMut(DocumentFormat, &Path) -> CoreResult<HashedFile>,
+{
+    relink_and_grant_with_hashers_and_layout_resolution(
+        app,
+        document_id,
+        path,
+        duplicate_layout_resolution,
+        hash_initial,
+        hash_reverify,
+    )
+}
+
+fn relink_and_grant_with_hashers_and_layout_resolution<R, F1, F2>(
+    app: &impl Manager<R>,
+    document_id: &str,
+    path: &Path,
+    duplicate_layout_resolution: Option<&DuplicatePdfLayoutResolution>,
+    hash_initial: F1,
+    mut hash_reverify: F2,
+) -> IpcResult<RelinkDocumentResult>
+where
+    R: Runtime,
+    F1: FnOnce(DocumentFormat, &Path) -> CoreResult<HashedFile>,
+    F2: FnMut(DocumentFormat, &Path) -> CoreResult<HashedFile>,
 {
     let existing = app
         .state::<AppState>()
         .database()?
         .get_document(document_id)?;
-    let hashed = hasher(existing.format, path)?;
-    let result = app
-        .state::<AppState>()
-        .database()?
-        .relink_document_with_hashed_file_and_layout_resolution(
-            document_id,
-            path,
-            &hashed,
-            duplicate_layout_resolution,
-        )?;
-    if result.layout_conflict.is_none() {
-        grant_documents(app, std::slice::from_ref(&result.document))?;
+    let hashed = hash_initial(existing.format, path)?;
+    let mut content_reverified = false;
+    for _ in 0..2 {
+        let outcome = app
+            .state::<AppState>()
+            .database()?
+            .relink_document_with_hashed_file(
+                document_id,
+                path,
+                &hashed,
+                duplicate_layout_resolution,
+                content_reverified,
+            )?;
+        match outcome {
+            RelinkCommitOutcome::Completed(result) => {
+                let result = *result;
+                if result.layout_conflict.is_none() {
+                    grant_documents(app, std::slice::from_ref(&result.document))?;
+                }
+                return Ok(result);
+            }
+            RelinkCommitOutcome::NeedsOffLockContentVerification => {
+                // DB lock is released here: perform the second content read strictly off-lock (#214).
+                let reverified = hash_reverify(existing.format, path)?;
+                if reverified != hashed {
+                    return Err(synapse_core::CoreError::InvalidGraph(
+                        "the file changed on disk while confirming — please verify and try again"
+                            .to_owned(),
+                    )
+                    .into());
+                }
+                content_reverified = true;
+            }
+            RelinkCommitOutcome::PathChanged => {
+                return Err(synapse_core::CoreError::InvalidGraph(
+                    "the file changed on disk while confirming — please verify and try again"
+                        .to_owned(),
+                )
+                .into());
+            }
+        }
     }
-    Ok(result)
+    Err(synapse_core::CoreError::InvalidGraph(
+        "the file changed on disk while confirming — please verify and try again".to_owned(),
+    )
+    .into())
 }
 
 /// Confirms an in-place modification to a document's already-registered source
@@ -176,23 +242,46 @@ pub fn confirm_relink_in_place_and_grant<R: Runtime>(
     document_id: &str,
     duplicate_layout_resolution: Option<&DuplicatePdfLayoutResolution>,
 ) -> IpcResult<RelinkDocumentResult> {
-    confirm_relink_in_place_and_grant_with_hasher(
+    confirm_relink_in_place_and_grant_with_hashers(
         app,
         document_id,
         duplicate_layout_resolution,
         hash_file_with_fingerprint,
+        hash_file_with_fingerprint,
     )
 }
 
+#[cfg(test)]
 pub(crate) fn confirm_relink_in_place_and_grant_with_hasher<R, F>(
     app: &impl Manager<R>,
     document_id: &str,
     duplicate_layout_resolution: Option<&DuplicatePdfLayoutResolution>,
-    mut hasher: F,
+    hasher: F,
 ) -> IpcResult<RelinkDocumentResult>
 where
     R: Runtime,
     F: FnMut(&Path) -> CoreResult<HashedFile>,
+{
+    confirm_relink_in_place_and_grant_with_hashers(
+        app,
+        document_id,
+        duplicate_layout_resolution,
+        hasher,
+        hash_file_with_fingerprint,
+    )
+}
+
+pub(crate) fn confirm_relink_in_place_and_grant_with_hashers<R, F1, F2>(
+    app: &impl Manager<R>,
+    document_id: &str,
+    duplicate_layout_resolution: Option<&DuplicatePdfLayoutResolution>,
+    mut hash_initial: F1,
+    mut hash_reverify: F2,
+) -> IpcResult<RelinkDocumentResult>
+where
+    R: Runtime,
+    F1: FnMut(&Path) -> CoreResult<HashedFile>,
+    F2: FnMut(&Path) -> CoreResult<HashedFile>,
 {
     const MAX_CONFIRM_ATTEMPTS: usize = 8;
 
@@ -202,21 +291,41 @@ where
             .database()?
             .get_document(document_id)?;
         let path = PathBuf::from(&snapshot.file_path);
-        let hashed = hasher(&path)?;
-        if let Some(result) = app
-            .state::<AppState>()
-            .database()?
-            .confirm_relink_in_place_with_hashed_file_and_layout_resolution(
-                document_id,
-                &path,
-                &hashed,
-                duplicate_layout_resolution,
-            )?
-        {
-            if result.layout_conflict.is_none() {
-                grant_documents(app, std::slice::from_ref(&result.document))?;
+        let hashed = hash_initial(&path)?;
+        let mut content_reverified = false;
+        for _ in 0..2 {
+            let outcome = app
+                .state::<AppState>()
+                .database()?
+                .confirm_relink_in_place_with_hashed_file(
+                    document_id,
+                    &path,
+                    &hashed,
+                    duplicate_layout_resolution,
+                    content_reverified,
+                )?;
+            match outcome {
+                RelinkCommitOutcome::Completed(result) => {
+                    let result = *result;
+                    if result.layout_conflict.is_none() {
+                        grant_documents(app, std::slice::from_ref(&result.document))?;
+                    }
+                    return Ok(result);
+                }
+                RelinkCommitOutcome::PathChanged => break,
+                RelinkCommitOutcome::NeedsOffLockContentVerification => {
+                    // DB lock is released here: perform the second content read strictly off-lock (#214).
+                    let reverified = hash_reverify(&path)?;
+                    if reverified != hashed {
+                        return Err(synapse_core::CoreError::InvalidGraph(
+                            "the file changed on disk while confirming — please verify and try again"
+                                .to_owned(),
+                        )
+                        .into());
+                    }
+                    content_reverified = true;
+                }
             }
-            return Ok(result);
         }
     }
 

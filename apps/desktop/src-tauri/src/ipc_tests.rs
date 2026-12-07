@@ -2111,6 +2111,279 @@ fn database_commands_complete_while_file_hashing_is_in_progress() {
     }
 }
 
+/// Issue #214: when confirming or relinking a freshly modified file (within the
+/// coarse filesystem timestamp window), the second content verification read
+/// must run strictly OUTSIDE the global `AppState` database lock so unrelated
+/// database commands (cursor updates, bookmarks, reads) never block on file I/O.
+#[test]
+fn database_commands_complete_during_second_off_lock_reverify_read() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use synapse_core::db::hash_document_for_relink_with_fingerprint;
+    use synapse_core::fs_reader::hash_file_with_fingerprint;
+
+    let h = Harness::new();
+    let timeout = Duration::from_secs(5);
+    let doc = h.register("paper.txt", "initial version");
+    let doc_id = doc["id"].as_str().unwrap().to_owned();
+    let doc_path = h.dir.path().join("paper.txt");
+
+    // 1) In-place confirmation (`confirm_relink_in_place_and_grant_with_hashers`):
+    //    overwrite `paper.txt` right now (inside the 2s racy window), let the 1st
+    //    hash return immediately, and pause ONLY the 2nd off-lock verification read.
+    std::fs::write(&doc_path, "updated in place").unwrap();
+    {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let app = h.app.handle().clone();
+        let id = doc_id.clone();
+
+        let worker = std::thread::spawn(move || {
+            crate::access::confirm_relink_in_place_and_grant_with_hashers(
+                &app,
+                &id,
+                None,
+                hash_file_with_fingerprint,
+                |p| {
+                    entered_tx.send(()).unwrap();
+                    release_rx
+                        .recv_timeout(timeout)
+                        .expect("main thread should finish DB commands and release 2nd read");
+                    hash_file_with_fingerprint(p)
+                },
+            )
+        });
+
+        entered_rx
+            .recv_timeout(timeout)
+            .expect("freshly modified file must trigger the off-lock 2nd read");
+
+        // Unrelated DB commands MUST complete while the 2nd content read is paused.
+        h.ok(
+            "update_document_cursor",
+            json!({
+                "documentId": doc_id,
+                "anchor": { "format": "txt", "startByteOffset": 0, "endByteOffset": 4, "lineIndex": 0 },
+                "progress": 0.4,
+            }),
+        );
+        let bm = h.ok(
+            "create_bookmark",
+            json!({
+                "input": {
+                    "documentId": doc_id,
+                    "anchor": { "format": "txt", "startByteOffset": 0, "endByteOffset": 4, "lineIndex": 0 },
+                    "label": "Created during 2nd read",
+                }
+            }),
+        );
+        assert_eq!(bm["label"], "Created during 2nd read");
+
+        release_tx.send(()).unwrap();
+        let confirmed = worker
+            .join()
+            .expect("confirm worker should not panic")
+            .expect("in-place confirmation should succeed after off-lock 2nd read");
+        assert!(confirmed.content_changed);
+    }
+
+    // 2) Picker relink (`relink_and_grant_with_hashers`): freshly written replacement
+    //    file pauses ONLY on the 2nd off-lock verification read while DB commands run.
+    let picked_path = h.dir.path().join("picked-fresh.txt");
+    std::fs::write(&picked_path, "fresh picker target").unwrap();
+    {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let app = h.app.handle().clone();
+        let id = doc_id.clone();
+        let path = picked_path.clone();
+
+        let worker = std::thread::spawn(move || {
+            crate::access::relink_and_grant_with_hashers(
+                &app,
+                &id,
+                &path,
+                None,
+                hash_document_for_relink_with_fingerprint,
+                |format, p| {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv_timeout(timeout).expect(
+                        "main thread should finish DB commands and release picker 2nd read",
+                    );
+                    hash_document_for_relink_with_fingerprint(format, p)
+                },
+            )
+        });
+
+        entered_rx
+            .recv_timeout(timeout)
+            .expect("freshly written picker target must trigger the off-lock 2nd read");
+
+        // Unrelated DB commands MUST complete without waiting on the 2nd content read.
+        let docs = h.ok("list_documents", json!({}));
+        assert_eq!(docs.as_array().unwrap().len(), 1);
+        h.ok(
+            "update_document_cursor",
+            json!({
+                "documentId": doc_id,
+                "anchor": { "format": "txt", "startByteOffset": 0, "endByteOffset": 4, "lineIndex": 0 },
+                "progress": 0.6,
+            }),
+        );
+
+        release_tx.send(()).unwrap();
+        let relinked = worker
+            .join()
+            .expect("picker relink worker should not panic")
+            .expect("picker relink should succeed after off-lock 2nd read");
+        assert!(relinked.content_changed);
+        assert_eq!(relinked.document.title, "picked-fresh");
+        assert!(h.asset_allowed(&picked_path));
+    }
+
+    // 3) Same-length in-place overwrite injected while the 2nd off-lock read is paused
+    //    must discard the confirmation with zero writes (preserving original hash,
+    //    duplicate record, and both saved PDF layouts).
+    let pdf_path = h.dir.path().join("race-pdf.pdf");
+    let bytes_a = b"%PDF-1.4\npdf-ver-a";
+    let bytes_b = b"%PDF-1.4\npdf-ver-b";
+    let bytes_c = b"%PDF-1.4\npdf-ver-c";
+    assert_eq!(bytes_b.len(), bytes_c.len());
+    std::fs::write(&pdf_path, bytes_a).unwrap();
+    let pdf_orig = register_and_grant(h.app.handle(), &pdf_path).unwrap();
+    h.ok(
+        "create_bookmark",
+        json!({
+            "input": {
+                "documentId": pdf_orig.id,
+                "anchor": {
+                    "format": "pdf",
+                    "pageIndex": 0,
+                    "rects": [{ "x": 0.1, "y": 0.1, "width": 0.2, "height": 0.05 }]
+                },
+                "label": "Orig PDF",
+            }
+        }),
+    );
+    h.ok(
+        "save_pdf_layout",
+        json!({
+            "documentId": pdf_orig.id,
+            "layout": {
+                "displayMode": "continuous",
+                "zoomMode": "fit-width",
+                "scale": 1.0,
+                "rotation": 0,
+                "coverPageAlone": false
+            }
+        }),
+    );
+    let staged_b = h.dir.path().join("staged-race-b.pdf");
+    std::fs::write(&staged_b, bytes_b).unwrap();
+    let pdf_dup_b = register_and_grant(h.app.handle(), &staged_b).unwrap();
+    std::fs::rename(&staged_b, &pdf_path).unwrap();
+    let moved_dup_b = register_and_grant(h.app.handle(), &pdf_path).unwrap();
+    assert_eq!(moved_dup_b.id, pdf_dup_b.id);
+    h.ok(
+        "save_pdf_layout",
+        json!({
+            "documentId": pdf_dup_b.id,
+            "layout": {
+                "displayMode": "two-page",
+                "zoomMode": "fit-width",
+                "scale": 1.0,
+                "rotation": 90,
+                "coverPageAlone": false
+            }
+        }),
+    );
+
+    let paused = h.ok(
+        "relink_document",
+        json!({ "documentId": pdf_orig.id, "confirmInPlace": true }),
+    );
+    let conflict = &paused["layoutConflict"];
+    let resolution: synapse_core::domain::DuplicatePdfLayoutResolution =
+        serde_json::from_value(json!({
+            "choice": "keep-duplicate",
+            "originalFileHash": conflict["originalFileHash"],
+            "targetFileHash": conflict["targetFileHash"],
+            "duplicateDocumentId": conflict["duplicateDocumentId"],
+            "originalLayout": conflict["originalLayout"],
+            "duplicateLayout": conflict["duplicateLayout"],
+        }))
+        .unwrap();
+
+    {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let app = h.app.handle().clone();
+        let orig_id = pdf_orig.id.clone();
+        let res = resolution.clone();
+
+        let worker = std::thread::spawn(move || {
+            crate::access::confirm_relink_in_place_and_grant_with_hashers(
+                &app,
+                &orig_id,
+                Some(&res),
+                hash_file_with_fingerprint,
+                |p| {
+                    entered_tx.send(()).unwrap();
+                    release_rx
+                        .recv_timeout(timeout)
+                        .expect("main thread should overwrite file and release 2nd read");
+                    hash_file_with_fingerprint(p)
+                },
+            )
+        });
+
+        entered_rx
+            .recv_timeout(timeout)
+            .expect("2nd off-lock read should start");
+        // Inject same-length in-place overwrite while 2nd read is paused (off-lock!).
+        std::fs::write(&pdf_path, bytes_c).unwrap();
+        release_tx.send(()).unwrap();
+
+        let err = worker
+            .join()
+            .expect("race worker should not panic")
+            .expect_err("same-length overwrite during 2nd read must discard confirmation");
+        assert_eq!(serde_json::to_value(err).unwrap()["code"], "invalid_graph");
+    }
+
+    // Zero writes: original hash, both PDF records, and both saved layouts remain untouched.
+    let docs_after = h.ok("list_documents", json!({}));
+    let orig_after = docs_after
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == pdf_orig.id)
+        .unwrap();
+    assert_eq!(orig_after["fileHash"], pdf_orig.file_hash);
+    assert!(
+        docs_after
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["id"] == pdf_dup_b.id)
+    );
+    assert_eq!(
+        h.ok("get_pdf_layout", json!({ "documentId": pdf_orig.id }))["displayMode"],
+        "continuous"
+    );
+    assert_eq!(
+        h.ok("get_pdf_layout", json!({ "documentId": pdf_dup_b.id }))["rotation"],
+        90
+    );
+    assert_eq!(
+        h.ok(
+            "verify_document_source",
+            json!({ "documentId": pdf_orig.id })
+        )["state"],
+        "changed"
+    );
+}
+
 /// If a document is relinked while `verify_document_source` is hashing the old
 /// file outside `Mutex<Database>`, verification must detect the changed record
 /// and retry against the relinked file instead of returning a stale `Changed`.
