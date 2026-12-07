@@ -29,6 +29,7 @@ import {
   type DocumentContentReader,
   type DocumentSourceStatus,
   type DroppedDocumentError,
+  type DuplicatePdfLayoutChoice,
   type DuplicatePdfLayoutConflict,
   type DuplicatePdfLayoutResolution,
   INITIAL_LAN_SHARE_SNAPSHOT,
@@ -188,6 +189,8 @@ export interface PendingRelinkLayoutConflict {
   confirmInPlace: boolean;
   /** True when a prior confirmation saw a stale file, duplicate, or layout and was refreshed (#214). */
   refreshedAfterChange?: boolean;
+  /** Set while a layout confirmation request for this conflict is in flight (#214). */
+  submittingChoice?: DuplicatePdfLayoutChoice;
 }
 
 export interface StudySyncState {
@@ -204,6 +207,8 @@ export interface StudySyncState {
   documentSourceStatuses: Record<string, DocumentSourceStatus>;
   /** Pending duplicate PDF layout choices awaiting explicit user selection on relink (#214). */
   pendingRelinkLayoutConflicts: Record<string, PendingRelinkLayoutConflict>;
+  /** Documents with a `relinkDocument` request currently in flight (#214). */
+  relinkingDocumentIds: Record<string, boolean>;
   relinkedNonceByDocumentId: Record<string, number>;
   /**
    * Reader-reported anchor verification results per document after a
@@ -1356,6 +1361,37 @@ export function createStudySyncStore(backend: StudyBackend) {
       return status;
     };
 
+    /**
+     * Re-verifies a document's on-disk source without clearing the current
+     * store `error` banner (used after a discarded relink/confirmation so the
+     * recovery view reflects the file's latest state, #214).
+     */
+    const reverifyDocumentSourceSilently = async (documentId: string): Promise<void> => {
+      if (removedDocumentIds.has(documentId)) return;
+      if (!get().documents.some((doc) => doc.id === documentId)) return;
+      const lockEpoch = getDocumentLockEpoch(documentId);
+      const verifySeq = nextSourceVerifySeq(documentId);
+      try {
+        const status = await backend.verifyDocumentSource(documentId);
+        if (
+          removedDocumentIds.has(documentId) ||
+          isDocumentLocked(documentId) ||
+          getDocumentLockEpoch(documentId) !== lockEpoch ||
+          sourceVerifySeqs.get(documentId) !== verifySeq
+        ) {
+          return;
+        }
+        set((state) => ({
+          documentSourceStatuses: {
+            ...state.documentSourceStatuses,
+            [documentId]: status,
+          },
+        }));
+      } catch {
+        // Keep the original relink error surfaced; ignore follow-up verify failure.
+      }
+    };
+
     let dropFeedbackNonce = 0;
     let nextHtmlDropBatchSeq = 0;
     let latestAppliedHtmlDropSeq = 0;
@@ -1900,6 +1936,7 @@ export function createStudySyncStore(backend: StudyBackend) {
       documents: [],
       documentSourceStatuses: {},
       pendingRelinkLayoutConflicts: {},
+      relinkingDocumentIds: {},
       relinkedNonceByDocumentId: {},
       anchorVerificationByDocumentId: {},
       openDocumentIds: [],
@@ -2184,8 +2221,10 @@ export function createStudySyncStore(backend: StudyBackend) {
       },
 
       cancelRelinkLayoutConflict(documentId) {
+        if (get().relinkingDocumentIds[documentId]) return;
         set((state) => {
-          if (!(documentId in state.pendingRelinkLayoutConflicts)) return state;
+          const pending = state.pendingRelinkLayoutConflicts[documentId];
+          if (!pending || pending.submittingChoice !== undefined) return state;
           const next = { ...state.pendingRelinkLayoutConflicts };
           delete next[documentId];
           return { pendingRelinkLayoutConflicts: next };
@@ -2194,8 +2233,30 @@ export function createStudySyncStore(backend: StudyBackend) {
 
       async relinkDocument(documentId, confirmInPlace = false, duplicateLayoutResolution) {
         if (!get().documents.some((doc) => doc.id === documentId)) return null;
+        if (get().relinkingDocumentIds[documentId]) return null;
+        set((state) => {
+          const pending = state.pendingRelinkLayoutConflicts[documentId];
+          return {
+            relinkingDocumentIds: {
+              ...state.relinkingDocumentIds,
+              [documentId]: true,
+            },
+            ...(duplicateLayoutResolution !== undefined && pending
+              ? {
+                  pendingRelinkLayoutConflicts: {
+                    ...state.pendingRelinkLayoutConflicts,
+                    [documentId]: {
+                      ...pending,
+                      submittingChoice: duplicateLayoutResolution.choice,
+                    },
+                  },
+                }
+              : {}),
+          };
+        });
         const op = beginRecentOp(documentId);
         let relinked: RelinkDocumentResult | null = null;
+        let relinkFailed = false;
         try {
           await guarded(async () => {
             let result: RelinkDocumentResult | null;
@@ -2209,14 +2270,13 @@ export function createStudySyncStore(backend: StudyBackend) {
                       duplicateLayoutResolution,
                     );
             } catch (err) {
-              if (duplicateLayoutResolution !== undefined) {
-                set((state) => {
-                  if (!(documentId in state.pendingRelinkLayoutConflicts)) return state;
-                  const next = { ...state.pendingRelinkLayoutConflicts };
-                  delete next[documentId];
-                  return { pendingRelinkLayoutConflicts: next };
-                });
-              }
+              relinkFailed = true;
+              set((state) => {
+                if (!(documentId in state.pendingRelinkLayoutConflicts)) return state;
+                const next = { ...state.pendingRelinkLayoutConflicts };
+                delete next[documentId];
+                return { pendingRelinkLayoutConflicts: next };
+              });
               throw err;
             }
             if (!result) return;
@@ -2358,7 +2418,35 @@ export function createStudySyncStore(backend: StudyBackend) {
             if (sessionChanged) persistSession();
           });
         } finally {
+          set((state) => {
+            const hasBusy = documentId in state.relinkingDocumentIds;
+            const pending = state.pendingRelinkLayoutConflicts[documentId];
+            const hasSubmitting = pending?.submittingChoice !== undefined;
+            if (!hasBusy && !hasSubmitting) return state;
+            const nextRelinking = { ...state.relinkingDocumentIds };
+            delete nextRelinking[documentId];
+            if (hasSubmitting && pending) {
+              const restPending: PendingRelinkLayoutConflict = {
+                conflict: pending.conflict,
+                confirmInPlace: pending.confirmInPlace,
+                ...(pending.refreshedAfterChange !== undefined
+                  ? { refreshedAfterChange: pending.refreshedAfterChange }
+                  : {}),
+              };
+              return {
+                relinkingDocumentIds: nextRelinking,
+                pendingRelinkLayoutConflicts: {
+                  ...state.pendingRelinkLayoutConflicts,
+                  [documentId]: restPending,
+                },
+              };
+            }
+            return { relinkingDocumentIds: nextRelinking };
+          });
           await op.finish();
+        }
+        if (relinkFailed) {
+          await reverifyDocumentSourceSilently(documentId);
         }
         return relinked;
       },

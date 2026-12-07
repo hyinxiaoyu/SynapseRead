@@ -9,13 +9,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use synapse_core::CoreResult;
 use synapse_core::db::{
-    canonicalize_if_symlink, hash_document_for_registration, hash_document_for_relink,
+    canonicalize_if_symlink, hash_document_for_registration,
+    hash_document_for_relink_with_fingerprint,
 };
 use synapse_core::domain::{
     Document, DocumentFormat, DroppedDocumentError, DroppedDocumentsPayload,
     DuplicatePdfLayoutResolution, RelinkDocumentResult,
 };
-use synapse_core::fs_reader::hash_file;
+use synapse_core::fs_reader::{HashedFile, hash_file_with_fingerprint};
 use tauri::{Manager, Runtime};
 
 use crate::error::{IpcError, IpcResult};
@@ -117,7 +118,7 @@ pub fn relink_and_grant_with_layout_resolution<R: Runtime>(
         document_id,
         path,
         duplicate_layout_resolution,
-        hash_document_for_relink,
+        hash_document_for_relink_with_fingerprint,
     )
 }
 
@@ -130,7 +131,7 @@ pub(crate) fn relink_and_grant_with_hasher<R, F>(
 ) -> IpcResult<RelinkDocumentResult>
 where
     R: Runtime,
-    F: FnOnce(DocumentFormat, &Path) -> CoreResult<String>,
+    F: FnOnce(DocumentFormat, &Path) -> CoreResult<HashedFile>,
 {
     relink_and_grant_with_hasher_and_layout_resolution(app, document_id, path, None, hasher)
 }
@@ -144,20 +145,20 @@ fn relink_and_grant_with_hasher_and_layout_resolution<R, F>(
 ) -> IpcResult<RelinkDocumentResult>
 where
     R: Runtime,
-    F: FnOnce(DocumentFormat, &Path) -> CoreResult<String>,
+    F: FnOnce(DocumentFormat, &Path) -> CoreResult<HashedFile>,
 {
     let existing = app
         .state::<AppState>()
         .database()?
         .get_document(document_id)?;
-    let new_hash = hasher(existing.format, path)?;
+    let hashed = hasher(existing.format, path)?;
     let result = app
         .state::<AppState>()
         .database()?
-        .relink_document_with_hash_and_layout_resolution(
+        .relink_document_with_hashed_file_and_layout_resolution(
             document_id,
             path,
-            &new_hash,
+            &hashed,
             duplicate_layout_resolution,
         )?;
     if result.layout_conflict.is_none() {
@@ -167,8 +168,9 @@ where
 }
 
 /// Confirms an in-place modification to a document's already-registered source
-/// file outside the database lock, rechecking the stored path at commit and
-/// granting asset-protocol access (#227).
+/// file outside the database lock, rechecking both the stored path and the
+/// hashed file's identity/version before commit, then granting asset-protocol
+/// access (#214, #227).
 pub fn confirm_relink_in_place_and_grant<R: Runtime>(
     app: &impl Manager<R>,
     document_id: &str,
@@ -178,7 +180,7 @@ pub fn confirm_relink_in_place_and_grant<R: Runtime>(
         app,
         document_id,
         duplicate_layout_resolution,
-        hash_file,
+        hash_file_with_fingerprint,
     )
 }
 
@@ -190,7 +192,7 @@ pub(crate) fn confirm_relink_in_place_and_grant_with_hasher<R, F>(
 ) -> IpcResult<RelinkDocumentResult>
 where
     R: Runtime,
-    F: FnMut(&Path) -> CoreResult<String>,
+    F: FnMut(&Path) -> CoreResult<HashedFile>,
 {
     const MAX_CONFIRM_ATTEMPTS: usize = 8;
 
@@ -200,14 +202,14 @@ where
             .database()?
             .get_document(document_id)?;
         let path = PathBuf::from(&snapshot.file_path);
-        let new_hash = hasher(&path)?;
+        let hashed = hasher(&path)?;
         if let Some(result) = app
             .state::<AppState>()
             .database()?
-            .confirm_relink_in_place_with_hash_and_layout_resolution(
+            .confirm_relink_in_place_with_hashed_file_and_layout_resolution(
                 document_id,
                 &path,
-                &new_hash,
+                &hashed,
                 duplicate_layout_resolution,
             )?
         {

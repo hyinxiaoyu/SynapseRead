@@ -24,7 +24,7 @@ use crate::domain::{
     SkippedBookmark, StudyNotebook, Viewport, WorkspacePaneLayout, WorkspaceSession,
     sanitize_import_title, sanitize_single_line, truncate_chars,
 };
-use crate::fs_reader::{UTF8_LABEL, hash_file};
+use crate::fs_reader::{HashedFile, UTF8_LABEL, hash_file, hash_file_with_fingerprint};
 use crate::library::{
     ManagedLibrary, PublishSharedLease, validate_extension, validate_file_hash,
     validated_extension_for_export,
@@ -519,54 +519,37 @@ impl Database {
         duplicate_layout_resolution: Option<&DuplicatePdfLayoutResolution>,
     ) -> CoreResult<RelinkDocumentResult> {
         let existing = self.get_document(document_id)?;
-        let new_hash = hash_document_for_relink(existing.format, new_path)?;
-        let _publish_lease = self.acquire_publish_shared_lock()?;
-        ensure_existing_regular_file(new_path)?;
-        let tx = self.conn.transaction()?;
-        let result = relink_document_in_conn(
-            &tx,
+        let hashed = hash_document_for_relink_with_fingerprint(existing.format, new_path)?;
+        self.relink_document_with_hashed_file_and_layout_resolution(
             document_id,
             new_path,
-            &new_hash,
-            false,
+            &hashed,
             duplicate_layout_resolution,
-        )?;
-        if result.layout_conflict.is_none() {
-            tx.commit()?;
-        }
-        Ok(result)
+        )
     }
 
     /// Commits a picker-selected document relink inside a transaction using a
-    /// `new_hash` computed outside the database lock, rechecking the existing
-    /// document, format compatibility, file existence, and `file_hash`
-    /// uniqueness under the coordination lock before writing.
-    pub fn relink_document_with_hash(
+    /// [`HashedFile`] computed outside the database lock, verifying before any
+    /// write that `new_path` still points to the same file identity/version and
+    /// rechecking format compatibility and `file_hash` uniqueness (#214).
+    pub fn relink_document_with_hashed_file_and_layout_resolution(
         &mut self,
         document_id: &str,
         new_path: &Path,
-        new_hash: &str,
-    ) -> CoreResult<RelinkDocumentResult> {
-        self.relink_document_with_hash_and_layout_resolution(document_id, new_path, new_hash, None)
-    }
-
-    /// Same as [`Self::relink_document_with_hash`], with an optional snapshot-bound
-    /// layout resolution for merging a same-source unrecorded PDF duplicate (#214).
-    pub fn relink_document_with_hash_and_layout_resolution(
-        &mut self,
-        document_id: &str,
-        new_path: &Path,
-        new_hash: &str,
+        hashed: &HashedFile,
         duplicate_layout_resolution: Option<&DuplicatePdfLayoutResolution>,
     ) -> CoreResult<RelinkDocumentResult> {
         let _publish_lease = self.acquire_publish_shared_lock()?;
         ensure_existing_regular_file(new_path)?;
         let tx = self.conn.transaction()?;
+        let existing = get_document_in_conn(&tx, document_id)?;
+        let _format = validate_relink_format(existing.format, new_path)?;
+        verify_hashed_file_unchanged(new_path, hashed)?;
         let result = relink_document_in_conn(
             &tx,
             document_id,
             new_path,
-            new_hash,
+            &hashed.hash,
             false,
             duplicate_layout_resolution,
         )?;
@@ -597,56 +580,31 @@ impl Database {
     ) -> CoreResult<RelinkDocumentResult> {
         let existing = self.get_document(document_id)?;
         let path = PathBuf::from(&existing.file_path);
-        let new_hash = hash_file(&path)?;
-        let _publish_lease = self.acquire_publish_shared_lock()?;
-        ensure_existing_regular_file(&path)?;
-        let tx = self.conn.transaction()?;
-        let current = get_document_in_conn(&tx, document_id)?;
-        if current.file_path != existing.file_path {
-            return Err(CoreError::InvalidGraph(
-                "document path changed while confirming updated file".to_owned(),
-            ));
-        }
-        let result = relink_document_in_conn(
-            &tx,
+        let hashed = hash_file_with_fingerprint(&path)?;
+        self.confirm_relink_in_place_with_hashed_file_and_layout_resolution(
             document_id,
             &path,
-            &new_hash,
-            true,
+            &hashed,
             duplicate_layout_resolution,
-        )?;
-        if result.layout_conflict.is_none() {
-            tx.commit()?;
-        }
-        Ok(result)
+        )?
+        .ok_or_else(|| {
+            CoreError::InvalidGraph(
+                "document path changed while confirming updated file".to_owned(),
+            )
+        })
     }
 
-    /// Commits an in-place confirmation using a `new_hash` computed outside the
-    /// database lock. Returns `Ok(None)` if `documents.file_path` changed
+    /// Commits an in-place confirmation using a [`HashedFile`] computed outside
+    /// the database lock. Returns `Ok(None)` if `documents.file_path` changed
     /// concurrently while hashing so the caller can retry against the updated
-    /// source path (#227).
-    pub fn confirm_relink_in_place_with_hash(
+    /// stored path; returns `Err(CoreError::InvalidGraph)` with zero writes if
+    /// the on-disk file at `expected_path` was replaced or modified after
+    /// hashing (#214, #227).
+    pub fn confirm_relink_in_place_with_hashed_file_and_layout_resolution(
         &mut self,
         document_id: &str,
         expected_path: &Path,
-        new_hash: &str,
-    ) -> CoreResult<Option<RelinkDocumentResult>> {
-        self.confirm_relink_in_place_with_hash_and_layout_resolution(
-            document_id,
-            expected_path,
-            new_hash,
-            None,
-        )
-    }
-
-    /// Same as [`Self::confirm_relink_in_place_with_hash`], with an optional
-    /// snapshot-bound layout resolution for merging a same-source unrecorded PDF
-    /// duplicate (#214).
-    pub fn confirm_relink_in_place_with_hash_and_layout_resolution(
-        &mut self,
-        document_id: &str,
-        expected_path: &Path,
-        new_hash: &str,
+        hashed: &HashedFile,
         duplicate_layout_resolution: Option<&DuplicatePdfLayoutResolution>,
     ) -> CoreResult<Option<RelinkDocumentResult>> {
         let _publish_lease = self.acquire_publish_shared_lock()?;
@@ -656,11 +614,12 @@ impl Database {
             return Ok(None);
         }
         ensure_existing_regular_file(expected_path)?;
+        verify_hashed_file_unchanged(expected_path, hashed)?;
         let result = relink_document_in_conn(
             &tx,
             document_id,
             expected_path,
-            new_hash,
+            &hashed.hash,
             true,
             duplicate_layout_resolution,
         )?;
@@ -2567,14 +2526,33 @@ pub fn hash_document_for_registration(path: &Path) -> CoreResult<String> {
 }
 
 /// Validates that `new_path` matches `expected_format` and hashes its bytes
+/// alongside its file identity/version fingerprint without touching the
+/// database, so callers can run file I/O outside any database lock (#214).
+pub fn hash_document_for_relink_with_fingerprint(
+    expected_format: DocumentFormat,
+    new_path: &Path,
+) -> CoreResult<HashedFile> {
+    validate_relink_format(expected_format, new_path)?;
+    hash_file_with_fingerprint(new_path)
+}
+
+/// Validates that `new_path` matches `expected_format` and hashes its bytes
 /// without touching the database, so callers can run file I/O outside any
 /// database lock.
 pub fn hash_document_for_relink(
     expected_format: DocumentFormat,
     new_path: &Path,
 ) -> CoreResult<String> {
-    validate_relink_format(expected_format, new_path)?;
-    hash_file(new_path)
+    hash_document_for_relink_with_fingerprint(expected_format, new_path).map(|hashed| hashed.hash)
+}
+
+fn verify_hashed_file_unchanged(path: &Path, hashed: &HashedFile) -> CoreResult<()> {
+    if !hashed.still_matches_path(path)? {
+        return Err(CoreError::InvalidGraph(
+            "the file changed on disk while confirming — please verify and try again".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Checks whether `document`'s file on disk is present and matches its recorded
@@ -6706,11 +6684,12 @@ mod tests {
             .unwrap();
         assert_eq!(first.file_hash, first_hash);
 
-        // Compute hash for `replacement_path` outside the DB, then simulate another
+        // Compute hash + fingerprint for `replacement_path` outside the DB, then simulate another
         // registration winning the race with the same content (and its own record) before commit.
-        let replacement_hash = hash_document_for_relink(first.format, &replacement_path).unwrap();
+        let replacement_hashed =
+            hash_document_for_relink_with_fingerprint(first.format, &replacement_path).unwrap();
         let raced = db
-            .register_document_with_hash(&replacement_path, &replacement_hash)
+            .register_document_with_hash(&replacement_path, &replacement_hashed.hash)
             .unwrap();
         db.create_bookmark(&CreateBookmarkInput {
             document_id: raced.id.clone(),
@@ -6721,23 +6700,39 @@ mod tests {
         .unwrap();
 
         assert!(matches!(
-            db.relink_document_with_hash(&first.id, &replacement_path, &replacement_hash),
+            db.relink_document_with_hashed_file_and_layout_resolution(
+                &first.id,
+                &replacement_path,
+                &replacement_hashed,
+                None
+            ),
             Err(CoreError::InvalidGraph(_))
         ));
         assert!(matches!(
-            db.relink_document_with_hash(&first.id, &wrong_format_path, "anyhash"),
+            db.relink_document_with_hashed_file_and_layout_resolution(
+                &first.id,
+                &wrong_format_path,
+                &replacement_hashed,
+                None
+            ),
             Err(CoreError::UnsupportedFormat(_))
         ));
         // Original record remains untouched after failed relink commits.
         assert_eq!(db.get_document(&first.id).unwrap().file_hash, first_hash);
 
         // Valid staged relink commits cleanly.
-        let second_hash = hash_document_for_relink(first.format, &second_path).unwrap();
+        let second_hashed =
+            hash_document_for_relink_with_fingerprint(first.format, &second_path).unwrap();
         let relinked = db
-            .relink_document_with_hash(&first.id, &second_path, &second_hash)
+            .relink_document_with_hashed_file_and_layout_resolution(
+                &first.id,
+                &second_path,
+                &second_hashed,
+                None,
+            )
             .unwrap();
         assert!(relinked.content_changed);
-        assert_eq!(relinked.document.file_hash, second_hash);
+        assert_eq!(relinked.document.file_hash, second_hashed.hash);
         assert_eq!(relinked.document.title, "second");
 
         // Lock-free file verification matches the committed record.
@@ -6745,7 +6740,7 @@ mod tests {
         assert_eq!(verified.state, DocumentSourceState::Ok);
         assert_eq!(
             verified.current_file_hash.as_deref(),
-            Some(second_hash.as_str())
+            Some(second_hashed.hash.as_str())
         );
     }
 
@@ -9396,6 +9391,166 @@ mod tests {
         assert_eq!(db.get_pdf_layout(&original.id).unwrap(), layout_c_v2);
         assert!(db.get_document("dup-c").is_err());
         assert!(db.get_document("dup-b").is_ok());
+        assert!(
+            db.list_bookmarks()
+                .unwrap()
+                .iter()
+                .any(|b| b.id == bookmark.id)
+        );
+    }
+
+    /// Issue #214: if the source file is atomically replaced or overwritten in
+    /// place between off-lock hashing and the SQLite commit transaction,
+    /// confirmation must be discarded with zero writes — keeping the original
+    /// hash, both document rows, and both saved PDF layouts completely intact.
+    #[test]
+    fn confirm_relink_discards_when_source_atomically_replaced_or_overwritten_after_hashing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("replace-race.sqlite3");
+        let mut db = Database::open(&db_path).unwrap();
+
+        let paper = dir.path().join("paper.pdf");
+        let bytes_a = b"%PDF-1.4\nversion-a";
+        let bytes_b = b"%PDF-1.4\nversion-b";
+        let bytes_c = b"%PDF-1.4\nversion-c"; // Exact same byte length as B.
+        assert_eq!(bytes_b.len(), bytes_c.len());
+
+        std::fs::write(&paper, bytes_a).unwrap();
+        let original = db.register_document(&paper).unwrap();
+        db.save_pdf_layout(&original.id, &PdfLayout::default())
+            .unwrap();
+        let hash_a = original.file_hash.clone();
+        let bookmark = db
+            .create_bookmark(&CreateBookmarkInput {
+                document_id: original.id.clone(),
+                anchor: AnchorLocation::Pdf {
+                    page_index: 0,
+                    rects: vec![NormalizedRect {
+                        x: 0.1,
+                        y: 0.1,
+                        width: 0.2,
+                        height: 0.05,
+                    }],
+                    page_spans: None,
+                },
+                label: Some("Keep me".to_owned()),
+                expected_file_hash: None,
+            })
+            .unwrap();
+
+        std::fs::write(&paper, bytes_b).unwrap();
+        let hash_b = hash_file(&paper).unwrap();
+        let layout_b = PdfLayout {
+            display_mode: PdfDisplayMode::TwoPage,
+            rotation: 90,
+            ..PdfLayout::default()
+        };
+        db.conn
+            .execute(
+                "INSERT INTO documents (id, title, file_path, file_hash, format, encoding)
+                 VALUES ('dup-b', 'paper', ?1, ?2, 'pdf', 'utf-8')",
+                params![paper.to_string_lossy(), hash_b],
+            )
+            .unwrap();
+        db.save_pdf_layout("dup-b", &layout_b).unwrap();
+
+        let paused_b = db.confirm_relink_in_place(&original.id).unwrap();
+        let conflict_b = paused_b
+            .layout_conflict
+            .expect("must pause with B's layout conflict");
+        let resolution_b = DuplicatePdfLayoutResolution {
+            choice: DuplicatePdfLayoutChoice::KeepDuplicate,
+            original_file_hash: conflict_b.original_file_hash.clone(),
+            target_file_hash: conflict_b.target_file_hash.clone(),
+            duplicate_document_id: conflict_b.duplicate_document_id.clone(),
+            original_layout: conflict_b.original_layout.clone(),
+            duplicate_layout: conflict_b.duplicate_layout.clone(),
+        };
+
+        // 1) Atomic replacement between off-lock hashing (B) and commit -> discard with zero writes.
+        let hashed_b_before_atomic = hash_file_with_fingerprint(&paper).unwrap();
+        assert_eq!(hashed_b_before_atomic.hash, hash_b);
+        let replacement_tmp = dir.path().join("paper-c.tmp.pdf");
+        std::fs::write(&replacement_tmp, bytes_c).unwrap();
+        let hash_c = hash_file(&replacement_tmp).unwrap();
+        std::fs::rename(&replacement_tmp, &paper).unwrap();
+
+        let atomic_err = db
+            .confirm_relink_in_place_with_hashed_file_and_layout_resolution(
+                &original.id,
+                &paper,
+                &hashed_b_before_atomic,
+                Some(&resolution_b),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(atomic_err, CoreError::InvalidGraph(_)),
+            "atomic replacement after hashing must discard commit, got: {atomic_err:?}"
+        );
+        assert_eq!(db.get_document(&original.id).unwrap().file_hash, hash_a);
+        assert_eq!(
+            db.get_pdf_layout(&original.id).unwrap(),
+            PdfLayout::default()
+        );
+        assert!(db.get_document("dup-b").is_ok());
+        assert_eq!(db.get_pdf_layout("dup-b").unwrap(), layout_b);
+        let verified_after_atomic = db.verify_document_source(&original.id).unwrap();
+        assert_eq!(verified_after_atomic.state, DocumentSourceState::Changed);
+        assert_eq!(
+            verified_after_atomic.current_file_hash.as_deref(),
+            Some(hash_c.as_str())
+        );
+
+        // 2) Same-length in-place overwrite between off-lock hashing (B) and commit -> discard with zero writes.
+        std::fs::write(&paper, bytes_b).unwrap();
+        let hashed_b_before_inplace = hash_file_with_fingerprint(&paper).unwrap();
+        assert_eq!(hashed_b_before_inplace.hash, hash_b);
+        std::fs::write(&paper, bytes_c).unwrap();
+
+        let inplace_err = db
+            .confirm_relink_in_place_with_hashed_file_and_layout_resolution(
+                &original.id,
+                &paper,
+                &hashed_b_before_inplace,
+                Some(&resolution_b),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(inplace_err, CoreError::InvalidGraph(_)),
+            "in-place overwrite after hashing must discard commit, got: {inplace_err:?}"
+        );
+        assert_eq!(db.get_document(&original.id).unwrap().file_hash, hash_a);
+        assert_eq!(
+            db.get_pdf_layout(&original.id).unwrap(),
+            PdfLayout::default()
+        );
+        assert!(db.get_document("dup-b").is_ok());
+        assert_eq!(db.get_pdf_layout("dup-b").unwrap(), layout_b);
+        let verified_after_inplace = db.verify_document_source(&original.id).unwrap();
+        assert_eq!(verified_after_inplace.state, DocumentSourceState::Changed);
+        assert_eq!(
+            verified_after_inplace.current_file_hash.as_deref(),
+            Some(hash_c.as_str())
+        );
+
+        // 3) Picker relink path (`relink_document_with_hashed_file_and_layout_resolution`) also
+        //    discards when the target file is atomically replaced or overwritten after hashing.
+        std::fs::write(&paper, bytes_b).unwrap();
+        let hashed_b_picker =
+            hash_document_for_relink_with_fingerprint(original.format, &paper).unwrap();
+        std::fs::write(&paper, bytes_c).unwrap();
+        let picker_err = db
+            .relink_document_with_hashed_file_and_layout_resolution(
+                &original.id,
+                &paper,
+                &hashed_b_picker,
+                Some(&resolution_b),
+            )
+            .unwrap_err();
+        assert!(matches!(picker_err, CoreError::InvalidGraph(_)));
+        assert_eq!(db.get_document(&original.id).unwrap().file_hash, hash_a);
+        assert!(db.get_document("dup-b").is_ok());
+        assert_eq!(db.get_pdf_layout("dup-b").unwrap(), layout_b);
         assert!(
             db.list_bookmarks()
                 .unwrap()

@@ -2254,6 +2254,222 @@ describe('ReaderPane tab commands', () => {
       }
     }
   });
+
+  it('disables confirm and cancel controls while a layout conflict confirmation is in flight and blocks duplicate submits (#214)', async () => {
+    const { createMemoryBackend } = await import('@/lib/backend/memoryBackend');
+    const { createStudySyncStore } = await import('@/stores/useStudySyncStore');
+
+    const originalLayout = {
+      displayMode: 'continuous' as const,
+      zoomMode: 'fit-width' as const,
+      scale: 1,
+      rotation: 0 as const,
+      coverPageAlone: false,
+    };
+    const duplicateLayout = {
+      displayMode: 'two-page' as const,
+      zoomMode: 'fit-width' as const,
+      scale: 1,
+      rotation: 90 as const,
+      coverPageAlone: false,
+    };
+
+    const setupConflict = async () => {
+      const bytesV1 = new TextEncoder().encode('%PDF-1.4\npaper-v1');
+      const bytesV2 = new TextEncoder().encode('%PDF-1.4\npaper-v2');
+      let paperBytes = bytesV1;
+      let seedBytes = bytesV2;
+      const customBackend = createMemoryBackend({
+        library: {
+          '/docs/paper.pdf': () => Promise.resolve(paperBytes),
+          '/docs/seed.pdf': () => Promise.resolve(seedBytes),
+        },
+      });
+      const customStore = createStudySyncStore(customBackend);
+      await customStore.getState().initialize();
+      await customStore.getState().openDocument(); // paper.pdf (v1)
+      const paperId = customStore.getState().activeDocumentId as string;
+      await customStore.getState().savePdfLayout(paperId, originalLayout);
+      await customStore.getState().addBookmark(
+        paperId,
+        {
+          format: 'pdf',
+          pageIndex: 0,
+          rects: [{ x: 0.1, y: 0.1, width: 0.2, height: 0.05 }],
+        },
+        'Page 1',
+      );
+      await customStore.getState().openDocument(); // seed.pdf (v2)
+      const dupId = customStore.getState().activeDocumentId as string;
+      paperBytes = bytesV2;
+      await customStore.getState().openDocument(); // paper.pdf -> dupId
+      await customStore.getState().savePdfLayout(dupId, duplicateLayout);
+      seedBytes = new TextEncoder().encode('%PDF-1.4\nseed-other');
+      await customStore.getState().openDocument(); // seed.pdf
+      await customStore.getState().openDocument(); // paper.pdf
+      expect(customStore.getState().activeDocumentId).toBe(paperId);
+      expect(customStore.getState().documentSourceStatuses[paperId]?.state).toBe('changed');
+      return { customBackend, customStore, paperId, dupId };
+    };
+
+    const bindStore = (customStore: typeof useStudySyncStore) => {
+      useStudySyncStore.setState(customStore.getState(), true);
+      return customStore.subscribe((next) => {
+        useStudySyncStore.setState(next, true);
+      });
+    };
+
+    // 1) Pre-submit Cancel leaves both documents and layouts intact; in-flight submit
+    //    disables all three buttons and ignores cancel / duplicate submit until resolved.
+    {
+      const { customBackend, customStore, paperId, dupId } = await setupConflict();
+      const unsub = bindStore(customStore);
+      const view = render(<ReaderPane />);
+      try {
+        fireEvent.click(screen.getByTestId('confirm-changed-file-button'));
+        await waitFor(() =>
+          expect(screen.getByTestId('relink-layout-conflict-dialog')).toBeInTheDocument(),
+        );
+
+        // Cancel before submitting keeps both records and both layouts intact.
+        fireEvent.click(screen.getByTestId('relink-cancel-layout-choice'));
+        await waitFor(() =>
+          expect(screen.queryByTestId('relink-layout-conflict-dialog')).not.toBeInTheDocument(),
+        );
+        expect((await customBackend.listDocuments()).map((d) => d.id)).toEqual(
+          expect.arrayContaining([paperId, dupId]),
+        );
+        expect(await customBackend.getPdfLayout(paperId)).toEqual(originalLayout);
+        expect(await customBackend.getPdfLayout(dupId)).toEqual(duplicateLayout);
+
+        // Re-open conflict dialog, then defer the real backend resolution call.
+        fireEvent.click(screen.getByTestId('confirm-changed-file-button'));
+        await waitFor(() =>
+          expect(screen.getByTestId('relink-keep-duplicate-layout')).toBeInTheDocument(),
+        );
+
+        const origRelink = customBackend.relinkDocument.bind(customBackend);
+        let releaseConfirm!: () => void;
+        const confirmGate = new Promise<void>((resolve) => {
+          releaseConfirm = resolve;
+        });
+        const relinkSpy = vi
+          .spyOn(customBackend, 'relinkDocument')
+          .mockImplementationOnce(async (id, confirmInPlace, resolution) => {
+            await confirmGate;
+            return origRelink(id, confirmInPlace, resolution);
+          });
+
+        fireEvent.click(screen.getByTestId('relink-keep-duplicate-layout'));
+
+        await waitFor(() =>
+          expect(screen.getByTestId('relink-layout-conflict-dialog')).toHaveAttribute(
+            'aria-busy',
+            'true',
+          ),
+        );
+        expect(screen.getByTestId('relink-layout-conflict-busy')).toBeInTheDocument();
+        const keepOrigBtn = screen.getByTestId('relink-keep-original-layout');
+        const keepDupBtn = screen.getByTestId('relink-keep-duplicate-layout');
+        const cancelBtn = screen.getByTestId('relink-cancel-layout-choice');
+        expect(keepOrigBtn).toBeDisabled();
+        expect(keepDupBtn).toBeDisabled();
+        expect(cancelBtn).toBeDisabled();
+
+        // Attempting Cancel or duplicate confirmation (both via UI clicks and store actions)
+        // while the request is in flight must not dismiss the dialog or send a second request.
+        fireEvent.click(cancelBtn);
+        fireEvent.click(keepOrigBtn);
+        fireEvent.click(keepDupBtn);
+        customStore.getState().cancelRelinkLayoutConflict(paperId);
+        const dupCall = await customStore.getState().relinkDocument(paperId, true);
+        expect(dupCall).toBeNull();
+        expect(relinkSpy).toHaveBeenCalledTimes(1);
+        expect(screen.getByTestId('relink-layout-conflict-dialog')).toBeInTheDocument();
+
+        // Release the in-flight request -> commits cleanly and enters reader.
+        releaseConfirm();
+        await waitFor(() =>
+          expect(screen.queryByTestId('source-recovery-dialog')).not.toBeInTheDocument(),
+        );
+        expect(await customBackend.getPdfLayout(paperId)).toEqual(duplicateLayout);
+        expect((await customBackend.listDocuments()).some((d) => d.id === dupId)).toBe(false);
+        expect(customStore.getState().relinkingDocumentIds[paperId]).toBeUndefined();
+      } finally {
+        view.unmount();
+        unsub();
+      }
+    }
+
+    // 2) When a delayed confirmation returns a refreshed conflict or fails, controls re-enable
+    //    and a failure re-verifies the source without deleting the duplicate.
+    {
+      const { customBackend, customStore, paperId, dupId } = await setupConflict();
+      const unsub = bindStore(customStore);
+      const view = render(<ReaderPane />);
+      try {
+        fireEvent.click(screen.getByTestId('confirm-changed-file-button'));
+        await waitFor(() =>
+          expect(screen.getByTestId('relink-keep-duplicate-layout')).toBeInTheDocument(),
+        );
+
+        // Mutate `dupId` so the delayed submit returns an updated conflict -> controls re-enable.
+        const origRelink = customBackend.relinkDocument.bind(customBackend);
+        let releaseRefresh!: () => void;
+        const refreshGate = new Promise<void>((resolve) => {
+          releaseRefresh = resolve;
+        });
+        vi.spyOn(customBackend, 'relinkDocument').mockImplementationOnce(
+          async (id, confirmInPlace, resolution) => {
+            await refreshGate;
+            return origRelink(id, confirmInPlace, resolution);
+          },
+        );
+        await customBackend.savePdfLayout(dupId, { ...duplicateLayout, rotation: 180 });
+        fireEvent.click(screen.getByTestId('relink-keep-duplicate-layout'));
+        await waitFor(() =>
+          expect(screen.getByTestId('relink-cancel-layout-choice')).toBeDisabled(),
+        );
+        releaseRefresh();
+        await waitFor(() =>
+          expect(screen.getByTestId('relink-layout-conflict-refreshed')).toBeInTheDocument(),
+        );
+        expect(screen.getByTestId('relink-keep-original-layout')).toBeEnabled();
+        expect(screen.getByTestId('relink-keep-duplicate-layout')).toBeEnabled();
+        expect(screen.getByTestId('relink-cancel-layout-choice')).toBeEnabled();
+
+        // Now reject the next confirmation (simulating file replaced after hashing):
+        // controls recover, source is re-verified, and both docs & layouts stay intact.
+        let releaseFail!: () => void;
+        const failGate = new Promise<void>((resolve) => {
+          releaseFail = resolve;
+        });
+        const verifySpy = vi.spyOn(customBackend, 'verifyDocumentSource');
+        vi.spyOn(customBackend, 'relinkDocument').mockImplementationOnce(async () => {
+          await failGate;
+          throw new Error(
+            'the file changed on disk while confirming — please verify and try again',
+          );
+        });
+        fireEvent.click(screen.getByTestId('relink-keep-duplicate-layout'));
+        await waitFor(() =>
+          expect(screen.getByTestId('relink-cancel-layout-choice')).toBeDisabled(),
+        );
+        releaseFail();
+        await waitFor(() =>
+          expect(screen.queryByTestId('relink-layout-conflict-dialog')).not.toBeInTheDocument(),
+        );
+        await waitFor(() => expect(verifySpy).toHaveBeenCalledWith(paperId));
+        expect(screen.getByTestId('confirm-changed-file-button')).toBeEnabled();
+        expect(customStore.getState().error).toContain('the file changed on disk while confirming');
+        expect((await customBackend.listDocuments()).some((d) => d.id === dupId)).toBe(true);
+        expect(await customBackend.getPdfLayout(paperId)).toEqual(originalLayout);
+      } finally {
+        view.unmount();
+        unsub();
+      }
+    }
+  });
 });
 
 describe('describeResumeLocation', () => {

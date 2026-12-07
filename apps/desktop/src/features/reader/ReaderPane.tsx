@@ -1103,6 +1103,7 @@ function SourceRecoveryDialog({
   bookmarksCount,
   linkedCardsCount,
   pendingLayoutConflict,
+  isRelinking,
   onRelinkFile,
   onConfirmChangedInPlace,
   onResolveLayoutConflict,
@@ -1115,6 +1116,7 @@ function SourceRecoveryDialog({
   bookmarksCount: number;
   linkedCardsCount: number;
   pendingLayoutConflict: PendingRelinkLayoutConflict | null;
+  isRelinking: boolean;
   onRelinkFile: () => void;
   onConfirmChangedInPlace: () => void;
   onResolveLayoutConflict: (choice: DuplicatePdfLayoutChoice) => void;
@@ -1135,6 +1137,8 @@ function SourceRecoveryDialog({
       )
     : [];
   const differingLayoutFields = new Set(layoutDiffs.map((entry) => entry.field));
+  const isSubmittingLayoutChoice =
+    isRelinking || pendingLayoutConflict?.submittingChoice !== undefined;
   return (
     <div
       role="alert"
@@ -1165,6 +1169,7 @@ function SourceRecoveryDialog({
       {pendingLayoutConflict ? (
         <div
           data-testid="relink-layout-conflict-dialog"
+          aria-busy={isSubmittingLayoutChoice}
           className="w-full max-w-lg space-y-3 rounded-md border bg-muted/30 p-4 text-left text-xs"
         >
           <p className="font-medium text-foreground">
@@ -1225,6 +1230,7 @@ function SourceRecoveryDialog({
             <Button
               size="sm"
               data-testid="relink-keep-original-layout"
+              disabled={isSubmittingLayoutChoice}
               onClick={() => onResolveLayoutConflict('keep-original')}
             >
               Keep original (
@@ -1238,6 +1244,7 @@ function SourceRecoveryDialog({
               variant="secondary"
               size="sm"
               data-testid="relink-keep-duplicate-layout"
+              disabled={isSubmittingLayoutChoice}
               onClick={() => onResolveLayoutConflict('keep-duplicate')}
             >
               Use copy’s layout (
@@ -1251,15 +1258,30 @@ function SourceRecoveryDialog({
               variant="outline"
               size="sm"
               data-testid="relink-cancel-layout-choice"
+              disabled={isSubmittingLayoutChoice}
               onClick={onCancelLayoutConflict}
             >
               Cancel
             </Button>
           </div>
+          {isSubmittingLayoutChoice && (
+            <p
+              data-testid="relink-layout-conflict-busy"
+              role="status"
+              className="text-muted-foreground"
+            >
+              Applying layout choice…
+            </p>
+          )}
         </div>
       ) : (
         <div className="flex flex-wrap items-center justify-center gap-2">
-          <Button size="sm" data-testid="relink-file-button" onClick={onRelinkFile}>
+          <Button
+            size="sm"
+            data-testid="relink-file-button"
+            disabled={isRelinking}
+            onClick={onRelinkFile}
+          >
             <Link2 />
             Relink file…
           </Button>
@@ -1268,6 +1290,7 @@ function SourceRecoveryDialog({
               variant="secondary"
               size="sm"
               data-testid="confirm-changed-file-button"
+              disabled={isRelinking}
               onClick={onConfirmChangedInPlace}
             >
               <FileCheck />
@@ -1352,6 +1375,9 @@ function DocumentTab({
   const cancelRelinkLayoutConflict = useStudySyncStore((state) => state.cancelRelinkLayoutConflict);
   const pendingLayoutConflict = useStudySyncStore(
     (state) => state.pendingRelinkLayoutConflicts[document.id] ?? null,
+  );
+  const isRelinking = useStudySyncStore((state) =>
+    Boolean(state.relinkingDocumentIds[document.id]),
   );
   const verifyDocumentSource = useStudySyncStore((state) => state.verifyDocumentSource);
   const annotations = useStudySyncStore((state) => state.annotations);
@@ -1513,10 +1539,11 @@ function DocumentTab({
         bookmarksCount={bookmarks.length}
         linkedCardsCount={documentLinkedCardsCount}
         pendingLayoutConflict={pendingLayoutConflict}
+        isRelinking={isRelinking}
         onRelinkFile={() => void relinkDocument(document.id, false)}
         onConfirmChangedInPlace={() => void relinkDocument(document.id, true)}
         onResolveLayoutConflict={(choice) => {
-          if (!pendingLayoutConflict) return;
+          if (!pendingLayoutConflict || isRelinking) return;
           const { conflict, confirmInPlace } = pendingLayoutConflict;
           const resolution: DuplicatePdfLayoutResolution = {
             choice,

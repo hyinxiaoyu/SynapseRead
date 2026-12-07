@@ -1935,7 +1935,9 @@ fn confirm_flush_before_close_acknowledges_pending_token() {
 fn database_commands_complete_while_file_hashing_is_in_progress() {
     use std::sync::mpsc;
     use std::time::Duration;
-    use synapse_core::db::{hash_document_for_registration, hash_document_for_relink};
+    use synapse_core::db::{
+        hash_document_for_registration, hash_document_for_relink_with_fingerprint,
+    };
     use synapse_core::domain::DocumentSourceState;
     use synapse_core::fs_reader::hash_file;
 
@@ -2038,7 +2040,7 @@ fn database_commands_complete_while_file_hashing_is_in_progress() {
                 release_rx
                     .recv_timeout(timeout)
                     .expect("main thread should complete DB command and release hasher");
-                hash_document_for_relink(format, p)
+                hash_document_for_relink_with_fingerprint(format, p)
             })
         });
 
@@ -2081,7 +2083,7 @@ fn database_commands_complete_while_file_hashing_is_in_progress() {
                 release_rx
                     .recv_timeout(timeout)
                     .expect("main thread should register colliding doc and release hasher");
-                hash_document_for_relink(format, p)
+                hash_document_for_relink_with_fingerprint(format, p)
             })
         });
 
@@ -3714,6 +3716,131 @@ fn reopening_edited_file_and_relink_collisions_over_ipc() {
             .any(|b| b["id"] == pdf_a_bm["id"])
     );
 
+    // 4) If the file on disk is atomically replaced or overwritten in place between
+    //    off-lock hashing and DB commit, `confirm_relink_in_place_and_grant_with_hasher`
+    //    discards the confirmation with zero writes so the original hash, duplicate row,
+    //    and both saved layouts remain untouched (#214).
+    let staged_pdf_v3 = h.dir.path().join("staged-a-v3.pdf");
+    let bytes_v3 = b"%PDF-1.4\na-v3-same";
+    let bytes_v4 = b"%PDF-1.4\na-v4-same";
+    assert_eq!(bytes_v3.len(), bytes_v4.len());
+    std::fs::write(&staged_pdf_v3, bytes_v3).unwrap();
+    let pdf_dup_v3 = register_and_grant(h.app.handle(), &staged_pdf_v3).unwrap();
+    std::fs::rename(&staged_pdf_v3, &pdf_a_path).unwrap();
+    let moved_dup_v3 = register_and_grant(h.app.handle(), &pdf_a_path).unwrap();
+    assert_eq!(moved_dup_v3.id, pdf_dup_v3.id);
+    h.ok(
+        "save_pdf_layout",
+        json!({
+            "documentId": pdf_dup_v3.id,
+            "layout": {
+                "displayMode": "single",
+                "zoomMode": "fit-width",
+                "scale": 1.0,
+                "rotation": 270,
+                "coverPageAlone": false
+            }
+        }),
+    );
+    let hash_before_race = resolved_ipc["document"]["fileHash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let paused_v3 = h.ok(
+        "relink_document",
+        json!({ "documentId": pdf_a_id, "confirmInPlace": true }),
+    );
+    let conflict_v3 = &paused_v3["layoutConflict"];
+    let resolution_v3: synapse_core::domain::DuplicatePdfLayoutResolution =
+        serde_json::from_value(json!({
+            "choice": "keep-duplicate",
+            "originalFileHash": conflict_v3["originalFileHash"],
+            "targetFileHash": conflict_v3["targetFileHash"],
+            "duplicateDocumentId": conflict_v3["duplicateDocumentId"],
+            "originalLayout": conflict_v3["originalLayout"],
+            "duplicateLayout": conflict_v3["duplicateLayout"],
+        }))
+        .unwrap();
+
+    // (a) Atomic replacement right after hashing `bytes_v3`.
+    let tmp_replace = h.dir.path().join("atomic-v4.pdf");
+    let atomic_err = crate::access::confirm_relink_in_place_and_grant_with_hasher(
+        h.app.handle(),
+        pdf_a_id,
+        Some(&resolution_v3),
+        |p| {
+            let hashed = synapse_core::fs_reader::hash_file_with_fingerprint(p)?;
+            std::fs::write(&tmp_replace, bytes_v4).unwrap();
+            std::fs::rename(&tmp_replace, p).unwrap();
+            Ok(hashed)
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        serde_json::to_value(atomic_err).unwrap()["code"],
+        "invalid_graph"
+    );
+    assert_eq!(
+        h.ok("list_documents", json!({}))
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["id"] == pdf_a_id)
+            .unwrap()["fileHash"],
+        hash_before_race
+    );
+    assert_eq!(
+        h.ok("get_pdf_layout", json!({ "documentId": pdf_a_id }))["rotation"],
+        90
+    );
+    assert_eq!(
+        h.ok("get_pdf_layout", json!({ "documentId": pdf_dup_v3.id }))["rotation"],
+        270
+    );
+    assert_eq!(
+        h.ok("verify_document_source", json!({ "documentId": pdf_a_id }))["state"],
+        "changed"
+    );
+
+    // (b) Same-length in-place overwrite right after hashing `bytes_v3`.
+    std::fs::write(&pdf_a_path, bytes_v3).unwrap();
+    let inplace_err = crate::access::confirm_relink_in_place_and_grant_with_hasher(
+        h.app.handle(),
+        pdf_a_id,
+        Some(&resolution_v3),
+        |p| {
+            let hashed = synapse_core::fs_reader::hash_file_with_fingerprint(p)?;
+            std::fs::write(p, bytes_v4).unwrap();
+            Ok(hashed)
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        serde_json::to_value(inplace_err).unwrap()["code"],
+        "invalid_graph"
+    );
+    assert_eq!(
+        h.ok("list_documents", json!({}))
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["id"] == pdf_a_id)
+            .unwrap()["fileHash"],
+        hash_before_race
+    );
+    assert_eq!(
+        h.ok("get_pdf_layout", json!({ "documentId": pdf_a_id }))["rotation"],
+        90
+    );
+    assert_eq!(
+        h.ok("get_pdf_layout", json!({ "documentId": pdf_dup_v3.id }))["rotation"],
+        270
+    );
+    assert_eq!(
+        h.ok("verify_document_source", json!({ "documentId": pdf_a_id }))["state"],
+        "changed"
+    );
+
     // Relink colliding with another independent document that holds records is rejected and names it.
     let protected_path = h.dir.path().join("protected-copy.md");
     std::fs::write(&protected_path, "edited notes v4").unwrap();
@@ -3748,7 +3875,7 @@ fn reopening_edited_file_and_relink_collisions_over_ipc() {
     );
     assert_eq!(
         h.ok("list_documents", json!({})).as_array().unwrap().len(),
-        4
+        5
     );
 }
 
