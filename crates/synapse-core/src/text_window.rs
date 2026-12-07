@@ -37,6 +37,7 @@ pub const MAX_ROW_UNITS: usize = 4096;
 const INDEX_CHUNK_BYTES: usize = 256 * 1024;
 const SEARCH_CHUNK_BYTES: usize = INDEX_CHUNK_BYTES;
 const MAX_HEADINGS: usize = 10_000;
+const MAX_TOC_KEYS: usize = 65_536;
 const MAX_HEADING_CHARS: usize = 72;
 const MAX_CAPS_HEADING_CHARS: usize = 48;
 const MAX_HEADING_BUF_BYTES: usize = 256;
@@ -2711,10 +2712,19 @@ impl<'a> SpanCursor<'a> {
 /// Mirrors `apps/desktop/src/features/reader/txt/headings.ts`: consecutive headings
 /// are buffered until prose settles them, stacked levels (`Part One` -> `Chapter 1`)
 /// stay joined, and repeated-level front-matter TOC blocks are suppressed.
+///
+/// Because headings only have two levels (`0` and `1`), the maximal unique-level
+/// suffix (`pending_tail`) holds at most two candidates regardless of TOC length.
+/// Evicted TOC entries are tracked in `listed_levels` and a bounded `listed_keys`
+/// set so long TOC blocks never hit `MAX_HEADINGS` before filtering or grow memory
+/// without bound.
 #[derive(Debug)]
 struct HeadingScanner {
     headings: Vec<HeadingCandidate>,
-    pending_run: Vec<HeadingCandidate>,
+    pending_tail: Vec<HeadingCandidate>,
+    has_toc_prefix: bool,
+    listed_levels: u8,
+    listed_keys: std::collections::HashSet<String>,
     previous_blank: bool,
     pending_caps: Option<HeadingCandidate>,
 }
@@ -2723,7 +2733,10 @@ impl Default for HeadingScanner {
     fn default() -> Self {
         Self {
             headings: Vec::new(),
-            pending_run: Vec::new(),
+            pending_tail: Vec::new(),
+            has_toc_prefix: false,
+            listed_levels: 0,
+            listed_keys: std::collections::HashSet::new(),
             // Start of file counts as a blank line for all-caps headings, matching `headings.ts`.
             previous_blank: true,
             pending_caps: None,
@@ -2809,7 +2822,10 @@ impl HeadingScanner {
     }
 
     fn push_candidate(&mut self, candidate: HeadingCandidate) {
-        if let Some(last) = self.pending_run.last_mut()
+        if self.headings.len() >= MAX_HEADINGS {
+            return;
+        }
+        if let Some(last) = self.pending_tail.last_mut()
             && !candidate.numbered
             && last.numbered
             && !last.titled
@@ -2821,10 +2837,20 @@ impl HeadingScanner {
             }
             return;
         }
-        if self.headings.len() + self.pending_run.len() >= MAX_HEADINGS {
-            return;
+        if let Some(dup_idx) = self
+            .pending_tail
+            .iter()
+            .position(|item| item.level == candidate.level)
+        {
+            self.has_toc_prefix = true;
+            for evicted in self.pending_tail.drain(..=dup_idx) {
+                self.listed_levels |= 1_u8 << evicted.level;
+                if self.listed_keys.len() < MAX_TOC_KEYS {
+                    self.listed_keys.insert(evicted.key);
+                }
+            }
         }
-        self.pending_run.push(candidate);
+        self.pending_tail.push(candidate);
     }
 
     /// Prose settles the buffered heading run, matching `headings.ts`'s `prose()`.
@@ -2833,39 +2859,32 @@ impl HeadingScanner {
     /// subsequent entries marked `joined: true`. A run that repeats a level is a
     /// table of contents; at most its tail heading the text that follows survives.
     fn flush_run(&mut self) {
-        if self.pending_run.is_empty() {
+        if self.pending_tail.is_empty() {
+            self.has_toc_prefix = false;
+            self.listed_levels = 0;
+            self.listed_keys.clear();
             return;
         }
-        let run = std::mem::take(&mut self.pending_run);
-        let mut seen_levels = std::collections::HashSet::<u8>::new();
-        let mut first = run.len();
-        while first > 0 {
-            let level = run[first - 1].level;
-            if !seen_levels.insert(level) {
-                break;
-            }
-            first -= 1;
-        }
-        if first > 0 {
-            let mut listed_keys = run[..first]
-                .iter()
-                .map(|item| item.key.as_str())
-                .collect::<std::collections::HashSet<&str>>();
-            let mut listed_levels = run[..first]
-                .iter()
-                .map(|item| item.level)
-                .collect::<std::collections::HashSet<u8>>();
-            while first < run.len() {
-                let item = &run[first];
-                if listed_keys.contains(item.key.as_str()) || !listed_levels.contains(&item.level) {
+        let tail = std::mem::take(&mut self.pending_tail);
+        let has_toc = std::mem::replace(&mut self.has_toc_prefix, false);
+        let mut listed_levels = std::mem::replace(&mut self.listed_levels, 0);
+        let mut listed_keys = std::mem::take(&mut self.listed_keys);
+        let mut first = 0_usize;
+        if has_toc {
+            while first < tail.len() {
+                let item = &tail[first];
+                let level_bit = 1_u8 << item.level;
+                if listed_keys.contains(item.key.as_str()) || (listed_levels & level_bit) == 0 {
                     break;
                 }
-                listed_keys.insert(item.key.as_str());
-                listed_levels.insert(item.level);
+                if listed_keys.len() < MAX_TOC_KEYS {
+                    listed_keys.insert(item.key.clone());
+                }
+                listed_levels |= level_bit;
                 first += 1;
             }
         }
-        for (index, mut item) in run.into_iter().skip(first).enumerate() {
+        for (index, mut item) in tail.into_iter().skip(first).enumerate() {
             if self.headings.len() >= MAX_HEADINGS {
                 break;
             }
@@ -3098,17 +3117,20 @@ fn match_heading_line(line: &str) -> Option<(u8, String, String)> {
                     '章' | '回' | '节' | '節' | '卷' | '部' | '篇' | '集'
                 )
             {
-                let level = if matches!(marker, '卷' | '部' | '篇' | '集') {
-                    0
-                } else {
-                    1
-                };
-                let canonical_marker = if marker == '節' { '节' } else { marker };
-                let num_key = heading_numeral_value(numeral)
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| heading_key(numeral));
-                let key = format!("第 {num_key} {canonical_marker}");
-                return Some((level, collapse_spaces(line), key));
+                let after_marker = &after_num[marker.len_utf8()..];
+                if matches_chinese_after_marker(after_marker) {
+                    let level = if matches!(marker, '卷' | '部' | '篇' | '集') {
+                        0
+                    } else {
+                        1
+                    };
+                    let canonical_marker = if marker == '節' { '节' } else { marker };
+                    let num_key = heading_numeral_value(numeral)
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| heading_key(numeral));
+                    let key = format!("第 {num_key} {canonical_marker}");
+                    return Some((level, collapse_spaces(line), key));
+                }
             }
         }
     }
@@ -3119,33 +3141,33 @@ fn match_heading_line(line: &str) -> Option<(u8, String, String)> {
         "番外",
     ];
     for prefix in CH_NAMED {
-        if let Some(tail) = line.strip_prefix(prefix) {
-            let t = tail.trim_start();
-            if t.is_empty()
-                || t.starts_with([':', '：', '、', '·', '—', '-', '－'])
-                || tail.starts_with(char::is_whitespace)
-            {
-                return Some((1, collapse_spaces(line), heading_key(prefix)));
-            }
+        if let Some(tail) = line.strip_prefix(prefix)
+            && matches_chinese_after_named(tail)
+        {
+            return Some((1, collapse_spaces(line), heading_key(prefix)));
         }
     }
 
+    // A line that starts in lower case is the middle of a sentence (`headings.ts`).
+    if !line.chars().next().is_some_and(char::is_uppercase) {
+        return None;
+    }
+
     // English numbered: Part / Book / Volume / Vol. / Chapter / Chap.
-    let lower = line.to_ascii_lowercase();
-    let (level, kind, after_kind) = if let Some(rest) = strip_word_prefix(&lower, "part") {
+    let (level, kind, after_kind) = if let Some(rest) = strip_ascii_word_prefix(line, "part") {
         (0_u8, "part", rest)
-    } else if let Some(rest) = strip_word_prefix(&lower, "book") {
+    } else if let Some(rest) = strip_ascii_word_prefix(line, "book") {
         (0_u8, "book", rest)
     } else if let Some(rest) =
-        strip_word_prefix(&lower, "volume").or_else(|| strip_word_prefix(&lower, "vol."))
+        strip_ascii_word_prefix(line, "volume").or_else(|| strip_ascii_word_prefix(line, "vol."))
     {
         (0_u8, "volume", rest)
     } else if let Some(rest) =
-        strip_word_prefix(&lower, "chapter").or_else(|| strip_word_prefix(&lower, "chap."))
+        strip_ascii_word_prefix(line, "chapter").or_else(|| strip_ascii_word_prefix(line, "chap."))
     {
         (1_u8, "chapter", rest)
     } else {
-        let named = [
+        const NAMED: &[&str] = &[
             "prologue",
             "epilogue",
             "preface",
@@ -3155,52 +3177,77 @@ fn match_heading_line(line: &str) -> Option<(u8, String, String)> {
             "interlude",
             "appendix",
         ];
-        for word in named {
-            if let Some(rest) = lower.strip_prefix(word)
-                && (rest.is_empty()
-                    || rest.starts_with([':', '.', '-', '–', '—'])
-                    || (word == "appendix" && rest.starts_with(char::is_whitespace)))
+        for word in NAMED {
+            if let Some(prefix) = line.get(..word.len())
+                && prefix.eq_ignore_ascii_case(word)
             {
-                let key = if word == "appendix" {
-                    let suffix = rest
-                        .split_whitespace()
-                        .next()
-                        .map(|tok| tok.trim_end_matches([':', '.', '-', '–', '—']))
-                        .filter(|tok| {
-                            (1..=3).contains(&tok.len())
-                                && tok.chars().all(|c| c.is_ascii_alphanumeric())
-                        });
-                    match suffix {
-                        Some(tok) => format!("appendix {tok}"),
-                        None => "appendix".to_owned(),
-                    }
-                } else {
-                    word.to_owned()
-                };
-                return Some((1, collapse_spaces(line), key));
+                let rest = &line[word.len()..];
+                if *word == "appendix"
+                    && rest.starts_with(char::is_whitespace)
+                    && let Some((suffix, tail)) = split_appendix_suffix(rest)
+                    && matches_after_name(tail)
+                {
+                    let key = format!("appendix {}", suffix.to_ascii_lowercase());
+                    return Some((1, collapse_spaces(line), key));
+                }
+                if matches_after_name(rest) {
+                    return Some((1, collapse_spaces(line), (*word).to_owned()));
+                }
             }
         }
         return None;
     };
 
     let after_num_ws = after_kind.trim_start();
-    let num_token = after_num_ws.split_whitespace().next()?;
-    if num_token.is_empty() {
-        return None;
-    }
-    let clean_num = num_token.trim_end_matches(['.', ':', '-', '–', '—', ')']);
-    if is_heading_numeral(clean_num) {
-        let num_key = heading_numeral_value(clean_num)
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| heading_key(clean_num));
-        let key = format!("{kind} {num_key}");
-        return Some((level, collapse_spaces(line), key));
-    }
-    None
+    let numeral = parse_english_heading_number(after_num_ws)?;
+    let num_key = heading_numeral_value(numeral)
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| heading_key(numeral));
+    let key = format!("{kind} {num_key}");
+    Some((level, collapse_spaces(line), key))
 }
 
-fn strip_word_prefix<'a>(text: &'a str, word: &str) -> Option<&'a str> {
-    let rest = text.strip_prefix(word)?;
+fn matches_chinese_after_marker(tail: &str) -> bool {
+    if tail.trim().is_empty() {
+        return true;
+    }
+    let is_sep = |ch: char| {
+        ch.is_whitespace() || matches!(ch, ':' | '：' | '、' | '.' | '．' | '·' | '—' | '-' | '－')
+    };
+    let mut saw_sep = false;
+    for ch in tail.chars() {
+        if is_sep(ch) {
+            saw_sep = true;
+        } else {
+            return saw_sep;
+        }
+    }
+    false
+}
+
+fn matches_chinese_after_named(tail: &str) -> bool {
+    if tail.trim().is_empty() {
+        return true;
+    }
+    let is_sep =
+        |ch: char| ch.is_whitespace() || matches!(ch, ':' | '：' | '、' | '·' | '—' | '-' | '－');
+    let mut saw_sep = false;
+    for ch in tail.chars() {
+        if is_sep(ch) {
+            saw_sep = true;
+        } else {
+            return saw_sep;
+        }
+    }
+    false
+}
+
+fn strip_ascii_word_prefix<'a>(line: &'a str, word: &str) -> Option<&'a str> {
+    let prefix = line.get(..word.len())?;
+    if !prefix.eq_ignore_ascii_case(word) {
+        return None;
+    }
+    let rest = &line[word.len()..];
     if rest.starts_with(char::is_whitespace) {
         Some(rest)
     } else {
@@ -3208,21 +3255,142 @@ fn strip_word_prefix<'a>(text: &'a str, word: &str) -> Option<&'a str> {
     }
 }
 
-fn is_heading_numeral(token: &str) -> bool {
-    if token.is_empty() {
-        return false;
+fn split_appendix_suffix(rest: &str) -> Option<(&str, &str)> {
+    let trimmed = rest.trim_start();
+    let mut end = 0_usize;
+    for (idx, ch) in trimmed.char_indices() {
+        if ch.is_ascii_alphanumeric() {
+            end = idx + ch.len_utf8();
+        } else {
+            break;
+        }
     }
-    if token.chars().all(|c| c.is_ascii_digit()) && token.len() <= 4 {
+    if (1..=3).contains(&end) {
+        Some((&trimmed[..end], &trimmed[end..]))
+    } else {
+        None
+    }
+}
+
+/// Mirrors `AFTER_NAME` in `apps/desktop/src/features/reader/txt/headings.ts`:
+/// `^(?:\s*$|\s*[.:\-–—]\s*\S.*$|\s*[.:]\s*$)`.
+fn matches_after_name(tail: &str) -> bool {
+    let after_ws = tail.trim_start();
+    if after_ws.is_empty() {
         return true;
     }
-    if token
-        .chars()
-        .all(|c| matches!(c, 'i' | 'v' | 'x' | 'l' | 'c' | 'd' | 'm'))
+    let Some(first) = after_ws.chars().next() else {
+        return true;
+    };
+    if matches!(first, '.' | ':' | '-' | '–' | '—') {
+        let after_sep = after_ws[first.len_utf8()..].trim_start();
+        if !after_sep.is_empty() || matches!(first, '.' | ':') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Mirrors `AFTER_NUMBER` in `apps/desktop/src/features/reader/txt/headings.ts`:
+/// `^(?:\s*$|\s*[.:\-–—)]\s*\S.*$|\s*[.:]\s*$|\s+[\p{Lu}\p{Lt}\p{N}"“'‘(\[].*$)`.
+fn matches_after_number(tail: &str) -> bool {
+    let after_ws = tail.trim_start();
+    if after_ws.is_empty() {
+        return true;
+    }
+    let had_ws = after_ws.len() < tail.len();
+    let Some(first) = after_ws.chars().next() else {
+        return true;
+    };
+    if matches!(first, '.' | ':' | '-' | '–' | '—' | ')') {
+        let after_sep = after_ws[first.len_utf8()..].trim_start();
+        if !after_sep.is_empty() || matches!(first, '.' | ':') {
+            return true;
+        }
+    }
+    if had_ws
+        && (first.is_uppercase()
+            || first.is_numeric()
+            || matches!(first, '"' | '“' | '\'' | '‘' | '(' | '['))
     {
         return true;
     }
+    false
+}
+
+fn take_ascii_letters(text: &str) -> &str {
+    let end = text.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+    &text[..end]
+}
+
+fn is_valid_single_case_roman(token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    let all_upper = token
+        .bytes()
+        .all(|b| matches!(b, b'M' | b'D' | b'C' | b'L' | b'X' | b'V' | b'I'));
+    let all_lower = token
+        .bytes()
+        .all(|b| matches!(b, b'm' | b'd' | b'c' | b'l' | b'x' | b'v' | b'i'));
+    if !all_upper && !all_lower {
+        return false;
+    }
+    let lower = token.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut i = 0_usize;
+
+    let mut m_count = 0_usize;
+    while i < bytes.len() && bytes[i] == b'm' && m_count < 4 {
+        i += 1;
+        m_count += 1;
+    }
+
+    if bytes.get(i..i + 2) == Some(b"cm") || bytes.get(i..i + 2) == Some(b"cd") {
+        i += 2;
+    } else {
+        if bytes.get(i) == Some(&b'd') {
+            i += 1;
+        }
+        let mut c_count = 0_usize;
+        while i < bytes.len() && bytes[i] == b'c' && c_count < 3 {
+            i += 1;
+            c_count += 1;
+        }
+    }
+
+    if bytes.get(i..i + 2) == Some(b"xc") || bytes.get(i..i + 2) == Some(b"xl") {
+        i += 2;
+    } else {
+        if bytes.get(i) == Some(&b'l') {
+            i += 1;
+        }
+        let mut x_count = 0_usize;
+        while i < bytes.len() && bytes[i] == b'x' && x_count < 3 {
+            i += 1;
+            x_count += 1;
+        }
+    }
+
+    if bytes.get(i..i + 2) == Some(b"ix") || bytes.get(i..i + 2) == Some(b"iv") {
+        i += 2;
+    } else {
+        if bytes.get(i) == Some(&b'v') {
+            i += 1;
+        }
+        let mut i_count = 0_usize;
+        while i < bytes.len() && bytes[i] == b'i' && i_count < 3 {
+            i += 1;
+            i_count += 1;
+        }
+    }
+
+    i == bytes.len()
+}
+
+fn is_english_number_word(lower: &str) -> bool {
     matches!(
-        token,
+        lower,
         "one"
             | "two"
             | "three"
@@ -3246,14 +3414,89 @@ fn is_heading_numeral(token: &str) -> bool {
             | "thirty"
             | "forty"
             | "fifty"
-            | "first"
+            | "sixty"
+            | "seventy"
+            | "eighty"
+            | "ninety"
+            | "hundred"
+    )
+}
+
+fn is_english_ordinal_word(lower: &str) -> bool {
+    matches!(
+        lower,
+        "first"
             | "second"
             | "third"
             | "fourth"
             | "fifth"
+            | "sixth"
+            | "seventh"
+            | "eighth"
+            | "ninth"
+            | "tenth"
             | "last"
             | "final"
     )
+}
+
+/// Parses `NUMBER` followed by `AFTER_NUMBER` from `headings.ts`:
+/// Arabic digits (`1..=4`), single-case Roman numeral, compound English number words
+/// (`twenty-one`, `Twenty One`, `One Hundred Twenty-Three`), or English ordinals (`First`, `Last`).
+fn parse_english_heading_number(text: &str) -> Option<&str> {
+    if text.is_empty() {
+        return None;
+    }
+
+    // 1. Arabic digits: `\d{1,4}`
+    let digit_len = text.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if (1..=4).contains(&digit_len) && matches_after_number(&text[digit_len..]) {
+        return Some(&text[..digit_len]);
+    }
+
+    let first_word = take_ascii_letters(text);
+    if first_word.is_empty() {
+        return None;
+    }
+
+    // 2. Single-case well-formed Roman numeral (`XII`, `xiv`, never `Civil` or `Mix`).
+    if is_valid_single_case_roman(first_word) && matches_after_number(&text[first_word.len()..]) {
+        return Some(first_word);
+    }
+
+    // 3. Compound English number words: `${NUMBER_WORDS}(?:[- ]${NUMBER_WORDS})*`.
+    let first_lower = first_word.to_ascii_lowercase();
+    if is_english_number_word(&first_lower) {
+        let mut candidates = vec![first_word.len()];
+        let mut end = first_word.len();
+        loop {
+            let rest = &text[end..];
+            let Some(&sep) = rest.as_bytes().first() else {
+                break;
+            };
+            if sep != b' ' && sep != b'-' {
+                break;
+            }
+            let next_word = take_ascii_letters(&rest[1..]);
+            if next_word.is_empty() || !is_english_number_word(&next_word.to_ascii_lowercase()) {
+                break;
+            }
+            end += 1 + next_word.len();
+            candidates.push(end);
+        }
+        for cand_end in candidates.into_iter().rev() {
+            if matches_after_number(&text[cand_end..]) {
+                return Some(&text[..cand_end]);
+            }
+        }
+    }
+
+    // 4. English ordinals (`first`..`tenth`, `last`, `final`).
+    if is_english_ordinal_word(&first_lower) && matches_after_number(&text[first_word.len()..]) {
+        return Some(first_word);
+    }
+
+    None
 }
 
 fn is_chinese_or_digit(ch: char) -> bool {
@@ -4704,5 +4947,194 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(info3.headings.is_empty());
+    }
+
+    #[test]
+    fn heading_scanner_validates_after_number_and_preserves_chapter_before_prose_sentence() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = TextWindowSessionRegistry::new();
+        let decoders = DecoderRegistry::default();
+        let never = AtomicBool::new(false);
+
+        // Positive/negative AFTER_NUMBER cases matching `headings.ts`.
+        let path = dir.path().join("after_number.txt");
+        let body = concat!(
+            "Chapter 1\n",
+            "Chapter 2 was still a long way off.\n",
+            "\n",
+            "Chapter 2: The Storm\n",
+            "Regular prose paragraph.\n",
+            "\n",
+            "Chapter 3 The Storm\n",
+            "Chapter 4 was also just prose.\n",
+            "chapter 5\n",
+            "Chapter Civil War\n",
+            "Introduction to the theory of everything was a class she hated\n",
+            "第十二章节选\n",
+        );
+        std::fs::write(&path, body.as_bytes()).unwrap();
+        let info = registry
+            .open_session(&path, None, &decoders, 10, &never)
+            .unwrap()
+            .unwrap();
+        let summary: Vec<(u64, &str, bool)> = info
+            .headings
+            .iter()
+            .map(|h| (h.row, h.label.as_str(), h.joined))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (0, "Chapter 1", false),
+                (3, "Chapter 2: The Storm", false),
+                (6, "Chapter 3 The Storm", false),
+            ]
+        );
+
+        // Minimal exact repro: `Chapter 1` immediately followed by `Chapter 2 was still a long way off.`
+        let minimal = dir.path().join("after_number_minimal.txt");
+        std::fs::write(
+            &minimal,
+            b"Chapter 1\nChapter 2 was still a long way off.\n",
+        )
+        .unwrap();
+        let minimal_info = registry
+            .open_session(&minimal, None, &decoders, 10, &never)
+            .unwrap()
+            .unwrap();
+        assert_eq!(minimal_info.headings.len(), 1);
+        assert_eq!(minimal_info.headings[0].row, 0);
+        assert_eq!(minimal_info.headings[0].start_byte, 0);
+        assert_eq!(minimal_info.headings[0].label, "Chapter 1");
+        assert!(!minimal_info.headings[0].joined);
+    }
+
+    #[test]
+    fn heading_scanner_parses_compound_english_number_words_for_toc_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = TextWindowSessionRegistry::new();
+        let decoders = DecoderRegistry::default();
+        let never = AtomicBool::new(false);
+
+        // 1. Pure TOC with space-separated compound number words followed by dedication -> empty.
+        let toc_only = dir.path().join("compound_toc_only.txt");
+        let toc_only_body = concat!(
+            "Chapter Twenty One\n",
+            "Chapter Twenty Two\n",
+            "Chapter Twenty Three\n",
+            "\n",
+            "For my sister, who kept every draft.\n",
+        );
+        std::fs::write(&toc_only, toc_only_body.as_bytes()).unwrap();
+        let toc_only_info = registry
+            .open_session(&toc_only, None, &decoders, 10, &never)
+            .unwrap()
+            .unwrap();
+        assert!(toc_only_info.headings.is_empty());
+
+        // 2. Compound TOC (mixed spaces and hyphens) directly followed by numeric `Chapter 21` and prose.
+        let toc_into_body = dir.path().join("compound_toc_into_body.txt");
+        let prefix = "Chapter Twenty One\nChapter Twenty-Two\nChapter Twenty Three\n\n";
+        let body_heading = "Chapter 21\n";
+        let expected_start_byte = prefix.len() as u64;
+        let full = format!("{prefix}{body_heading}\nThe harbor bell rang twice at dawn.\n");
+        std::fs::write(&toc_into_body, full.as_bytes()).unwrap();
+        let info = registry
+            .open_session(&toc_into_body, None, &decoders, 10, &never)
+            .unwrap()
+            .unwrap();
+        assert_eq!(info.headings.len(), 1);
+        assert_eq!(info.headings[0].row, 4);
+        assert_eq!(info.headings[0].start_byte, expected_start_byte);
+        assert_eq!(info.headings[0].label, "Chapter 21");
+        assert!(!info.headings[0].joined);
+
+        // Direct key equivalence across space, hyphen, and digit spellings.
+        let k_space = match_heading_line("Chapter Twenty One").unwrap().2;
+        let k_hyphen = match_heading_line("Chapter Twenty-One").unwrap().2;
+        let k_digit = match_heading_line("Chapter 21").unwrap().2;
+        let k_next = match_heading_line("Chapter Twenty Two").unwrap().2;
+        assert_eq!(k_space, "chapter 21");
+        assert_eq!(k_hyphen, "chapter 21");
+        assert_eq!(k_digit, "chapter 21");
+        assert_eq!(k_next, "chapter 22");
+    }
+
+    #[test]
+    fn heading_scanner_handles_long_toc_below_at_and_above_max_headings_with_bounded_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = TextWindowSessionRegistry::new();
+        let decoders = DecoderRegistry::default();
+        let never = AtomicBool::new(false);
+
+        // Cover below MAX_HEADINGS, exactly MAX_HEADINGS, and above MAX_HEADINGS.
+        for toc_count in [MAX_HEADINGS - 1, MAX_HEADINGS, MAX_HEADINGS + 5] {
+            let mut content = String::new();
+            for i in 1..=toc_count {
+                content.push_str(&format!("第{i}章\n"));
+            }
+            let expected_start_byte = content.len() as u64;
+            content.push_str("第1章\n");
+            content.push_str("正文开始了，这一行足够用来结算前面的目录块。\n");
+
+            let path = dir.path().join(format!("long_toc_{toc_count}.txt"));
+            std::fs::write(&path, content.as_bytes()).unwrap();
+            let info = registry
+                .open_session(&path, None, &decoders, 10, &never)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                info.headings.len(),
+                1,
+                "toc_count={toc_count} should emit only the body heading"
+            );
+            assert_eq!(info.headings[0].row, toc_count as u64);
+            assert_eq!(info.headings[0].start_byte, expected_start_byte);
+            assert_eq!(info.headings[0].label, "第1章");
+            assert!(!info.headings[0].joined);
+        }
+
+        // Exact English 10,000-entry TOC (`Part 1` + `Chapter 1..=9999`) followed by body `Chapter 1`.
+        let mut english_toc = String::from("Part 1\n");
+        for i in 1..MAX_HEADINGS {
+            english_toc.push_str(&format!("Chapter {i}\n"));
+        }
+        let expected_en_byte = english_toc.len() as u64;
+        english_toc.push_str("Chapter 1\nThe first chapter begins here.\n");
+        let en_path = dir.path().join("long_toc_english_10000.txt");
+        std::fs::write(&en_path, english_toc.as_bytes()).unwrap();
+        let en_info = registry
+            .open_session(&en_path, None, &decoders, 10, &never)
+            .unwrap()
+            .unwrap();
+        assert_eq!(en_info.headings.len(), 1);
+        assert_eq!(en_info.headings[0].row, MAX_HEADINGS as u64);
+        assert_eq!(en_info.headings[0].start_byte, expected_en_byte);
+        assert_eq!(en_info.headings[0].label, "Chapter 1");
+        assert!(!en_info.headings[0].joined);
+
+        // Also verify bounded memory when an adversarial TOC exceeds MAX_TOC_KEYS:
+        // pending_tail stays <= 2, listed_keys stays <= MAX_TOC_KEYS, and body `Chapter 1` survives.
+        let mut scanner = HeadingScanner::default();
+        let mut byte_off = 0_u64;
+        let oversized = MAX_TOC_KEYS + 32;
+        for row in 0..oversized {
+            let line = format!("第{}章", row + 1);
+            scanner.push(row as u64, byte_off, &line);
+            byte_off += line.len() as u64 + 1;
+            assert!(scanner.pending_tail.len() <= 2);
+            assert!(scanner.listed_keys.len() <= MAX_TOC_KEYS);
+        }
+        let body_row = oversized as u64;
+        let body_byte = byte_off;
+        scanner.push(body_row, body_byte, "第1章");
+        scanner.push_prose();
+        scanner.finish();
+        let headings = scanner.into_headings();
+        assert_eq!(headings.len(), 1);
+        assert_eq!(headings[0].row, body_row);
+        assert_eq!(headings[0].start_byte, body_byte);
+        assert_eq!(headings[0].label, "第1章");
+        assert!(!headings[0].joined);
     }
 }
