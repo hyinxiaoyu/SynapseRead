@@ -781,13 +781,21 @@ export function createMemoryBackendWithPreview({
       }
     },
 
-    async relinkDocument(documentId, confirmInPlace = false, duplicateLayoutChoice) {
+    async relinkDocument(documentId, confirmInPlace = false, duplicateLayoutResolution) {
       const existing = require(documents, documentId, 'document');
       let targetPath: string;
       if (confirmInPlace) {
         targetPath = existing.filePath;
-      } else if (duplicateLayoutChoice !== undefined && pendingRelinkPaths.has(documentId)) {
-        targetPath = pendingRelinkPaths.get(documentId)!;
+      } else if (duplicateLayoutResolution !== undefined) {
+        const stashed = pendingRelinkPaths.get(documentId);
+        pendingRelinkPaths.delete(documentId);
+        if (stashed === undefined) {
+          throw fail(
+            'invalid_graph',
+            'the file or duplicate copy changed while confirming the layout — please try again',
+          );
+        }
+        targetPath = stashed;
       } else {
         const currentKeys = Object.keys(files);
         const picked = currentKeys[picks % currentKeys.length];
@@ -829,7 +837,14 @@ export function createMemoryBackendWithPreview({
         }
         const differing = differingDuplicatePdfLayouts(collision, existing);
         if (differing) {
-          if (duplicateLayoutChoice === undefined) {
+          const snapshotMatches =
+            duplicateLayoutResolution !== undefined &&
+            duplicateLayoutResolution.originalFileHash === existing.fileHash &&
+            duplicateLayoutResolution.targetFileHash === newHash &&
+            duplicateLayoutResolution.duplicateDocumentId === collision.id &&
+            pdfLayoutsEqual(duplicateLayoutResolution.originalLayout, differing.originalLayout) &&
+            pdfLayoutsEqual(duplicateLayoutResolution.duplicateLayout, differing.duplicateLayout);
+          if (!snapshotMatches) {
             if (!confirmInPlace) {
               pendingRelinkPaths.set(documentId, targetPath);
             }
@@ -838,6 +853,8 @@ export function createMemoryBackendWithPreview({
               contentChanged: false,
               previousFileHash: existing.fileHash,
               layoutConflict: {
+                originalFileHash: existing.fileHash,
+                targetFileHash: newHash,
                 duplicateDocumentId: collision.id,
                 duplicateTitle: entryName,
                 originalLayout: differing.originalLayout,
@@ -846,16 +863,26 @@ export function createMemoryBackendWithPreview({
             };
           }
           const chosen =
-            duplicateLayoutChoice === 'keep-duplicate'
+            duplicateLayoutResolution.choice === 'keep-duplicate'
               ? { ...differing.duplicateLayout }
               : { ...differing.originalLayout };
           pdfLayouts.delete(documentId);
           pdfLayouts.set(documentId, chosen);
           resolvedPdfLayout = { ...chosen };
+        } else if (duplicateLayoutResolution !== undefined) {
+          throw fail(
+            'invalid_graph',
+            'the file or duplicate copy changed while confirming the layout — please try again',
+          );
         }
         documents.delete(collision.id);
         pdfLayouts.delete(collision.id);
         removedDocumentId = collision.id;
+      } else if (duplicateLayoutResolution !== undefined) {
+        throw fail(
+          'invalid_graph',
+          'the file or duplicate copy changed while confirming the layout — please try again',
+        );
       }
       pendingRelinkPaths.delete(documentId);
 

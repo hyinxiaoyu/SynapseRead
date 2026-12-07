@@ -15,13 +15,14 @@ use crate::domain::{
     BookmarkSkipReason, CardOrigin, CardPatch, CreateAnnotationInput, CreateBookmarkInput,
     CreateCardForAnnotationInput, CreateCardInput, CreateExcerptInput, CreatedCard, CreatedExcerpt,
     CursorSnapshot, DeletedCard, DeletedEdge, Document, DocumentFormat, DocumentSourceState,
-    DocumentSourceStatus, DuplicatePdfLayoutChoice, DuplicatePdfLayoutConflict, ExportBookmark,
-    ExportCatalogBook, ExportPosition, ImportBookmarkEntry, ImportDocumentResult, ImportLimits,
-    MindMapEdge, MindMapNode, NodeLayoutPatch, NoteCard, NotebookGraph, PageTransition,
-    PdfDisplayMode, PdfLayout, PdfZoomMode, ReadingPreferences, ReanchorAnnotationInput,
-    RelinkDocumentResult, ReplaceCursorResult, RestoredAnnotation, RestoredCard, RestoredEdge,
-    ScrollPageTransition, SkippedBookmark, StudyNotebook, Viewport, WorkspacePaneLayout,
-    WorkspaceSession, sanitize_import_title, sanitize_single_line, truncate_chars,
+    DocumentSourceStatus, DuplicatePdfLayoutChoice, DuplicatePdfLayoutConflict,
+    DuplicatePdfLayoutResolution, ExportBookmark, ExportCatalogBook, ExportPosition,
+    ImportBookmarkEntry, ImportDocumentResult, ImportLimits, MindMapEdge, MindMapNode,
+    NodeLayoutPatch, NoteCard, NotebookGraph, PageTransition, PdfDisplayMode, PdfLayout,
+    PdfZoomMode, ReadingPreferences, ReanchorAnnotationInput, RelinkDocumentResult,
+    ReplaceCursorResult, RestoredAnnotation, RestoredCard, RestoredEdge, ScrollPageTransition,
+    SkippedBookmark, StudyNotebook, Viewport, WorkspacePaneLayout, WorkspaceSession,
+    sanitize_import_title, sanitize_single_line, truncate_chars,
 };
 use crate::fs_reader::{UTF8_LABEL, hash_file};
 use crate::library::{
@@ -506,16 +507,16 @@ impl Database {
         document_id: &str,
         new_path: &Path,
     ) -> CoreResult<RelinkDocumentResult> {
-        self.relink_document_with_layout_choice(document_id, new_path, None)
+        self.relink_document_with_layout_resolution(document_id, new_path, None)
     }
 
-    /// Same as [`Self::relink_document`], with an optional explicit layout choice
-    /// for merging a same-source unrecorded PDF duplicate (#214).
-    pub fn relink_document_with_layout_choice(
+    /// Same as [`Self::relink_document`], with an optional snapshot-bound layout
+    /// resolution for merging a same-source unrecorded PDF duplicate (#214).
+    pub fn relink_document_with_layout_resolution(
         &mut self,
         document_id: &str,
         new_path: &Path,
-        duplicate_layout_choice: Option<DuplicatePdfLayoutChoice>,
+        duplicate_layout_resolution: Option<&DuplicatePdfLayoutResolution>,
     ) -> CoreResult<RelinkDocumentResult> {
         let existing = self.get_document(document_id)?;
         let new_hash = hash_document_for_relink(existing.format, new_path)?;
@@ -528,7 +529,7 @@ impl Database {
             new_path,
             &new_hash,
             false,
-            duplicate_layout_choice,
+            duplicate_layout_resolution,
         )?;
         if result.layout_conflict.is_none() {
             tx.commit()?;
@@ -546,17 +547,17 @@ impl Database {
         new_path: &Path,
         new_hash: &str,
     ) -> CoreResult<RelinkDocumentResult> {
-        self.relink_document_with_hash_and_layout_choice(document_id, new_path, new_hash, None)
+        self.relink_document_with_hash_and_layout_resolution(document_id, new_path, new_hash, None)
     }
 
-    /// Same as [`Self::relink_document_with_hash`], with an optional explicit
-    /// layout choice for merging a same-source unrecorded PDF duplicate (#214).
-    pub fn relink_document_with_hash_and_layout_choice(
+    /// Same as [`Self::relink_document_with_hash`], with an optional snapshot-bound
+    /// layout resolution for merging a same-source unrecorded PDF duplicate (#214).
+    pub fn relink_document_with_hash_and_layout_resolution(
         &mut self,
         document_id: &str,
         new_path: &Path,
         new_hash: &str,
-        duplicate_layout_choice: Option<DuplicatePdfLayoutChoice>,
+        duplicate_layout_resolution: Option<&DuplicatePdfLayoutResolution>,
     ) -> CoreResult<RelinkDocumentResult> {
         let _publish_lease = self.acquire_publish_shared_lock()?;
         ensure_existing_regular_file(new_path)?;
@@ -567,7 +568,7 @@ impl Database {
             new_path,
             new_hash,
             false,
-            duplicate_layout_choice,
+            duplicate_layout_resolution,
         )?;
         if result.layout_conflict.is_none() {
             tx.commit()?;
@@ -584,15 +585,15 @@ impl Database {
         &mut self,
         document_id: &str,
     ) -> CoreResult<RelinkDocumentResult> {
-        self.confirm_relink_in_place_with_layout_choice(document_id, None)
+        self.confirm_relink_in_place_with_layout_resolution(document_id, None)
     }
 
-    /// Same as [`Self::confirm_relink_in_place`], with an optional explicit
-    /// layout choice for merging a same-source unrecorded PDF duplicate (#214).
-    pub fn confirm_relink_in_place_with_layout_choice(
+    /// Same as [`Self::confirm_relink_in_place`], with an optional snapshot-bound
+    /// layout resolution for merging a same-source unrecorded PDF duplicate (#214).
+    pub fn confirm_relink_in_place_with_layout_resolution(
         &mut self,
         document_id: &str,
-        duplicate_layout_choice: Option<DuplicatePdfLayoutChoice>,
+        duplicate_layout_resolution: Option<&DuplicatePdfLayoutResolution>,
     ) -> CoreResult<RelinkDocumentResult> {
         let existing = self.get_document(document_id)?;
         let path = PathBuf::from(&existing.file_path);
@@ -612,7 +613,7 @@ impl Database {
             &path,
             &new_hash,
             true,
-            duplicate_layout_choice,
+            duplicate_layout_resolution,
         )?;
         if result.layout_conflict.is_none() {
             tx.commit()?;
@@ -630,7 +631,7 @@ impl Database {
         expected_path: &Path,
         new_hash: &str,
     ) -> CoreResult<Option<RelinkDocumentResult>> {
-        self.confirm_relink_in_place_with_hash_and_layout_choice(
+        self.confirm_relink_in_place_with_hash_and_layout_resolution(
             document_id,
             expected_path,
             new_hash,
@@ -639,13 +640,14 @@ impl Database {
     }
 
     /// Same as [`Self::confirm_relink_in_place_with_hash`], with an optional
-    /// explicit layout choice for merging a same-source unrecorded PDF duplicate (#214).
-    pub fn confirm_relink_in_place_with_hash_and_layout_choice(
+    /// snapshot-bound layout resolution for merging a same-source unrecorded PDF
+    /// duplicate (#214).
+    pub fn confirm_relink_in_place_with_hash_and_layout_resolution(
         &mut self,
         document_id: &str,
         expected_path: &Path,
         new_hash: &str,
-        duplicate_layout_choice: Option<DuplicatePdfLayoutChoice>,
+        duplicate_layout_resolution: Option<&DuplicatePdfLayoutResolution>,
     ) -> CoreResult<Option<RelinkDocumentResult>> {
         let _publish_lease = self.acquire_publish_shared_lock()?;
         let tx = self.conn.transaction()?;
@@ -660,7 +662,7 @@ impl Database {
             expected_path,
             new_hash,
             true,
-            duplicate_layout_choice,
+            duplicate_layout_resolution,
         )?;
         if result.layout_conflict.is_none() {
             tx.commit()?;
@@ -3040,7 +3042,7 @@ fn relink_document_in_conn(
     new_path: &Path,
     new_hash: &str,
     confirm_in_place: bool,
-    duplicate_layout_choice: Option<DuplicatePdfLayoutChoice>,
+    duplicate_layout_resolution: Option<&DuplicatePdfLayoutResolution>,
 ) -> CoreResult<RelinkDocumentResult> {
     let existing = get_document_in_conn(tx, document_id)?;
     let resolved_path = canonicalize_if_symlink(new_path);
@@ -3082,52 +3084,72 @@ fn relink_document_in_conn(
         if let Some((original_layout, duplicate_layout)) =
             differing_duplicate_pdf_layouts(tx, &duplicate, &existing)?
         {
-            match duplicate_layout_choice {
-                None => {
-                    // Nothing is modified; let the reader choose which layout to keep (#214).
-                    let previous_file_hash = existing.file_hash.clone();
-                    return Ok(RelinkDocumentResult {
-                        document: existing,
-                        content_changed: false,
-                        previous_file_hash,
-                        removed_document_id: None,
-                        layout_conflict: Some(DuplicatePdfLayoutConflict {
-                            duplicate_document_id: duplicate.id,
-                            duplicate_title: entry_name,
-                            original_layout,
-                            duplicate_layout,
-                        }),
-                        resolved_pdf_layout: None,
-                    });
-                }
-                Some(choice) => {
-                    let chosen = match choice {
-                        DuplicatePdfLayoutChoice::KeepOriginal => original_layout,
-                        DuplicatePdfLayoutChoice::KeepDuplicate => duplicate_layout,
-                    };
-                    // Persist the chosen layout atomically before removing the duplicate row
-                    // so `existing` keeps the chosen setting even if it had no pinned row yet.
-                    tx.execute(
-                        "INSERT OR REPLACE INTO pdf_document_layouts
-                             (document_id, display_mode, zoom_mode, scale, rotation,
-                              cover_page_alone, updated_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
-                        params![
-                            document_id,
-                            chosen.display_mode.as_str(),
-                            chosen.zoom_mode.as_str(),
-                            chosen.scale,
-                            chosen.rotation,
-                            chosen.cover_page_alone,
-                        ],
-                    )?;
-                    resolved_pdf_layout = Some(chosen);
-                }
-            }
+            let Some(resolution) = duplicate_layout_resolution.filter(|resolution| {
+                resolution.original_file_hash == existing.file_hash
+                    && resolution.target_file_hash == new_hash
+                    && resolution.duplicate_document_id == duplicate.id
+                    && resolution.original_layout == original_layout
+                    && resolution.duplicate_layout == duplicate_layout
+            }) else {
+                // Either no choice was supplied yet, or the file, duplicate copy,
+                // or either layout changed since the dialog was shown (#214).
+                // Write nothing and present the fresh conflict snapshot.
+                let previous_file_hash = existing.file_hash.clone();
+                let original_file_hash = existing.file_hash.clone();
+                return Ok(RelinkDocumentResult {
+                    document: existing,
+                    content_changed: false,
+                    previous_file_hash,
+                    removed_document_id: None,
+                    layout_conflict: Some(DuplicatePdfLayoutConflict {
+                        original_file_hash,
+                        target_file_hash: new_hash.to_owned(),
+                        duplicate_document_id: duplicate.id,
+                        duplicate_title: entry_name,
+                        original_layout,
+                        duplicate_layout,
+                    }),
+                    resolved_pdf_layout: None,
+                });
+            };
+            let chosen = match resolution.choice {
+                DuplicatePdfLayoutChoice::KeepOriginal => original_layout,
+                DuplicatePdfLayoutChoice::KeepDuplicate => duplicate_layout,
+            };
+            // Persist the chosen layout atomically before removing the duplicate row
+            // so `existing` keeps the chosen setting even if it had no pinned row yet.
+            tx.execute(
+                "INSERT OR REPLACE INTO pdf_document_layouts
+                     (document_id, display_mode, zoom_mode, scale, rotation,
+                      cover_page_alone, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+                params![
+                    document_id,
+                    chosen.display_mode.as_str(),
+                    chosen.zoom_mode.as_str(),
+                    chosen.scale,
+                    chosen.rotation,
+                    chosen.cover_page_alone,
+                ],
+            )?;
+            resolved_pdf_layout = Some(chosen);
+        } else if duplicate_layout_resolution.is_some() {
+            // The caller confirmed a specific layout conflict snapshot, but the
+            // file, duplicate, or layout changed before commit so that conflict
+            // no longer exists; never silently apply a stale confirmation (#214).
+            return Err(CoreError::InvalidGraph(
+                "the file or duplicate copy changed while confirming the layout — please try again"
+                    .to_owned(),
+            ));
         }
 
         tx.execute("DELETE FROM documents WHERE id = ?1", [&duplicate.id])?;
         removed_document_id = Some(duplicate.id);
+    } else if duplicate_layout_resolution.is_some() {
+        return Err(CoreError::InvalidGraph(
+            "the file or duplicate copy changed while confirming the layout — please try again"
+                .to_owned(),
+        ));
     }
 
     let content_changed = new_hash != existing.file_hash;
@@ -9084,11 +9106,19 @@ mod tests {
             two_page_layout
         );
 
-        // Choosing `KeepOriginal` commits atomically, removes duplicate, preserves bookmark & default layout.
+        // Choosing `KeepOriginal` bound to the shown conflict snapshot commits atomically,
+        // removes the duplicate, and preserves bookmark & default layout.
         let kept_original = db
-            .confirm_relink_in_place_with_layout_choice(
+            .confirm_relink_in_place_with_layout_resolution(
                 &doc_a.id,
-                Some(DuplicatePdfLayoutChoice::KeepOriginal),
+                Some(&DuplicatePdfLayoutResolution {
+                    choice: DuplicatePdfLayoutChoice::KeepOriginal,
+                    original_file_hash: conflict.original_file_hash.clone(),
+                    target_file_hash: conflict.target_file_hash.clone(),
+                    duplicate_document_id: conflict.duplicate_document_id.clone(),
+                    original_layout: conflict.original_layout.clone(),
+                    duplicate_layout: conflict.duplicate_layout.clone(),
+                }),
             )
             .unwrap();
         assert_eq!(kept_original.layout_conflict, None);
@@ -9148,11 +9178,19 @@ mod tests {
         assert_eq!(manual_conflict.duplicate_layout, two_page_layout);
         assert!(db.get_document("pdf-a-manual-twopage-dup").is_ok());
 
-        // Choosing `KeepDuplicate` applies two-page to `doc_a`, removes duplicate, preserves ID & bookmark.
+        // Choosing `KeepDuplicate` bound to the shown conflict snapshot applies two-page
+        // to `doc_a`, removes the duplicate, and preserves ID & bookmark.
         let kept_duplicate = db
-            .confirm_relink_in_place_with_layout_choice(
+            .confirm_relink_in_place_with_layout_resolution(
                 &doc_a.id,
-                Some(DuplicatePdfLayoutChoice::KeepDuplicate),
+                Some(&DuplicatePdfLayoutResolution {
+                    choice: DuplicatePdfLayoutChoice::KeepDuplicate,
+                    original_file_hash: manual_conflict.original_file_hash.clone(),
+                    target_file_hash: manual_conflict.target_file_hash.clone(),
+                    duplicate_document_id: manual_conflict.duplicate_document_id.clone(),
+                    original_layout: manual_conflict.original_layout.clone(),
+                    duplicate_layout: manual_conflict.duplicate_layout.clone(),
+                }),
             )
             .unwrap();
         assert_eq!(kept_duplicate.layout_conflict, None);
@@ -9173,6 +9211,196 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|b| b.id == pdf_a_bm.id)
+        );
+    }
+
+    /// Issue #214: confirming a PDF layout conflict is bound to the exact conflict
+    /// snapshot shown in the dialog (original hash, target hash, duplicate ID, and
+    /// both layouts) and re-checked inside the same transaction so a stale choice
+    /// can never delete another duplicate or apply an unseen layout.
+    #[test]
+    fn relink_pdf_layout_resolution_rejects_stale_conflict_snapshot_without_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("stale-conflict.sqlite3");
+        let mut db = Database::open(&db_path).unwrap();
+
+        let paper = dir.path().join("paper.pdf");
+        std::fs::write(&paper, b"%PDF-1.4\nversion-a").unwrap();
+        let original = db.register_document(&paper).unwrap();
+        let hash_a = original.file_hash.clone();
+        let bookmark = db
+            .create_bookmark(&CreateBookmarkInput {
+                document_id: original.id.clone(),
+                anchor: AnchorLocation::Pdf {
+                    page_index: 0,
+                    rects: vec![NormalizedRect {
+                        x: 0.1,
+                        y: 0.1,
+                        width: 0.2,
+                        height: 0.05,
+                    }],
+                    page_spans: None,
+                },
+                label: Some("Original Page 1".to_owned()),
+                expected_file_hash: None,
+            })
+            .unwrap();
+
+        // Seed two legacy empty duplicates at the same path with distinct hashes & layouts:
+        // B has two-page layout; C has 90° rotation.
+        std::fs::write(&paper, b"%PDF-1.4\nversion-b").unwrap();
+        let hash_b = hash_file(&paper).unwrap();
+        std::fs::write(&paper, b"%PDF-1.4\nversion-c").unwrap();
+        let hash_c = hash_file(&paper).unwrap();
+
+        let layout_b = PdfLayout {
+            display_mode: PdfDisplayMode::TwoPage,
+            ..PdfLayout::default()
+        };
+        let layout_c = PdfLayout {
+            rotation: 90,
+            ..PdfLayout::default()
+        };
+        db.conn
+            .execute(
+                "INSERT INTO documents (id, title, file_path, file_hash, format, encoding)
+                 VALUES ('dup-b', 'paper', ?1, ?2, 'pdf', 'utf-8')",
+                params![paper.to_string_lossy(), hash_b],
+            )
+            .unwrap();
+        db.save_pdf_layout("dup-b", &layout_b).unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO documents (id, title, file_path, file_hash, format, encoding)
+                 VALUES ('dup-c', 'paper', ?1, ?2, 'pdf', 'utf-8')",
+                params![paper.to_string_lossy(), hash_c],
+            )
+            .unwrap();
+        db.save_pdf_layout("dup-c", &layout_c).unwrap();
+
+        // 1) File on disk holds B: dialog presents conflict for `dup-b` (two-page).
+        std::fs::write(&paper, b"%PDF-1.4\nversion-b").unwrap();
+        let paused_b = db.confirm_relink_in_place(&original.id).unwrap();
+        let conflict_b = paused_b
+            .layout_conflict
+            .expect("initial relink against B must pause with B's layout conflict");
+        assert_eq!(conflict_b.original_file_hash, hash_a);
+        assert_eq!(conflict_b.target_file_hash, hash_b);
+        assert_eq!(conflict_b.duplicate_document_id, "dup-b");
+        assert_eq!(conflict_b.original_layout, PdfLayout::default());
+        assert_eq!(conflict_b.duplicate_layout, layout_b);
+
+        // 2) While the dialog is open, the file on disk is overwritten with C's bytes.
+        //    Submitting "Use copy's layout" bound to B's snapshot must NOT delete C or
+        //    write C's 90° rotation onto `original`; it must re-present C's fresh conflict.
+        std::fs::write(&paper, b"%PDF-1.4\nversion-c").unwrap();
+        let stale_b_resolution = DuplicatePdfLayoutResolution {
+            choice: DuplicatePdfLayoutChoice::KeepDuplicate,
+            original_file_hash: conflict_b.original_file_hash.clone(),
+            target_file_hash: conflict_b.target_file_hash.clone(),
+            duplicate_document_id: conflict_b.duplicate_document_id.clone(),
+            original_layout: conflict_b.original_layout.clone(),
+            duplicate_layout: conflict_b.duplicate_layout.clone(),
+        };
+        let refreshed_c = db
+            .confirm_relink_in_place_with_layout_resolution(&original.id, Some(&stale_b_resolution))
+            .unwrap();
+        assert!(!refreshed_c.content_changed);
+        assert_eq!(refreshed_c.removed_document_id, None);
+        let conflict_c = refreshed_c
+            .layout_conflict
+            .expect("stale B confirmation must re-present C's conflict instead of writing");
+        assert_eq!(conflict_c.original_file_hash, hash_a);
+        assert_eq!(conflict_c.target_file_hash, hash_c);
+        assert_eq!(conflict_c.duplicate_document_id, "dup-c");
+        assert_eq!(conflict_c.duplicate_layout, layout_c);
+        // Zero writes occurred: original, dup-b, and dup-c are all untouched.
+        assert_eq!(db.get_document(&original.id).unwrap().file_hash, hash_a);
+        assert_eq!(
+            db.get_pdf_layout(&original.id).unwrap(),
+            PdfLayout::default()
+        );
+        assert!(db.get_document("dup-b").is_ok());
+        assert!(db.get_document("dup-c").is_ok());
+        assert_eq!(db.get_pdf_layout("dup-c").unwrap(), layout_c);
+
+        // 3) Same duplicate ID (`dup-c`) and same file bytes (C), but `dup-c`'s layout is
+        //    edited while the dialog is open (90° -> 180°). Submitting the stale C snapshot
+        //    must write nothing and re-present the updated 180° conflict.
+        let layout_c_v2 = PdfLayout {
+            rotation: 180,
+            ..PdfLayout::default()
+        };
+        db.save_pdf_layout("dup-c", &layout_c_v2).unwrap();
+        let stale_c_resolution = DuplicatePdfLayoutResolution {
+            choice: DuplicatePdfLayoutChoice::KeepDuplicate,
+            original_file_hash: conflict_c.original_file_hash.clone(),
+            target_file_hash: conflict_c.target_file_hash.clone(),
+            duplicate_document_id: conflict_c.duplicate_document_id.clone(),
+            original_layout: conflict_c.original_layout.clone(),
+            duplicate_layout: conflict_c.duplicate_layout.clone(),
+        };
+        let refreshed_c_v2 = db
+            .confirm_relink_in_place_with_layout_resolution(&original.id, Some(&stale_c_resolution))
+            .unwrap();
+        assert!(!refreshed_c_v2.content_changed);
+        assert_eq!(refreshed_c_v2.removed_document_id, None);
+        let conflict_c_v2 = refreshed_c_v2
+            .layout_conflict
+            .expect("mutated duplicate layout must re-present updated conflict without writing");
+        assert_eq!(conflict_c_v2.duplicate_document_id, "dup-c");
+        assert_eq!(conflict_c_v2.duplicate_layout, layout_c_v2);
+        assert_eq!(db.get_document(&original.id).unwrap().file_hash, hash_a);
+        assert_eq!(
+            db.get_pdf_layout(&original.id).unwrap(),
+            PdfLayout::default()
+        );
+        assert!(db.get_document("dup-c").is_ok());
+
+        // 4) If the file changes to brand-new bytes D (no duplicate conflict anymore),
+        //    submitting a stale layout resolution fails without modifying anything.
+        std::fs::write(&paper, b"%PDF-1.4\nversion-d").unwrap();
+        let err = db
+            .confirm_relink_in_place_with_layout_resolution(&original.id, Some(&stale_c_resolution))
+            .unwrap_err();
+        assert!(
+            matches!(err, CoreError::InvalidGraph(_)),
+            "stale resolution with no remaining conflict must fail with InvalidGraph, got: {err:?}"
+        );
+        assert_eq!(db.get_document(&original.id).unwrap().file_hash, hash_a);
+        assert!(db.get_document("dup-b").is_ok());
+        assert!(db.get_document("dup-c").is_ok());
+
+        // 5) Restoring C on disk and confirming the fresh `conflict_c_v2` snapshot commits
+        //    atomically: deletes `dup-c`, leaves `dup-b` intact, writes 180°, keeps bookmark.
+        std::fs::write(&paper, b"%PDF-1.4\nversion-c").unwrap();
+        let committed = db
+            .confirm_relink_in_place_with_layout_resolution(
+                &original.id,
+                Some(&DuplicatePdfLayoutResolution {
+                    choice: DuplicatePdfLayoutChoice::KeepDuplicate,
+                    original_file_hash: conflict_c_v2.original_file_hash.clone(),
+                    target_file_hash: conflict_c_v2.target_file_hash.clone(),
+                    duplicate_document_id: conflict_c_v2.duplicate_document_id.clone(),
+                    original_layout: conflict_c_v2.original_layout.clone(),
+                    duplicate_layout: conflict_c_v2.duplicate_layout.clone(),
+                }),
+            )
+            .unwrap();
+        assert!(committed.content_changed);
+        assert_eq!(committed.layout_conflict, None);
+        assert_eq!(committed.document.id, original.id);
+        assert_eq!(committed.document.file_hash, hash_c);
+        assert_eq!(committed.removed_document_id.as_deref(), Some("dup-c"));
+        assert_eq!(committed.resolved_pdf_layout.as_ref(), Some(&layout_c_v2));
+        assert_eq!(db.get_pdf_layout(&original.id).unwrap(), layout_c_v2);
+        assert!(db.get_document("dup-c").is_err());
+        assert!(db.get_document("dup-b").is_ok());
+        assert!(
+            db.list_bookmarks()
+                .unwrap()
+                .iter()
+                .any(|b| b.id == bookmark.id)
         );
     }
 

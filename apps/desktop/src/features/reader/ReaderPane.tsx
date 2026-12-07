@@ -41,6 +41,7 @@ import { documentDisplayName, documentTabLabels, documentTooltip } from '@/lib/d
 import { cn, describeError } from '@/lib/utils';
 import { useDismissOnOutside } from '@/features/reader/useDismissOnOutside';
 import {
+  type PendingRelinkLayoutConflict,
   selectBookmarks,
   selectDocumentAnnotations,
   selectHasUndoableAnnotationDeletion,
@@ -58,6 +59,8 @@ import {
   type AnnotationPatch,
   type DocumentSourceStatus,
   type DocumentViewerProps,
+  type DuplicatePdfLayoutChoice,
+  type DuplicatePdfLayoutResolution,
   type PdfLayout,
   type StudyDocument,
 } from '@/types/domain';
@@ -978,26 +981,116 @@ function formatRecoveryRecordCounts(
   return `${parts.slice(0, -1).join(', ')}, and ${parts.at(-1)}`;
 }
 
-function describePdfLayout(layout: PdfLayout): string {
-  const mode =
-    layout.displayMode === 'two-page'
-      ? 'Two pages'
-      : layout.displayMode === 'single'
-        ? 'Single page'
-        : 'Continuous';
+type PdfLayoutDiffField = 'displayMode' | 'zoomMode' | 'scale' | 'rotation' | 'coverPageAlone';
+
+interface PdfLayoutDiffEntry {
+  field: PdfLayoutDiffField;
+  label: string;
+  note?: string;
+  originalValue: string;
+  duplicateValue: string;
+}
+
+function formatPdfDisplayMode(mode: PdfLayout['displayMode']): string {
+  return mode === 'two-page' ? 'Two pages' : mode === 'single' ? 'Single page' : 'Continuous';
+}
+
+function formatPdfZoomMode(mode: PdfLayout['zoomMode']): string {
+  return mode === 'fit-page'
+    ? 'Fit page'
+    : mode === 'actual-size'
+      ? '100%'
+      : mode === 'custom'
+        ? 'Custom'
+        : 'Fit width';
+}
+
+function formatPdfScale(scale: number): string {
+  const pct = scale * 100;
+  const rounded = Math.round(pct);
+  return Math.abs(pct - rounded) < 0.05 ? `${rounded}%` : `${Number(pct.toFixed(1))}%`;
+}
+
+function diffPdfLayouts(original: PdfLayout, duplicate: PdfLayout): PdfLayoutDiffEntry[] {
+  const diffs: PdfLayoutDiffEntry[] = [];
+  if (original.displayMode !== duplicate.displayMode) {
+    diffs.push({
+      field: 'displayMode',
+      label: 'Page layout',
+      originalValue: formatPdfDisplayMode(original.displayMode),
+      duplicateValue: formatPdfDisplayMode(duplicate.displayMode),
+    });
+  }
+  if (original.zoomMode !== duplicate.zoomMode) {
+    diffs.push({
+      field: 'zoomMode',
+      label: 'Zoom mode',
+      originalValue: formatPdfZoomMode(original.zoomMode),
+      duplicateValue: formatPdfZoomMode(duplicate.zoomMode),
+    });
+  }
+  if (original.scale !== duplicate.scale) {
+    const customInactive = original.zoomMode !== 'custom' && duplicate.zoomMode !== 'custom';
+    const customPartial = original.zoomMode !== 'custom' || duplicate.zoomMode !== 'custom';
+    diffs.push({
+      field: 'scale',
+      label: customPartial ? 'Saved custom zoom' : 'Custom zoom',
+      ...(customInactive
+        ? { note: 'Restored when switching to Custom zoom' }
+        : customPartial
+          ? { note: 'Restored in Custom zoom' }
+          : {}),
+      originalValue: formatPdfScale(original.scale),
+      duplicateValue: formatPdfScale(duplicate.scale),
+    });
+  }
+  if (original.rotation !== duplicate.rotation) {
+    diffs.push({
+      field: 'rotation',
+      label: 'Rotation',
+      originalValue: `${original.rotation}°`,
+      duplicateValue: `${duplicate.rotation}°`,
+    });
+  }
+  if (original.coverPageAlone !== duplicate.coverPageAlone) {
+    const twoPageInactive =
+      original.displayMode !== 'two-page' && duplicate.displayMode !== 'two-page';
+    const twoPagePartial =
+      original.displayMode !== 'two-page' || duplicate.displayMode !== 'two-page';
+    diffs.push({
+      field: 'coverPageAlone',
+      label: 'Cover page alone',
+      ...(twoPageInactive
+        ? { note: 'Restored when switching to Two pages' }
+        : twoPagePartial
+          ? { note: 'Applies in Two pages mode' }
+          : {}),
+      originalValue: original.coverPageAlone ? 'On' : 'Off',
+      duplicateValue: duplicate.coverPageAlone ? 'On' : 'Off',
+    });
+  }
+  return diffs;
+}
+
+function describePdfLayout(
+  layout: PdfLayout,
+  differingFields: ReadonlySet<PdfLayoutDiffField>,
+): string {
+  const mode = formatPdfDisplayMode(layout.displayMode);
   const zoom =
-    layout.zoomMode === 'fit-page'
-      ? 'Fit page'
-      : layout.zoomMode === 'actual-size'
-        ? '100%'
-        : layout.zoomMode === 'custom'
-          ? `${Math.round(layout.scale * 100)}%`
-          : 'Fit width';
+    layout.zoomMode === 'custom'
+      ? formatPdfScale(layout.scale)
+      : formatPdfZoomMode(layout.zoomMode);
   const parts = [mode, zoom];
-  if (layout.rotation !== 0) {
+  if (differingFields.has('scale') && layout.zoomMode !== 'custom') {
+    parts.push(`Custom zoom ${formatPdfScale(layout.scale)}`);
+  }
+  if (layout.rotation !== 0 || differingFields.has('rotation')) {
     parts.push(`${layout.rotation}°`);
   }
-  if (layout.displayMode === 'two-page' && layout.coverPageAlone) {
+  if (differingFields.has('coverPageAlone')) {
+    parts.push(`Cover page alone: ${layout.coverPageAlone ? 'On' : 'Off'}`);
+  } else if (layout.displayMode === 'two-page' && layout.coverPageAlone) {
     parts.push('Cover page alone');
   }
   return parts.join(' · ');
@@ -1021,17 +1114,10 @@ function SourceRecoveryDialog({
   annotations: readonly Annotation[];
   bookmarksCount: number;
   linkedCardsCount: number;
-  pendingLayoutConflict: {
-    conflict: {
-      duplicateTitle: string;
-      originalLayout: PdfLayout;
-      duplicateLayout: PdfLayout;
-    };
-    confirmInPlace: boolean;
-  } | null;
+  pendingLayoutConflict: PendingRelinkLayoutConflict | null;
   onRelinkFile: () => void;
   onConfirmChangedInPlace: () => void;
-  onResolveLayoutConflict: (choice: 'keep-original' | 'keep-duplicate') => void;
+  onResolveLayoutConflict: (choice: DuplicatePdfLayoutChoice) => void;
   onCancelLayoutConflict: () => void;
   onCloseTab: () => void;
 }) {
@@ -1042,6 +1128,13 @@ function SourceRecoveryDialog({
     bookmarksCount,
     linkedCardsCount,
   );
+  const layoutDiffs = pendingLayoutConflict
+    ? diffPdfLayouts(
+        pendingLayoutConflict.conflict.originalLayout,
+        pendingLayoutConflict.conflict.duplicateLayout,
+      )
+    : [];
+  const differingLayoutFields = new Set(layoutDiffs.map((entry) => entry.field));
   return (
     <div
       role="alert"
@@ -1078,18 +1171,68 @@ function SourceRecoveryDialog({
             Choose which PDF layout to keep while merging “
             {pendingLayoutConflict.conflict.duplicateTitle}”
           </p>
+          {pendingLayoutConflict.refreshedAfterChange && (
+            <p
+              data-testid="relink-layout-conflict-refreshed"
+              className="rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-foreground"
+            >
+              The file or saved layout changed before confirming. Review the updated differences
+              below and choose again.
+            </p>
+          )}
           <p className="text-muted-foreground">
             An older empty copy of this file has a different PDF layout. Choose which layout to keep
             on {displayTitle} before removing the empty copy, or cancel to leave both entries and
             layouts untouched.
           </p>
+          {layoutDiffs.length > 0 && (
+            <dl
+              data-testid="relink-layout-conflict-diffs"
+              className="space-y-1.5 rounded border bg-background/70 p-2.5"
+            >
+              {layoutDiffs.map((entry) => (
+                <div
+                  key={entry.field}
+                  data-testid={`relink-layout-diff-${entry.field}`}
+                  className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5"
+                >
+                  <dt className="font-medium text-foreground">
+                    {entry.label}
+                    {entry.note && (
+                      <span className="ml-1.5 font-normal text-muted-foreground">
+                        ({entry.note})
+                      </span>
+                    )}
+                  </dt>
+                  <dd className="text-muted-foreground">
+                    <span>
+                      Original:{' '}
+                      <strong className="font-medium text-foreground">{entry.originalValue}</strong>
+                    </span>
+                    <span className="mx-1.5">·</span>
+                    <span>
+                      Copy:{' '}
+                      <strong className="font-medium text-foreground">
+                        {entry.duplicateValue}
+                      </strong>
+                    </span>
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          )}
           <div className="flex flex-wrap items-center gap-2">
             <Button
               size="sm"
               data-testid="relink-keep-original-layout"
               onClick={() => onResolveLayoutConflict('keep-original')}
             >
-              Keep original ({describePdfLayout(pendingLayoutConflict.conflict.originalLayout)})
+              Keep original (
+              {describePdfLayout(
+                pendingLayoutConflict.conflict.originalLayout,
+                differingLayoutFields,
+              )}
+              )
             </Button>
             <Button
               variant="secondary"
@@ -1097,7 +1240,11 @@ function SourceRecoveryDialog({
               data-testid="relink-keep-duplicate-layout"
               onClick={() => onResolveLayoutConflict('keep-duplicate')}
             >
-              Use copy’s layout ({describePdfLayout(pendingLayoutConflict.conflict.duplicateLayout)}
+              Use copy’s layout (
+              {describePdfLayout(
+                pendingLayoutConflict.conflict.duplicateLayout,
+                differingLayoutFields,
+              )}
               )
             </Button>
             <Button
@@ -1369,8 +1516,17 @@ function DocumentTab({
         onRelinkFile={() => void relinkDocument(document.id, false)}
         onConfirmChangedInPlace={() => void relinkDocument(document.id, true)}
         onResolveLayoutConflict={(choice) => {
-          const confirmInPlace = pendingLayoutConflict?.confirmInPlace ?? true;
-          void relinkDocument(document.id, confirmInPlace, choice);
+          if (!pendingLayoutConflict) return;
+          const { conflict, confirmInPlace } = pendingLayoutConflict;
+          const resolution: DuplicatePdfLayoutResolution = {
+            choice,
+            originalFileHash: conflict.originalFileHash,
+            targetFileHash: conflict.targetFileHash,
+            duplicateDocumentId: conflict.duplicateDocumentId,
+            originalLayout: conflict.originalLayout,
+            duplicateLayout: conflict.duplicateLayout,
+          };
+          void relinkDocument(document.id, confirmInPlace, resolution);
         }}
         onCancelLayoutConflict={() => cancelRelinkLayoutConflict(document.id)}
         onCloseTab={onCloseTab}

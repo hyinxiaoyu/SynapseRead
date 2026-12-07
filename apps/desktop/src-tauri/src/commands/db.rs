@@ -10,7 +10,7 @@ use synapse_core::domain::{
     AnchorLocation, Annotation, AnnotationPatch, Bookmark, CardPatch, CreateAnnotationInput,
     CreateBookmarkInput, CreateCardForAnnotationInput, CreateCardInput, CreateExcerptInput,
     CreatedCard, CreatedExcerpt, DeletedCard, DeletedEdge, Document, DocumentSourceStatus,
-    DuplicatePdfLayoutChoice, MarkdownExportResult, MindMapEdge, NodeLayoutPatch, NoteCard,
+    DuplicatePdfLayoutResolution, MarkdownExportResult, MindMapEdge, NodeLayoutPatch, NoteCard,
     NotebookGraph, PdfLayout, ReadingPreferences, ReanchorAnnotationInput, RelinkDocumentResult,
     RestoredAnnotation, RestoredCard, RestoredEdge, StudyNotebook, Viewport, WorkspaceSession,
 };
@@ -19,7 +19,7 @@ use tauri::{AppHandle, Manager, Runtime, State};
 use tauri_plugin_dialog::DialogExt;
 
 use crate::access::{
-    confirm_relink_in_place_and_grant, register_and_grant, relink_and_grant_with_layout_choice,
+    confirm_relink_in_place_and_grant, register_and_grant, relink_and_grant_with_layout_resolution,
 };
 use crate::error::{IpcError, IpcResult};
 use crate::state::AppState;
@@ -369,19 +369,29 @@ pub async fn verify_document_source(
 pub async fn relink_document<R: Runtime>(
     document_id: String,
     confirm_in_place: Option<bool>,
-    duplicate_layout_choice: Option<DuplicatePdfLayoutChoice>,
+    duplicate_layout_resolution: Option<DuplicatePdfLayoutResolution>,
     app: AppHandle<R>,
 ) -> IpcResult<Option<RelinkDocumentResult>> {
     tauri::async_runtime::spawn_blocking(move || {
         if confirm_in_place.unwrap_or(false) {
-            return confirm_relink_in_place_and_grant(&app, &document_id, duplicate_layout_choice)
-                .map(Some);
+            return confirm_relink_in_place_and_grant(
+                &app,
+                &document_id,
+                duplicate_layout_resolution.as_ref(),
+            )
+            .map(Some);
         }
-        let path = if duplicate_layout_choice.is_some()
-            && let Some(stashed) = app
+        let path = if duplicate_layout_resolution.is_some() {
+            let Some(stashed) = app
                 .state::<AppState>()
                 .take_pending_relink_path(&document_id)?
-        {
+            else {
+                return Err(synapse_core::CoreError::InvalidGraph(
+                    "the file or duplicate copy changed while confirming the layout — please try again"
+                        .to_owned(),
+                )
+                .into());
+            };
             stashed
         } else {
             let existing = app
@@ -400,11 +410,11 @@ pub async fn relink_document<R: Runtime>(
                 .into_path()
                 .map_err(|error| IpcError::internal(error.to_string()))?
         };
-        let result = relink_and_grant_with_layout_choice(
+        let result = relink_and_grant_with_layout_resolution(
             &app,
             &document_id,
             &path,
-            duplicate_layout_choice,
+            duplicate_layout_resolution.as_ref(),
         )?;
         if result.layout_conflict.is_some() {
             app.state::<AppState>()

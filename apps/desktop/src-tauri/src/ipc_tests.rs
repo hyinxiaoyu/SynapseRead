@@ -3594,7 +3594,7 @@ fn reopening_edited_file_and_relink_collisions_over_ipc() {
         }),
     );
 
-    // 1) Without `duplicateLayoutChoice`, IPC pauses and returns `layoutConflict` without writing.
+    // 1) Without `duplicateLayoutResolution`, IPC pauses and returns `layoutConflict` without writing.
     let paused_ipc = h.ok(
         "relink_document",
         json!({ "documentId": pdf_a_id, "confirmInPlace": true }),
@@ -3603,6 +3603,16 @@ fn reopening_edited_file_and_relink_collisions_over_ipc() {
     assert_eq!(
         paused_ipc["layoutConflict"]["duplicateDocumentId"],
         pdf_dup.id
+    );
+    assert!(
+        paused_ipc["layoutConflict"]["originalFileHash"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert!(
+        paused_ipc["layoutConflict"]["targetFileHash"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
     );
     assert_eq!(
         paused_ipc["layoutConflict"]["originalLayout"]["displayMode"],
@@ -3617,14 +3627,65 @@ fn reopening_edited_file_and_relink_collisions_over_ipc() {
         4
     );
 
-    // 2) Confirming with `duplicateLayoutChoice: "keep-duplicate"` commits atomically, removes
-    //    `pdf_dup`, applies `two-page` to `pdf_a_id`, and preserves `pdf_a_bm`.
+    // 2) Mutating `pdf_dup`'s layout while the dialog is open causes a stale snapshot
+    //    confirmation over IPC to write nothing and return the refreshed `layoutConflict`.
+    h.ok(
+        "save_pdf_layout",
+        json!({
+            "documentId": pdf_dup.id,
+            "layout": {
+                "displayMode": "two-page",
+                "zoomMode": "fit-width",
+                "scale": 1.0,
+                "rotation": 90,
+                "coverPageAlone": false
+            }
+        }),
+    );
+    let stale_ipc = h.ok(
+        "relink_document",
+        json!({
+            "documentId": pdf_a_id,
+            "confirmInPlace": true,
+            "duplicateLayoutResolution": {
+                "choice": "keep-duplicate",
+                "originalFileHash": paused_ipc["layoutConflict"]["originalFileHash"],
+                "targetFileHash": paused_ipc["layoutConflict"]["targetFileHash"],
+                "duplicateDocumentId": paused_ipc["layoutConflict"]["duplicateDocumentId"],
+                "originalLayout": paused_ipc["layoutConflict"]["originalLayout"],
+                "duplicateLayout": paused_ipc["layoutConflict"]["duplicateLayout"]
+            }
+        }),
+    );
+    assert_eq!(stale_ipc["contentChanged"], false);
+    assert_eq!(
+        stale_ipc["layoutConflict"]["duplicateDocumentId"],
+        pdf_dup.id
+    );
+    assert_eq!(
+        stale_ipc["layoutConflict"]["duplicateLayout"]["rotation"],
+        90
+    );
+    assert_eq!(
+        h.ok("list_documents", json!({})).as_array().unwrap().len(),
+        4
+    );
+
+    // 3) Confirming with the fresh `duplicateLayoutResolution` commits atomically, removes
+    //    `pdf_dup`, applies `two-page` + `90°` to `pdf_a_id`, and preserves `pdf_a_bm`.
     let resolved_ipc = h.ok(
         "relink_document",
         json!({
             "documentId": pdf_a_id,
             "confirmInPlace": true,
-            "duplicateLayoutChoice": "keep-duplicate"
+            "duplicateLayoutResolution": {
+                "choice": "keep-duplicate",
+                "originalFileHash": stale_ipc["layoutConflict"]["originalFileHash"],
+                "targetFileHash": stale_ipc["layoutConflict"]["targetFileHash"],
+                "duplicateDocumentId": stale_ipc["layoutConflict"]["duplicateDocumentId"],
+                "originalLayout": stale_ipc["layoutConflict"]["originalLayout"],
+                "duplicateLayout": stale_ipc["layoutConflict"]["duplicateLayout"]
+            }
         }),
     );
     assert_eq!(resolved_ipc["contentChanged"], true);
@@ -3632,9 +3693,14 @@ fn reopening_edited_file_and_relink_collisions_over_ipc() {
     assert_eq!(resolved_ipc["removedDocumentId"], pdf_dup.id);
     assert!(resolved_ipc.get("layoutConflict").is_none());
     assert_eq!(resolved_ipc["resolvedPdfLayout"]["displayMode"], "two-page");
+    assert_eq!(resolved_ipc["resolvedPdfLayout"]["rotation"], 90);
     assert_eq!(
         h.ok("get_pdf_layout", json!({ "documentId": pdf_a_id }))["displayMode"],
         "two-page"
+    );
+    assert_eq!(
+        h.ok("get_pdf_layout", json!({ "documentId": pdf_a_id }))["rotation"],
+        90
     );
     assert_eq!(
         h.ok("list_documents", json!({})).as_array().unwrap().len(),

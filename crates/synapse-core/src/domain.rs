@@ -322,8 +322,23 @@ pub enum DuplicatePdfLayoutChoice {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DuplicatePdfLayoutConflict {
+    pub original_file_hash: String,
+    pub target_file_hash: String,
     pub duplicate_document_id: String,
     pub duplicate_title: String,
+    pub original_layout: PdfLayout,
+    pub duplicate_layout: PdfLayout,
+}
+
+/// Explicit caller confirmation bound to the exact conflict snapshot shown to
+/// the reader so stale choices can never merge or delete a different copy (#214).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DuplicatePdfLayoutResolution {
+    pub choice: DuplicatePdfLayoutChoice,
+    pub original_file_hash: String,
+    pub target_file_hash: String,
+    pub duplicate_document_id: String,
     pub original_layout: PdfLayout,
     pub duplicate_layout: PdfLayout,
 }

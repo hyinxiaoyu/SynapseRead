@@ -29,8 +29,8 @@ import {
   type DocumentContentReader,
   type DocumentSourceStatus,
   type DroppedDocumentError,
-  type DuplicatePdfLayoutChoice,
   type DuplicatePdfLayoutConflict,
+  type DuplicatePdfLayoutResolution,
   INITIAL_LAN_SHARE_SNAPSHOT,
   type IpcError,
   type JumpRequest,
@@ -186,6 +186,8 @@ export interface DropFeedback {
 export interface PendingRelinkLayoutConflict {
   conflict: DuplicatePdfLayoutConflict;
   confirmInPlace: boolean;
+  /** True when a prior confirmation saw a stale file, duplicate, or layout and was refreshed (#214). */
+  refreshedAfterChange?: boolean;
 }
 
 export interface StudySyncState {
@@ -311,7 +313,7 @@ export interface StudySyncState {
   relinkDocument(
     documentId: string,
     confirmInPlace?: boolean,
-    duplicateLayoutChoice?: DuplicatePdfLayoutChoice,
+    duplicateLayoutResolution?: DuplicatePdfLayoutResolution,
   ): Promise<RelinkDocumentResult | null>;
   cancelRelinkLayoutConflict(documentId: string): void;
   dropFiles(files: readonly File[], options?: DropFilesOptions): Promise<void>;
@@ -2190,16 +2192,33 @@ export function createStudySyncStore(backend: StudyBackend) {
         });
       },
 
-      async relinkDocument(documentId, confirmInPlace = false, duplicateLayoutChoice) {
+      async relinkDocument(documentId, confirmInPlace = false, duplicateLayoutResolution) {
         if (!get().documents.some((doc) => doc.id === documentId)) return null;
         const op = beginRecentOp(documentId);
         let relinked: RelinkDocumentResult | null = null;
         try {
           await guarded(async () => {
-            const result =
-              duplicateLayoutChoice === undefined
-                ? await backend.relinkDocument(documentId, confirmInPlace)
-                : await backend.relinkDocument(documentId, confirmInPlace, duplicateLayoutChoice);
+            let result: RelinkDocumentResult | null;
+            try {
+              result =
+                duplicateLayoutResolution === undefined
+                  ? await backend.relinkDocument(documentId, confirmInPlace)
+                  : await backend.relinkDocument(
+                      documentId,
+                      confirmInPlace,
+                      duplicateLayoutResolution,
+                    );
+            } catch (err) {
+              if (duplicateLayoutResolution !== undefined) {
+                set((state) => {
+                  if (!(documentId in state.pendingRelinkLayoutConflicts)) return state;
+                  const next = { ...state.pendingRelinkLayoutConflicts };
+                  delete next[documentId];
+                  return { pendingRelinkLayoutConflicts: next };
+                });
+              }
+              throw err;
+            }
             if (!result) return;
             relinked = result;
             if (result.layoutConflict) {
@@ -2207,7 +2226,13 @@ export function createStudySyncStore(backend: StudyBackend) {
               set((state) => ({
                 pendingRelinkLayoutConflicts: {
                   ...state.pendingRelinkLayoutConflicts,
-                  [documentId]: { conflict, confirmInPlace },
+                  [documentId]: {
+                    conflict,
+                    confirmInPlace,
+                    ...(duplicateLayoutResolution !== undefined
+                      ? { refreshedAfterChange: true }
+                      : {}),
+                  },
                 },
               }));
               return;

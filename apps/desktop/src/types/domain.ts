@@ -92,8 +92,27 @@ export interface DocumentSourceStatus {
 export type DuplicatePdfLayoutChoice = 'keep-original' | 'keep-duplicate';
 
 export interface DuplicatePdfLayoutConflict {
+  /** Stored `fileHash` of the original document when the conflict was presented. */
+  originalFileHash: string;
+  /** Content hash of the target file being relinked when the conflict was presented. */
+  targetFileHash: string;
   duplicateDocumentId: string;
   duplicateTitle: string;
+  originalLayout: PdfLayout;
+  duplicateLayout: PdfLayout;
+}
+
+/**
+ * Snapshot-bound layout conflict resolution sent when confirming a duplicate
+ * PDF layout choice. Core verifies every field inside the same transaction so
+ * a stale dialog can never delete a different duplicate or apply a layout the
+ * user never saw (#214).
+ */
+export interface DuplicatePdfLayoutResolution {
+  choice: DuplicatePdfLayoutChoice;
+  originalFileHash: string;
+  targetFileHash: string;
+  duplicateDocumentId: string;
   originalLayout: PdfLayout;
   duplicateLayout: PdfLayout;
 }
