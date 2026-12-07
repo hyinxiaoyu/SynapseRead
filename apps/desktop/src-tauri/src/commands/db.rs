@@ -18,7 +18,7 @@ use synapse_core::export::sanitize_export_filename;
 use tauri::{AppHandle, Manager, Runtime, State};
 use tauri_plugin_dialog::DialogExt;
 
-use crate::access::{register_and_grant, relink_and_grant, relink_and_grant_with_hasher};
+use crate::access::{confirm_relink_in_place_and_grant, register_and_grant, relink_and_grant};
 use crate::error::{IpcError, IpcResult};
 use crate::state::AppState;
 
@@ -370,32 +370,25 @@ pub async fn relink_document<R: Runtime>(
     app: AppHandle<R>,
 ) -> IpcResult<Option<RelinkDocumentResult>> {
     tauri::async_runtime::spawn_blocking(move || {
+        if confirm_in_place.unwrap_or(false) {
+            return confirm_relink_in_place_and_grant(&app, &document_id).map(Some);
+        }
         let existing = app
             .state::<AppState>()
             .database()?
             .get_document(&document_id)?;
-        let in_place = confirm_in_place.unwrap_or(false);
-        let path = if in_place {
-            PathBuf::from(&existing.file_path)
-        } else {
-            let picked = app
-                .dialog()
-                .file()
-                .add_filter("Documents", existing.format.extensions())
-                .blocking_pick_file();
-            let Some(picked) = picked else {
-                return Ok(None);
-            };
-            picked
-                .into_path()
-                .map_err(|error| IpcError::internal(error.to_string()))?
+        let picked = app
+            .dialog()
+            .file()
+            .add_filter("Documents", existing.format.extensions())
+            .blocking_pick_file();
+        let Some(picked) = picked else {
+            return Ok(None);
         };
-        if in_place && path.extension().is_none() {
-            relink_and_grant_with_hasher(&app, &document_id, &path, |_format, p| hash_file(p))
-                .map(Some)
-        } else {
-            relink_and_grant(&app, &document_id, &path).map(Some)
-        }
+        let path = picked
+            .into_path()
+            .map_err(|error| IpcError::internal(error.to_string()))?;
+        relink_and_grant(&app, &document_id, &path).map(Some)
     })
     .await
     .map_err(|error| IpcError::internal(error.to_string()))?

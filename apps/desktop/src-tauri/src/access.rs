@@ -14,6 +14,7 @@ use synapse_core::db::{
 use synapse_core::domain::{
     Document, DocumentFormat, DroppedDocumentError, DroppedDocumentsPayload, RelinkDocumentResult,
 };
+use synapse_core::fs_reader::hash_file;
 use tauri::{Manager, Runtime};
 
 use crate::error::{IpcError, IpcResult};
@@ -124,6 +125,49 @@ where
         .relink_document_with_hash(document_id, path, &new_hash)?;
     grant_documents(app, std::slice::from_ref(&result.document))?;
     Ok(result)
+}
+
+/// Confirms an in-place modification to a document's already-registered source
+/// file outside the database lock, rechecking the stored path at commit and
+/// granting asset-protocol access (#227).
+pub fn confirm_relink_in_place_and_grant<R: Runtime>(
+    app: &impl Manager<R>,
+    document_id: &str,
+) -> IpcResult<RelinkDocumentResult> {
+    confirm_relink_in_place_and_grant_with_hasher(app, document_id, hash_file)
+}
+
+pub(crate) fn confirm_relink_in_place_and_grant_with_hasher<R, F>(
+    app: &impl Manager<R>,
+    document_id: &str,
+    mut hasher: F,
+) -> IpcResult<RelinkDocumentResult>
+where
+    R: Runtime,
+    F: FnMut(&Path) -> CoreResult<String>,
+{
+    const MAX_CONFIRM_ATTEMPTS: usize = 8;
+
+    for _ in 0..MAX_CONFIRM_ATTEMPTS {
+        let snapshot = app
+            .state::<AppState>()
+            .database()?
+            .get_document(document_id)?;
+        let path = PathBuf::from(&snapshot.file_path);
+        let new_hash = hasher(&path)?;
+        if let Some(result) = app
+            .state::<AppState>()
+            .database()?
+            .confirm_relink_in_place_with_hash(document_id, &path, &new_hash)?
+        {
+            grant_documents(app, std::slice::from_ref(&result.document))?;
+            return Ok(result);
+        }
+    }
+
+    Err(IpcError::internal(format!(
+        "document {document_id} path changed repeatedly during in-place confirmation"
+    )))
 }
 
 fn dropped_file_name(path: &Path) -> String {

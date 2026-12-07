@@ -1961,11 +1961,13 @@ describe('memory backend card delete and restore', () => {
 
   it('reuses a registered document with its original hash when edited in place and handles relink collisions (#214)', async () => {
     let notesBytes = new TextEncoder().encode('original notes');
+    let stagedBytes = new TextEncoder().encode('version three');
     const backend = createMemoryBackend({
       library: {
         '/docs/notes.md': async () => notesBytes,
-        '/docs/empty-dup.md': new TextEncoder().encode('version three'),
-        '/docs/annotated-dup.md': new TextEncoder().encode('version four'),
+        '/docs/staged.md': async () => stagedBytes,
+        '/docs/a.pdf': new TextEncoder().encode('%PDF-1.4\na'),
+        '/docs/b.pdf': new TextEncoder().encode('%PDF-1.4\nb'),
       },
     });
     const nb = await backend.createNotebook('Study');
@@ -1981,18 +1983,16 @@ describe('memory backend card delete and restore', () => {
       style: 'highlight',
     });
 
-    // Register the two other files so the picker wraps around back to `/docs/notes.md`.
-    const emptyDup = (await backend.pickDocument())!;
-    const annotatedDup = (await backend.pickDocument())!;
-    await backend.createAnnotation({
-      documentId: annotatedDup.id,
-      notebookId: nb.id,
-      anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 7, lineIndex: 0 },
-      excerptText: 'version',
-      excerptImagePng: null,
-      note: null,
-      color: '#fde047',
-      style: 'highlight',
+    // Register the remaining library files so the picker wraps around back to `/docs/notes.md`.
+    const stagedDup = (await backend.pickDocument())!;
+    const pdfA = (await backend.pickDocument())!;
+    const pdfB = (await backend.pickDocument())!;
+    await backend.savePdfLayout(pdfB.id, {
+      displayMode: 'continuous',
+      zoomMode: 'fit-width',
+      scale: 1,
+      rotation: 90,
+      coverPageAlone: false,
     });
 
     // Edit `/docs/notes.md` in place and open it again via pickDocument.
@@ -2000,7 +2000,7 @@ describe('memory backend card delete and restore', () => {
     const reopened = (await backend.pickDocument())!;
     expect(reopened.id).toBe(original.id);
     expect(reopened.fileHash).toBe(original.fileHash);
-    expect(await backend.listDocuments()).toHaveLength(3);
+    expect(await backend.listDocuments()).toHaveLength(4);
     expect((await backend.verifyDocumentSource(original.id)).state).toBe('changed');
 
     // Confirming in place keeps the highlight and updates the hash.
@@ -2009,19 +2009,46 @@ describe('memory backend card delete and restore', () => {
     expect(confirmed.removedDocumentId).toBeUndefined();
     expect((await backend.loadNotebookGraph(nb.id)).annotations[0]?.id).toBe(highlight.id);
 
-    // Colliding with an empty duplicate removes it atomically and returns removedDocumentId.
+    // Colliding with an independent document at another path is rejected and preserves it & its PDF layout.
     notesBytes = new TextEncoder().encode('version three');
-    const recovered = (await backend.relinkDocument(original.id, true))!;
-    expect(recovered.document.id).toBe(original.id);
-    expect(recovered.removedDocumentId).toBe(emptyDup.id);
-    expect((await backend.listDocuments()).map((d) => d.id)).not.toContain(emptyDup.id);
-
-    // Colliding with a duplicate that holds its own records is rejected and names the entry.
-    notesBytes = new TextEncoder().encode('version four');
     await expect(backend.relinkDocument(original.id, true)).rejects.toMatchObject({
       code: 'invalid_graph',
-      message: expect.stringContaining('annotated-dup'),
+      message: expect.stringContaining('staged'),
     });
-    expect((await backend.listDocuments()).map((d) => d.id)).toContain(annotatedDup.id);
+    expect((await backend.listDocuments()).map((d) => d.id)).toContain(stagedDup.id);
+
+    // Relinking independent `a.pdf` to `b.pdf` (with 90° rotation) is rejected and preserves `b.pdf` + layout.
+    // Advance picker to `/docs/b.pdf` for non-in-place relink.
+    await backend.pickDocument(); // /docs/staged.md
+    await backend.pickDocument(); // /docs/a.pdf
+    await expect(backend.relinkDocument(pdfA.id, false)).rejects.toMatchObject({
+      code: 'invalid_graph',
+      message: expect.stringContaining('"b"'),
+    });
+    expect((await backend.getPdfLayout(pdfB.id)).rotation).toBe(90);
+
+    // Legacy same-source empty duplicate at `/docs/notes.md`: move `stagedDup`'s hash onto `/docs/notes.md`
+    // via a same-hash registration, then verify reopening selects `original` and confirm-in-place cleans `stagedDup`.
+    stagedBytes = new TextEncoder().encode('version three');
+    const movedOntoNotes = (await backend.pickDocument())!; // wraps to /docs/notes.md (same hash as stagedDup)
+    expect(movedOntoNotes.id).toBe(stagedDup.id);
+    expect(movedOntoNotes.filePath).toBe('/docs/notes.md');
+
+    // Now both `original` (with highlight) and `stagedDup` (empty) share `/docs/notes.md`.
+    // Keep `/docs/staged.md` on distinct bytes while advancing the picker back to `/docs/notes.md`,
+    // then verify reopening `/docs/notes.md` selects `original` (old hash) and confirm-in-place removes `stagedDup`.
+    stagedBytes = new TextEncoder().encode('distinct staged bytes');
+    await backend.pickDocument(); // staged
+    await backend.pickDocument(); // a.pdf
+    await backend.pickDocument(); // b.pdf
+    const reopenedLegacy = (await backend.pickDocument())!; // notes.md
+    expect(reopenedLegacy.id).toBe(original.id);
+    expect(reopenedLegacy.fileHash).toBe(confirmed.document.fileHash);
+    expect((await backend.verifyDocumentSource(original.id)).state).toBe('changed');
+
+    const recovered = (await backend.relinkDocument(original.id, true))!;
+    expect(recovered.document.id).toBe(original.id);
+    expect(recovered.removedDocumentId).toBe(stagedDup.id);
+    expect((await backend.listDocuments()).map((d) => d.id)).not.toContain(stagedDup.id);
   });
 });

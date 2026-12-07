@@ -1303,6 +1303,7 @@ export function createStudySyncStore(backend: StudyBackend) {
       });
     };
 
+    const removedDocumentIds = new Set<string>();
     const sourceVerifySeqs = new Map<string, number>();
     const nextSourceVerifySeq = (documentId: string): number => {
       const next = (sourceVerifySeqs.get(documentId) ?? 0) + 1;
@@ -1313,6 +1314,7 @@ export function createStudySyncStore(backend: StudyBackend) {
     const checkDocumentSource = async (
       documentId: string,
     ): Promise<DocumentSourceStatus | null> => {
+      if (removedDocumentIds.has(documentId)) return null;
       if (!get().documents.some((doc) => doc.id === documentId)) return null;
       const lockEpoch = getDocumentLockEpoch(documentId);
       const verifySeq = nextSourceVerifySeq(documentId);
@@ -1320,6 +1322,7 @@ export function createStudySyncStore(backend: StudyBackend) {
       await guarded(async () => {
         status = await backend.verifyDocumentSource(documentId);
         if (
+          removedDocumentIds.has(documentId) ||
           isDocumentLocked(documentId) ||
           getDocumentLockEpoch(documentId) !== lockEpoch ||
           sourceVerifySeqs.get(documentId) !== verifySeq
@@ -1392,6 +1395,9 @@ export function createStudySyncStore(backend: StudyBackend) {
         const relinkedNonceByDocumentId = { ...state.relinkedNonceByDocumentId };
         const unlockedOpened: StudyDocument[] = [];
         for (const document of opened) {
+          if (removedDocumentIds.has(document.id)) {
+            continue;
+          }
           if (isDocumentLocked(document.id)) {
             if (!documents.some((d) => d.id === document.id)) {
               documents = [...documents, document];
@@ -1574,14 +1580,18 @@ export function createStudySyncStore(backend: StudyBackend) {
         verifyKnownOpenedDocuments(opened, knownIds),
       ]);
       const byId = new Map(allDocuments.map((doc) => [doc.id, doc]));
-      const resolved = opened
-        .filter(
-          (doc) =>
-            !isDocumentLocked(doc.id) &&
-            reconcileSeqs.has(doc.id) &&
-            getDocumentRefreshSeq(doc.id) === reconcileSeqs.get(doc.id),
-        )
-        .map((doc) => byId.get(doc.id) ?? doc);
+      const resolved = opened.flatMap((doc) => {
+        if (
+          removedDocumentIds.has(doc.id) ||
+          isDocumentLocked(doc.id) ||
+          !reconcileSeqs.has(doc.id) ||
+          getDocumentRefreshSeq(doc.id) !== reconcileSeqs.get(doc.id)
+        ) {
+          return [];
+        }
+        const authoritative = byId.get(doc.id);
+        return authoritative ? [authoritative] : [];
+      });
       if (resolved.length === 0) return;
       const overlappedIds = collectRecentOverlappedIds(
         resolved,
@@ -1613,16 +1623,17 @@ export function createStudySyncStore(backend: StudyBackend) {
           ? ((nextFallbackNativeDropSeq = Math.max(nextFallbackNativeDropSeq, batchSeq)), batchSeq)
           : ++nextFallbackNativeDropSeq;
       commitDropFeedback(dropped.length, dropErrors, { source: 'native', seq: resolvedSeq });
-      if (dropped.length === 0) return;
+      const liveDropped = dropped.filter((doc) => !removedDocumentIds.has(doc.id));
+      if (liveDropped.length === 0) return;
       const knownIds = new Set(get().documents.map((doc) => doc.id));
-      const hasUnlockedKnownDocument = dropped.some(
+      const hasUnlockedKnownDocument = liveDropped.some(
         (doc) => knownIds.has(doc.id) && !isDocumentLocked(doc.id),
       );
       if (!hasUnlockedKnownDocument) {
         // Either all dropped docs are brand new, or every known doc is currently
         // locked (so applyOpenedDocuments skips locked known docs without bumping
         // any refresh sequence and without interfering with in-lock refreshes).
-        applyOpenedDocuments(dropped);
+        applyOpenedDocuments(liveDropped);
         return;
       }
       // Native drop push events carry no request id and may race with sync or
@@ -1633,7 +1644,7 @@ export function createStudySyncStore(backend: StudyBackend) {
       // during a sync lock would invalidate the sync's own `refreshDocument`.
       const epochsAtStart = new Map(documentLockEpochs);
       const seqsAtStart = new Map<string, number>();
-      for (const doc of dropped) {
+      for (const doc of liveDropped) {
         if (!isDocumentLocked(doc.id)) {
           seqsAtStart.set(doc.id, nextDocumentRefreshSeq(doc.id));
         }
@@ -1642,7 +1653,7 @@ export function createStudySyncStore(backend: StudyBackend) {
       const recentActiveAtStart = new Map(recentActiveOps);
       const existingPathById = new Map(get().documents.map((doc) => [doc.id, doc.filePath]));
       const samePathKnownIds = new Set(
-        dropped
+        liveDropped
           .filter(
             (doc) =>
               !isDocumentLocked(doc.id) &&
@@ -1656,18 +1667,22 @@ export function createStudySyncStore(backend: StudyBackend) {
           samePathKnownIds.size > 0
             ? await Promise.all([
                 backend.listDocuments(),
-                verifyKnownOpenedDocuments(dropped, samePathKnownIds),
+                verifyKnownOpenedDocuments(liveDropped, samePathKnownIds),
               ])
             : [await backend.listDocuments(), undefined];
         const byId = new Map(allDocuments.map((doc) => [doc.id, doc]));
-        const resolved = dropped
-          .filter(
-            (doc) =>
-              !isDocumentLocked(doc.id) &&
-              seqsAtStart.has(doc.id) &&
-              getDocumentRefreshSeq(doc.id) === seqsAtStart.get(doc.id),
-          )
-          .map((doc) => byId.get(doc.id) ?? doc);
+        const resolved = liveDropped.flatMap((doc) => {
+          if (
+            removedDocumentIds.has(doc.id) ||
+            isDocumentLocked(doc.id) ||
+            !seqsAtStart.has(doc.id) ||
+            getDocumentRefreshSeq(doc.id) !== seqsAtStart.get(doc.id)
+          ) {
+            return [];
+          }
+          const authoritative = byId.get(doc.id);
+          return authoritative ? [authoritative] : [];
+        });
         if (resolved.length === 0) return;
         const overlappedIds = collectRecentOverlappedIds(
           resolved,
@@ -2190,6 +2205,14 @@ export function createStudySyncStore(backend: StudyBackend) {
             const applyRecentDirectly = op.isUncontested();
             if (!applyRecentDirectly) op.markOverlapIfNeeded();
             const removedId = result.removedDocumentId ?? null;
+            if (removedId !== null) {
+              removedDocumentIds.add(removedId);
+              nextDocumentRefreshSeq(removedId);
+              nextSourceVerifySeq(removedId);
+              nextDocumentTitleSeq(removedId);
+              bumpRecentDocSeq(removedId);
+              recentNeedsReconcile.delete(removedId);
+            }
             let sessionChanged = false;
             set((state) => {
               const nextVerifications = { ...state.anchorVerificationByDocumentId };

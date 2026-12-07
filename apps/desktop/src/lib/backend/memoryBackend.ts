@@ -480,12 +480,71 @@ export function createMemoryBackendWithPreview({
     return false;
   };
 
+  const pdfLayoutsEqual = (a: PdfLayout, b: PdfLayout): boolean =>
+    a.displayMode === b.displayMode &&
+    a.zoomMode === b.zoomMode &&
+    a.scale === b.scale &&
+    a.rotation === b.rotation &&
+    a.coverPageAlone === b.coverPageAlone;
+
+  const documentHasCustomPdfLayout = (duplicateId: string, existingId: string): boolean => {
+    const dupLayout = pdfLayouts.get(duplicateId);
+    if (!dupLayout) return false;
+    if (pdfLayoutsEqual(dupLayout, DEFAULT_PDF_LAYOUT)) return false;
+    const existingLayout = pdfLayouts.get(existingId);
+    if (existingLayout) {
+      const inherited: PdfLayout = {
+        ...DEFAULT_PDF_LAYOUT,
+        displayMode: existingLayout.displayMode,
+        zoomMode: existingLayout.zoomMode,
+        scale: existingLayout.scale,
+      };
+      if (pdfLayoutsEqual(dupLayout, inherited)) return false;
+    }
+    return true;
+  };
+
+  const isReplaceableSameSourceEmptyDuplicate = (
+    duplicate: StudyDocument,
+    existing: StudyDocument,
+  ): boolean =>
+    duplicate.id !== existing.id &&
+    duplicate.format === existing.format &&
+    duplicate.filePath === existing.filePath &&
+    !documentHasUserRecords(duplicate.id) &&
+    !documentHasCustomPdfLayout(duplicate.id, existing.id);
+
   const registerDocument = async (path: string): Promise<StudyDocument> => {
     const { title, format } = parseExtensionFormat(path);
     const fileHash = await resolveHash(path);
-    // 1. Same content hash: reuse the existing document and track moves/renames.
+    // 1. Same content hash: reuse the existing document and track moves/renames,
+    //    unless this hash belongs to a legacy same-source empty duplicate sitting
+    //    beside an annotated/bookmarked original at the same path (#214).
     const byHash = [...documents.values()].find((document) => document.fileHash === fileHash);
     if (byHash) {
+      if (byHash.filePath === path) {
+        const original = [...documents.values()]
+          .filter(
+            (document) =>
+              document.id !== byHash.id &&
+              document.filePath === path &&
+              document.format === format &&
+              documentHasUserRecords(document.id),
+          )
+          .sort((a, b) => {
+            const createdCmp = a.createdAt.localeCompare(b.createdAt);
+            return createdCmp !== 0 ? createdCmp : a.id.localeCompare(b.id);
+          })[0];
+        if (original && isReplaceableSameSourceEmptyDuplicate(byHash, original)) {
+          const touchedOriginal: StudyDocument = {
+            ...original,
+            lastOpenedAt: monotonicNow(),
+            hiddenFromRecentAt: null,
+          };
+          documents.set(touchedOriginal.id, touchedOriginal);
+          return touchedOriginal;
+        }
+      }
       const touched: StudyDocument = {
         ...byHash,
         filePath: path,
@@ -736,12 +795,18 @@ export function createMemoryBackendWithPreview({
         targetPath = picked;
       }
 
-      const { title, format } = parseExtensionFormat(targetPath);
-      if (format !== existing.format) {
-        throw fail(
-          'unsupported_format',
-          `cannot relink a ${existing.format} document to a ${format} file`,
-        );
+      let nextTitle = existing.title;
+      if (!confirmInPlace) {
+        const parsed = parseExtensionFormat(targetPath);
+        if (parsed.format !== existing.format) {
+          throw fail(
+            'unsupported_format',
+            `cannot relink a ${existing.format} document to a ${parsed.format} file`,
+          );
+        }
+        if (targetPath !== existing.filePath) {
+          nextTitle = parsed.title;
+        }
       }
 
       const newHash = await resolveHash(targetPath);
@@ -750,22 +815,26 @@ export function createMemoryBackendWithPreview({
       );
       let removedDocumentId: string | null = null;
       if (collision) {
-        if (documentHasUserRecords(collision.id)) {
+        if (isReplaceableSameSourceEmptyDuplicate(collision, existing)) {
+          documents.delete(collision.id);
+          pdfLayouts.delete(collision.id);
+          removedDocumentId = collision.id;
+        } else {
           const entryName = collision.displayTitle?.trim() || collision.title;
+          const sameSource = collision.filePath === existing.filePath;
           throw fail(
             'invalid_graph',
-            `that file is already registered as "${entryName}" in your library with its own highlights, bookmarks, or cards`,
+            sameSource
+              ? `that file is already registered as "${entryName}" in your library with its own highlights, bookmarks, cards, or reading settings`
+              : `that file is already registered as "${entryName}" in your library`,
           );
         }
-        documents.delete(collision.id);
-        pdfLayouts.delete(collision.id);
-        removedDocumentId = collision.id;
       }
 
       const contentChanged = newHash !== existing.fileHash;
       const updated: StudyDocument = {
         ...existing,
-        title: targetPath === existing.filePath ? existing.title : title,
+        title: nextTitle,
         filePath: targetPath,
         fileHash: newHash,
         lastCursorAnchor: contentChanged ? null : existing.lastCursorAnchor,

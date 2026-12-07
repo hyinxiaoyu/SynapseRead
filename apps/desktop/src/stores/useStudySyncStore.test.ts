@@ -7923,21 +7923,22 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
   describe('reopening edited files and empty-duplicate relink recovery (#214)', () => {
     it('reopens an edited-in-place file directly on the changed recovery state via Open and drop, and drops removed empty duplicates on relink', async () => {
       let notesBytes = new TextEncoder().encode('original notes line');
+      let stagedBytes = new TextEncoder().encode('version three');
       const customBackend = createMemoryBackend({
         library: {
           '/docs/notes.md': async () => notesBytes,
-          '/docs/empty-dup.md': new TextEncoder().encode('version three'),
+          '/docs/staged.md': async () => stagedBytes,
         },
       });
       const customStore = createStudySyncStore(customBackend);
       await customStore.getState().initialize();
 
-      // Open `/docs/notes.md` and `/docs/empty-dup.md`.
+      // Open `/docs/notes.md` and `/docs/staged.md`.
       await customStore.getState().openDocument();
       const notesId = customStore.getState().activeDocumentId as string;
       const originalHash = customStore.getState().documents.find((d) => d.id === notesId)!.fileHash;
       await customStore.getState().openDocument();
-      const emptyDupId = customStore.getState().activeDocumentId as string;
+      const stagedDupId = customStore.getState().activeDocumentId as string;
 
       // Add a highlight on notes so it has user records.
       customStore.getState().setSelection({
@@ -7973,14 +7974,141 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
       expect(customStore.getState().documentSourceStatuses[droppedId]?.state).toBe('changed');
       expect(customStore.getState().documents).toHaveLength(3);
 
-      // Relinking `notesId` to bytes matching `emptyDupId` removes `emptyDupId` from the store & open tabs.
+      // Move `stagedDup` onto `/docs/notes.md` (same path + empty) to simulate a legacy duplicate,
+      // then relink `notesId` in place: removes `stagedDupId` from the store & open tabs.
       notesBytes = new TextEncoder().encode('version three');
+      stagedBytes = new TextEncoder().encode('version three');
+      await customStore.getState().openDocument(); // staged.md (advances picker)
+      await customStore.getState().openDocument(); // notes.md -> associates stagedDupId with /docs/notes.md
+      expect(customStore.getState().documents.find((d) => d.id === stagedDupId)?.filePath).toBe(
+        '/docs/notes.md',
+      );
+
       const relinked = await customStore.getState().relinkDocument(notesId, true);
-      expect(relinked?.removedDocumentId).toBe(emptyDupId);
-      expect(customStore.getState().documents.some((d) => d.id === emptyDupId)).toBe(false);
-      expect(customStore.getState().openDocumentIds).not.toContain(emptyDupId);
+      expect(relinked?.removedDocumentId).toBe(stagedDupId);
+      expect(customStore.getState().documents.some((d) => d.id === stagedDupId)).toBe(false);
+      expect(customStore.getState().openDocumentIds).not.toContain(stagedDupId);
       expect(customStore.getState().documentSourceStatuses[notesId]?.state).toBe('ok');
       expect(customStore.getState().annotations).toHaveLength(1);
+    });
+
+    it('preserves an independent PDF document, its 90° layout, and its open tab when relink collides (#214)', async () => {
+      const pdfBackend = createMemoryBackend({
+        library: {
+          '/docs/a.pdf': new TextEncoder().encode('%PDF-1.4\na'),
+          '/docs/b.pdf': new TextEncoder().encode('%PDF-1.4\nb'),
+        },
+      });
+      const pdfStore = createStudySyncStore(pdfBackend);
+      await pdfStore.getState().initialize();
+
+      await pdfStore.getState().openDocument(); // a.pdf
+      const aId = pdfStore.getState().activeDocumentId as string;
+      await pdfStore.getState().openDocument(); // b.pdf
+      const bId = pdfStore.getState().activeDocumentId as string;
+      await pdfStore.getState().savePdfLayout(bId, {
+        displayMode: 'continuous',
+        zoomMode: 'fit-width',
+        scale: 1,
+        rotation: 90,
+        coverPageAlone: false,
+      });
+
+      // Next pick in picker wraps to a.pdf, then b.pdf: advance once so relink picks b.pdf.
+      await pdfBackend.pickDocument();
+      const relinkResult = await pdfStore.getState().relinkDocument(aId, false);
+      expect(relinkResult).toBeNull();
+      expect(pdfStore.getState().error).toMatch(/"b"/);
+      expect(pdfStore.getState().documents.some((d) => d.id === bId)).toBe(true);
+      expect(pdfStore.getState().openDocumentIds).toContain(bId);
+      expect(pdfStore.getState().pdfLayouts[bId]?.rotation).toBe(90);
+      expect((await pdfBackend.getPdfLayout(bId)).rotation).toBe(90);
+    });
+
+    it('discards an in-flight native drop whose duplicate was removed by relinkDocument (#214)', async () => {
+      let emitDrop: ((event: FileDropEvent) => void) | undefined;
+      let notesBytes = new TextEncoder().encode('original notes');
+      const baseBackend = createMemoryBackend({
+        library: {
+          '/docs/notes.md': async () => notesBytes,
+          '/docs/staged.md': new TextEncoder().encode('updated notes v2'),
+        },
+      });
+      const nativeBackend: StudyBackend = {
+        ...baseBackend,
+        onFileDrop(listener) {
+          emitDrop = listener;
+          return () => undefined;
+        },
+      };
+      const nativeStore = createStudySyncStore(nativeBackend);
+      await nativeStore.getState().initialize();
+
+      await nativeStore.getState().openDocument(); // notes.md
+      const notesId = nativeStore.getState().activeDocumentId as string;
+      const originalHash = nativeStore.getState().documents.find((d) => d.id === notesId)!.fileHash;
+      nativeStore.getState().setSelection({
+        documentId: notesId,
+        anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 8, lineIndex: 0 },
+        text: 'original',
+        imagePng: null,
+        sourceFileHash: originalHash,
+      });
+      await nativeStore.getState().createAnnotationFromSelection();
+
+      // Seed same-source legacy empty duplicate at `/docs/notes.md`.
+      await nativeStore.getState().openDocument(); // staged.md
+      const dupId = nativeStore.getState().activeDocumentId as string;
+      notesBytes = new TextEncoder().encode('updated notes v2');
+      await nativeStore.getState().openDocument(); // notes.md -> associates dupId with /docs/notes.md
+      const dupSnapshot = nativeStore.getState().documents.find((d) => d.id === dupId)!;
+      expect(dupSnapshot.filePath).toBe('/docs/notes.md');
+      nativeStore.getState().closeDocument(dupId);
+
+      // Suspend two native drops on `listDocuments()`:
+      // 1) Stale pre-delete snapshot containing `dupSnapshot`
+      // 2) Authoritative post-delete list omitting `dupId`
+      const preDeleteList = await nativeBackend.listDocuments();
+      let resolveStaleDrop!: (docs: StudyDocument[]) => void;
+      let resolvePostDeleteDrop!: (docs: StudyDocument[]) => void;
+      const listSpy = vi
+        .spyOn(nativeBackend, 'listDocuments')
+        .mockImplementationOnce(
+          () =>
+            new Promise<StudyDocument[]>((resolve) => {
+              resolveStaleDrop = resolve;
+            }),
+        )
+        .mockImplementationOnce(
+          () =>
+            new Promise<StudyDocument[]>((resolve) => {
+              resolvePostDeleteDrop = resolve;
+            }),
+        );
+
+      emitDrop?.({ type: 'drop', documents: [dupSnapshot], errors: [] });
+      emitDrop?.({ type: 'drop', documents: [dupSnapshot], errors: [] });
+
+      // Complete relink while both drops are suspended -> backend deletes `dupId`.
+      const relinked = await nativeStore.getState().relinkDocument(notesId, true);
+      expect(relinked?.removedDocumentId).toBe(dupId);
+      const postDeleteList = await baseBackend.listDocuments();
+      expect(postDeleteList.some((d) => d.id === dupId)).toBe(false);
+
+      // Release both delayed drop responses.
+      resolveStaleDrop(preDeleteList);
+      resolvePostDeleteDrop(postDeleteList);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      // `dupId` must NEVER reappear in documents, open tabs, active tab, or persisted session.
+      expect(nativeStore.getState().documents.some((d) => d.id === dupId)).toBe(false);
+      expect(nativeStore.getState().openDocumentIds).not.toContain(dupId);
+      expect(nativeStore.getState().activeDocumentId).not.toBe(dupId);
+      const persisted = await nativeBackend.getWorkspaceSession();
+      expect(persisted.openDocumentIds).not.toContain(dupId);
+      expect(persisted.activeDocumentId).not.toBe(dupId);
+
+      listSpy.mockRestore();
     });
   });
 });

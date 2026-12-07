@@ -3448,12 +3448,49 @@ fn reopening_edited_file_and_relink_collisions_over_ipc() {
     assert_eq!(graph["annotations"][0]["id"], excerpt["annotation"]["id"]);
     assert_eq!(graph["cards"][0]["id"], excerpt["card"]["id"]);
 
-    // Relink colliding with an empty duplicate succeeds and removes the empty row.
-    let empty_copy_path = h.dir.path().join("empty-copy.md");
-    std::fs::write(&empty_copy_path, "edited notes v3").unwrap();
-    let empty_dup = register_and_grant(h.app.handle(), &empty_copy_path).unwrap();
-    std::fs::write(&notes_path, "edited notes v3").unwrap();
+    // Pre-seeded legacy duplicate at the SAME path holding v3's hash:
+    // create an empty doc for v3 bytes at a temp path, then move it onto `notes.md`
+    // so both `doc_id` (v2 + excerpt/card/bookmark) and `empty_dup` (v3, empty) share `notes.md`.
+    let bookmark = h.ok(
+        "create_bookmark",
+        json!({
+            "input": {
+                "documentId": doc_id,
+                "anchor": { "format": "txt", "startByteOffset": 0, "endByteOffset": 6, "lineIndex": 0 },
+                "label": "Saved bookmark",
+            }
+        }),
+    );
+    let current_hash_before_dup = confirmed["document"]["fileHash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let staged_v3 = h.dir.path().join("staged-v3.md");
+    std::fs::write(&staged_v3, "edited notes v3").unwrap();
+    let empty_dup = register_and_grant(h.app.handle(), &staged_v3).unwrap();
+    std::fs::rename(&staged_v3, &notes_path).unwrap();
+    // Moving `staged_v3` onto `notes_path` associates `empty_dup` with `notes_path`
+    // just like a pre-fix database that registered an empty duplicate for `notes.md`.
+    let moved_dup = register_and_grant(h.app.handle(), &notes_path).unwrap();
+    assert_eq!(moved_dup.id, empty_dup.id);
+    assert_eq!(moved_dup.file_path, notes_path.to_string_lossy());
 
+    // Now both rows sit at `notes_path`. Reopening via Open or drop MUST select the
+    // annotated/bookmarked original (keeping its older hash) so the recovery screen shows!
+    let legacy_pick = register_and_grant(h.app.handle(), &notes_path).unwrap();
+    assert_eq!(legacy_pick.id, doc_id);
+    assert_eq!(legacy_pick.file_hash, current_hash_before_dup);
+    let legacy_drop = register_dropped_paths(h.app.handle(), std::slice::from_ref(&notes_path));
+    assert!(legacy_drop.errors.is_empty());
+    assert_eq!(legacy_drop.documents.len(), 1);
+    assert_eq!(legacy_drop.documents[0].id, doc_id);
+    assert_eq!(legacy_drop.documents[0].file_hash, current_hash_before_dup);
+    assert_eq!(
+        h.ok("verify_document_source", json!({ "documentId": doc_id }))["state"],
+        "changed"
+    );
+
+    // Confirming in place removes the same-source empty duplicate and preserves bookmark, annotation, and card.
     let recovered = h.ok(
         "relink_document",
         json!({ "documentId": doc_id, "confirmInPlace": true }),
@@ -3462,8 +3499,52 @@ fn reopening_edited_file_and_relink_collisions_over_ipc() {
     assert_eq!(recovered["removedDocumentId"], empty_dup.id);
     let docs_after_empty = h.ok("list_documents", json!({}));
     assert_eq!(docs_after_empty.as_array().unwrap().len(), 1);
+    let graph_after = h.ok(
+        "load_notebook_graph",
+        json!({ "notebookId": notebook["id"] }),
+    );
+    assert_eq!(
+        graph_after["annotations"][0]["id"],
+        excerpt["annotation"]["id"]
+    );
+    assert_eq!(graph_after["cards"][0]["id"], excerpt["card"]["id"]);
+    assert_eq!(h.ok("list_bookmarks", json!({}))[0]["id"], bookmark["id"]);
 
-    // Relink colliding with a duplicate that holds its own records is rejected and names it.
+    // Relinking an independent PDF `a.pdf` to another independent PDF `b.pdf` with a saved 90° layout
+    // is rejected, preserving `b.pdf`'s ID, layout, and document entry.
+    let pdf_a = h.register("a.pdf", "%PDF-1.4\na");
+    let pdf_b = h.register("b.pdf", "%PDF-1.4\nb");
+    let pdf_a_id = pdf_a["id"].as_str().unwrap();
+    let pdf_b_id = pdf_b["id"].as_str().unwrap();
+    h.ok(
+        "save_pdf_layout",
+        json!({
+            "documentId": pdf_b_id,
+            "layout": {
+                "displayMode": "continuous",
+                "zoomMode": "fit-width",
+                "scale": 1.0,
+                "rotation": 90,
+                "coverPageAlone": false
+            }
+        }),
+    );
+    let pdf_b_path = h.dir.path().join("b.pdf");
+    let pdf_err = relink_and_grant(h.app.handle(), pdf_a_id, &pdf_b_path).unwrap_err();
+    let pdf_err_wire = serde_json::to_value(pdf_err).unwrap();
+    assert_eq!(pdf_err_wire["code"], "invalid_graph");
+    assert!(
+        pdf_err_wire["message"].as_str().unwrap().contains("\"b\""),
+        "error should name the entry holding the file: {pdf_err_wire}"
+    );
+    let b_layout = h.ok("get_pdf_layout", json!({ "documentId": pdf_b_id }));
+    assert_eq!(b_layout["rotation"], 90);
+    assert_eq!(
+        h.ok("list_documents", json!({})).as_array().unwrap().len(),
+        3
+    );
+
+    // Relink colliding with another independent document that holds records is rejected and names it.
     let protected_path = h.dir.path().join("protected-copy.md");
     std::fs::write(&protected_path, "edited notes v4").unwrap();
     let protected_doc = register_and_grant(h.app.handle(), &protected_path).unwrap();
@@ -3497,7 +3578,7 @@ fn reopening_edited_file_and_relink_collisions_over_ipc() {
     );
     assert_eq!(
         h.ok("list_documents", json!({})).as_array().unwrap().len(),
-        2
+        4
     );
 }
 
@@ -3592,6 +3673,92 @@ fn relative_symlink_pdf_and_epub_register_relink_and_startup_grant_asset_scope()
         assert!(
             relaunched.app.asset_protocol_scope().is_allowed(path),
             "reopened document must be allowed on subsequent launch: {path}"
+        );
+    }
+
+    // 5. Confirm-in-place IPC (`confirmInPlace: true`) on PDF and EPUB symlinks pointing to
+    //    both extensionless and differently-extended targets (e.g. `paper.pdf -> data.bin`)
+    //    must succeed while preserving document id, format, and title, whereas picker relink
+    //    still rejects unsupported extensions (#227).
+    let cases = [
+        (
+            "paper-noext.pdf",
+            "pdf_blob_noext",
+            "pdf",
+            b"%PDF-1.4\nv1".as_slice(),
+            b"%PDF-1.4\nv2".as_slice(),
+        ),
+        (
+            "paper-bin.pdf",
+            "data.bin",
+            "pdf",
+            b"%PDF-1.4\nbin1".as_slice(),
+            b"%PDF-1.4\nbin2".as_slice(),
+        ),
+        (
+            "book-noext.epub",
+            "epub_blob_noext",
+            "epub",
+            b"PK\x03\x04e1".as_slice(),
+            b"PK\x03\x04e2".as_slice(),
+        ),
+        (
+            "book-dat.epub",
+            "payload.dat",
+            "epub",
+            b"PK\x03\x04d1".as_slice(),
+            b"PK\x03\x04d2".as_slice(),
+        ),
+    ];
+    let archive_after = relaunched.dir.path().join("archive");
+    let readings_after = relaunched.dir.path().join("readings");
+    for (link_name, target_name, expected_format, bytes_v1, bytes_v2) in cases {
+        let target_path = archive_after.join(target_name);
+        std::fs::write(&target_path, bytes_v1).unwrap();
+        let link_path = readings_after.join(link_name);
+        symlink(format!("../archive/{target_name}"), &link_path).unwrap();
+
+        let registered = register_and_grant(relaunched.app.handle(), &link_path).unwrap();
+        let expected_title = link_name.split('.').next().unwrap();
+        assert_eq!(registered.title, expected_title);
+        assert_eq!(registered.format.as_str(), expected_format);
+        assert!(
+            relaunched
+                .app
+                .asset_protocol_scope()
+                .is_allowed(&registered.file_path),
+            "symlink target {target_name} must be allowed in asset scope"
+        );
+
+        std::fs::write(&target_path, bytes_v2).unwrap();
+        let changed = relaunched.ok(
+            "verify_document_source",
+            json!({ "documentId": registered.id }),
+        );
+        assert_eq!(changed["state"], "changed");
+
+        let confirmed = relaunched.ok(
+            "relink_document",
+            json!({ "documentId": registered.id, "confirmInPlace": true }),
+        );
+        assert_eq!(confirmed["contentChanged"], true);
+        assert_eq!(confirmed["document"]["id"], registered.id);
+        assert_eq!(confirmed["document"]["format"], expected_format);
+        assert_eq!(confirmed["document"]["title"], expected_title);
+        assert!(
+            relaunched
+                .app
+                .asset_protocol_scope()
+                .is_allowed(confirmed["document"]["filePath"].as_str().unwrap()),
+            "confirmed symlink target {target_name} must remain allowed in asset scope"
+        );
+
+        // Picker relink to a file with unsupported extension is still rejected.
+        let picker_err =
+            relink_and_grant(relaunched.app.handle(), &registered.id, &target_path).unwrap_err();
+        assert_eq!(
+            serde_json::to_value(picker_err).unwrap()["code"],
+            "unsupported_format"
         );
     }
 }
