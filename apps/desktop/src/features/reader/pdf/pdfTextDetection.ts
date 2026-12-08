@@ -7,6 +7,22 @@ import type { PdfPageText } from './pdfEngine';
  */
 export const MAX_NO_TEXT_PROBE_PAGES = 5;
 
+/**
+ * Result of checking a single PDF page for selectable text:
+ * - `'text'`: at least one non-whitespace text item was found
+ * - `'no-text'`: the page was read and had zero non-whitespace text items
+ * - `'unknown'`: reading/probing the page failed, so it is neither confirmed empty nor retried
+ */
+export type PdfPageTextObservation = 'text' | 'no-text' | 'unknown';
+
+/**
+ * Scope of the scanned/no-text PDF notice:
+ * - `'none'`: do not show a notice (text found, still sampling, or no page confirmed empty)
+ * - `'partial'`: all sampled pages lacked text, but unchecked or unreadable pages remain
+ * - `'all'`: every page in the document has been confirmed to have no selectable text
+ */
+export type NoTextPdfNoticeScope = 'none' | 'partial' | 'all';
+
 /** True when extracted PDF page text contains at least one non-whitespace character. */
 export function pdfPageHasText(pageText: PdfPageText): boolean {
   return pageText.runs.some((run) => run.text.trim().length > 0);
@@ -17,10 +33,10 @@ export function textLayerHasSelectableText(layer: Pick<Node, 'textContent'>): bo
   return (layer.textContent ?? '').trim().length > 0;
 }
 
-/** Leading page indices in `[0, min(pageCount, MAX_NO_TEXT_PROBE_PAGES))` not yet checked. */
+/** Leading page indices in `[0, min(pageCount, MAX_NO_TEXT_PROBE_PAGES))` not yet attempted. */
 export function unprobedSamplePages(
   pageCount: number,
-  observedPages: ReadonlyMap<number, boolean>,
+  observedPages: ReadonlyMap<number, PdfPageTextObservation>,
 ): number[] {
   const limit = Math.min(Math.max(pageCount, 0), MAX_NO_TEXT_PROBE_PAGES);
   const missing: number[] = [];
@@ -31,22 +47,27 @@ export function unprobedSamplePages(
 }
 
 /**
- * Whether to show the one-time scanned/no-text PDF notice.
+ * Determines whether and how strongly to word the one-time no-text PDF notice.
  *
- * Returns `false` if any observed page has text or if no page has been observed yet.
- * When `canProbeMorePages` is true, waits until the initial sample window of leading
- * pages has been checked so a PDF with an image-only cover page does not flash a
- * false warning.
+ * Returns `'none'` if any page has text, if no page was confirmed `'no-text'`, or while
+ * leading sample pages are still being probed. Returns `'all'` only when every page in
+ * the document has been confirmed `'no-text'`; returns `'partial'` when only a subset
+ * of pages was checked or some pages failed to read (`'unknown'`).
  */
-export function shouldShowNoTextPdfNotice(
+export function getNoTextPdfNoticeScope(
   pageCount: number,
-  observedPages: ReadonlyMap<number, boolean>,
+  observedPages: ReadonlyMap<number, PdfPageTextObservation>,
   canProbeMorePages: boolean,
-): boolean {
-  if (pageCount <= 0 || observedPages.size === 0) return false;
-  for (const hasText of observedPages.values()) {
-    if (hasText) return false;
+): NoTextPdfNoticeScope {
+  if (pageCount <= 0 || observedPages.size === 0) return 'none';
+  let confirmedNoTextCount = 0;
+  for (const status of observedPages.values()) {
+    if (status === 'text') return 'none';
+    if (status === 'no-text') confirmedNoTextCount += 1;
   }
-  if (!canProbeMorePages) return true;
-  return unprobedSamplePages(pageCount, observedPages).length === 0;
+  if (confirmedNoTextCount === 0) return 'none';
+  if (canProbeMorePages && unprobedSamplePages(pageCount, observedPages).length > 0) {
+    return 'none';
+  }
+  return confirmedNoTextCount >= pageCount ? 'all' : 'partial';
 }

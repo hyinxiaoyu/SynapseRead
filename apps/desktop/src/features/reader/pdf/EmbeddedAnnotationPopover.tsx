@@ -16,18 +16,30 @@ import { cn } from '@/lib/utils';
 import type { PdfEmbeddedAnnotation } from './pdfEngine';
 
 export interface EmbeddedAnnotationTarget {
-  /** Stable key combining page index and annotation id. */
+  /** Stable key combining page index and member annotation ids. */
   key: string;
-  annotation: PdfEmbeddedAnnotation;
+  annotations: readonly PdfEmbeddedAnnotation[];
   /** The trigger's box in viewport coordinates, which the card sits beside. */
   rect: ViewportRect;
+  /** The trigger button that opened this popover, for keyboard focus restoration. */
+  triggerElement: HTMLButtonElement | null;
   /** True after click/keyboard activation; false while shown only on hover. */
   pinned: boolean;
 }
 
+function isVisibleFocusableButton(element: HTMLButtonElement | null): element is HTMLButtonElement {
+  if (!element || !element.isConnected || element.disabled) return false;
+  if (element.closest('[inert], [hidden]')) return false;
+  if (typeof element.checkVisibility === 'function') {
+    return element.checkVisibility({ visibilityProperty: true });
+  }
+  return true;
+}
+
 /**
- * Displays an embedded PDF annotation's author and comment text beside its trigger
- * without altering the source PDF or intercepting text selection on the page (#228).
+ * Displays one or more overlapping embedded PDF annotations' subtype, author, and
+ * comment text beside their trigger without altering the source PDF or intercepting
+ * text selection on the page (#228).
  */
 export function EmbeddedAnnotationPopover({
   target,
@@ -104,6 +116,7 @@ export function EmbeddedAnnotationPopover({
       // Let clicking the active trigger toggle it closed in onClick instead of closing and reopening.
       const trigger = node.closest('[data-embedded-annotation-key]');
       if (trigger?.getAttribute('data-embedded-annotation-key') === activeKey) return;
+      // Preserve focus on whatever outside target the user clicked.
       onDismiss();
     };
     const onScroll = (event: Event) => {
@@ -121,8 +134,16 @@ export function EmbeddedAnnotationPopover({
 
   const close = () => {
     const wasPinned = target?.pinned ?? false;
+    const trigger = target?.triggerElement ?? null;
     onDismiss();
-    if (wasPinned) onReturnFocus();
+    if (wasPinned) {
+      // Return keyboard focus to the original trigger so Tab continues sequentially to the next note.
+      if (isVisibleFocusableButton(trigger)) {
+        trigger.focus({ preventScroll: true });
+      } else {
+        onReturnFocus();
+      }
+    }
   };
 
   useEscapeLayer(
@@ -135,9 +156,10 @@ export function EmbeddedAnnotationPopover({
       : null,
   );
 
-  if (!target) return null;
+  if (!target || target.annotations.length === 0) return null;
 
-  const { annotation, pinned } = target;
+  const { annotations, pinned } = target;
+  const single = annotations.length === 1 ? annotations[0]! : null;
   const onKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.key !== 'Escape') return;
     event.preventDefault();
@@ -169,40 +191,94 @@ export function EmbeddedAnnotationPopover({
       )}
       style={placed && position ? { top: position.top, left: position.left } : { top: 0, left: 0 }}
     >
-      <div className="mb-1 flex items-center justify-between gap-2">
-        <div id={headingId} className="flex min-w-0 items-center gap-1.5 text-[11px]">
-          <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-medium text-muted-foreground">
-            {annotation.subtype}
-          </span>
-          {annotation.author && (
-            <span
-              data-testid="pdf-embedded-annotation-author"
-              className="truncate font-medium text-foreground"
-            >
-              {annotation.author}
-            </span>
-          )}
-        </div>
-        {pinned && (
-          <button
-            ref={closeRef}
-            type="button"
-            aria-label="Close embedded note"
-            title="Close embedded note"
-            onClick={close}
-            className="flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring [&_svg]:size-3.5"
+      {single ? (
+        <>
+          <div className="mb-1 flex items-center justify-between gap-2">
+            <div id={headingId} className="flex min-w-0 items-center gap-1.5 text-[11px]">
+              <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-medium text-muted-foreground">
+                {single.subtype}
+              </span>
+              {single.author && (
+                <span
+                  data-testid="pdf-embedded-annotation-author"
+                  className="truncate font-medium text-foreground"
+                >
+                  {single.author}
+                </span>
+              )}
+            </div>
+            {pinned && (
+              <button
+                ref={closeRef}
+                type="button"
+                aria-label="Close embedded note"
+                title="Close embedded note"
+                onClick={close}
+                className="flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring [&_svg]:size-3.5"
+              >
+                <X aria-hidden="true" />
+              </button>
+            )}
+          </div>
+          <p
+            id={bodyId}
+            data-testid="pdf-embedded-annotation-popover-contents"
+            className="max-h-48 overflow-y-auto text-xs leading-relaxed whitespace-pre-wrap text-foreground"
           >
-            <X aria-hidden="true" />
-          </button>
-        )}
-      </div>
-      <p
-        id={bodyId}
-        data-testid="pdf-embedded-annotation-popover-contents"
-        className="max-h-48 overflow-y-auto text-xs leading-relaxed whitespace-pre-wrap text-foreground"
-      >
-        {annotation.contents}
-      </p>
+            {single.contents}
+          </p>
+        </>
+      ) : (
+        <>
+          <div className="mb-1.5 flex items-center justify-between gap-2">
+            <div id={headingId} className="text-[11px] font-medium text-muted-foreground">
+              {annotations.length} embedded notes
+            </div>
+            {pinned && (
+              <button
+                ref={closeRef}
+                type="button"
+                aria-label="Close embedded notes"
+                title="Close embedded notes"
+                onClick={close}
+                className="flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring [&_svg]:size-3.5"
+              >
+                <X aria-hidden="true" />
+              </button>
+            )}
+          </div>
+          <ul id={bodyId} className="max-h-60 divide-y divide-border overflow-y-auto">
+            {annotations.map((annot) => (
+              <li
+                key={annot.id}
+                data-testid="pdf-embedded-annotation-item"
+                data-annotation-subtype={annot.subtype}
+                className="py-1.5 first:pt-0 last:pb-0"
+              >
+                <div className="mb-0.5 flex min-w-0 items-center gap-1.5 text-[11px]">
+                  <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-medium text-muted-foreground">
+                    {annot.subtype}
+                  </span>
+                  {annot.author && (
+                    <span
+                      data-testid="pdf-embedded-annotation-author"
+                      className="truncate font-medium text-foreground"
+                    >
+                      {annot.author}
+                    </span>
+                  )}
+                </div>
+                <p
+                  data-testid="pdf-embedded-annotation-popover-contents"
+                  className="text-xs leading-relaxed whitespace-pre-wrap text-foreground"
+                >
+                  {annot.contents}
+                </p>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
     </div>
   );
 }

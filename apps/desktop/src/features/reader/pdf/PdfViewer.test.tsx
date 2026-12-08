@@ -56,6 +56,8 @@ const engineState = vi.hoisted(() => ({
   overridePageText: new Map<number, PdfPageText>(),
   /** Optional page size overrides for mixed-spread layout tests (#220, #226). */
   overridePageSizes: new Map<number, { width: number; height: number }>(),
+  /** Page indices whose text reads throw, to verify unreadable pages stay unknown (#216). */
+  failingSearchPages: new Set<number>(),
 }));
 
 function withDefaultCharRects(runs: PdfPageText['runs']): PdfPageText['runs'] {
@@ -147,6 +149,9 @@ vi.mock('./pdfEngine', () => ({
         ? {
             getPageSearchText: async (pageIndex: number): Promise<PdfPageText> => {
               engineState.pageSearchTextCalls += 1;
+              if (engineState.failingSearchPages.has(pageIndex)) {
+                throw new Error(`failed to read page ${pageIndex}`);
+              }
               const rawOverride = engineState.overridePageText.get(pageIndex);
               if (rawOverride) return rawOverride;
               const overridden = engineState.overrideRuns.get(pageIndex);
@@ -177,6 +182,12 @@ vi.mock('./pdfEngine', () => ({
       renderPage: done,
       renderTextLayer(pageIndex: number, container: HTMLElement) {
         container.replaceChildren();
+        if (engineState.failingSearchPages.has(pageIndex)) {
+          return {
+            promise: Promise.reject(new Error(`failed to render text layer ${pageIndex}`)),
+            cancel() {},
+          };
+        }
         const rawOverride = engineState.overridePageText.get(pageIndex);
         const overridden = engineState.overrideRuns.get(pageIndex);
         const lines = rawOverride
@@ -342,6 +353,7 @@ describe('PdfViewer', () => {
     engineState.overrideRuns = new Map();
     engineState.overridePageText = new Map();
     engineState.overridePageSizes = new Map();
+    engineState.failingSearchPages = new Set();
     engineState.outline = [
       {
         id: 'outline-0',
@@ -4894,5 +4906,182 @@ describe('PdfViewer', () => {
     expect(screen.getByTestId('search-results-partial-no-text')).toHaveTextContent(
       '2 pages have no text and could not be searched.',
     );
+  });
+
+  it('merges overlapping Highlight and StrikeOut triggers, respects intrinsic /Rotate, and manages popover focus and lifecycle (#228)', async () => {
+    const sharedRect = { x: 0.15, y: 0.25, width: 0.4, height: 0.03 };
+    engineState.pageAnnotations.set(0, {
+      pageRotate: 90,
+      links: [
+        {
+          id: 'link-0',
+          rect: { x: 0.15, y: 0.65, width: 0.2, height: 0.04 },
+          targetPageIndex: 2,
+        },
+      ],
+      embeddedAnnotations: [
+        {
+          id: 'overlap-hl',
+          subtype: 'Highlight',
+          rects: [sharedRect],
+          contents: 'Overlapping highlight note',
+          author: 'Reviewer',
+          color: 'rgba(255, 217, 51, 0.38)',
+        },
+        {
+          id: 'overlap-so',
+          subtype: 'StrikeOut',
+          rects: [sharedRect],
+          contents: 'Overlapping strikeout note',
+          author: 'Copyeditor',
+          color: '#e11d48',
+        },
+        {
+          id: 'separate-text',
+          subtype: 'Text',
+          rects: [{ x: 0.72, y: 0.45, width: 0.05, height: 0.04 }],
+          contents: 'Separate sticky note',
+          author: 'Editor',
+          color: '#fde047',
+        },
+      ],
+      unsupportedSubtypes: [],
+    });
+
+    const { store, documentId } = await setup();
+    render(<Harness store={store} documentId={documentId} />);
+    const page0 = await pageElement(0);
+
+    // Intrinsic /Rotate 90 at 0° reader view renders vertical StrikeOut; rotating +90° (total 180°) flips it horizontal.
+    const strikeLine = await within(page0).findByTestId('pdf-embedded-strikeout-line');
+    expect(strikeLine).toHaveAttribute('data-orientation', 'vertical');
+    expect(strikeLine.className).toContain('left-1/2');
+
+    // Overlapping Highlight + StrikeOut merge into one trigger while the separate Text note stays its own trigger.
+    const triggers = await within(page0).findAllByTestId('pdf-embedded-annotation-trigger');
+    expect(triggers).toHaveLength(2);
+    const mergedTrigger = triggers[0]!;
+    const secondTrigger = triggers[1]!;
+    expect(mergedTrigger).toHaveAttribute('data-embedded-annotation-count', '2');
+
+    // Opening the merged trigger lists BOTH annotations with their subtype, author, and body.
+    mergedTrigger.focus();
+    fireEvent.click(mergedTrigger);
+    const popover = await screen.findByTestId('pdf-embedded-annotation-popover');
+    const items = within(popover).getAllByTestId('pdf-embedded-annotation-item');
+    expect(items).toHaveLength(2);
+    expect(items[0]).toHaveAttribute('data-annotation-subtype', 'Highlight');
+    expect(items[0]).toHaveTextContent(/Reviewer.*Overlapping highlight note/);
+    expect(items[1]).toHaveAttribute('data-annotation-subtype', 'StrikeOut');
+    expect(items[1]).toHaveTextContent(/Copyeditor.*Overlapping strikeout note/);
+
+    // Pressing Escape restores keyboard focus to the original trigger (not the scroll container).
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        within(popover).getByRole('button', { name: 'Close embedded notes' }),
+      ),
+    );
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByTestId('pdf-embedded-annotation-popover')).toBeNull());
+    expect(document.activeElement).toBe(mergedTrigger);
+
+    // Clicking outside preserves focus on the clicked outside target.
+    fireEvent.click(secondTrigger);
+    await screen.findByTestId('pdf-embedded-annotation-popover');
+    const searchInput = screen.getByTestId('search-input');
+    fireEvent.pointerDown(searchInput);
+    searchInput.focus();
+    await waitFor(() => expect(screen.queryByTestId('pdf-embedded-annotation-popover')).toBeNull());
+    expect(document.activeElement).toBe(searchInput);
+
+    // Rotating via keyboard shortcut Cmd+R while pinned closes the stale popover and flips StrikeOut to horizontal.
+    fireEvent.click(mergedTrigger);
+    await screen.findByTestId('pdf-embedded-annotation-popover');
+    fireEvent.keyDown(window, { key: 'r', code: 'KeyR', metaKey: true });
+    await waitFor(() =>
+      expect(screen.getByTestId('pdf-viewer')).toHaveAttribute('data-rotation', '90'),
+    );
+    expect(screen.queryByTestId('pdf-embedded-annotation-popover')).toBeNull();
+    expect(within(page0).getByTestId('pdf-embedded-strikeout-line')).toHaveAttribute(
+      'data-orientation',
+      'horizontal',
+    );
+  });
+
+  it('qualifies the no-text notice when only leading pages were checked and upgrades or clears after full inspection (#216)', async () => {
+    // Part A: 6-page all-empty PDF starts with partial wording, upgrades to full wording after Find checks all 6 pages.
+    engineState.pageCount = 6;
+    engineState.useFastSearchText = true;
+    for (let index = 0; index < 6; index += 1) {
+      engineState.overrideRuns.set(index, []);
+    }
+
+    const first = await setup();
+    const view1 = render(<Harness store={first.store} documentId={first.documentId} />);
+    const notice1 = await screen.findByTestId('pdf-no-text-notice');
+    expect(within(notice1).getByRole('status')).toHaveTextContent(
+      /The checked pages have no selectable text\. This PDF may be scanned\. Use Capture Area/,
+    );
+    expect(notice1.querySelector('[data-no-text-scope="partial"]')).not.toBeNull();
+
+    fireEvent.keyDown(window, { key: 'f', metaKey: true });
+    fireEvent.change(await screen.findByTestId('search-input'), { target: { value: 'hello' } });
+    await waitFor(() =>
+      expect(screen.getByTestId('search-status')).toHaveTextContent(
+        'No searchable text in this PDF',
+      ),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByTestId('pdf-no-text-notice').querySelector('[data-no-text-scope="all"]'),
+      ).not.toBeNull(),
+    );
+    expect(within(screen.getByTestId('pdf-no-text-notice')).getByRole('status')).toHaveTextContent(
+      /This PDF has no selectable text\. It may be scanned\. Use Capture Area/,
+    );
+    view1.unmount();
+
+    // Part B: 6-page PDF where pages 1-5 are empty and page 6 has text starts partial, then clears on Find.
+    engineState.overrideRuns.set(5, [
+      {
+        text: 'Real prose begins on page six',
+        rect: { x: 0.1, y: 0.2, width: 0.5, height: 0.03 },
+      },
+    ]);
+    const second = await setup();
+    const view2 = render(<Harness store={second.store} documentId={second.documentId} />);
+    const notice2 = await screen.findByTestId('pdf-no-text-notice');
+    expect(notice2.querySelector('[data-no-text-scope="partial"]')).not.toBeNull();
+
+    fireEvent.keyDown(window, { key: 'f', metaKey: true });
+    const searchInput2 = await screen.findByTestId('search-input');
+    fireEvent.change(searchInput2, { target: { value: 'prose' } });
+    await waitFor(() =>
+      expect(screen.getByTestId('search-status')).toHaveTextContent(
+        '1 of 1 · 5 pages have no text',
+      ),
+    );
+    expect(screen.queryByTestId('pdf-no-text-notice')).toBeNull();
+
+    fireEvent.change(searchInput2, { target: { value: 'nonexistent' } });
+    await waitFor(() =>
+      expect(screen.getByTestId('search-status')).toHaveTextContent(
+        'No matches · 5 pages have no text',
+      ),
+    );
+    view2.unmount();
+
+    // Part C: Failed page probe stays unknown, so a 3-page PDF with 1 unreadable page stays partial.
+    engineState.pageCount = 3;
+    engineState.overrideRuns.clear();
+    engineState.overrideRuns.set(0, []);
+    engineState.overrideRuns.set(1, []);
+    engineState.overrideRuns.set(2, []);
+    engineState.failingSearchPages.add(1);
+    const third = await setup();
+    const view3 = render(<Harness store={third.store} documentId={third.documentId} />);
+    const notice3 = await screen.findByTestId('pdf-no-text-notice');
+    expect(notice3.querySelector('[data-no-text-scope="partial"]')).not.toBeNull();
+    view3.unmount();
   });
 });

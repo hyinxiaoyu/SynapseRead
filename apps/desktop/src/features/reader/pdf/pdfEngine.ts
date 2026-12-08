@@ -17,6 +17,7 @@ import {
   MAX_CACHED_TEXT_PAGES,
   mergeLineRects,
   normalizeBoxes,
+  normalizePdfRotation,
   type PdfRotation,
   setBoundedLru,
 } from './pdfGeometry';
@@ -93,6 +94,8 @@ export interface PdfPageAnnotations {
   links: readonly PdfInternalLink[];
   embeddedAnnotations: readonly PdfEmbeddedAnnotation[];
   unsupportedSubtypes: readonly string[];
+  /** Intrinsic PDF page `/Rotate` normalized to 0 | 90 | 180 | 270 (#228). */
+  pageRotate?: PdfRotation;
 }
 
 export interface Cancellable {
@@ -637,6 +640,7 @@ export async function openPdfDocument(source: DocumentSource): Promise<PdfDocume
           links,
           embeddedAnnotations,
           unsupportedSubtypes: [...unsupportedSet].sort(),
+          pageRotate: normalizePdfRotation(page.rotate),
         };
       })();
       setBoundedLru(pageAnnotationsCache, pageIndex, promise, MAX_CACHED_ANNOTATION_PAGES);

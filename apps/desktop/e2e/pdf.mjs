@@ -1191,13 +1191,19 @@ export async function pdfZoomFlow(page) {
 
 /**
  * Builds a valid multi-page Helvetica PDF with custom page sizes (in points), optional
- * text runs, optional vector graphics commands (for image-only/no-text pages), and
- * optional embedded annotations (Highlight, Text, StrikeOut, Underline, FreeText).
+ * `/Rotate`, optional text runs, optional vector graphics commands (for image-only/no-text
+ * pages), and optional embedded annotations (Highlight, Text, StrikeOut, Underline, FreeText, Link).
  */
 function buildMixedSizePdf(pages) {
   const esc = (text) => text.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
   const objects = [];
   // 1: Catalog, 2: Pages, 3: Helvetica font, then per-page (Page, Content, ...Annots).
+  const pageIds = [];
+  let cursorId = 4;
+  for (const spec of pages) {
+    pageIds.push(cursorId);
+    cursorId += 2 + (spec.annots?.length ?? 0);
+  }
   const kids = [];
   const pageObjects = [];
   let nextId = 4;
@@ -1220,6 +1226,9 @@ function buildMixedSizePdf(pages) {
       if (annot.author) parts.push(`/T (${esc(annot.author)})`);
       if (annot.color) parts.push(`/C [${annot.color.join(' ')}]`);
       if (annot.quadPoints) parts.push(`/QuadPoints [${annot.quadPoints.join(' ')}]`);
+      if (annot.destPageIndex !== undefined) {
+        parts.push(`/Dest [${pageIds[annot.destPageIndex]} 0 R /Fit]`);
+      }
       annotObjects.push(`${annotId} 0 obj\n<< ${parts.join(' ')} >>\nendobj\n`);
     }
     kids.push(`${pageId} 0 R`);
@@ -1231,8 +1240,9 @@ function buildMixedSizePdf(pages) {
     ];
     const stream = lines.join('\n');
     const annotsEntry = annotIds.length > 0 ? ` /Annots [${annotIds.join(' ')}]` : '';
+    const rotateEntry = spec.rotate ? ` /Rotate ${spec.rotate}` : '';
     pageObjects.push(
-      `${pageId} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${spec.width} ${spec.height}] /Resources << /Font << /F1 3 0 R >> >> /Contents ${contentId} 0 R${annotsEntry} >>\nendobj\n`,
+      `${pageId} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${spec.width} ${spec.height}]${rotateEntry} /Resources << /Font << /F1 3 0 R >> >> /Contents ${contentId} 0 R${annotsEntry} >>\nendobj\n`,
     );
     pageObjects.push(
       `${contentId} 0 obj\n<< /Length ${Buffer.byteLength(stream, 'utf8')} >>\nstream\n${stream}\nendstream\nendobj\n`,
@@ -1540,11 +1550,14 @@ export async function pdfRotatedNavigationFlow(page, server) {
 }
 
 /**
- * Real-browser regression for #228 (embedded annotation triggers above .textLayer + StrikeOut)
- * and #216 (image-only and mixed PDFs without text layers).
+ * Real-browser regression for #228 (overlapping embedded annotation triggers above .textLayer,
+ * intrinsic /Rotate StrikeOut orientation, keyboard focus & rotate lifecycle) and #216
+ * (partial vs full no-text notice scoping and image-only/mixed PDF Find status).
  */
 export async function pdfAnnotationsAndNoTextFlow(page, server) {
+  const primaryModifier = process.platform === 'darwin' ? 4 : 2;
   const viewer = `[...document.querySelectorAll('[data-testid="pdf-viewer"]')].find((e) => e.checkVisibility({ visibilityProperty: true }))`;
+  const pageField = `document.querySelector('[data-testid="unified-toolbar"] input[aria-label="Page number"]')?.value`;
   const overrideSamplePdf = (bytes) => {
     server.clearAssetOverrides();
     server.addAssetOverride((relative) => {
@@ -1577,23 +1590,33 @@ export async function pdfAnnotationsAndNoTextFlow(page, server) {
     }
   };
 
-  // ---- Part 1 (#228): Embedded Highlight, Text sticky note, and StrikeOut ----
+  // ---- Part 1 (#228): Overlapping Highlight + StrikeOut, separate Text note, Link, keyboard focus & Cmd/Ctrl+R ----
+  const sharedRect = [72, 672, 370, 704];
+  const sharedQuadPoints = [72, 704, 370, 704, 72, 672, 370, 672];
   const annotationsPdf = buildMixedSizePdf([
     {
       width: 612,
       height: 792,
       runs: [
         { x: 72, y: 680, text: 'Highlighted passage stays selectable' },
-        { x: 72, y: 580, text: 'Strikethrough passage in the middle' },
+        { x: 72, y: 580, text: 'Jump target link line' },
       ],
       annots: [
         {
           subtype: 'Highlight',
-          rect: [72, 672, 370, 704],
-          quadPoints: [72, 704, 370, 704, 72, 672, 370, 672],
+          rect: sharedRect,
+          quadPoints: sharedQuadPoints,
           author: 'Reviewer',
           contents: 'Highlight comment text',
           color: [1, 0.9, 0.2],
+        },
+        {
+          subtype: 'StrikeOut',
+          rect: sharedRect,
+          quadPoints: sharedQuadPoints,
+          author: 'Copyeditor',
+          contents: 'Delete this phrase',
+          color: [0.9, 0.1, 0.2],
         },
         {
           subtype: 'Text',
@@ -1603,14 +1626,16 @@ export async function pdfAnnotationsAndNoTextFlow(page, server) {
           color: [1, 0.85, 0.2],
         },
         {
-          subtype: 'StrikeOut',
-          rect: [72, 572, 360, 604],
-          quadPoints: [72, 604, 360, 604, 72, 572, 360, 572],
-          author: 'Copyeditor',
-          contents: 'Delete this phrase',
-          color: [0.9, 0.1, 0.2],
+          subtype: 'Link',
+          rect: [72, 572, 260, 600],
+          destPageIndex: 1,
         },
       ],
+    },
+    {
+      width: 612,
+      height: 792,
+      runs: [{ x: 72, y: 680, text: 'Second page destination' }],
     },
   ]);
   overrideSamplePdf(annotationsPdf);
@@ -1620,136 +1645,264 @@ export async function pdfAnnotationsAndNoTextFlow(page, server) {
     `[...document.querySelectorAll(${JSON.stringify(TEXT)})].some((e) => e.textContent.includes('Highlighted passage stays selectable'))`,
     'embedded annotations fixture text layer',
   );
+  // Overlapping Highlight + StrikeOut merge into 1 trigger, plus the separate Text trigger = 2 triggers.
   await page.waitFor(
-    `document.querySelectorAll('[data-testid="pdf-embedded-annotation-trigger"]').length === 3`,
-    'all three embedded annotation triggers',
+    `document.querySelectorAll('[data-page-index="0"] [data-testid="pdf-embedded-annotation-trigger"]').length === 2`,
+    'merged overlapping trigger plus separate Text trigger',
   );
 
-  // Highlight comment trigger must sit above .textLayer and reveal author + comment on hover.
-  const highlightHit = await page.evaluate(`(() => {
-    const trigger = document.querySelector('[data-testid="pdf-embedded-annotation-trigger"][data-annotation-subtype="Highlight"]');
+  // Real pointer click on the merged trigger reveals BOTH overlapping annotations (Highlight + StrikeOut).
+  const mergedHit = await page.evaluate(`(() => {
+    const trigger = document.querySelector('[data-page-index="0"] [data-testid="pdf-embedded-annotation-trigger"][data-embedded-annotation-count="2"]');
     const r = trigger.getBoundingClientRect();
     const cx = r.left + r.width / 2;
     const cy = r.top + r.height / 2;
     const hit = document.elementFromPoint(cx, cy);
-    return { cx, cy, hitIsTrigger: trigger.contains(hit), title: trigger.getAttribute('title') };
+    return { cx, cy, hitIsTrigger: trigger.contains(hit), key: trigger.dataset.embeddedAnnotationKey };
   })()`);
   assert(
-    highlightHit.hitIsTrigger,
-    `embedded Highlight trigger must be hit-testable above .textLayer: ${JSON.stringify(highlightHit)}`,
+    mergedHit.hitIsTrigger,
+    `merged overlapping annotation trigger must be hit-testable above .textLayer: ${JSON.stringify(mergedHit)}`,
+  );
+  await page.click({ x: mergedHit.cx, y: mergedHit.cy });
+  const mergedItems = await page.waitFor(
+    `(() => {
+      const popover = document.querySelector('[data-testid="pdf-embedded-annotation-popover"]');
+      if (!popover || popover.dataset.pinned !== 'true') return null;
+      const items = [...popover.querySelectorAll('[data-testid="pdf-embedded-annotation-item"]')];
+      if (items.length !== 2) return null;
+      return items.map((item) => ({
+        subtype: item.dataset.annotationSubtype,
+        author: item.querySelector('[data-testid="pdf-embedded-annotation-author"]')?.textContent ?? '',
+        body: item.querySelector('[data-testid="pdf-embedded-annotation-popover-contents"]')?.textContent ?? '',
+      }));
+    })()`,
+    'merged popover listing both Highlight and StrikeOut annotations',
   );
   assert(
-    highlightHit.title === 'Reviewer: Highlight comment text',
-    `expected Highlight tooltip title, got: ${highlightHit.title}`,
-  );
-  await page.mouse('mouseMoved', highlightHit.cx, highlightHit.cy);
-  await page.waitFor(
-    `document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')?.textContent.includes('Highlight comment text')`,
-    'hovering Highlight trigger to reveal comment popover',
-  );
-  const hoverAuthor = await page.evaluate(
-    `document.querySelector('[data-testid="pdf-embedded-annotation-author"]')?.textContent`,
-  );
-  assert(hoverAuthor === 'Reviewer', `expected author Reviewer, got: ${hoverAuthor}`);
-  await page.mouse('mouseMoved', 8, 8);
-  await page.waitFor(
-    `!document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')`,
-    'hover popover to close after moving pointer away',
+    mergedItems[0].subtype === 'Highlight' &&
+      mergedItems[0].author === 'Reviewer' &&
+      mergedItems[0].body === 'Highlight comment text' &&
+      mergedItems[1].subtype === 'StrikeOut' &&
+      mergedItems[1].author === 'Copyeditor' &&
+      mergedItems[1].body === 'Delete this phrase',
+    `expected both overlapping annotations in popover, got: ${JSON.stringify(mergedItems)}`,
   );
 
-  // Underlying text beneath the embedded Highlight remains selectable.
-  await page.selectText(TEXT, 'Highlighted passage');
-  const selectedText = await page.evaluate(`window.getSelection()?.toString() ?? ''`);
-  assert(
-    selectedText.includes('Highlighted passage'),
-    `text under embedded Highlight must remain selectable, got: ${JSON.stringify(selectedText)}`,
-  );
-
-  // Text sticky note is hit-testable above .textLayer and opens a pinned popover on click.
-  const textHit = await page.evaluate(`(() => {
-    const trigger = document.querySelector('[data-testid="pdf-embedded-annotation-trigger"][data-annotation-subtype="Text"]');
-    const r = trigger.getBoundingClientRect();
-    const cx = r.left + r.width / 2;
-    const cy = r.top + r.height / 2;
-    const hit = document.elementFromPoint(cx, cy);
-    return { cx, cy, hitIsTrigger: trigger.contains(hit) };
-  })()`);
-  assert(
-    textHit.hitIsTrigger,
-    `embedded Text sticky note must be hit-testable above .textLayer: ${JSON.stringify(textHit)}`,
-  );
-  await page.click({ x: textHit.cx, y: textHit.cy });
-  await page.waitFor(
-    `document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')?.dataset.pinned === 'true' && document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')?.textContent.includes('Sticky note body')`,
-    'clicking Text sticky note to pin popover with comment',
-  );
+  // Keyboard flow: Escape restores focus to trigger 1, Tab moves to trigger 2, Enter opens trigger 2,
+  // and Cmd/Ctrl+R rotates the PDF and immediately dismisses the stale pinned popover.
   await page.press('Escape');
   await page.waitFor(
     `!document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')`,
-    'Escape to dismiss pinned embedded note popover',
+    'Escape to dismiss merged popover',
+  );
+  const focusAfterEsc = await page.evaluate(
+    `document.activeElement?.getAttribute('data-embedded-annotation-key')`,
+  );
+  assert(
+    focusAfterEsc === mergedHit.key,
+    `Escape must return focus to the triggering button (${mergedHit.key}), got: ${focusAfterEsc}`,
+  );
+  await page.press('Tab');
+  const focusAfterTab = await page.evaluate(
+    `document.activeElement?.getAttribute('data-annotation-subtype')`,
+  );
+  assert(
+    focusAfterTab === 'Text',
+    `Tab after Escape must advance directly to the next embedded annotation trigger (Text), got: ${focusAfterTab}`,
+  );
+  await page.press('Enter');
+  await page.waitFor(
+    `document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')?.dataset.pinned === 'true' && document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')?.textContent.includes('Sticky note body')`,
+    'Enter on second trigger to open pinned sticky note popover',
+  );
+  await page.press('r', 'KeyR', primaryModifier);
+  await page.waitFor(
+    `${viewer}?.dataset.rotation === '90' && !document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')`,
+    'rotate shortcut to rotate page and close stale pinned popover',
+  );
+  // Rotate back to 0° for text drag selection and link checks.
+  for (let step = 0; step < 3; step += 1) {
+    await page.press('r', 'KeyR', primaryModifier);
+  }
+  await page.waitFor(`${viewer}?.dataset.rotation === '0'`, 'rotation back to 0°');
+
+  // Underlying text beneath the overlapping Highlight + StrikeOut remains selectable.
+  await page.selectText('[data-page-index="0"] .textLayer span', 'Highlighted passage');
+  const selectedText = await page.evaluate(`window.getSelection()?.toString() ?? ''`);
+  assert(
+    selectedText.includes('Highlighted passage'),
+    `text under overlapping Highlight+StrikeOut must remain selectable, got: ${JSON.stringify(selectedText)}`,
   );
 
-  // StrikeOut draws a line through the vertical midpoint, not a bottom underline border.
+  // StrikeOut at 0° draws a horizontal line through the vertical midpoint, not a bottom border.
   const strikeGeometry = await page.evaluate(`(() => {
-    const visual = document.querySelector('[data-testid="pdf-embedded-annotation"][data-annotation-subtype="StrikeOut"]');
+    const visual = document.querySelector('[data-page-index="0"] [data-testid="pdf-embedded-annotation"][data-annotation-subtype="StrikeOut"]');
     const line = visual?.querySelector('[data-testid="pdf-embedded-strikeout-line"]');
     if (!visual || !line) return null;
     const vr = visual.getBoundingClientRect();
     const lr = line.getBoundingClientRect();
     return {
       borderBottomWidth: getComputedStyle(visual).borderBottomWidth,
+      orientation: line.dataset.orientation,
       visualMidY: vr.top + vr.height / 2,
       lineMidY: lr.top + lr.height / 2,
-      visualHeight: vr.height,
+      lineWidth: lr.width,
+      lineHeight: lr.height,
     };
   })()`);
-  assert(strikeGeometry, 'StrikeOut annotation and center line must render');
   assert(
-    strikeGeometry.borderBottomWidth === '0px',
-    `StrikeOut must not use a bottom border underline: ${JSON.stringify(strikeGeometry)}`,
-  );
-  assert(
-    Math.abs(strikeGeometry.lineMidY - strikeGeometry.visualMidY) < 2,
-    `StrikeOut line must sit at the vertical midpoint: ${JSON.stringify(strikeGeometry)}`,
+    strikeGeometry &&
+      strikeGeometry.borderBottomWidth === '0px' &&
+      strikeGeometry.orientation === 'horizontal' &&
+      strikeGeometry.lineWidth > strikeGeometry.lineHeight * 4 &&
+      Math.abs(strikeGeometry.lineMidY - strikeGeometry.visualMidY) < 2,
+    `0° StrikeOut must draw a centered horizontal line: ${JSON.stringify(strikeGeometry)}`,
   );
 
-  // ---- Part 2 (#216): Generated image-only (no-text) PDF ----
+  // Internal link on the same page remains clickable.
+  await page.evaluate(
+    `document.querySelector('[data-page-index="0"] [data-testid="pdf-internal-link"]').click()`,
+  );
+  await page.waitFor(`${pageField} === '2'`, 'internal link jump to page 2');
+
+  // ---- Part 2 (#228): Intrinsic /Rotate 90 and /Rotate 270 StrikeOut orientation ----
   await page.evaluate(closeActiveTab);
   await page.waitFor(`!${viewer}`, 'annotations PDF tab to close');
 
-  const imageOnlyPdf = buildMixedSizePdf([
-    { width: 612, height: 792, graphics: ['0.1 0.2 0.5 rg 72 560 420 120 re f'] },
-    { width: 612, height: 792, graphics: ['0.2 0.4 0.2 rg 72 560 420 120 re f'] },
+  const rotatedStrikePdf = buildMixedSizePdf([
+    {
+      width: 612,
+      height: 792,
+      rotate: 90,
+      runs: [{ x: 100, y: 500, text: 'Rotated 90 strikeout text' }],
+      annots: [
+        {
+          subtype: 'StrikeOut',
+          rect: [100, 492, 340, 524],
+          quadPoints: [100, 524, 340, 524, 100, 492, 340, 492],
+          contents: 'Rotated 90 note',
+          color: [0.9, 0.1, 0.2],
+        },
+      ],
+    },
+    {
+      width: 612,
+      height: 792,
+      rotate: 270,
+      runs: [{ x: 100, y: 500, text: 'Rotated 270 strikeout text' }],
+      annots: [
+        {
+          subtype: 'StrikeOut',
+          rect: [100, 492, 340, 524],
+          quadPoints: [100, 524, 340, 524, 100, 492, 340, 492],
+          contents: 'Rotated 270 note',
+          color: [0.9, 0.1, 0.2],
+        },
+      ],
+    },
   ]);
-  overrideSamplePdf(imageOnlyPdf);
+  overrideSamplePdf(rotatedStrikePdf);
   await reopenUpdatedPdf();
   await page.hideSidebar();
-  await page.waitFor(`${inkOn(0)} > 1000`, 'image-only page 1 canvas to paint');
+  await page.waitFor(
+    `document.querySelector('[data-page-index="0"] [data-testid="pdf-embedded-strikeout-line"]') && document.querySelector('[data-page-index="1"] [data-testid="pdf-embedded-strikeout-line"]')`,
+    '/Rotate 90 and /Rotate 270 StrikeOut lines',
+  );
+
+  const measureStrike = (pageIndex) =>
+    page.evaluate(`(() => {
+      const visual = document.querySelector('[data-page-index="${pageIndex}"] [data-testid="pdf-embedded-annotation"][data-annotation-subtype="StrikeOut"]');
+      const line = visual?.querySelector('[data-testid="pdf-embedded-strikeout-line"]');
+      if (!visual || !line) return null;
+      const vr = visual.getBoundingClientRect();
+      const lr = line.getBoundingClientRect();
+      return {
+        orientation: line.dataset.orientation,
+        visualMidX: vr.left + vr.width / 2,
+        lineMidX: lr.left + lr.width / 2,
+        visualMidY: vr.top + vr.height / 2,
+        lineMidY: lr.top + lr.height / 2,
+        lineWidth: lr.width,
+        lineHeight: lr.height,
+      };
+    })()`);
+
+  for (const pageIndex of [0, 1]) {
+    const vertical = await measureStrike(pageIndex);
+    assert(
+      vertical &&
+        vertical.orientation === 'vertical' &&
+        vertical.lineHeight > vertical.lineWidth * 4 &&
+        Math.abs(vertical.lineMidX - vertical.visualMidX) < 2,
+      `page ${pageIndex} (/Rotate ${pageIndex === 0 ? 90 : 270}) at 0° reader view must render vertical centered StrikeOut: ${JSON.stringify(vertical)}`,
+    );
+  }
+
+  // Rotate +90° in the reader: total rotation becomes 180° (page 1) and 0° (page 2) -> both horizontal!
+  await page.press('r', 'KeyR', primaryModifier);
+  await page.waitFor(`${viewer}?.dataset.rotation === '90'`, 'reader rotated +90°');
+  for (const pageIndex of [0, 1]) {
+    const horizontal = await measureStrike(pageIndex);
+    assert(
+      horizontal &&
+        horizontal.orientation === 'horizontal' &&
+        horizontal.lineWidth > horizontal.lineHeight * 4 &&
+        Math.abs(horizontal.lineMidY - horizontal.visualMidY) < 2,
+      `page ${pageIndex} (/Rotate ${pageIndex === 0 ? 90 : 270}) after +90° reader rotation must render horizontal centered StrikeOut: ${JSON.stringify(horizontal)}`,
+    );
+  }
+
+  // ---- Part 3 (#216): 6-page all-empty PDF (partial wording -> upgrades to full after Find) ----
+  await page.evaluate(closeActiveTab);
+  await page.waitFor(`!${viewer}`, 'rotated PDF tab to close');
+
+  const sixPageImageOnlyPdf = buildMixedSizePdf(
+    Array.from({ length: 6 }, (_, index) => ({
+      width: 612,
+      height: 792,
+      graphics: [`0.1 0.2 ${(0.2 + index * 0.1).toFixed(1)} rg 72 560 420 120 re f`],
+    })),
+  );
+  overrideSamplePdf(sixPageImageOnlyPdf);
+  await reopenUpdatedPdf();
+  await page.hideSidebar();
+  await page.waitFor(`${inkOn(0)} > 1000`, '6-page image-only page 1 canvas to paint');
   const noTextSpanCount = await page.evaluate(
-    `document.querySelectorAll('[data-page-index="0"] .textLayer span').length`,
+    `${viewer}.querySelectorAll('[data-page-index="0"] .textLayer span').length`,
   );
   assert(noTextSpanCount === 0, `image-only PDF must have 0 text spans, got ${noTextSpanCount}`);
 
-  // One-time notice appears with role="status" and Capture Area action.
-  const noticeInfo = await page.waitFor(
+  // Only 5 of 6 pages were probed on open -> partial wording with Capture Area action.
+  const partialNotice = await page.waitFor(
     `(() => {
       const notice = document.querySelector('[data-testid="pdf-no-text-notice"]');
       if (!notice) return null;
       return {
+        scope: notice.querySelector('[data-no-text-scope]')?.getAttribute('data-no-text-scope') ?? '',
         statusText: notice.querySelector('[role="status"]')?.textContent ?? '',
         hasCaptureButton: Boolean([...notice.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Capture Area')),
       };
     })()`,
-    'no-text PDF notice',
+    'partial no-text PDF notice on 6-page image-only PDF',
   );
   assert(
-    noticeInfo.statusText.includes('no selectable text') && noticeInfo.hasCaptureButton,
-    `expected no-text notice with Capture Area button: ${JSON.stringify(noticeInfo)}`,
+    partialNotice.scope === 'partial' &&
+      partialNotice.statusText.includes('The checked pages have no selectable text') &&
+      partialNotice.hasCaptureButton,
+    `expected partial no-text notice with Capture Area button: ${JSON.stringify(partialNotice)}`,
   );
 
-  // Find reports no searchable text instead of "No matches".
+  // Find inspects all 6 pages -> reports no searchable text and upgrades notice to whole-PDF wording.
   await page.setInputValue('[data-testid="search-input"]', 'quick');
-  await page.waitFor(statusIs('No searchable text in this PDF'), 'Find status for image-only PDF');
+  await page.waitFor(
+    statusIs('No searchable text in this PDF'),
+    'Find status for 6-page image-only PDF',
+  );
+  await page.waitFor(
+    `document.querySelector('[data-testid="pdf-no-text-notice"] [data-no-text-scope]')?.getAttribute('data-no-text-scope') === 'all' && document.querySelector('[data-testid="pdf-no-text-notice"] [role="status"]')?.textContent.includes('This PDF has no selectable text')`,
+    'notice to upgrade to full-document wording once all 6 pages are confirmed empty',
+  );
   await page.clickButton('Show search results');
   await page.waitFor(
     `document.querySelector('[data-testid="search-results-no-text"]')?.textContent.includes('No searchable text in this PDF')`,
@@ -1767,40 +1920,48 @@ export async function pdfAnnotationsAndNoTextFlow(page, server) {
     'Capture Area button in notice to start Capture Area and dismiss notice',
   );
 
-  // ---- Part 3 (#216): Mixed PDF (image-only pages + searchable text page) ----
+  // ---- Part 4 (#216): 6-page PDF with text starting on page 6 (partial notice -> clears on Find, hit & miss) ----
   await page.evaluate(closeActiveTab);
-  await page.waitFor(`!${viewer}`, 'image-only PDF tab to close');
+  await page.waitFor(`!${viewer}`, '6-page image-only PDF tab to close');
 
-  const mixedTextPdf = buildMixedSizePdf([
-    { width: 612, height: 792, graphics: ['0.1 0.2 0.5 rg 72 560 420 120 re f'] },
-    { width: 612, height: 792, runs: [{ x: 72, y: 680, text: 'Mixed searchable sentence' }] },
-    { width: 612, height: 792, graphics: ['0.2 0.4 0.2 rg 72 560 420 120 re f'] },
+  const textOnSixthPagePdf = buildMixedSizePdf([
+    ...Array.from({ length: 5 }, () => ({
+      width: 612,
+      height: 792,
+      graphics: ['0.1 0.2 0.5 rg 72 560 420 120 re f'],
+    })),
+    {
+      width: 612,
+      height: 792,
+      runs: [{ x: 72, y: 680, text: 'Sixth page searchable prose' }],
+    },
   ]);
-  overrideSamplePdf(mixedTextPdf);
+  overrideSamplePdf(textOnSixthPagePdf);
   await reopenUpdatedPdf();
   await page.hideSidebar();
   await page.waitFor(
-    `[...document.querySelectorAll('[data-page-index="1"] .textLayer span')].some((e) => e.textContent.includes('Mixed searchable sentence'))`,
-    'mixed PDF page 2 text layer',
-  );
-  assert(
-    await page.evaluate(`!document.querySelector('[data-testid="pdf-no-text-notice"]')`),
-    'mixed PDF with searchable text must not show the no-text notice',
+    `document.querySelector('[data-testid="pdf-no-text-notice"] [data-no-text-scope]')?.getAttribute('data-no-text-scope') === 'partial'`,
+    'partial notice on open when pages 1-5 are empty and page 6 has text',
   );
 
-  await page.setInputValue('[data-testid="search-input"]', 'absentword');
-  await page.waitFor(
-    statusIs('No matches · 2 pages have no text'),
-    'mixed PDF zero-match status mentioning 2 pages without text',
-  );
+  // Searching finds text on page 6, mentions the 5 unsearchable pages, and clears the no-text notice.
   await page.setInputValue('[data-testid="search-input"]', 'searchable');
   await page.waitFor(
-    statusIs('1 of 1 · 2 pages have no text'),
-    'mixed PDF positive-match status mentioning 2 pages without text',
+    statusIs('1 of 1 · 5 pages have no text'),
+    'mixed 6-page PDF hit status mentioning 5 pages without text',
+  );
+  await page.waitFor(
+    `!document.querySelector('[data-testid="pdf-no-text-notice"]')`,
+    'partial no-text notice to clear once Find discovers text on page 6',
   );
   await page.clickButton('Show search results');
   await page.waitFor(
-    `document.querySelector('[data-testid="search-results-partial-no-text"]')?.textContent.includes('2 pages have no text')`,
-    'mixed PDF Search Results note mentioning pages without text',
+    `document.querySelector('[data-testid="search-results-partial-no-text"]')?.textContent.includes('5 pages have no text')`,
+    'mixed PDF Search Results note mentioning 5 pages without text',
+  );
+  await page.setInputValue('[data-testid="search-input"]', 'absentword');
+  await page.waitFor(
+    statusIs('No matches · 5 pages have no text'),
+    'mixed 6-page PDF zero-match status mentioning 5 pages without text',
   );
 }

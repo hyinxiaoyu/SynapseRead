@@ -157,7 +157,9 @@ import {
   EmbeddedAnnotationPopover,
   type EmbeddedAnnotationTarget,
 } from './EmbeddedAnnotationPopover';
+import { buildEmbeddedAnnotationTriggers } from './embeddedAnnotations';
 import {
+  effectivePdfRotation,
   mergeLineRects,
   normalizeBoxes,
   type NormalizedBounds,
@@ -177,8 +179,9 @@ import {
 } from './pdfAnchorVerification';
 import { isNoteMarker, linkLabel, textNearDestination } from './pdfLinkPeek';
 import {
+  getNoTextPdfNoticeScope,
   pdfPageHasText,
-  shouldShowNoTextPdfNotice,
+  type PdfPageTextObservation,
   textLayerHasSelectableText,
   unprobedSamplePages,
 } from './pdfTextDetection';
@@ -447,7 +450,7 @@ const EMPTY_PAGE_ANNOTATIONS: PdfPageAnnotations = {
   embeddedAnnotations: [],
   unsupportedSubtypes: [],
 };
-const EMPTY_OBSERVED_PAGE_TEXT: ReadonlyMap<number, boolean> = new Map();
+const EMPTY_OBSERVED_PAGE_TEXT: ReadonlyMap<number, PdfPageTextObservation> = new Map();
 
 function PdfThumbnailItem({
   engine,
@@ -600,6 +603,8 @@ function PdfPage({
   engine,
   pageIndex,
   scale,
+  pageWidthPx,
+  pageHeightPx,
   rotation,
   tint,
   highlights,
@@ -618,6 +623,8 @@ function PdfPage({
   engine: PdfDocumentHandle;
   pageIndex: number;
   scale: number;
+  pageWidthPx: number;
+  pageHeightPx: number;
   rotation: PdfRotation;
   tint: PdfTint | null;
   highlights: readonly ReaderHighlight[];
@@ -632,14 +639,16 @@ function PdfPage({
   activeEmbeddedAnnotationKey: string | null;
   onHoverEmbeddedAnnotation: (
     key: string,
-    annotation: PdfEmbeddedAnnotation,
+    annotations: readonly PdfEmbeddedAnnotation[],
     rect: ViewportRect,
+    triggerElement: HTMLButtonElement,
   ) => void;
   onLeaveEmbeddedAnnotation: () => void;
   onToggleEmbeddedAnnotation: (
     key: string,
-    annotation: PdfEmbeddedAnnotation,
+    annotations: readonly PdfEmbeddedAnnotation[],
     rect: ViewportRect,
+    triggerElement: HTMLButtonElement,
   ) => void;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -725,6 +734,21 @@ function PdfPage({
   };
 
   const rotatedCaptureBox = captureBox ? rotateNormalizedRect(captureBox, rotation) : null;
+  // pdf.js already applies the page's intrinsic /Rotate to annotation rects, so rects
+  // take only the reader delta while StrikeOut line orientation follows total rotation.
+  const effectiveRotation = effectivePdfRotation(pageAnnotations.pageRotate, rotation);
+  const isVerticalStrikeLine = effectiveRotation === 90 || effectiveRotation === 270;
+  const embeddedTriggers = useMemo(
+    () =>
+      buildEmbeddedAnnotationTriggers(
+        pageAnnotations.embeddedAnnotations,
+        pageIndex,
+        rotation,
+        pageWidthPx,
+        pageHeightPx,
+      ),
+    [pageAnnotations.embeddedAnnotations, pageIndex, rotation, pageWidthPx, pageHeightPx],
+  );
 
   return (
     <div
@@ -751,7 +775,6 @@ function PdfPage({
         annot.rects.map((rawRect, index) => {
           const rect = rotateNormalizedRect(rawRect, rotation);
           const isLineStyle = annot.subtype === 'Underline' || annot.subtype === 'StrikeOut';
-          const isVerticalLine = rotation === 90 || rotation === 270;
           return (
             <div
               key={`embedded-${annot.id}-${index}`}
@@ -791,9 +814,10 @@ function PdfPage({
                 <span
                   aria-hidden="true"
                   data-testid="pdf-embedded-strikeout-line"
+                  data-orientation={isVerticalStrikeLine ? 'vertical' : 'horizontal'}
                   className={cn(
                     'pointer-events-none absolute bg-rose-600/80',
-                    isVerticalLine
+                    isVerticalStrikeLine
                       ? 'inset-y-0 left-1/2 w-[2px] -translate-x-1/2'
                       : 'inset-x-0 top-1/2 h-[2px] -translate-y-1/2',
                   )}
@@ -858,84 +882,94 @@ function PdfPage({
 
       <div ref={textLayerRef} data-testid="pdf-text-layer" className="textLayer" />
 
-      {pageAnnotations.embeddedAnnotations.map((annot) => {
-        if (!annot.contents) return null;
-        const key = `${pageIndex}:${annot.id}`;
-        const tooltip = `${annot.author ? `${annot.author}: ` : ''}${annot.contents}`;
-        const label = annot.author
-          ? `Embedded ${annot.subtype} note by ${annot.author}`
-          : `Embedded ${annot.subtype} note`;
-        const isOverlayAnnotation = annot.subtype === 'Text' || annot.subtype === 'FreeText';
+      {embeddedTriggers.map((group) => {
+        const count = group.annotations.length;
+        const subtypeAttr =
+          count === 1
+            ? group.annotations[0]!.subtype
+            : group.annotations.map((annot) => annot.subtype).join('+');
+        const idAttr = group.annotations.map((annot) => annot.id).join(',');
         const openHover = (element: HTMLButtonElement) =>
-          onHoverEmbeddedAnnotation(key, annot, toViewportRect(element.getBoundingClientRect()));
+          onHoverEmbeddedAnnotation(
+            group.key,
+            group.annotations,
+            toViewportRect(element.getBoundingClientRect()),
+            element,
+          );
         const togglePinned = (event: ReactMouseEvent<HTMLButtonElement>) => {
           event.stopPropagation();
           onToggleEmbeddedAnnotation(
-            key,
-            annot,
+            group.key,
+            group.annotations,
             toViewportRect(event.currentTarget.getBoundingClientRect()),
+            event.currentTarget,
           );
         };
 
-        if (isOverlayAnnotation) {
-          const bounds = rotatedRectBounds(annot.rects, rotation);
-          if (!bounds) return null;
+        if (group.kind === 'overlay' && group.rect) {
+          const hasTextNote = group.annotations.some((annot) => annot.subtype === 'Text');
           return (
             <button
-              key={`embedded-trigger-${annot.id}`}
+              key={`embedded-trigger-${group.key}`}
               type="button"
               data-testid="pdf-embedded-annotation-trigger"
-              data-annotation-subtype={annot.subtype}
-              data-embedded-annotation-id={annot.id}
-              data-embedded-annotation-key={key}
-              title={tooltip}
-              aria-label={label}
+              data-annotation-subtype={subtypeAttr}
+              data-embedded-annotation-id={idAttr}
+              data-embedded-annotation-key={group.key}
+              data-embedded-annotation-count={count}
+              title={group.tooltip}
+              aria-label={group.ariaLabel}
               aria-haspopup="dialog"
-              aria-expanded={activeEmbeddedAnnotationKey === key}
+              aria-expanded={activeEmbeddedAnnotationKey === group.key}
               onMouseEnter={(event) => openHover(event.currentTarget)}
               onMouseLeave={onLeaveEmbeddedAnnotation}
               onClick={togglePinned}
-              className="absolute z-10 flex min-h-4 min-w-4 cursor-pointer items-center justify-center rounded-xs border border-amber-700/45 bg-amber-300/20 text-amber-950 transition-colors hover:border-amber-700/80 hover:bg-amber-300/35 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none dark:border-amber-400/50 dark:text-amber-100"
+              className="absolute z-10 flex min-h-4 min-w-4 cursor-pointer items-center justify-center gap-0.5 rounded-xs border border-amber-700/45 bg-amber-300/20 text-amber-950 transition-colors hover:border-amber-700/80 hover:bg-amber-300/35 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none dark:border-amber-400/50 dark:text-amber-100"
               style={{
-                left: `${bounds.minX * 100}%`,
-                top: `${bounds.minY * 100}%`,
-                width: `${(bounds.maxRight - bounds.minX) * 100}%`,
-                height: `${(bounds.maxBottom - bounds.minY) * 100}%`,
+                left: `${group.rect.x * 100}%`,
+                top: `${group.rect.y * 100}%`,
+                width: `${group.rect.width * 100}%`,
+                height: `${group.rect.height * 100}%`,
               }}
             >
-              {annot.subtype === 'Text' && (
-                <StickyNote aria-hidden="true" className="size-3 shrink-0" />
+              {hasTextNote && <StickyNote aria-hidden="true" className="size-3 shrink-0" />}
+              {count > 1 && (
+                <span className="text-[10px] leading-none font-semibold tabular-nums">{count}</span>
               )}
             </button>
           );
         }
 
-        const marker = noteMarkerPoint(annot.rects, rotation);
-        if (!marker) return null;
-        const left = Math.min(0.985, Math.max(0.015, marker.x));
-        const top = Math.min(0.985, Math.max(0.015, marker.y));
+        if (!group.marker) return null;
         return (
           <button
-            key={`embedded-trigger-${annot.id}`}
+            key={`embedded-trigger-${group.key}`}
             type="button"
             data-testid="pdf-embedded-annotation-trigger"
-            data-annotation-subtype={annot.subtype}
-            data-embedded-annotation-id={annot.id}
-            data-embedded-annotation-key={key}
-            title={tooltip}
-            aria-label={label}
+            data-annotation-subtype={subtypeAttr}
+            data-embedded-annotation-id={idAttr}
+            data-embedded-annotation-key={group.key}
+            data-embedded-annotation-count={count}
+            title={group.tooltip}
+            aria-label={group.ariaLabel}
             aria-haspopup="dialog"
-            aria-expanded={activeEmbeddedAnnotationKey === key}
+            aria-expanded={activeEmbeddedAnnotationKey === group.key}
             onMouseEnter={(event) => openHover(event.currentTarget)}
             onMouseLeave={onLeaveEmbeddedAnnotation}
             onClick={togglePinned}
-            className="absolute z-10 flex size-4 -translate-x-1/2 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border border-amber-700/60 bg-background/95 text-amber-800 shadow-sm transition-transform hover:scale-110 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none dark:border-amber-400/60 dark:text-amber-300"
+            className={cn(
+              'absolute z-10 flex h-4 -translate-x-1/2 -translate-y-1/2 cursor-pointer items-center justify-center gap-0.5 rounded-full border border-amber-700/60 bg-background/95 text-amber-800 shadow-sm transition-transform hover:scale-110 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none dark:border-amber-400/60 dark:text-amber-300',
+              count > 1 ? 'min-w-4 px-1' : 'w-4',
+            )}
             style={{
-              left: `${left * 100}%`,
-              top: `${top * 100}%`,
+              left: `${group.marker.x * 100}%`,
+              top: `${group.marker.y * 100}%`,
             }}
           >
-            <MessageSquare aria-hidden="true" className="size-2.5" />
+            <MessageSquare aria-hidden="true" className="size-2.5 shrink-0" />
+            {count > 1 && (
+              <span className="text-[10px] leading-none font-semibold tabular-nums">{count}</span>
+            )}
           </button>
         );
       })}
@@ -2035,8 +2069,16 @@ function PdfPages({
     [],
   );
 
+  const embeddedAnnotationContext = `${isActive}|${currentPageIndex}|${displayMode}|${zoomMode}|${customScale}|${rotation}|${coverPageAlone}|${captureMode}`;
   const [embeddedAnnotationTarget, setEmbeddedAnnotationTarget] =
     useState<EmbeddedAnnotationTarget | null>(null);
+  const [seenEmbeddedContext, setSeenEmbeddedContext] = useState(embeddedAnnotationContext);
+  // Follow the same context lifecycle as LinkPeek: clear during render when rotating,
+  // zooming, turning pages, changing layout/tab, or entering capture mode so a stale card never paints.
+  if (seenEmbeddedContext !== embeddedAnnotationContext) {
+    setSeenEmbeddedContext(embeddedAnnotationContext);
+    setEmbeddedAnnotationTarget(null);
+  }
   const embeddedHoverTimerRef = useRef<number | null>(null);
 
   const clearEmbeddedHoverTimer = useCallback(() => {
@@ -2046,18 +2088,27 @@ function PdfPages({
     }
   }, []);
 
+  useLayoutEffect(() => {
+    clearEmbeddedHoverTimer();
+  }, [clearEmbeddedHoverTimer, embeddedAnnotationContext]);
+
   const dismissEmbeddedAnnotation = useCallback(() => {
     clearEmbeddedHoverTimer();
     setEmbeddedAnnotationTarget(null);
   }, [clearEmbeddedHoverTimer]);
 
   const hoverEmbeddedAnnotation = useCallback(
-    (key: string, annotation: PdfEmbeddedAnnotation, rect: ViewportRect) => {
+    (
+      key: string,
+      annotations: readonly PdfEmbeddedAnnotation[],
+      rect: ViewportRect,
+      triggerElement: HTMLButtonElement,
+    ) => {
       clearEmbeddedHoverTimer();
       setEmbeddedAnnotationTarget((current) => {
         if (current?.pinned && current.key !== key) return current;
         if (current?.pinned && current.key === key) return current;
-        return { key, annotation, rect, pinned: false };
+        return { key, annotations, rect, triggerElement, pinned: false };
       });
     },
     [clearEmbeddedHoverTimer],
@@ -2072,10 +2123,17 @@ function PdfPages({
   }, [clearEmbeddedHoverTimer]);
 
   const toggleEmbeddedAnnotation = useCallback(
-    (key: string, annotation: PdfEmbeddedAnnotation, rect: ViewportRect) => {
+    (
+      key: string,
+      annotations: readonly PdfEmbeddedAnnotation[],
+      rect: ViewportRect,
+      triggerElement: HTMLButtonElement,
+    ) => {
       clearEmbeddedHoverTimer();
       setEmbeddedAnnotationTarget((current) =>
-        current?.pinned && current.key === key ? null : { key, annotation, rect, pinned: true },
+        current?.pinned && current.key === key
+          ? null
+          : { key, annotations, rect, triggerElement, pinned: true },
       );
     },
     [clearEmbeddedHoverTimer],
@@ -2085,24 +2143,24 @@ function PdfPages({
 
   const [observedPageText, setObservedPageText] = useState<{
     engine: PdfDocumentHandle;
-    pages: ReadonlyMap<number, boolean>;
+    pages: ReadonlyMap<number, PdfPageTextObservation>;
   }>(() => ({ engine, pages: new Map() }));
   const [dismissedNoTextHash, setDismissedNoTextHash] = useState<string | null>(null);
   const observedPages =
     observedPageText.engine === engine ? observedPageText.pages : EMPTY_OBSERVED_PAGE_TEXT;
 
   const recordPageTextBatch = useCallback(
-    (entries: readonly (readonly [number, boolean])[]) => {
+    (entries: readonly (readonly [number, PdfPageTextObservation])[]) => {
       if (entries.length === 0) return;
       setObservedPageText((prev) => {
         const base = prev.engine === engine ? prev.pages : EMPTY_OBSERVED_PAGE_TEXT;
-        let next: Map<number, boolean> | null = null;
-        for (const [pageIndex, hasText] of entries) {
-          if (base.get(pageIndex) === hasText && (!next || next.get(pageIndex) === hasText)) {
+        let next: Map<number, PdfPageTextObservation> | null = null;
+        for (const [pageIndex, status] of entries) {
+          if (base.get(pageIndex) === status && (!next || next.get(pageIndex) === status)) {
             continue;
           }
           if (!next) next = new Map(base);
-          next.set(pageIndex, hasText);
+          next.set(pageIndex, status);
         }
         return next ? { engine, pages: next } : prev;
       });
@@ -2112,14 +2170,14 @@ function PdfPages({
 
   const handlePageTextLayerLoaded = useCallback(
     (pageIndex: number, hasText: boolean) => {
-      recordPageTextBatch([[pageIndex, hasText]]);
+      recordPageTextBatch([[pageIndex, hasText ? 'text' : 'no-text']]);
     },
     [recordPageTextBatch],
   );
 
   const hasAnyObservedText = useMemo(() => {
-    for (const hasText of observedPages.values()) {
-      if (hasText) return true;
+    for (const status of observedPages.values()) {
+      if (status === 'text') return true;
     }
     return false;
   }, [observedPages]);
@@ -2135,18 +2193,18 @@ function PdfPages({
     if (missing.length === 0) return;
     let cancelled = false;
     void (async () => {
-      const batch: [number, boolean][] = [];
+      const batch: [number, PdfPageTextObservation][] = [];
       for (const pageIndex of missing) {
         if (cancelled) return;
         try {
           const pageText = await readProbeText(pageIndex);
           if (cancelled) return;
           const hasText = pdfPageHasText(pageText);
-          batch.push([pageIndex, hasText]);
+          batch.push([pageIndex, hasText ? 'text' : 'no-text']);
           if (hasText) break;
         } catch {
-          // Ignore probe errors; later renders or Find can still determine text presence.
-          return;
+          // Leave unreadable pages as unknown so we never overstate full-document emptiness.
+          batch.push([pageIndex, 'unknown']);
         }
       }
       if (!cancelled && batch.length > 0) {
@@ -2158,9 +2216,10 @@ function PdfPages({
     };
   }, [canProbeText, engine, hasAnyObservedText, observedPages, recordPageTextBatch]);
 
-  const showNoTextNotice =
-    dismissedNoTextHash !== sourceFileHash &&
-    shouldShowNoTextPdfNotice(engine.pageCount, observedPages, canProbeText);
+  const noTextNoticeScope =
+    dismissedNoTextHash === sourceFileHash
+      ? 'none'
+      : getNoTextPdfNoticeScope(engine.pageCount, observedPages, canProbeText);
 
   const startCaptureArea = useCallback(() => {
     scrollRef.current?.ownerDocument.getSelection()?.removeAllRanges();
@@ -2177,7 +2236,7 @@ function PdfPages({
   }, [dismissEmbeddedAnnotation, dropSelection, sourceFileHash]);
 
   const visibleEmbeddedAnnotationTarget =
-    isActive && !captureMode ? embeddedAnnotationTarget : null;
+    seenEmbeddedContext === embeddedAnnotationContext ? embeddedAnnotationTarget : null;
 
   // Page heights are computed rather than measured, so a change must be pushed in
   // before anything below reads an offset.
@@ -3025,13 +3084,13 @@ function PdfPages({
       const readSearchText = engine.getPageSearchText ?? engine.getPageText!;
       const matches: PdfSearchMatch[] = [];
       let pagesWithoutText = 0;
-      const observedInSearch: [number, boolean][] = [];
+      const observedInSearch: [number, PdfPageTextObservation][] = [];
       for (let pageIndex = 0; pageIndex < engine.pageCount; pageIndex += 1) {
         if (signal.aborted) return [];
         const scanText = await readSearchText(pageIndex);
         if (signal.aborted) return [];
         const hasText = pdfPageHasText(scanText);
-        observedInSearch.push([pageIndex, hasText]);
+        observedInSearch.push([pageIndex, hasText ? 'text' : 'no-text']);
         if (!hasText) {
           pagesWithoutText += 1;
           continue;
@@ -4321,7 +4380,7 @@ function PdfPages({
             onPointerLeave={scheduleHideEmbeddedAnnotation}
           />
           <ReaderPopoverLayer hidden={chromeHidden}>
-            {showNoTextNotice && (
+            {noTextNoticeScope !== 'none' && (
               <ReaderNotice
                 tone="warning"
                 testId="pdf-no-text-notice"
@@ -4331,8 +4390,13 @@ function PdfPages({
                   onClick: startCaptureArea,
                 }}
               >
-                This PDF has no selectable text. It may be scanned. Use{' '}
-                {commandTooltip('Capture Area', 'edit.captureArea')} to excerpt part of a page.
+                <span data-no-text-scope={noTextNoticeScope}>
+                  {noTextNoticeScope === 'all'
+                    ? 'This PDF has no selectable text. It may be scanned.'
+                    : 'The checked pages have no selectable text. This PDF may be scanned.'}{' '}
+                  Use {commandTooltip('Capture Area', 'edit.captureArea')} to excerpt part of a
+                  page.
+                </span>
               </ReaderNotice>
             )}
             {unsupportedNotice !== null && unsupportedNotice !== dismissedUnsupported && (
@@ -4459,6 +4523,8 @@ function PdfPages({
                                 engine={engine}
                                 pageIndex={pageIndex}
                                 scale={scaleOf(pageIndex)}
+                                pageWidthPx={pageWidth(pageIndex)}
+                                pageHeightPx={pageHeight(pageIndex)}
                                 rotation={rotation}
                                 tint={tint}
                                 highlights={byPage.get(pageIndex) ?? EMPTY_HIGHLIGHTS}
@@ -4538,6 +4604,8 @@ function PdfPages({
                               engine={engine}
                               pageIndex={pageIndex}
                               scale={scaleOf(pageIndex)}
+                              pageWidthPx={pageWidth(pageIndex)}
+                              pageHeightPx={pageHeight(pageIndex)}
                               rotation={rotation}
                               tint={tint}
                               highlights={byPage.get(pageIndex) ?? EMPTY_HIGHLIGHTS}
