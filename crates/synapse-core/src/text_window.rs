@@ -493,6 +493,7 @@ fn index_text_file(
 
     let finish_row = |checkpoints: &mut Vec<RowCheckpoint>,
                       scanner: &mut HeadingScanner,
+                      overflow_ctx: &TocOverflowContext<'_>,
                       row_index: &mut u64,
                       line_index: &mut u64,
                       row_start_byte: &mut u64,
@@ -501,14 +502,20 @@ fn index_text_file(
                       heading_buf: &mut String,
                       heading_overflow: &mut bool,
                       next_byte: u64,
-                      ended_by_newline: bool| {
+                      ended_by_newline: bool|
+     -> CoreResult<()> {
         if ended_by_newline {
             if *current_line_is_whole && !*heading_overflow {
                 let candidate = heading_buf.strip_suffix('\r').unwrap_or(heading_buf);
-                scanner.push(*row_index, *row_start_byte, candidate);
+                scanner.push_with_context(
+                    *row_index,
+                    *row_start_byte,
+                    candidate,
+                    Some(overflow_ctx),
+                )?;
             } else {
                 // Overflowed paragraphs and wrapped tails are prose, never blank lines (#224).
-                scanner.push_prose();
+                scanner.push_prose_with_context(Some(overflow_ctx))?;
             }
             *row_index += 1;
             *line_index += 1;
@@ -520,7 +527,7 @@ fn index_text_file(
             push_checkpoint(checkpoints, *row_index, *row_start_byte, *line_index);
         } else {
             // A row split at MAX_ROW_UNITS is always prose, never a blank line (#224).
-            scanner.push_prose();
+            scanner.push_prose_with_context(Some(overflow_ctx))?;
             *row_index += 1;
             *row_start_byte = next_byte;
             *row_units = 0;
@@ -529,6 +536,7 @@ fn index_text_file(
             *heading_overflow = true;
             push_checkpoint(checkpoints, *row_index, *row_start_byte, *line_index);
         }
+        Ok(())
     };
 
     stream_text_from_offset(
@@ -544,6 +552,16 @@ fn index_text_file(
             if encoding_label.is_empty() {
                 encoding_label = chunk.encoding.to_owned();
             }
+            let overflow_ctx = TocOverflowContext {
+                path,
+                encoding: if encoding_label.is_empty() {
+                    requested_encoding
+                } else {
+                    Some(encoding_label.as_str())
+                },
+                decoders,
+                cancelled,
+            };
             total_bytes = chunk.end_byte_offset;
             had_replacements |= chunk.had_replacements;
 
@@ -572,6 +590,7 @@ fn index_text_file(
                             finish_row(
                                 &mut checkpoints,
                                 &mut scanner,
+                                &overflow_ctx,
                                 &mut row_index,
                                 &mut line_index,
                                 &mut row_start_byte,
@@ -581,7 +600,7 @@ fn index_text_file(
                                 &mut heading_overflow,
                                 next_byte,
                                 true,
-                            );
+                            )?;
                             pos = seg_end + 1;
                         } else {
                             pos = seg_end;
@@ -592,6 +611,7 @@ fn index_text_file(
                         finish_row(
                             &mut checkpoints,
                             &mut scanner,
+                            &overflow_ctx,
                             &mut row_index,
                             &mut line_index,
                             &mut row_start_byte,
@@ -601,7 +621,7 @@ fn index_text_file(
                             &mut heading_overflow,
                             split_byte,
                             false,
-                        );
+                        )?;
                         pos += take;
                     }
                 }
@@ -614,6 +634,7 @@ fn index_text_file(
                         finish_row(
                             &mut checkpoints,
                             &mut scanner,
+                            &overflow_ctx,
                             &mut row_index,
                             &mut line_index,
                             &mut row_start_byte,
@@ -623,7 +644,7 @@ fn index_text_file(
                             &mut heading_overflow,
                             next_byte,
                             true,
-                        );
+                        )?;
                         continue;
                     }
                     let ch_units = ch.len_utf16();
@@ -631,6 +652,7 @@ fn index_text_file(
                         finish_row(
                             &mut checkpoints,
                             &mut scanner,
+                            &overflow_ctx,
                             &mut row_index,
                             &mut line_index,
                             &mut row_start_byte,
@@ -640,7 +662,7 @@ fn index_text_file(
                             &mut heading_overflow,
                             ch_byte,
                             false,
-                        );
+                        )?;
                     }
                     if !heading_overflow {
                         if heading_buf.len() + ch.len_utf8() <= MAX_HEADING_BUF_BYTES {
@@ -657,9 +679,14 @@ fn index_text_file(
             if chunk.is_last {
                 if current_line_is_whole && !heading_overflow {
                     let candidate = heading_buf.strip_suffix('\r').unwrap_or(&heading_buf);
-                    scanner.push(row_index, row_start_byte, candidate);
+                    scanner.push_with_context(
+                        row_index,
+                        row_start_byte,
+                        candidate,
+                        Some(&overflow_ctx),
+                    )?;
                 } else {
-                    scanner.push_prose();
+                    scanner.push_prose_with_context(Some(&overflow_ctx))?;
                 }
             }
             Ok(())
@@ -671,7 +698,17 @@ fn index_text_file(
     }
 
     let content_sha256 = reader.finalize();
-    scanner.finish();
+    let finish_overflow_ctx = TocOverflowContext {
+        path,
+        encoding: if encoding_label.is_empty() {
+            requested_encoding
+        } else {
+            Some(encoding_label.as_str())
+        },
+        decoders,
+        cancelled,
+    };
+    scanner.finish_with_context(Some(&finish_overflow_ctx))?;
     let total_rows = row_index + 1;
     let total_lines = line_index + 1;
 
@@ -2707,6 +2744,13 @@ impl<'a> SpanCursor<'a> {
     }
 }
 
+struct TocOverflowContext<'a> {
+    path: &'a Path,
+    encoding: Option<&'a str>,
+    decoders: &'a DecoderRegistry,
+    cancelled: &'a AtomicBool,
+}
+
 /// Lightweight heading scanner for large indexed TXT files.
 ///
 /// Mirrors `apps/desktop/src/features/reader/txt/headings.ts`: consecutive headings
@@ -2717,7 +2761,9 @@ impl<'a> SpanCursor<'a> {
 /// suffix (`pending_tail`) holds at most two candidates regardless of TOC length.
 /// Evicted TOC entries are tracked in `listed_levels` and a bounded `listed_keys`
 /// set so long TOC blocks never hit `MAX_HEADINGS` before filtering or grow memory
-/// without bound.
+/// without bound. If `listed_keys` saturates, the byte range of unrecorded evicted
+/// TOC entries is remembered and streamed once on settlement for at most the two
+/// tail candidates, keeping deduplication exact in bounded memory.
 #[derive(Debug)]
 struct HeadingScanner {
     headings: Vec<HeadingCandidate>,
@@ -2725,6 +2771,9 @@ struct HeadingScanner {
     has_toc_prefix: bool,
     listed_levels: u8,
     listed_keys: std::collections::HashSet<String>,
+    toc_keys_saturated: bool,
+    toc_overflow_start_byte: Option<u64>,
+    toc_overflow_end_byte: u64,
     previous_blank: bool,
     pending_caps: Option<HeadingCandidate>,
 }
@@ -2737,6 +2786,9 @@ impl Default for HeadingScanner {
             has_toc_prefix: false,
             listed_levels: 0,
             listed_keys: std::collections::HashSet::new(),
+            toc_keys_saturated: false,
+            toc_overflow_start_byte: None,
+            toc_overflow_end_byte: 0,
             // Start of file counts as a blank line for all-caps headings, matching `headings.ts`.
             previous_blank: true,
             pending_caps: None,
@@ -2757,7 +2809,18 @@ struct HeadingCandidate {
 }
 
 impl HeadingScanner {
+    #[cfg(test)]
     fn push(&mut self, row: u64, start_byte: u64, text: &str) {
+        let _ = self.push_with_context(row, start_byte, text, None);
+    }
+
+    fn push_with_context(
+        &mut self,
+        row: u64,
+        start_byte: u64,
+        text: &str,
+        overflow_ctx: Option<&TocOverflowContext<'_>>,
+    ) -> CoreResult<()> {
         let trimmed = text.trim();
         let blank = trimmed.is_empty();
 
@@ -2765,21 +2828,21 @@ impl HeadingScanner {
             if blank {
                 self.push_candidate(caps);
             } else {
-                self.flush_run();
+                self.flush_run_with_context(overflow_ctx)?;
             }
         }
 
         if blank {
             self.previous_blank = true;
-            return;
+            return Ok(());
         }
 
         let was_blank = self.previous_blank;
         self.previous_blank = false;
 
         if trimmed.chars().count() > MAX_HEADING_CHARS {
-            self.flush_run();
-            return;
+            self.flush_run_with_context(overflow_ctx)?;
+            return Ok(());
         }
 
         if let Some((level, label, key)) = match_heading_line(trimmed) {
@@ -2793,7 +2856,23 @@ impl HeadingScanner {
                 titled: false,
                 joined: false,
             });
-            return;
+            return Ok(());
+        }
+
+        // Absorb an all-caps subtitle directly under a numbered heading (`CHAPTER I\nTHE STORM`)
+        // without relaxing the blank-line requirement for standalone all-caps headings.
+        if !was_blank
+            && let Some(last) = self.pending_tail.last_mut()
+            && last.numbered
+            && !last.titled
+            && is_all_caps_title(trimmed)
+        {
+            let tidy = collapse_spaces(trimmed);
+            last.titled = true;
+            if !has_title_separator(&last.label) {
+                last.label = format!("{}: {}", last.label, tidy);
+            }
+            return Ok(());
         }
 
         if was_blank && is_all_caps_title(trimmed) {
@@ -2809,16 +2888,24 @@ impl HeadingScanner {
                 titled: false,
                 joined: false,
             });
-            return;
+            return Ok(());
         }
 
-        self.flush_run();
+        self.flush_run_with_context(overflow_ctx)
     }
 
+    #[cfg(test)]
     fn push_prose(&mut self) {
+        let _ = self.push_prose_with_context(None);
+    }
+
+    fn push_prose_with_context(
+        &mut self,
+        overflow_ctx: Option<&TocOverflowContext<'_>>,
+    ) -> CoreResult<()> {
         self.pending_caps = None;
         self.previous_blank = false;
-        self.flush_run();
+        self.flush_run_with_context(overflow_ctx)
     }
 
     fn push_candidate(&mut self, candidate: HeadingCandidate) {
@@ -2845,8 +2932,16 @@ impl HeadingScanner {
             self.has_toc_prefix = true;
             for evicted in self.pending_tail.drain(..=dup_idx) {
                 self.listed_levels |= 1_u8 << evicted.level;
+                if self.listed_keys.contains(evicted.key.as_str()) {
+                    continue;
+                }
                 if self.listed_keys.len() < MAX_TOC_KEYS {
                     self.listed_keys.insert(evicted.key);
+                } else {
+                    self.toc_keys_saturated = true;
+                    self.toc_overflow_start_byte
+                        .get_or_insert(evicted.start_byte);
+                    self.toc_overflow_end_byte = evicted.start_byte;
                 }
             }
         }
@@ -2858,24 +2953,61 @@ impl HeadingScanner {
     /// A run with no repeated level (`Part One` then `Chapter 1`) stays whole with
     /// subsequent entries marked `joined: true`. A run that repeats a level is a
     /// table of contents; at most its tail heading the text that follows survives.
-    fn flush_run(&mut self) {
+    fn flush_run_with_context(
+        &mut self,
+        overflow_ctx: Option<&TocOverflowContext<'_>>,
+    ) -> CoreResult<()> {
         if self.pending_tail.is_empty() {
             self.has_toc_prefix = false;
             self.listed_levels = 0;
             self.listed_keys.clear();
-            return;
+            self.toc_keys_saturated = false;
+            self.toc_overflow_start_byte = None;
+            self.toc_overflow_end_byte = 0;
+            return Ok(());
         }
         let tail = std::mem::take(&mut self.pending_tail);
         let has_toc = std::mem::replace(&mut self.has_toc_prefix, false);
         let mut listed_levels = std::mem::replace(&mut self.listed_levels, 0);
         let mut listed_keys = std::mem::take(&mut self.listed_keys);
+        let saturated = std::mem::replace(&mut self.toc_keys_saturated, false);
+        let overflow_start = self.toc_overflow_start_byte.take();
+        let overflow_end = std::mem::replace(&mut self.toc_overflow_end_byte, 0);
+
         let mut first = 0_usize;
         if has_toc {
+            let mut overflow_matches: Option<std::collections::HashSet<String>> = None;
             while first < tail.len() {
                 let item = &tail[first];
                 let level_bit = 1_u8 << item.level;
-                if listed_keys.contains(item.key.as_str()) || (listed_levels & level_bit) == 0 {
+                if listed_keys.contains(item.key.as_str())
+                    || tail[..first].iter().any(|prev| prev.key == item.key)
+                    || (listed_levels & level_bit) == 0
+                {
                     break;
+                }
+                if saturated {
+                    let matches = match &overflow_matches {
+                        Some(found) => found,
+                        None => {
+                            let found = if let (Some(ctx), Some(start_byte)) =
+                                (overflow_ctx, overflow_start)
+                            {
+                                let needles: Vec<&str> = tail[first..]
+                                    .iter()
+                                    .filter(|cand| !listed_keys.contains(cand.key.as_str()))
+                                    .map(|cand| cand.key.as_str())
+                                    .collect();
+                                scan_toc_overflow_keys(ctx, start_byte, overflow_end, &needles)?
+                            } else {
+                                std::collections::HashSet::new()
+                            };
+                            overflow_matches.insert(found)
+                        }
+                    };
+                    if matches.contains(item.key.as_str()) {
+                        break;
+                    }
                 }
                 if listed_keys.len() < MAX_TOC_KEYS {
                     listed_keys.insert(item.key.clone());
@@ -2891,13 +3023,22 @@ impl HeadingScanner {
             item.joined = index > 0;
             self.headings.push(item);
         }
+        Ok(())
     }
 
+    #[cfg(test)]
     fn finish(&mut self) {
+        let _ = self.finish_with_context(None);
+    }
+
+    fn finish_with_context(
+        &mut self,
+        overflow_ctx: Option<&TocOverflowContext<'_>>,
+    ) -> CoreResult<()> {
         if let Some(caps) = self.pending_caps.take() {
             self.push_candidate(caps);
         }
-        self.flush_run();
+        self.flush_run_with_context(overflow_ctx)
     }
 
     fn into_headings(self) -> Vec<TextWindowHeading> {
@@ -2912,6 +3053,202 @@ impl HeadingScanner {
             })
             .collect()
     }
+}
+
+/// Streams only the unrecorded evicted TOC byte range `[start_byte, end_byte]`
+/// to test whether any of the at most two tail keys already appeared in the TOC.
+fn scan_toc_overflow_keys(
+    ctx: &TocOverflowContext<'_>,
+    start_byte: u64,
+    end_byte: u64,
+    needles: &[&str],
+) -> CoreResult<std::collections::HashSet<String>> {
+    let mut found = std::collections::HashSet::new();
+    if needles.is_empty() || start_byte > end_byte {
+        return Ok(found);
+    }
+    let needle_set: std::collections::HashSet<&str> = needles.iter().copied().collect();
+    let mut file = File::open(ctx.path)?;
+    file.seek(SeekFrom::Start(start_byte))?;
+    let mut row_start_byte = start_byte;
+    let mut row_units = 0_usize;
+    let mut current_line_is_whole = true;
+    let mut heading_buf = String::new();
+    let mut heading_overflow = false;
+    let mut previous_blank = true;
+    let mut pending_caps_key: Option<String> = None;
+    let mut last_was_untitled_numbered = false;
+    let mut stopped_early = false;
+
+    let check_line = |line_start: u64,
+                      is_whole: bool,
+                      is_overflow: bool,
+                      buf: &str,
+                      previous_blank: &mut bool,
+                      pending_caps_key: &mut Option<String>,
+                      last_was_untitled_numbered: &mut bool,
+                      found: &mut std::collections::HashSet<String>|
+     -> bool {
+        if line_start > end_byte {
+            return true;
+        }
+        if !is_whole || is_overflow {
+            *pending_caps_key = None;
+            *previous_blank = false;
+            *last_was_untitled_numbered = false;
+            return false;
+        }
+        let trimmed = buf.strip_suffix('\r').unwrap_or(buf).trim();
+        let blank = trimmed.is_empty();
+        if let Some(caps_key) = pending_caps_key.take()
+            && blank
+        {
+            if *last_was_untitled_numbered {
+                *last_was_untitled_numbered = false;
+            } else if needle_set.contains(caps_key.as_str()) {
+                found.insert(caps_key);
+                if found.len() == needle_set.len() {
+                    return true;
+                }
+            }
+        }
+        if blank {
+            *previous_blank = true;
+            return false;
+        }
+        let was_blank = *previous_blank;
+        *previous_blank = false;
+        if trimmed.chars().count() > MAX_HEADING_CHARS {
+            *last_was_untitled_numbered = false;
+            return false;
+        }
+        if let Some((_, _, key)) = match_heading_line(trimmed) {
+            *last_was_untitled_numbered = true;
+            if needle_set.contains(key.as_str()) {
+                found.insert(key);
+                if found.len() == needle_set.len() {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if !was_blank && *last_was_untitled_numbered && is_all_caps_title(trimmed) {
+            *last_was_untitled_numbered = false;
+            return false;
+        }
+        if was_blank && is_all_caps_title(trimmed) {
+            *pending_caps_key = Some(heading_key(&collapse_spaces(trimmed)));
+            return false;
+        }
+        *last_was_untitled_numbered = false;
+        false
+    };
+
+    let stream_res = stream_text_from_offset(
+        &file,
+        ctx.encoding,
+        ctx.decoders,
+        INDEX_CHUNK_BYTES,
+        start_byte,
+        0,
+        start_byte == 0,
+        ctx.cancelled,
+        |chunk| {
+            let mut cursor = SpanCursor::new(&chunk);
+            for (utf8_off, ch) in chunk.text.char_indices() {
+                let ch_byte = cursor.source_offset_before(utf8_off);
+                if ch == '\n' {
+                    let next_byte = cursor.source_offset_after(utf8_off, ch.len_utf8());
+                    if check_line(
+                        row_start_byte,
+                        current_line_is_whole,
+                        heading_overflow,
+                        &heading_buf,
+                        &mut previous_blank,
+                        &mut pending_caps_key,
+                        &mut last_was_untitled_numbered,
+                        &mut found,
+                    ) {
+                        stopped_early = true;
+                        return Err(CoreError::StreamCancelled);
+                    }
+                    row_start_byte = next_byte;
+                    row_units = 0;
+                    current_line_is_whole = true;
+                    heading_buf.clear();
+                    heading_overflow = false;
+                    if row_start_byte > end_byte {
+                        stopped_early = true;
+                        return Err(CoreError::StreamCancelled);
+                    }
+                    continue;
+                }
+                let ch_units = ch.len_utf16();
+                if row_units + ch_units > MAX_ROW_UNITS {
+                    if check_line(
+                        row_start_byte,
+                        false,
+                        true,
+                        "",
+                        &mut previous_blank,
+                        &mut pending_caps_key,
+                        &mut last_was_untitled_numbered,
+                        &mut found,
+                    ) {
+                        stopped_early = true;
+                        return Err(CoreError::StreamCancelled);
+                    }
+                    row_start_byte = ch_byte;
+                    row_units = 0;
+                    current_line_is_whole = false;
+                    heading_buf.clear();
+                    heading_overflow = true;
+                    if row_start_byte > end_byte {
+                        stopped_early = true;
+                        return Err(CoreError::StreamCancelled);
+                    }
+                }
+                if !heading_overflow {
+                    if heading_buf.len() + ch.len_utf8() <= MAX_HEADING_BUF_BYTES {
+                        heading_buf.push(ch);
+                    } else {
+                        heading_overflow = true;
+                        heading_buf.clear();
+                    }
+                }
+                row_units += ch_units;
+            }
+            if chunk.is_last && row_start_byte <= end_byte {
+                let _ = check_line(
+                    row_start_byte,
+                    current_line_is_whole,
+                    heading_overflow,
+                    &heading_buf,
+                    &mut previous_blank,
+                    &mut pending_caps_key,
+                    &mut last_was_untitled_numbered,
+                    &mut found,
+                );
+            }
+            Ok(())
+        },
+    );
+
+    match stream_res {
+        Ok(_) => {}
+        Err(CoreError::StreamCancelled)
+            if stopped_early && !ctx.cancelled.load(Ordering::Acquire) => {}
+        Err(err) => return Err(err),
+    }
+
+    if let Some(caps_key) = pending_caps_key.take()
+        && !last_was_untitled_numbered
+        && needle_set.contains(caps_key.as_str())
+    {
+        found.insert(caps_key);
+    }
+
+    Ok(found)
 }
 
 fn collapse_spaces(text: &str) -> String {
@@ -3117,20 +3454,17 @@ fn match_heading_line(line: &str) -> Option<(u8, String, String)> {
                     '章' | '回' | '节' | '節' | '卷' | '部' | '篇' | '集'
                 )
             {
-                let after_marker = &after_num[marker.len_utf8()..];
-                if matches_chinese_after_marker(after_marker) {
-                    let level = if matches!(marker, '卷' | '部' | '篇' | '集') {
-                        0
-                    } else {
-                        1
-                    };
-                    let canonical_marker = if marker == '節' { '节' } else { marker };
-                    let num_key = heading_numeral_value(numeral)
-                        .map(|v| v.to_string())
-                        .unwrap_or_else(|| heading_key(numeral));
-                    let key = format!("第 {num_key} {canonical_marker}");
-                    return Some((level, collapse_spaces(line), key));
-                }
+                let level = if matches!(marker, '卷' | '部' | '篇' | '集') {
+                    0
+                } else {
+                    1
+                };
+                let canonical_marker = if marker == '節' { '节' } else { marker };
+                let num_key = heading_numeral_value(numeral)
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| heading_key(numeral));
+                let key = format!("第 {num_key} {canonical_marker}");
+                return Some((level, collapse_spaces(line), key));
             }
         }
     }
@@ -3207,24 +3541,6 @@ fn match_heading_line(line: &str) -> Option<(u8, String, String)> {
     Some((level, collapse_spaces(line), key))
 }
 
-fn matches_chinese_after_marker(tail: &str) -> bool {
-    if tail.trim().is_empty() {
-        return true;
-    }
-    let is_sep = |ch: char| {
-        ch.is_whitespace() || matches!(ch, ':' | '：' | '、' | '.' | '．' | '·' | '—' | '-' | '－')
-    };
-    let mut saw_sep = false;
-    for ch in tail.chars() {
-        if is_sep(ch) {
-            saw_sep = true;
-        } else {
-            return saw_sep;
-        }
-    }
-    false
-}
-
 fn matches_chinese_after_named(tail: &str) -> bool {
     if tail.trim().is_empty() {
         return true;
@@ -3291,6 +3607,23 @@ fn matches_after_name(tail: &str) -> bool {
     false
 }
 
+/// Unicode General Category `Lt` (`Titlecase_Letter`), matching `\p{Lt}` in `headings.ts`.
+fn is_unicode_titlecase(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{01C5}'
+            | '\u{01C8}'
+            | '\u{01CB}'
+            | '\u{01F2}'
+            | '\u{1F88}'..='\u{1F8F}'
+            | '\u{1F98}'..='\u{1F9F}'
+            | '\u{1FA8}'..='\u{1FAF}'
+            | '\u{1FBC}'
+            | '\u{1FCC}'
+            | '\u{1FFC}'
+    )
+}
+
 /// Mirrors `AFTER_NUMBER` in `apps/desktop/src/features/reader/txt/headings.ts`:
 /// `^(?:\s*$|\s*[.:\-–—)]\s*\S.*$|\s*[.:]\s*$|\s+[\p{Lu}\p{Lt}\p{N}"“'‘(\[].*$)`.
 fn matches_after_number(tail: &str) -> bool {
@@ -3310,6 +3643,7 @@ fn matches_after_number(tail: &str) -> bool {
     }
     if had_ws
         && (first.is_uppercase()
+            || is_unicode_titlecase(first)
             || first.is_numeric()
             || matches!(first, '"' | '“' | '\'' | '‘' | '(' | '['))
     {
@@ -4956,10 +5290,10 @@ mod tests {
         let decoders = DecoderRegistry::default();
         let never = AtomicBool::new(false);
 
-        // Positive/negative AFTER_NUMBER cases matching `headings.ts`.
+        // Positive/negative AFTER_NUMBER cases matching `headings.ts` (including Unicode `\p{Lt}`).
         let path = dir.path().join("after_number.txt");
         let body = concat!(
-            "Chapter 1\n",
+            "Chapter 1 ǅuro\n",
             "Chapter 2 was still a long way off.\n",
             "\n",
             "Chapter 2: The Storm\n",
@@ -4970,7 +5304,6 @@ mod tests {
             "chapter 5\n",
             "Chapter Civil War\n",
             "Introduction to the theory of everything was a class she hated\n",
-            "第十二章节选\n",
         );
         std::fs::write(&path, body.as_bytes()).unwrap();
         let info = registry
@@ -4985,7 +5318,7 @@ mod tests {
         assert_eq!(
             summary,
             vec![
-                (0, "Chapter 1", false),
+                (0, "Chapter 1 ǅuro", false),
                 (3, "Chapter 2: The Storm", false),
                 (6, "Chapter 3 The Storm", false),
             ]
@@ -5136,5 +5469,177 @@ mod tests {
         assert_eq!(headings[0].start_byte, body_byte);
         assert_eq!(headings[0].label, "第1章");
         assert!(!headings[0].joined);
+    }
+
+    #[test]
+    fn heading_scanner_preserves_chinese_headings_with_and_without_separators() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = TextWindowSessionRegistry::new();
+        let decoders = DecoderRegistry::default();
+        let never = AtomicBool::new(false);
+
+        let lines = [
+            "第一章风起",
+            "天色渐暗，城门将闭。",
+            "第二章归来",
+            "远方的钟声响起。",
+            "第三章 归途",
+            "江面起雾，孤舟缓缓靠岸。",
+            "第四章：灯塔",
+            "海风拍打着石阶。",
+        ];
+        let mut content = String::new();
+        let mut line_offsets = Vec::new();
+        for line in lines {
+            line_offsets.push(content.len() as u64);
+            content.push_str(line);
+            content.push('\n');
+        }
+
+        let path = dir.path().join("chinese_separators.txt");
+        std::fs::write(&path, content.as_bytes()).unwrap();
+        let info = registry
+            .open_session(&path, None, &decoders, 10, &never)
+            .unwrap()
+            .unwrap();
+        let summary: Vec<(u64, u64, &str, bool)> = info
+            .headings
+            .iter()
+            .map(|h| (h.row, h.start_byte, h.label.as_str(), h.joined))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (0, line_offsets[0], "第一章风起", false),
+                (2, line_offsets[2], "第二章归来", false),
+                (4, line_offsets[4], "第三章 归途", false),
+                (6, line_offsets[6], "第四章：灯塔", false),
+            ]
+        );
+    }
+
+    #[test]
+    fn heading_scanner_handles_adjacent_and_spaced_all_caps_subtitles_without_promoting_prose_caps()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = TextWindowSessionRegistry::new();
+        let decoders = DecoderRegistry::default();
+        let never = AtomicBool::new(false);
+
+        let path = dir.path().join("all_caps_subtitles.txt");
+        let body = concat!(
+            "CHAPTER I\n",
+            "THE STORM\n",
+            "The rain hammered the shutters all night.\n",
+            "\n",
+            "CHAPTER II\n",
+            "THE HARBOR\n",
+            "\n",
+            "By morning the wind had shifted.\n",
+            "\n",
+            "CHAPTER III\n",
+            "\n",
+            "THE RETURN\n",
+            "\n",
+            "A lantern flickered on the pier.\n",
+            "PROSE ADJACENT BEFORE\n",
+            "\n",
+            "Another paragraph follows here.\n",
+            "\n",
+            "PROSE ADJACENT AFTER\n",
+            "Immediately followed by prose with no blank line.\n",
+            "\n",
+            "STANDALONE TITLE\n",
+            "\n",
+            "Closing paragraph.\n",
+        );
+        std::fs::write(&path, body.as_bytes()).unwrap();
+        let info = registry
+            .open_session(&path, None, &decoders, 10, &never)
+            .unwrap()
+            .unwrap();
+        let summary: Vec<(u64, &str, bool)> = info
+            .headings
+            .iter()
+            .map(|h| (h.row, h.label.as_str(), h.joined))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (0, "CHAPTER I: THE STORM", false),
+                (4, "CHAPTER II: THE HARBOR", false),
+                (9, "CHAPTER III: THE RETURN", false),
+                (21, "STANDALONE TITLE", false),
+            ]
+        );
+    }
+
+    #[test]
+    fn heading_scanner_handles_saturated_toc_keys_for_first_unrecorded_pure_toc_and_exact_capacity()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = TextWindowSessionRegistry::new();
+        let decoders = DecoderRegistry::default();
+        let never = AtomicBool::new(false);
+
+        // Build `第1章` .. `第65536章` once (exact MAX_TOC_KEYS capacity).
+        let mut base_toc = String::with_capacity(MAX_TOC_KEYS * 16);
+        for i in 1..=MAX_TOC_KEYS {
+            base_toc.push_str(&format!("第{i}章\n"));
+        }
+
+        // 1. Exactly at capacity: repeating the last recorded key (`第65536章`) retains body row 65_536.
+        let exact_cap_path = dir.path().join("toc_exact_cap_last_key.txt");
+        let exact_cap_body_byte = base_toc.len() as u64;
+        let exact_cap_content = format!(
+            "{base_toc}第{MAX_TOC_KEYS}章\n正文从最后一章开始，用于验证恰好满容量时的精确匹配。\n"
+        );
+        std::fs::write(&exact_cap_path, exact_cap_content.as_bytes()).unwrap();
+        let exact_info = registry
+            .open_session(&exact_cap_path, None, &decoders, 10, &never)
+            .unwrap()
+            .unwrap();
+        assert_eq!(exact_info.headings.len(), 1);
+        assert_eq!(exact_info.headings[0].row, MAX_TOC_KEYS as u64);
+        assert_eq!(exact_info.headings[0].start_byte, exact_cap_body_byte);
+        assert_eq!(exact_info.headings[0].label, format!("第{MAX_TOC_KEYS}章"));
+        assert!(!exact_info.headings[0].joined);
+
+        // Append the first unrecorded key (`第65537章`).
+        let first_unrecorded = MAX_TOC_KEYS + 1;
+        let mut saturated_toc = base_toc;
+        saturated_toc.push_str(&format!("第{first_unrecorded}章\n"));
+
+        // 2. Repeating the first unrecorded key (`第65537章`) after saturation retains body row 65_537.
+        let repeat_unrecorded_path = dir.path().join("toc_saturated_repeat_unrecorded.txt");
+        let repeat_body_byte = saturated_toc.len() as u64;
+        let repeat_content = format!(
+            "{saturated_toc}第{first_unrecorded}章\n正文从首个超出内存键上限的章节开始。\n"
+        );
+        std::fs::write(&repeat_unrecorded_path, repeat_content.as_bytes()).unwrap();
+        let repeat_info = registry
+            .open_session(&repeat_unrecorded_path, None, &decoders, 10, &never)
+            .unwrap()
+            .unwrap();
+        assert_eq!(repeat_info.headings.len(), 1);
+        assert_eq!(repeat_info.headings[0].row, first_unrecorded as u64);
+        assert_eq!(repeat_info.headings[0].start_byte, repeat_body_byte);
+        assert_eq!(
+            repeat_info.headings[0].label,
+            format!("第{first_unrecorded}章")
+        );
+        assert!(!repeat_info.headings[0].joined);
+
+        // 3. Pure TOC of the same saturated scale (`第1章`..`第65538章`, triggering overflow rescan) -> empty.
+        let mut saturated_pure_toc = saturated_toc;
+        saturated_pure_toc.push_str(&format!("第{}章\n", first_unrecorded + 1));
+        let pure_toc_path = dir.path().join("toc_saturated_pure.txt");
+        let pure_content = format!("{saturated_pure_toc}\n献给所有耐心翻完目录的读者。\n");
+        std::fs::write(&pure_toc_path, pure_content.as_bytes()).unwrap();
+        let pure_info = registry
+            .open_session(&pure_toc_path, None, &decoders, 10, &never)
+            .unwrap()
+            .unwrap();
+        assert!(pure_info.headings.is_empty());
     }
 }

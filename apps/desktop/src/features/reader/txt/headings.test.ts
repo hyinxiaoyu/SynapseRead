@@ -41,6 +41,7 @@ describe('matchNumberedHeading', () => {
     ['Chapter 3: The Storm', 1],
     ['Chapter 3 — The Storm', 1],
     ['Chapter 3 The Storm', 1],
+    ['Chapter 1 ǅuro', 1],
     ['CHAP. IV.', 1],
     ['Part II', 0],
     ['PART ONE', 0],
@@ -76,6 +77,7 @@ describe('matchNumberedHeading', () => {
 
   it.each([
     'Chapter 12 was the longest in the book.',
+    'Chapter 2 was still a long way off.',
     'chapter 12',
     'In Chapter 12 the hero returns.',
     'Part of the problem was the weather.',
