@@ -157,7 +157,11 @@ import {
   EmbeddedAnnotationPopover,
   type EmbeddedAnnotationTarget,
 } from './EmbeddedAnnotationPopover';
-import { buildEmbeddedAnnotationTriggers, EMBEDDED_MARKER_HEIGHT_PX } from './embeddedAnnotations';
+import {
+  buildEmbeddedAnnotationTriggers,
+  EMBEDDED_MARKER_HEIGHT_PX,
+  type EmbeddedAnnotationTriggerGroup,
+} from './embeddedAnnotations';
 import {
   effectivePdfRotation,
   mergeLineRects,
@@ -451,6 +455,9 @@ const EMPTY_PAGE_ANNOTATIONS: PdfPageAnnotations = {
   unsupportedSubtypes: [],
 };
 const EMPTY_OBSERVED_PAGE_TEXT: ReadonlyMap<number, PdfPageTextObservation> = new Map();
+const EMPTY_DOCKED_ANNOTATIONS: readonly EmbeddedAnnotationTriggerGroup[] = [];
+const EMPTY_DOCKED_BY_PAGE: ReadonlyMap<number, readonly EmbeddedAnnotationTriggerGroup[]> =
+  new Map();
 
 function PdfThumbnailItem({
   engine,
@@ -615,6 +622,7 @@ function PdfPage({
   onNavigateLink,
   onPageAnnotationsLoaded,
   onPageTextLayerLoaded,
+  onPageDockedAnnotationsChange,
   activeEmbeddedAnnotationKey,
   onHoverEmbeddedAnnotation,
   onLeaveEmbeddedAnnotation,
@@ -636,6 +644,10 @@ function PdfPage({
   onNavigateLink: (link: PdfInternalLink, pageIndex: number, rect: ViewportRect) => void;
   onPageAnnotationsLoaded: (pageIndex: number, annotations: PdfPageAnnotations) => void;
   onPageTextLayerLoaded: (pageIndex: number, hasText: boolean) => void;
+  onPageDockedAnnotationsChange: (
+    pageIndex: number,
+    groups: readonly EmbeddedAnnotationTriggerGroup[],
+  ) => void;
   activeEmbeddedAnnotationKey: string | null;
   onHoverEmbeddedAnnotation: (
     key: string,
@@ -756,6 +768,26 @@ function PdfPage({
       pageWidthPx,
       pageHeightPx,
     ],
+  );
+
+  const inPageEmbeddedTriggers = useMemo(
+    () => embeddedTriggers.filter((group) => group.kind !== 'dock'),
+    [embeddedTriggers],
+  );
+  const dockedEmbeddedTriggers = useMemo(
+    () => embeddedTriggers.filter((group) => group.kind === 'dock'),
+    [embeddedTriggers],
+  );
+
+  useEffect(() => {
+    onPageDockedAnnotationsChange(pageIndex, dockedEmbeddedTriggers);
+  }, [dockedEmbeddedTriggers, onPageDockedAnnotationsChange, pageIndex]);
+
+  useEffect(
+    () => () => {
+      onPageDockedAnnotationsChange(pageIndex, EMPTY_DOCKED_ANNOTATIONS);
+    },
+    [onPageDockedAnnotationsChange, pageIndex],
   );
 
   return (
@@ -890,7 +922,7 @@ function PdfPage({
 
       <div ref={textLayerRef} data-testid="pdf-text-layer" className="textLayer" />
 
-      {embeddedTriggers.map((group) => {
+      {inPageEmbeddedTriggers.map((group) => {
         const count = group.annotations.length;
         const subtypeAttr =
           count === 1
@@ -966,8 +998,7 @@ function PdfPage({
             onMouseLeave={onLeaveEmbeddedAnnotation}
             onClick={togglePinned}
             className={cn(
-              'absolute flex -translate-x-1/2 -translate-y-1/2 cursor-pointer items-center justify-center gap-0.5 rounded-full border border-amber-700/60 bg-background/95 text-amber-800 shadow-sm transition-transform hover:scale-110 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none dark:border-amber-400/60 dark:text-amber-300',
-              group.aboveLinks ? 'z-20' : 'z-10',
+              'absolute z-10 flex -translate-x-1/2 -translate-y-1/2 cursor-pointer items-center justify-center gap-0.5 rounded-full border border-amber-700/60 bg-background/95 text-amber-800 shadow-sm transition-transform hover:scale-110 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none dark:border-amber-400/60 dark:text-amber-300',
               count > 1 && 'px-1',
             )}
             style={{
@@ -2245,6 +2276,47 @@ function PdfPages({
     });
     setCaptureMode(true);
   }, [dismissEmbeddedAnnotation, dropSelection, sourceFileHash]);
+
+  const [dockedAnnotationsByPage, setDockedAnnotationsByPage] = useState<{
+    engine: PdfDocumentHandle;
+    pages: ReadonlyMap<number, readonly EmbeddedAnnotationTriggerGroup[]>;
+  }>(() => ({ engine, pages: new Map() }));
+  const dockedPages =
+    dockedAnnotationsByPage.engine === engine
+      ? dockedAnnotationsByPage.pages
+      : EMPTY_DOCKED_BY_PAGE;
+
+  const handlePageDockedAnnotationsChange = useCallback(
+    (pageIndex: number, groups: readonly EmbeddedAnnotationTriggerGroup[]) => {
+      setDockedAnnotationsByPage((prev) => {
+        const base = prev.engine === engine ? prev.pages : EMPTY_DOCKED_BY_PAGE;
+        const existing = base.get(pageIndex);
+        const same =
+          existing !== undefined &&
+          existing.length === groups.length &&
+          existing.every((entry, idx) => entry.key === groups[idx]?.key);
+        if (groups.length === 0 && existing === undefined) return prev;
+        if (same) return prev;
+        const next = new Map(base);
+        if (groups.length === 0) next.delete(pageIndex);
+        else next.set(pageIndex, groups);
+        return { engine, pages: next };
+      });
+    },
+    [engine],
+  );
+
+  const visibleDockedTriggers = useMemo(() => {
+    if (dockedPages.size === 0) return [];
+    const activePages = pagesInRow(currentRow);
+    const items: { pageIndex: number; group: EmbeddedAnnotationTriggerGroup }[] = [];
+    for (const pageIndex of activePages) {
+      const groups = dockedPages.get(pageIndex);
+      if (!groups) continue;
+      for (const group of groups) items.push({ pageIndex, group });
+    }
+    return items;
+  }, [currentRow, dockedPages, pagesInRow]);
 
   const visibleEmbeddedAnnotationTarget =
     seenEmbeddedContext === embeddedAnnotationContext ? embeddedAnnotationTarget : null;
@@ -4550,6 +4622,7 @@ function PdfPages({
                                 onNavigateLink={activateInternalLink}
                                 onPageAnnotationsLoaded={handlePageAnnotationsLoaded}
                                 onPageTextLayerLoaded={handlePageTextLayerLoaded}
+                                onPageDockedAnnotationsChange={handlePageDockedAnnotationsChange}
                                 activeEmbeddedAnnotationKey={
                                   visibleEmbeddedAnnotationTarget?.key ?? null
                                 }
@@ -4629,6 +4702,7 @@ function PdfPages({
                               onNavigateLink={activateInternalLink}
                               onPageAnnotationsLoaded={handlePageAnnotationsLoaded}
                               onPageTextLayerLoaded={handlePageTextLayerLoaded}
+                              onPageDockedAnnotationsChange={handlePageDockedAnnotationsChange}
                               activeEmbeddedAnnotationKey={
                                 visibleEmbeddedAnnotationTarget?.key ?? null
                               }
@@ -4651,6 +4725,65 @@ function PdfPages({
               />
             )}
           </div>
+          {visibleDockedTriggers.length > 0 && (
+            <div
+              data-testid="pdf-embedded-annotation-dock"
+              aria-label="Page embedded notes"
+              className="flex flex-wrap items-center gap-1.5 border-t bg-muted/40 px-3 py-1 text-xs"
+            >
+              <span className="text-[11px] font-medium text-muted-foreground">Embedded notes:</span>
+              {visibleDockedTriggers.map(({ pageIndex, group }) => {
+                const count = group.annotations.length;
+                const subtypeAttr =
+                  count === 1
+                    ? group.annotations[0]!.subtype
+                    : group.annotations.map((annot) => annot.subtype).join('+');
+                const idAttr = group.annotations.map((annot) => annot.id).join(',');
+                const label =
+                  count === 1
+                    ? `${group.annotations[0]!.subtype}${group.annotations[0]!.author ? ` · ${group.annotations[0]!.author}` : ''} (p. ${pageIndex + 1})`
+                    : `${count} notes (p. ${pageIndex + 1})`;
+                return (
+                  <button
+                    key={`dock-${group.key}`}
+                    type="button"
+                    data-testid="pdf-embedded-annotation-trigger"
+                    data-trigger-placement="dock"
+                    data-annotation-subtype={subtypeAttr}
+                    data-embedded-annotation-id={idAttr}
+                    data-embedded-annotation-key={group.key}
+                    data-embedded-annotation-count={count}
+                    title={group.tooltip}
+                    aria-label={group.ariaLabel}
+                    aria-haspopup="dialog"
+                    aria-expanded={visibleEmbeddedAnnotationTarget?.key === group.key}
+                    onMouseEnter={(event) =>
+                      hoverEmbeddedAnnotation(
+                        group.key,
+                        group.annotations,
+                        toViewportRect(event.currentTarget.getBoundingClientRect()),
+                        event.currentTarget,
+                      )
+                    }
+                    onMouseLeave={scheduleHideEmbeddedAnnotation}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      toggleEmbeddedAnnotation(
+                        group.key,
+                        group.annotations,
+                        toViewportRect(event.currentTarget.getBoundingClientRect()),
+                        event.currentTarget,
+                      );
+                    }}
+                    className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-full border border-amber-700/60 bg-background px-2 text-[11px] font-medium text-amber-900 shadow-xs transition-colors hover:bg-amber-50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none dark:border-amber-400/60 dark:text-amber-200 dark:hover:bg-amber-950/40"
+                  >
+                    <MessageSquare aria-hidden="true" className="size-3 shrink-0" />
+                    <span>{label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
           <ReaderFooter
             readouts={readouts}
             scrubber={scrubber}

@@ -189,7 +189,6 @@ describe('embeddedAnnotations', () => {
     };
     const [escaped] = buildEmbeddedAnnotationTriggers([centerAnnot], gridLinks, 0, 0, pageW, pageH);
     expect(escaped?.kind).toBe('marker');
-    expect(escaped?.aboveLinks).toBeUndefined();
     const escW = escaped!.badgeWidthPx ?? EMBEDDED_MARKER_HEIGHT_PX;
     const escLeft = escaped!.marker!.x * pageW - escW / 2;
     const escRight = escaped!.marker!.x * pageW + escW / 2;
@@ -226,7 +225,6 @@ describe('embeddedAnnotations', () => {
       pageH,
     );
     expect(ftTrigger?.kind).toBe('marker');
-    expect(ftTrigger?.aboveLinks).toBeUndefined();
     // Placed strictly inside the FreeText's uncovered right portion [0.5..0.72, 0.24..0.32].
     const ftX = ftTrigger!.marker!.x * pageW;
     const ftY = ftTrigger!.marker!.y * pageH;
@@ -235,16 +233,89 @@ describe('embeddedAnnotations', () => {
     expect(ftY - EMBEDDED_MARKER_HEIGHT_PX / 2).toBeGreaterThanOrEqual(0.24 * pageH);
     expect(ftY + EMBEDDED_MARKER_HEIGHT_PX / 2).toBeLessThanOrEqual(0.32 * pageH);
 
-    // Extreme fallback: a full-page link leaves no link-free pixel anywhere -> badge elevates via aboveLinks.
+    // Extreme fallback: a full-page link leaves no link-free pixel anywhere -> routes to off-page dock.
     const [fullPageFallback] = buildEmbeddedAnnotationTriggers(
       [centerAnnot],
-      [{ id: 'full-page-link', rect: { x: 0, y: 0, width: 1, height: 1 }, targetPageIndex: 1 }],
+      [
+        { id: 'full-page-link', rect: { x: 0, y: 0, width: 1, height: 1 }, targetPageIndex: 1 },
+        {
+          id: 'nested-small-link',
+          rect: { x: 0.3, y: 0.25, width: 0.1, height: 0.04 },
+          targetPageIndex: 2,
+        },
+      ],
       0,
       0,
       pageW,
       pageH,
     );
-    expect(fullPageFallback?.aboveLinks).toBe(true);
+    expect(fullPageFallback?.kind).toBe('dock');
+  });
+
+  it('reserves fixed FreeText overlays before placing movable badges regardless of /Annots order', () => {
+    const pageW = 612;
+    const pageH = 792;
+    // Link spans x in [72..300], Highlight shares that rect (initial marker at x=300 -> shifts right),
+    // and fixed FreeText sits right next to it at x in [312..460].
+    const link: PdfInternalLink = {
+      id: 'link-left',
+      rect: { x: 72 / pageW, y: 80 / pageH, width: 228 / pageW, height: 32 / pageH },
+      targetPageIndex: 1,
+    };
+    const highlight: PdfEmbeddedAnnotation = {
+      id: 'hl-on-link',
+      subtype: 'Highlight',
+      rects: [link.rect],
+      author: 'Reviewer',
+      contents: 'Highlight next to FreeText',
+      color: '#fde047',
+    };
+    const freeText: PdfEmbeddedAnnotation = {
+      id: 'ft-adjacent',
+      subtype: 'FreeText',
+      rects: [{ x: 312 / pageW, y: 68 / pageH, width: 148 / pageW, height: 56 / pageH }],
+      author: 'Editor',
+      contents: 'Adjacent FreeText note',
+      color: '#fde047',
+    };
+
+    for (const ordered of [
+      [highlight, freeText],
+      [freeText, highlight],
+    ] as const) {
+      const triggers = buildEmbeddedAnnotationTriggers(ordered, [link], 0, 0, pageW, pageH);
+      expect(triggers).toHaveLength(2);
+      const ftGroup = triggers.find((t) => t.annotations[0]?.id === 'ft-adjacent')!;
+      const hlGroup = triggers.find((t) => t.annotations[0]?.id === 'hl-on-link')!;
+      expect(ftGroup.kind).toBe('overlay');
+      expect(hlGroup.kind).toBe('marker');
+      const hlW = hlGroup.badgeWidthPx ?? EMBEDDED_MARKER_HEIGHT_PX;
+      const hlBox = {
+        left: hlGroup.marker!.x * pageW - hlW / 2,
+        right: hlGroup.marker!.x * pageW + hlW / 2,
+        top: hlGroup.marker!.y * pageH - EMBEDDED_MARKER_HEIGHT_PX / 2,
+        bottom: hlGroup.marker!.y * pageH + EMBEDDED_MARKER_HEIGHT_PX / 2,
+      };
+      const ftBox = {
+        left: ftGroup.rect!.x * pageW,
+        right: (ftGroup.rect!.x + ftGroup.rect!.width) * pageW,
+        top: ftGroup.rect!.y * pageH,
+        bottom: (ftGroup.rect!.y + ftGroup.rect!.height) * pageH,
+      };
+      const linkBox = {
+        left: link.rect.x * pageW,
+        right: (link.rect.x + link.rect.width) * pageW,
+        top: link.rect.y * pageH,
+        bottom: (link.rect.y + link.rect.height) * pageH,
+      };
+      const overlaps = (a: typeof hlBox, b: typeof hlBox) =>
+        a.left < b.right + 0.5 &&
+        a.right + 0.5 > b.left &&
+        a.top < b.bottom + 0.5 &&
+        a.bottom + 0.5 > b.top;
+      expect(overlaps(hlBox, linkBox)).toBe(false);
+      expect(overlaps(hlBox, ftBox)).toBe(false);
+    }
   });
 
   it('normalizes intrinsic PDF /Rotate angles and combines them with reader rotation', () => {

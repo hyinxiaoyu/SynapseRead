@@ -12,9 +12,9 @@ import {
 export const EMBEDDED_MARKER_HEIGHT_PX = 16;
 /** Minimum CSS pixel hit-box dimension for single overlay (`Text` / `FreeText`) triggers (`min-w-4 min-h-4`). */
 export const EMBEDDED_OVERLAY_MIN_SIZE_PX = 16;
-/** Gap (CSS px) left between an annotation badge and an avoided internal link edge. */
+/** Gap (CSS px) left between an annotation badge and an avoided obstacle edge. */
 export const EMBEDDED_LINK_CLEARANCE_PX = 2;
-/** Subpixel safety buffer so browser rounding never lets an adjacent link capture the badge edge. */
+/** Subpixel safety buffer so browser rounding never lets an adjacent link or trigger capture the badge edge. */
 const SUBPIXEL_EPS_PX = 0.5;
 /** Upper bound on grid coordinates inspected per axis on dense pages to stay O(1) bounded. */
 const MAX_GRID_COORDS_PER_AXIS = 48;
@@ -35,19 +35,21 @@ interface CssBox {
 export interface EmbeddedAnnotationTriggerGroup {
   /** Stable key combining page index and member annotation ids. */
   key: string;
-  /** Whether the trigger renders as a compact badge or covers a single non-overlapping overlay rect. */
-  kind: 'marker' | 'overlay';
+  /**
+   * - `'overlay'`: single non-colliding `Text`/`FreeText` rendered over its original rect.
+   * - `'marker'`: compact in-page badge placed clear of all links and fixed overlays.
+   * - `'dock'`: off-page entry rendered outside the PDF canvas when no collision-free
+   *   in-page spot exists (e.g. a full-page link covers every pixel), keeping all PDF
+   *   link hotzones completely untouched.
+   */
+  kind: 'marker' | 'overlay' | 'dock';
   annotations: readonly PdfEmbeddedAnnotation[];
-  /** Normalized `[0, 1]` placement on the rotated page. */
+  /** Normalized `[0, 1]` placement on the rotated page (for `kind === 'marker'`). */
   marker?: { x: number; y: number };
   /** Rendered CSS pixel width for compact `marker` triggers. */
   badgeWidthPx?: number;
+  /** Normalized `[0, 1]` box on the rotated page (for `kind === 'overlay'`). */
   rect?: NormalizedRect;
-  /**
-   * True only when no link-free placement exists anywhere on the page (e.g. a full-page
-   * link covers every pixel), allowing the compact badge to stay clickable above links.
-   */
-  aboveLinks?: boolean;
   tooltip: string;
   ariaLabel: string;
 }
@@ -149,7 +151,7 @@ function unionBoxes(boxes: readonly CssBox[]): CssBox {
 /**
  * Expands each obstacle box into the Minkowski forbidden region for a badge center of
  * size `(width, height)` with `clearance` px margin. Any center `(x, y)` outside every
- * forbidden region is guaranteed to produce a badge box with zero link overlap.
+ * forbidden region is guaranteed to produce a badge box with zero obstacle overlap.
  */
 function expandToForbiddenCenters(
   boxes: readonly CssBox[],
@@ -169,8 +171,8 @@ function expandToForbiddenCenters(
 
 /**
  * Computes connected-component unions of overlapping forbidden regions so adjacent
- * link grids (e.g. a 3×3 block of touching link cells) produce outer boundary edges
- * in O(L) candidates without getting trapped in neighboring cells.
+ * obstacle clusters (e.g. a 3×3 link grid or a link touching a fixed FreeText) produce
+ * outer boundary edges in O(N) candidates without trapping badges inside the cluster.
  */
 function connectedComponentUnions(regions: readonly CssBox[]): CssBox[] {
   const visited = new Array<boolean>(regions.length).fill(false);
@@ -186,7 +188,6 @@ function connectedComponentUnions(regions: readonly CssBox[]): CssBox[] {
       component.push(cur);
       for (let next = 0; next < regions.length; next += 1) {
         if (visited[next]) continue;
-        // Touching or overlapping forbidden regions leave no room for a badge between them.
         if (
           cur.left <= regions[next]!.right &&
           cur.right >= regions[next]!.left &&
@@ -226,40 +227,34 @@ function dedupeNearest(
 
 /**
  * Searches `centerRegion` for the closest feasible center `(x, y)` to `(anchorX, anchorY)`
- * whose full `width × height` badge box does not overlap any `linkBoxes` (with subpixel
- * safety), preferring positions that also avoid `placedTriggerBoxes`.
+ * whose full `width × height` badge box avoids EVERY obstacle (all internal links, all
+ * reserved fixed overlays, and all previously placed badges) with subpixel safety.
  *
- * Returns `null` if no link-free position exists inside `centerRegion`.
+ * Returns `null` if no obstacle-free position exists inside `centerRegion`.
  */
-function findLinkFreeCenterInRegion(
+function findFreeCenterInRegion(
   anchorX: number,
   anchorY: number,
   width: number,
   height: number,
   clearance: number,
   centerRegion: CssBox,
-  linkBoxes: readonly CssBox[],
-  placedTriggerBoxes: readonly CssBox[],
+  obstacles: readonly CssBox[],
 ): { x: number; y: number; box: CssBox } | null {
   if (centerRegion.left > centerRegion.right || centerRegion.top > centerRegion.bottom) {
     return null;
   }
   const base = clampCenterToRegion(anchorX, anchorY, centerRegion);
-  const overlapsAnyLink = (box: CssBox) =>
-    linkBoxes.some((link) => boxesOverlap(box, link, SUBPIXEL_EPS_PX));
-  const overlapsAnyTrigger = (box: CssBox) =>
-    placedTriggerBoxes.some((other) => boxesOverlap(box, other, SUBPIXEL_EPS_PX));
+  const overlapsAnyObstacle = (box: CssBox) =>
+    obstacles.some((obstacle) => boxesOverlap(box, obstacle, SUBPIXEL_EPS_PX));
 
   const baseBox = boxFromCenter(base.x, base.y, width, height);
-  if (!overlapsAnyLink(baseBox) && !overlapsAnyTrigger(baseBox)) {
+  if (!overlapsAnyObstacle(baseBox)) {
     return { x: base.x, y: base.y, box: baseBox };
   }
 
-  const forbiddenLinks = expandToForbiddenCenters(linkBoxes, width, height, clearance);
-  const forbiddenTriggers = expandToForbiddenCenters(placedTriggerBoxes, width, height, clearance);
-  const allForbidden = [...forbiddenLinks, ...forbiddenTriggers];
-  const componentUnions = connectedComponentUnions(forbiddenLinks);
-  const allUnions = connectedComponentUnions(allForbidden);
+  const forbidden = expandToForbiddenCenters(obstacles, width, height, clearance);
+  const clusterUnions = connectedComponentUnions(forbidden);
 
   interface PlacementCandidate {
     x: number;
@@ -267,27 +262,20 @@ function findLinkFreeCenterInRegion(
     box: CssBox;
     dist: number;
   }
-  const best: { clean: PlacementCandidate | null; linkFree: PlacementCandidate | null } = {
-    clean: null,
-    linkFree: null,
-  };
+  const best: { clean: PlacementCandidate | null } = { clean: null };
 
   const consider = (rawX: number, rawY: number) => {
     const pt = clampCenterToRegion(rawX, rawY, centerRegion);
     const box = boxFromCenter(pt.x, pt.y, width, height);
-    if (overlapsAnyLink(box)) return;
+    if (overlapsAnyObstacle(box)) return;
     const dist = Math.hypot(pt.x - base.x, pt.y - base.y);
-    if (!best.linkFree || dist < best.linkFree.dist) {
-      best.linkFree = { x: pt.x, y: pt.y, box, dist };
-    }
-    if (!overlapsAnyTrigger(box) && (!best.clean || dist < best.clean.dist)) {
+    if (!best.clean || dist < best.clean.dist) {
       best.clean = { x: pt.x, y: pt.y, box, dist };
     }
   };
 
-  // Phase 1 (O(L)): check base, region corners/midpoints, and orthogonal projections & corners
-  // of every forbidden box and connected-component cluster union (jumps cleanly past 3×3 link grids).
-  consider(base.x, base.y);
+  // Phase 1 (O(N)): check region boundaries and projections/corners of every forbidden box
+  // and connected-component cluster union (jumps cleanly past 3×3 link grids and link+FreeText clusters).
   const regionMidX = (centerRegion.left + centerRegion.right) / 2;
   const regionMidY = (centerRegion.top + centerRegion.bottom) / 2;
   consider(regionMidX, regionMidY);
@@ -296,7 +284,7 @@ function findLinkFreeCenterInRegion(
   consider(centerRegion.left, centerRegion.bottom);
   consider(centerRegion.right, centerRegion.bottom);
 
-  for (const rect of [...componentUnions, ...allUnions, ...allForbidden]) {
+  for (const rect of [...clusterUnions, ...forbidden]) {
     consider(rect.right, base.y);
     consider(rect.left, base.y);
     consider(base.x, rect.top);
@@ -307,7 +295,7 @@ function findLinkFreeCenterInRegion(
     consider(rect.left, rect.bottom);
   }
 
-  // Phase 2 (exact arrangement vertices): handles concave/L-shaped/corridor link layouts where
+  // Phase 2 (exact arrangement vertices): handles concave/L-shaped/corridor layouts where
   // the nearest free pocket lies at the intersection of edges from two distinct forbidden regions.
   if (!best.clean) {
     const xs = dedupeNearest(
@@ -316,7 +304,7 @@ function findLinkFreeCenterInRegion(
         centerRegion.left,
         centerRegion.right,
         regionMidX,
-        ...allForbidden.flatMap((rect) => [rect.left, rect.right]),
+        ...forbidden.flatMap((rect) => [rect.left, rect.right]),
       ],
       base.x,
       centerRegion.left,
@@ -328,7 +316,7 @@ function findLinkFreeCenterInRegion(
         centerRegion.top,
         centerRegion.bottom,
         regionMidY,
-        ...allForbidden.flatMap((rect) => [rect.top, rect.bottom]),
+        ...forbidden.flatMap((rect) => [rect.top, rect.bottom]),
       ],
       base.y,
       centerRegion.top,
@@ -341,29 +329,27 @@ function findLinkFreeCenterInRegion(
     }
   }
 
-  const chosen = best.clean ?? best.linkFree;
-  return chosen ? { x: chosen.x, y: chosen.y, box: chosen.box } : null;
+  return best.clean ? { x: best.clean.x, y: best.clean.y, box: best.clean.box } : null;
 }
 
 /**
- * Places a compact badge outside all internal link hotzones:
- * 1. If `preferredRegion` is supplied (e.g. the interior of a partially-covered `FreeText`),
- *    first searches inside that region so the entry stays on the annotation's own uncovered area.
- * 2. Otherwise searches the whole page across connected link clusters (handling 3×3 adjacent grids).
- * 3. Only if literally no link-free spot exists anywhere on the page, returns `aboveLinks: true`
- *    so the compact badge remains clickable above links instead of being buried beneath them.
+ * Places a compact badge outside all links, reserved fixed overlays, and previously placed badges:
+ * 1. If `preferredOverlayBox` is supplied (a partially-covered `FreeText`/`Text`), searches
+ *    inside that overlay's own uncovered interior first.
+ * 2. Otherwise searches the whole page across connected obstacle clusters.
+ * 3. Returns `null` when no obstacle-free in-page spot exists so the caller can route the
+ *    entry to the off-page dock instead of overlapping any PDF link or other trigger.
  */
-function placeMarkerAvoidingLinks(
+function placeMarkerAvoidingObstacles(
   anchorX: number,
   anchorY: number,
   width: number,
   height: number,
-  linkBoxes: readonly CssBox[],
-  placedTriggerBoxes: readonly CssBox[],
+  obstacles: readonly CssBox[],
   pageWidth: number,
   pageHeight: number,
   preferredOverlayBox?: CssBox,
-): { x: number; y: number; box: CssBox; aboveLinks: boolean } {
+): { x: number; y: number; box: CssBox } | null {
   const halfW = width / 2;
   const halfH = height / 2;
   const minPageX = Math.min(pageWidth / 2, halfW + 1);
@@ -377,8 +363,6 @@ function placeMarkerAvoidingLinks(
     bottom: maxPageY,
   };
 
-  // For partially covered overlays (e.g. FreeText), prefer placing the trigger inside the
-  // annotation's own uncovered area before moving outside it.
   if (preferredOverlayBox) {
     const interiorRegion: CssBox = {
       left: Math.max(pageCenterRegion.left, preferredOverlayBox.left + halfW),
@@ -389,58 +373,47 @@ function placeMarkerAvoidingLinks(
     const interiorCenterX = (preferredOverlayBox.left + preferredOverlayBox.right) / 2;
     const interiorCenterY = (preferredOverlayBox.top + preferredOverlayBox.bottom) / 2;
     for (const clearance of [EMBEDDED_LINK_CLEARANCE_PX, 1]) {
-      const inOverlay = findLinkFreeCenterInRegion(
+      const inOverlay = findFreeCenterInRegion(
         interiorCenterX,
         interiorCenterY,
         width,
         height,
         clearance,
         interiorRegion,
-        linkBoxes,
-        placedTriggerBoxes,
+        obstacles,
       );
-      if (inOverlay) {
-        return { ...inOverlay, aboveLinks: false };
-      }
+      if (inOverlay) return inOverlay;
     }
   }
 
   for (const clearance of [EMBEDDED_LINK_CLEARANCE_PX, 1]) {
-    const onPage = findLinkFreeCenterInRegion(
+    const onPage = findFreeCenterInRegion(
       anchorX,
       anchorY,
       width,
       height,
       clearance,
       pageCenterRegion,
-      linkBoxes,
-      placedTriggerBoxes,
+      obstacles,
     );
-    if (onPage) {
-      return { ...onPage, aboveLinks: false };
-    }
+    if (onPage) return onPage;
   }
 
-  // Entire page is covered by links: keep the compact badge reachable above links.
-  const fallback = clampCenterToRegion(anchorX, anchorY, pageCenterRegion);
-  return {
-    x: fallback.x,
-    y: fallback.y,
-    box: boxFromCenter(fallback.x, fallback.y, width, height),
-    aboveLinks: linkBoxes.some((link) =>
-      boxesOverlap(boxFromCenter(fallback.x, fallback.y, width, height), link, SUBPIXEL_EPS_PX),
-    ),
-  };
+  return null;
 }
 
 /**
  * Computes clickable trigger entries for a page's commented embedded annotations:
- * - Clusters annotations whose rendered CSS-pixel hit areas overlap into a single compact
- *   marker entry placed inside their overlap (never expanding to a union bounding box over
- *   unoccupied text or independent annotations).
- * - Keeps partially-covered `FreeText`/`Text` triggers inside their own uncovered area when
- *   possible, otherwise shifts triggers cleanly outside colliding link clusters (including
- *   adjacent multi-link grids) so links and annotations remain independently clickable (#228).
+ * - Clusters annotations whose initial rendered CSS-pixel hit areas overlap into one entry.
+ * - Pass 1 reserves ALL fixed full-rect overlays (`Text`/`FreeText` that do not intersect
+ *   any internal link) before placing any movable badge, making placement independent of
+ *   `/Annots` ordering.
+ * - Pass 2 places movable badges clear of all internal links, reserved fixed overlays, and
+ *   previously placed badges (keeping partially-covered `FreeText`/`Text` triggers inside
+ *   their own uncovered area when possible).
+ * - If no collision-free in-page spot exists (e.g. a full-page link covers the entire page),
+ *   emits `kind: 'dock'` so the reader exposes an independent off-page entry without
+ *   covering any PDF link hotzone (#228).
  */
 export function buildEmbeddedAnnotationTriggers(
   annotations: readonly PdfEmbeddedAnnotation[],
@@ -514,8 +487,7 @@ export function buildEmbeddedAnnotationTriggers(
 
   // Group transitively overlapping hit boxes via connected components, keeping original order.
   const visited = new Array<boolean>(items.length).fill(false);
-  const groups: EmbeddedAnnotationTriggerGroup[] = [];
-  const placedTriggerBoxes: CssBox[] = [];
+  const components: RawTrigger[][] = [];
 
   for (let start = 0; start < items.length; start += 1) {
     if (visited[start]) continue;
@@ -537,31 +509,43 @@ export function buildEmbeddedAnnotationTriggers(
     }
 
     componentIndices.sort((a, b) => a - b);
-    const members = componentIndices.map((idx) => items[idx]!);
-    const memberAnnotations = members.map((member) => member.annotation);
-    const key = `${pageIndex}:${memberAnnotations.map((annot) => annot.id).join('|')}`;
-    const single = members.length === 1 ? members[0]! : null;
+    components.push(componentIndices.map((idx) => items[idx]!));
+  }
 
+  const results = new Array<EmbeddedAnnotationTriggerGroup | undefined>(components.length);
+  const obstacles: CssBox[] = [...linkBoxes];
+
+  // Pass 1: Reserve all fixed full-rect overlays (Text/FreeText not intersecting any link)
+  // before placing any movable badge so `/Annots` order cannot cause badges to land under them.
+  for (let index = 0; index < components.length; index += 1) {
+    const members = components[index]!;
+    const single = members.length === 1 ? members[0]! : null;
     if (
       single &&
       single.kind === 'overlay' &&
       single.rect &&
       !linkBoxes.some((link) => boxesOverlap(single.box, link, SUBPIXEL_EPS_PX))
     ) {
-      placedTriggerBoxes.push(single.box);
-      groups.push({
-        key,
+      const memberAnnotations = [single.annotation];
+      obstacles.push(single.box);
+      results[index] = {
+        key: `${pageIndex}:${single.annotation.id}`,
         kind: 'overlay',
         annotations: memberAnnotations,
         rect: single.rect,
         tooltip: formatGroupTooltip(memberAnnotations),
         ariaLabel: formatGroupAriaLabel(memberAnnotations),
-      });
-      continue;
+      };
     }
+  }
 
-    // Multi-annotation groups (including overlapping FreeText rects) and link-colliding
-    // overlays render as compact badges so unoccupied corners and internal links stay unobstructed.
+  // Pass 2: Place all movable badges clear of links, reserved fixed overlays, and earlier badges.
+  for (let index = 0; index < components.length; index += 1) {
+    if (results[index]) continue;
+    const members = components[index]!;
+    const memberAnnotations = members.map((member) => member.annotation);
+    const key = `${pageIndex}:${memberAnnotations.map((annot) => annot.id).join('|')}`;
+    const single = members.length === 1 ? members[0]! : null;
     const badgeWidthPx = embeddedMarkerWidthPx(memberAnnotations.length);
     const anchor =
       single && single.kind === 'marker' && single.marker
@@ -573,32 +557,42 @@ export function buildEmbeddedAnnotationTriggers(
             }
           : pickGroupAnchorPx(members);
     const preferredOverlayBox = single && single.kind === 'overlay' ? single.box : undefined;
-    const placed = placeMarkerAvoidingLinks(
+    const placed = placeMarkerAvoidingObstacles(
       anchor.x,
       anchor.y,
       badgeWidthPx,
       EMBEDDED_MARKER_HEIGHT_PX,
-      linkBoxes,
-      placedTriggerBoxes,
+      obstacles,
       safeWidth,
       safeHeight,
       preferredOverlayBox,
     );
-    placedTriggerBoxes.push(placed.box);
-    groups.push({
-      key,
-      kind: 'marker',
-      annotations: memberAnnotations,
-      marker: {
-        x: placed.x / safeWidth,
-        y: placed.y / safeHeight,
-      },
-      badgeWidthPx,
-      ...(placed.aboveLinks ? { aboveLinks: true } : {}),
-      tooltip: formatGroupTooltip(memberAnnotations),
-      ariaLabel: formatGroupAriaLabel(memberAnnotations),
-    });
+
+    if (placed) {
+      obstacles.push(placed.box);
+      results[index] = {
+        key,
+        kind: 'marker',
+        annotations: memberAnnotations,
+        marker: {
+          x: placed.x / safeWidth,
+          y: placed.y / safeHeight,
+        },
+        badgeWidthPx,
+        tooltip: formatGroupTooltip(memberAnnotations),
+        ariaLabel: formatGroupAriaLabel(memberAnnotations),
+      };
+    } else {
+      // No obstacle-free spot fits on the page: expose via the independent off-page dock.
+      results[index] = {
+        key,
+        kind: 'dock',
+        annotations: memberAnnotations,
+        tooltip: formatGroupTooltip(memberAnnotations),
+        ariaLabel: formatGroupAriaLabel(memberAnnotations),
+      };
+    }
   }
 
-  return groups;
+  return results.filter((group): group is EmbeddedAnnotationTriggerGroup => group !== undefined);
 }

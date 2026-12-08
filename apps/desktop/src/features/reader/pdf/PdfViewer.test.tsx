@@ -5093,4 +5093,51 @@ describe('PdfViewer', () => {
     expect(notice3.querySelector('[data-no-text-scope="partial"]')).not.toBeNull();
     view3.unmount();
   });
+
+  it('routes unplaceable embedded annotations on a full-page-link PDF to an off-page dock without covering links (#228)', async () => {
+    engineState.pageAnnotations.set(0, {
+      links: [
+        {
+          id: 'full-page-link',
+          rect: { x: 0, y: 0, width: 1, height: 1 },
+          targetPageIndex: 1,
+        },
+        {
+          id: 'small-nested-link',
+          rect: { x: 0.25, y: 0.25, width: 0.12, height: 0.04 },
+          targetPageIndex: 2,
+        },
+      ],
+      embeddedAnnotations: [
+        {
+          id: 'docked-hl',
+          subtype: 'Highlight',
+          rects: [{ x: 0.25, y: 0.25, width: 0.12, height: 0.04 }],
+          author: 'Reviewer',
+          contents: 'Comment on fully linked page',
+          color: '#fde047',
+        },
+      ],
+      unsupportedSubtypes: [],
+    });
+
+    const { store, documentId } = await setup();
+    render(<Harness store={store} documentId={documentId} />);
+    const page0 = await pageElement(0);
+
+    const dock = await screen.findByTestId('pdf-embedded-annotation-dock');
+    const dockTrigger = within(dock).getByTestId('pdf-embedded-annotation-trigger');
+    expect(dockTrigger).toHaveAttribute('data-trigger-placement', 'dock');
+    // Zero in-page trigger buttons render over the page's full-page and small nested links.
+    expect(within(page0).queryByTestId('pdf-embedded-annotation-trigger')).toBeNull();
+
+    fireEvent.click(dockTrigger);
+    const popover = await screen.findByTestId('pdf-embedded-annotation-popover');
+    expect(within(popover).getByTestId('pdf-embedded-annotation-author')).toHaveTextContent(
+      'Reviewer',
+    );
+    expect(
+      within(popover).getByTestId('pdf-embedded-annotation-popover-contents'),
+    ).toHaveTextContent('Comment on fully linked page');
+  });
 });

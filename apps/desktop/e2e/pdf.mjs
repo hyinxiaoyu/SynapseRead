@@ -1994,6 +1994,243 @@ export async function pdfAnnotationsAndNoTextFlow(page, server) {
     'real pointer click on center cell of 3x3 link grid to jump back to page 1',
   );
 
+  // ---- Part 1c (#228): /Annots order invariance (Highlight+Link next to fixed FreeText in both orders) ----
+  await page.evaluate(closeActiveTab);
+  await page.waitFor(`!${viewer}`, 'first annotations PDF tab to close');
+
+  const linkNearFtRect = [72, 680, 300, 712];
+  const linkNearFtQuad = [72, 712, 300, 712, 72, 680, 300, 680];
+  const adjacentFtRect = [308, 668, 460, 720];
+  const orderInvariancePdf = buildMixedSizePdf([
+    {
+      width: 612,
+      height: 792,
+      runs: [{ x: 72, y: 688, text: 'Order A linked highlight next to FreeText' }],
+      annots: [
+        { subtype: 'Link', rect: linkNearFtRect, destPageIndex: 2 },
+        {
+          subtype: 'Highlight',
+          rect: linkNearFtRect,
+          quadPoints: linkNearFtQuad,
+          author: 'Reviewer A',
+          contents: 'Order A highlight comment',
+          color: [1, 0.9, 0.2],
+        },
+        {
+          subtype: 'FreeText',
+          rect: adjacentFtRect,
+          author: 'Editor A',
+          contents: 'Order A FreeText comment',
+          color: [1, 0.9, 0.2],
+        },
+      ],
+    },
+    {
+      width: 612,
+      height: 792,
+      runs: [{ x: 72, y: 688, text: 'Order B linked highlight next to FreeText' }],
+      annots: [
+        { subtype: 'Link', rect: linkNearFtRect, destPageIndex: 2 },
+        {
+          subtype: 'FreeText',
+          rect: adjacentFtRect,
+          author: 'Editor B',
+          contents: 'Order B FreeText comment',
+          color: [1, 0.9, 0.2],
+        },
+        {
+          subtype: 'Highlight',
+          rect: linkNearFtRect,
+          quadPoints: linkNearFtQuad,
+          author: 'Reviewer B',
+          contents: 'Order B highlight comment',
+          color: [1, 0.9, 0.2],
+        },
+      ],
+    },
+    {
+      width: 612,
+      height: 792,
+      runs: [{ x: 72, y: 688, text: 'Page three target' }],
+    },
+  ]);
+  overrideSamplePdf(orderInvariancePdf);
+  await reopenUpdatedPdf();
+  await page.hideSidebar();
+
+  for (const [pageIdx, label] of [
+    [0, 'A'],
+    [1, 'B'],
+  ]) {
+    await page.setInputValue(
+      '[data-testid="unified-toolbar"] input[aria-label="Page number"]',
+      String(pageIdx + 1),
+    );
+    await page.press('Enter');
+    await page.waitFor(`${pageField} === '${pageIdx + 1}'`, `navigate to Order ${label} page`);
+    await page.waitFor(
+      `document.querySelectorAll('[data-page-index="${pageIdx}"] [data-testid="pdf-embedded-annotation-trigger"]').length === 2`,
+      `Order ${label} triggers`,
+    );
+    await page.evaluate(
+      `document.querySelector('[data-page-index="${pageIdx}"]').scrollIntoView({ block: 'start' })`,
+    );
+    const hits = await page.evaluate(`(() => {
+      const hl = document.querySelector('[data-page-index="${pageIdx}"] [data-testid="pdf-embedded-annotation-trigger"][data-annotation-subtype="Highlight"]');
+      const ft = document.querySelector('[data-page-index="${pageIdx}"] [data-testid="pdf-embedded-annotation-trigger"][data-annotation-subtype="FreeText"]');
+      const link = document.querySelector('[data-page-index="${pageIdx}"] [data-testid="pdf-internal-link"]');
+      const hr = hl.getBoundingClientRect();
+      const fr = ft.getBoundingClientRect();
+      const lr = link.getBoundingClientRect();
+      const hCx = hr.left + hr.width / 2;
+      const hCy = hr.top + hr.height / 2;
+      const fCx = fr.left + fr.width / 2;
+      const fCy = fr.top + fr.height / 2;
+      const lCx = lr.left + lr.width / 2;
+      const lCy = lr.top + lr.height / 2;
+      return {
+        hCx,
+        hCy,
+        hlHit: hl.contains(document.elementFromPoint(hCx, hCy)),
+        fCx,
+        fCy,
+        ftHit: ft.contains(document.elementFromPoint(fCx, fCy)),
+        lCx,
+        lCy,
+        linkHit: link.contains(document.elementFromPoint(lCx, lCy)),
+      };
+    })()`);
+    assert(
+      hits.hlHit && hits.ftHit && hits.linkHit,
+      `Order ${label}: Highlight, adjacent FreeText, and Link must all be independently hit-testable: ${JSON.stringify(hits)}`,
+    );
+    await page.click({ x: hits.hCx, y: hits.hCy });
+    await page.waitFor(
+      `document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')?.textContent.includes('Order ${label} highlight comment')`,
+      `Order ${label} Highlight click opens Highlight comment (not FreeText)`,
+    );
+    await page.click({ x: hits.fCx, y: hits.fCy });
+    await page.waitFor(
+      `document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')?.textContent.includes('Order ${label} FreeText comment')`,
+      `Order ${label} FreeText click opens FreeText comment`,
+    );
+    await page.press('Escape');
+    await page.waitFor(
+      `!document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')`,
+      `Order ${label} Escape closes popover`,
+    );
+    await page.click({ x: hits.lCx, y: hits.lCy });
+    await page.waitFor(`${pageField} === '3'`, `Order ${label} Link click jumps to page 3`);
+  }
+
+  // ---- Part 1d (#228): Full-page link (-> p. 2) + nested small link (-> p. 3) + off-page docked note ----
+  await page.evaluate(closeActiveTab);
+  await page.waitFor(`!${viewer}`, 'order invariance PDF tab to close');
+
+  const smallLinkRect = [200, 580, 290, 612];
+  const smallLinkQuad = [200, 612, 290, 612, 200, 580, 290, 580];
+  const fullPageLinkPdf = buildMixedSizePdf([
+    {
+      width: 612,
+      height: 792,
+      runs: [{ x: 200, y: 588, text: 'Small link inside full-page link' }],
+      annots: [
+        { subtype: 'Link', rect: [0, 0, 612, 792], destPageIndex: 1 },
+        { subtype: 'Link', rect: smallLinkRect, destPageIndex: 2 },
+        {
+          subtype: 'Highlight',
+          rect: smallLinkRect,
+          quadPoints: smallLinkQuad,
+          author: 'Dock Reviewer',
+          contents: 'Docked comment on fully linked page',
+          color: [1, 0.9, 0.2],
+        },
+      ],
+    },
+    {
+      width: 612,
+      height: 792,
+      runs: [{ x: 72, y: 688, text: 'Full-page link destination page two' }],
+    },
+    {
+      width: 612,
+      height: 792,
+      runs: [{ x: 72, y: 688, text: 'Small nested link destination page three' }],
+    },
+  ]);
+  overrideSamplePdf(fullPageLinkPdf);
+  await reopenUpdatedPdf();
+  await page.hideSidebar();
+  await page.waitFor(
+    `document.querySelector('[data-testid="pdf-embedded-annotation-dock"] [data-testid="pdf-embedded-annotation-trigger"]') && document.querySelectorAll('[data-page-index="0"] [data-testid="pdf-internal-link"]').length === 2`,
+    'off-page dock trigger and both full-page + nested small links',
+  );
+  assert(
+    await page.evaluate(
+      `document.querySelectorAll('[data-page-index="0"] [data-testid="pdf-embedded-annotation-trigger"]').length === 0`,
+    ),
+    'no in-page badge may sit over links when routed to the off-page dock',
+  );
+
+  // 1. Real pointer click on the docked annotation entry opens the comment without leaving page 1.
+  const dockPoint = await page.evaluate(`(() => {
+    const trigger = document.querySelector('[data-testid="pdf-embedded-annotation-dock"] [data-testid="pdf-embedded-annotation-trigger"]');
+    const r = trigger.getBoundingClientRect();
+    const x = r.left + r.width / 2;
+    const y = r.top + r.height / 2;
+    return { x, y, hit: trigger.contains(document.elementFromPoint(x, y)) };
+  })()`);
+  assert(
+    dockPoint.hit,
+    `docked annotation trigger must be hit-testable: ${JSON.stringify(dockPoint)}`,
+  );
+  await page.click(dockPoint);
+  await page.waitFor(
+    `document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')?.textContent.includes('Docked comment on fully linked page') && ${pageField} === '1'`,
+    'clicking docked trigger opens comment popover on page 1',
+  );
+  await page.press('Escape');
+  await page.waitFor(
+    `!document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')`,
+    'Escape closes docked comment popover',
+  );
+
+  // 2. Real pointer click on the small nested link jumps to page 3 (unblocked by any badge).
+  const smallLinkPoint = await page.evaluate(`(() => {
+    const link = document.querySelector('[data-page-index="0"] [data-testid="pdf-internal-link"][data-target-page="2"]');
+    const r = link.getBoundingClientRect();
+    const x = r.left + r.width / 2;
+    const y = r.top + r.height / 2;
+    return { x, y, hit: link.contains(document.elementFromPoint(x, y)) };
+  })()`);
+  assert(
+    smallLinkPoint.hit,
+    `small nested link must remain 100% hit-testable: ${JSON.stringify(smallLinkPoint)}`,
+  );
+  await page.click(smallLinkPoint);
+  await page.waitFor(`${pageField} === '3'`, 'small nested link jumps to page 3');
+
+  // 3. Return to page 1 and click the full-page link outside the small link -> jumps to page 2.
+  await page.setInputValue('[data-testid="unified-toolbar"] input[aria-label="Page number"]', '1');
+  await page.press('Enter');
+  await page.waitFor(`${pageField} === '1'`, 'return to page 1');
+  await page.evaluate(
+    `document.querySelector('[data-page-index="0"]').scrollIntoView({ block: 'start' })`,
+  );
+  const fullLinkPoint = await page.evaluate(`(() => {
+    const link = document.querySelector('[data-page-index="0"] [data-testid="pdf-internal-link"][data-target-page="1"]');
+    const r = link.getBoundingClientRect();
+    const x = r.left + 40;
+    const y = Math.max(r.top + 40, 120);
+    return { x, y, hit: link.contains(document.elementFromPoint(x, y)) };
+  })()`);
+  assert(
+    fullLinkPoint.hit,
+    `full-page link must remain hit-testable: ${JSON.stringify(fullLinkPoint)}`,
+  );
+  await page.click(fullLinkPoint);
+  await page.waitFor(`${pageField} === '2'`, 'full-page link jumps to page 2');
+
   // ---- Part 2 (#228): Intrinsic /Rotate 90 and /Rotate 270 StrikeOut orientation ----
   await page.evaluate(closeActiveTab);
   await page.waitFor(`!${viewer}`, 'annotations PDF tab to close');
