@@ -3121,6 +3121,12 @@ impl HeadingScanner {
         let overflow_end = std::mem::replace(&mut self.toc_overflow_end_byte, 0);
         let overflow_initial_chapter = self.toc_overflow_initial_chapter_key.take();
 
+        // An explicit TOC header (`目录` / `Contents`) marks the following heading run as a TOC
+        // even when its entries span distinct structural ranks without repeating a rank.
+        if run_has_toc_header && !has_toc && (tail.len() >= 2 || ended_by_blank_or_eof) {
+            return Ok(());
+        }
+
         // Repeated sections (`第一节`, `第二节`, ...) under a single chapter heading with no
         // explicit TOC header and no repeated named/part/chapter rank do not justify dropping
         // the chapter; preserve all sections in order up to `MAX_HEADINGS`.
@@ -6545,6 +6551,95 @@ mod tests {
                 info.headings
             );
         }
+
+        // Distinct-rank 4-heading group under an explicit `目录` header vs without one:
+        let four_headings = "序章\n第一卷 风起\n第一章 启程\n第一节 起航\n";
+
+        // 1. With `目录` and a dedication between TOC and body: emit only body rows 8..=11.
+        let toc_with_dedication_prefix = format!("目录\n{four_headings}\n献词段落。\n\n");
+        let body_start_0 = toc_with_dedication_prefix.len() as u64;
+        let body_start_1 = body_start_0 + "序章\n".len() as u64;
+        let body_start_2 = body_start_1 + "第一卷 风起\n".len() as u64;
+        let body_start_3 = body_start_2 + "第一章 启程\n".len() as u64;
+        let case1 = format!("{toc_with_dedication_prefix}{four_headings}正文从此开始。\n");
+        let case1_path = dir
+            .path()
+            .join("explicit_toc_distinct_ranks_with_dedication.txt");
+        std::fs::write(&case1_path, case1.as_bytes()).unwrap();
+        let case1_info = registry
+            .open_session(&case1_path, None, &decoders, 10, &never)
+            .unwrap()
+            .unwrap();
+        let case1_summary: Vec<(u64, u64, &str, u8, bool)> = case1_info
+            .headings
+            .iter()
+            .map(|h| (h.row, h.start_byte, h.label.as_str(), h.level, h.joined))
+            .collect();
+        assert_eq!(
+            case1_summary,
+            vec![
+                (8, body_start_0, "序章", 1, false),
+                (9, body_start_1, "第一卷 风起", 0, true),
+                (10, body_start_2, "第一章 启程", 1, true),
+                (11, body_start_3, "第一节 起航", 1, true),
+            ]
+        );
+
+        // 2. With `目录` and body repeating immediately after TOC: emit only the second group (rows 6..=9).
+        let toc_direct_prefix = format!("目录\n{four_headings}\n");
+        let direct_start_0 = toc_direct_prefix.len() as u64;
+        let direct_start_1 = direct_start_0 + "序章\n".len() as u64;
+        let direct_start_2 = direct_start_1 + "第一卷 风起\n".len() as u64;
+        let direct_start_3 = direct_start_2 + "第一章 启程\n".len() as u64;
+        let case2 = format!("{toc_direct_prefix}{four_headings}正文从此开始。\n");
+        let case2_path = dir
+            .path()
+            .join("explicit_toc_distinct_ranks_direct_body.txt");
+        std::fs::write(&case2_path, case2.as_bytes()).unwrap();
+        let case2_info = registry
+            .open_session(&case2_path, None, &decoders, 10, &never)
+            .unwrap()
+            .unwrap();
+        let case2_summary: Vec<(u64, u64, &str, u8, bool)> = case2_info
+            .headings
+            .iter()
+            .map(|h| (h.row, h.start_byte, h.label.as_str(), h.level, h.joined))
+            .collect();
+        assert_eq!(
+            case2_summary,
+            vec![
+                (6, direct_start_0, "序章", 1, false),
+                (7, direct_start_1, "第一卷 风起", 0, true),
+                (8, direct_start_2, "第一章 启程", 1, true),
+                (9, direct_start_3, "第一节 起航", 1, true),
+            ]
+        );
+
+        // 3. Without `目录`: emit the full 4-level opening starting at row 0, byte 0, `joined: false`.
+        let plain_start_1 = "序章\n".len() as u64;
+        let plain_start_2 = plain_start_1 + "第一卷 风起\n".len() as u64;
+        let plain_start_3 = plain_start_2 + "第一章 启程\n".len() as u64;
+        let case3 = format!("{four_headings}正文从此开始。\n");
+        let case3_path = dir.path().join("no_toc_header_distinct_ranks.txt");
+        std::fs::write(&case3_path, case3.as_bytes()).unwrap();
+        let case3_info = registry
+            .open_session(&case3_path, None, &decoders, 10, &never)
+            .unwrap()
+            .unwrap();
+        let case3_summary: Vec<(u64, u64, &str, u8, bool)> = case3_info
+            .headings
+            .iter()
+            .map(|h| (h.row, h.start_byte, h.label.as_str(), h.level, h.joined))
+            .collect();
+        assert_eq!(
+            case3_summary,
+            vec![
+                (0, 0, "序章", 1, false),
+                (1, plain_start_1, "第一卷 风起", 0, true),
+                (2, plain_start_2, "第一章 启程", 1, true),
+                (3, plain_start_3, "第一节 起航", 1, true),
+            ]
+        );
     }
 
     #[test]
