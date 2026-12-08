@@ -980,6 +980,125 @@ export async function epubFlow(page) {
   );
   await page.hideSidebar();
 
+  // EPUB underlines must render a single colored bottom line without a 4-sided box,
+  // update color across Light/Sepia/Dark themes, and remain clickable to reopen the popover (#223).
+  await page.waitForReaderLayout();
+  const underlinePoints = await textPoints(page, 'Filler paragraph 3');
+  await page.drag(underlinePoints.start, underlinePoints.end);
+  await page.waitFor(
+    `document.querySelector('[data-testid="selection-popover"]')?.dataset.popoverMode === 'create'`,
+    'EPUB create popover before creating underline',
+  );
+  await page.evaluate(`document.querySelector('[data-testid="popover-underline"]')?.click()`);
+  const probeUnderline = (expectedStroke) => `(() => {
+    const group = ${visibleHost}?.querySelector('g.epub-underline[data-annotation-id]');
+    if (!group) return null;
+    const rect = group.querySelector('rect');
+    const line = group.querySelector('line');
+    if (!rect || !line) return null;
+    const rectStyle = getComputedStyle(rect);
+    const lineStyle = getComputedStyle(line);
+    const rectBox = rect.getBoundingClientRect();
+    const state = {
+      rectStroke: rectStyle.stroke,
+      rectFill: rectStyle.fill,
+      rectHeight: rectBox.height,
+      lineStroke: lineStyle.stroke,
+      lineWidth: lineStyle.strokeWidth,
+      lineOpacity: lineStyle.strokeOpacity,
+    };
+    return state.lineStroke === ${JSON.stringify(expectedStroke)} ? state : null;
+  })()`;
+  const yellowUnderline = await page.waitFor(
+    probeUnderline('rgb(253, 224, 71)'),
+    'EPUB underline SVG to paint a yellow bottom line without a rect border',
+  );
+  assert(
+    yellowUnderline.rectStroke === 'none' &&
+      yellowUnderline.rectFill === 'none' &&
+      yellowUnderline.rectHeight > 4 &&
+      yellowUnderline.lineStroke === 'rgb(253, 224, 71)' &&
+      yellowUnderline.lineWidth === '2px' &&
+      yellowUnderline.lineOpacity === '1',
+    `unexpected initial EPUB underline styles: ${JSON.stringify(yellowUnderline)}`,
+  );
+
+  // Clicking the middle of the underlined text must still open the edit popover.
+  const underlineMid = {
+    x: (underlinePoints.start.x + underlinePoints.end.x) / 2,
+    y: underlinePoints.start.y,
+  };
+  await page.click(underlineMid);
+  await page.waitFor(
+    `document.querySelector('[data-testid="selection-popover"]')?.dataset.popoverMode === 'edit'`,
+    'clicking EPUB underlined passage opens edit popover',
+  );
+  await page.clickButton('Blue highlight');
+  const blueUnderline = await page.waitFor(
+    probeUnderline('rgb(147, 197, 253)'),
+    'EPUB underline color change to blue (#93c5fd)',
+  );
+  assert(
+    blueUnderline.rectStroke === 'none' &&
+      blueUnderline.lineStroke === 'rgb(147, 197, 253)' &&
+      blueUnderline.lineWidth === '2px',
+    `unexpected recolored EPUB underline styles: ${JSON.stringify(blueUnderline)}`,
+  );
+  await page.evaluate(
+    `document.querySelector('[data-testid="selection-popover"] [data-popover-control]')?.focus()`,
+  );
+  await page.press('Escape');
+  await page.waitFor(
+    `!document.querySelector('[data-testid="selection-popover"]')`,
+    'Esc closes underline edit popover',
+  );
+
+  // Underline stroke stays colored (never hardcoded black) in Light, Sepia, and Dark themes.
+  await page.clickButton('Reading appearance');
+  await page.waitFor(
+    `document.querySelector('[data-testid="appearance-popover"]')`,
+    'appearance popover for underline theme verification',
+  );
+  for (const theme of ['Light', 'Sepia', 'Dark']) {
+    await page.clickButton(theme);
+    await page.waitFor(
+      `${visibleViewer}.dataset.resolvedTheme === '${theme.toLowerCase()}'`,
+      `EPUB ${theme} theme for underline verification`,
+    );
+    const themedUnderline = await page.waitFor(
+      probeUnderline('rgb(147, 197, 253)'),
+      `EPUB blue underline in ${theme} theme`,
+    );
+    assert(
+      themedUnderline.rectStroke === 'none' &&
+        themedUnderline.lineStroke === 'rgb(147, 197, 253)' &&
+        themedUnderline.lineWidth === '2px',
+      `unexpected EPUB underline styles in ${theme} theme: ${JSON.stringify(themedUnderline)}`,
+    );
+  }
+  await page.clickButton('Auto');
+  await page.waitFor(
+    `${visibleViewer}.dataset.resolvedTheme === 'light'`,
+    'Auto theme restored after underline check',
+  );
+  await page.press('Escape');
+  await page.waitFor(
+    `!document.querySelector('[data-testid="appearance-popover"]')`,
+    'appearance popover closed after underline check',
+  );
+
+  // Clean up the temporary underline so downstream state stays pristine.
+  await page.click(underlineMid);
+  await page.waitFor(
+    `document.querySelector('[data-testid="selection-popover"]')?.dataset.popoverMode === 'edit'`,
+    'reopen underline popover to remove temporary underline',
+  );
+  await page.clickButton('Delete Highlight');
+  await page.waitFor(
+    `!${visibleHost}?.querySelector('g.epub-underline[data-annotation-id]')`,
+    'temporary EPUB underline removed',
+  );
+
   // Recent leaves the chapter file out of an EPUB's resume line (#52 adds a percentage).
   await page.clickButton('Recent documents');
   const resume = await page.waitFor(

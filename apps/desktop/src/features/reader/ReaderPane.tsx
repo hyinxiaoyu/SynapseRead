@@ -151,6 +151,8 @@ export function ReaderPane({
   const [focusedTabId, setFocusedTabId] = useState<string | null>(null);
   const tablistRef = useRef<HTMLDivElement>(null);
   const tabItemRefs = useRef(new Map<string, HTMLDivElement>());
+  const recentMenuRootRef = useRef<HTMLDivElement>(null);
+  const recentMenuToggleRef = useRef<HTMLButtonElement>(null);
   const tabMenuRootRef = useRef<HTMLDivElement>(null);
   const tabMenuToggleRef = useRef<HTMLButtonElement>(null);
   const tabOverflowItemRefs = useRef(new Map<string, HTMLButtonElement>());
@@ -366,7 +368,21 @@ export function ReaderPane({
     },
   });
 
-  useDismissOnOutside(recentMenuOpen, () => setRecentMenuOpen(false));
+  useDismissOnOutside(
+    recentMenuOpen,
+    (reason) => {
+      const active = window.document.activeElement;
+      const shouldRestoreFocus =
+        reason === 'escape' &&
+        active instanceof Node &&
+        (recentMenuRootRef.current?.contains(active) ?? false);
+      setRecentMenuOpen(false);
+      if (shouldRestoreFocus) {
+        recentMenuToggleRef.current?.focus();
+      }
+    },
+    { rootRef: recentMenuRootRef },
+  );
   useDismissOnOutside(
     tabMenuOpen,
     (reason) => {
@@ -750,23 +766,45 @@ export function ReaderPane({
           </div>
         )}
         {recentDocuments.length > 0 && (
-          <Button
-            variant={recentMenuOpen ? 'selected' : 'ghost'}
-            size="sm"
-            aria-label="Recent documents"
-            aria-pressed={recentMenuOpen}
-            title="Recent documents"
-            data-testid="recent-documents-toggle"
-            data-recent-count={recentDocuments.length}
-            className="shrink-0 @max-xl/tabstrip:size-8 @max-xl/tabstrip:px-0"
-            onClick={() => {
-              setTabMenuOpen(false);
-              setRecentMenuOpen((open) => !open);
-            }}
-          >
-            <Clock />
-            <span className="@max-xl/tabstrip:hidden">Recent</span>
-          </Button>
+          <div ref={recentMenuRootRef} className="contents">
+            <Button
+              ref={recentMenuToggleRef}
+              variant={recentMenuOpen ? 'selected' : 'ghost'}
+              size="sm"
+              aria-label="Recent documents"
+              aria-pressed={recentMenuOpen}
+              title="Recent documents"
+              data-testid="recent-documents-toggle"
+              data-recent-count={recentDocuments.length}
+              className="shrink-0 @max-xl/tabstrip:size-8 @max-xl/tabstrip:px-0"
+              onClick={() => {
+                setTabMenuOpen(false);
+                setRecentMenuOpen((open) => !open);
+              }}
+            >
+              <Clock />
+              <span className="@max-xl/tabstrip:hidden">Recent</span>
+            </Button>
+            {recentMenuOpen && (
+              <div
+                role="region"
+                aria-label="Recent documents"
+                data-testid="recent-documents-menu"
+                data-reader-popover=""
+                className="absolute top-10 right-2 z-40 w-80 origin-top-right animate-in rounded-md border bg-background p-1.5 shadow-md animation-duration-150 fade-in-0 slide-in-from-top-1 zoom-in-[0.96] motion-reduce:animate-none"
+              >
+                <p className="px-2 py-1 text-xs font-medium text-muted-foreground">
+                  Recent documents
+                </p>
+                <RecentDocumentList
+                  documents={recentDocuments}
+                  onOpen={handleOpenRecent}
+                  onRemove={handleRemoveRecent}
+                  className="max-h-60 overflow-y-auto"
+                />
+              </div>
+            )}
+          </div>
         )}
         <Button
           ref={openButtonRef}
@@ -787,23 +825,6 @@ export function ReaderPane({
           onExcerpt={() => void excerptSelection()}
           onClearNestingTarget={clearNestingTarget}
         />
-        {recentMenuOpen && recentDocuments.length > 0 && (
-          <div
-            role="region"
-            aria-label="Recent documents"
-            data-testid="recent-documents-menu"
-            data-reader-popover=""
-            className="absolute top-10 right-2 z-40 w-80 origin-top-right animate-in rounded-md border bg-background p-1.5 shadow-md animation-duration-150 fade-in-0 slide-in-from-top-1 zoom-in-[0.96] motion-reduce:animate-none"
-          >
-            <p className="px-2 py-1 text-xs font-medium text-muted-foreground">Recent documents</p>
-            <RecentDocumentList
-              documents={recentDocuments}
-              onOpen={handleOpenRecent}
-              onRemove={handleRemoveRecent}
-              className="max-h-60 overflow-y-auto"
-            />
-          </div>
-        )}
       </header>
 
       <div className="relative min-h-0 flex-1">

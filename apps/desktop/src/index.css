@@ -135,6 +135,23 @@ g.anchor-pulse {
 }
 
 /*
+ * marks-pane's `Underline` renders a `<rect fill="none">` (which would inherit
+ * `<g>`'s stroke as a 4-sided colored box) and a `<line stroke="black" stroke-width="1">`
+ * (which overrides `<g>`'s color and width). Keep `<rect>` invisible while preserving
+ * its geometry for marks-pane click hit-testing, and have `<line>` inherit `<g>`'s
+ * palette stroke (#223).
+ */
+g.epub-underline > rect {
+  stroke: none;
+}
+
+g.epub-underline > line {
+  stroke: inherit;
+  stroke-width: inherit;
+  stroke-opacity: inherit;
+}
+
+/*
  * A highlight with a note ends in a dot. TXT draws it as generated content, so
  * the page's text, and every source-byte offset measured from it, is unchanged
  * (ADR 0002). The highlight's span sets the color.
