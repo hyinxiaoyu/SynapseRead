@@ -70,29 +70,23 @@ export function EmbeddedAnnotationPopover({
 
   useLayoutEffect(() => {
     if (!target) return;
-    const place = () => {
-      const root = rootRef.current;
-      if (!root) return;
-      const view = root.ownerDocument.defaultView;
-      const bounds = boundsRef.current
-        ? toViewportRect(boundsRef.current.getBoundingClientRect())
-        : { top: 0, left: 0, right: view?.innerWidth ?? 0, bottom: view?.innerHeight ?? 0 };
-      const next = placePopover(
-        target.rect,
-        { width: root.offsetWidth, height: root.offsetHeight },
-        bounds,
-      );
-      setPosition((current) =>
-        current?.for === target && current.top === next.top && current.left === next.left
-          ? current
-          : { top: next.top, left: next.left, for: target },
-      );
-      setPlacement(next.placement);
-    };
-    place();
-    const view = rootRef.current?.ownerDocument.defaultView;
-    view?.addEventListener('resize', place);
-    return () => view?.removeEventListener('resize', place);
+    const root = rootRef.current;
+    if (!root) return;
+    const view = root.ownerDocument.defaultView;
+    const bounds = boundsRef.current
+      ? toViewportRect(boundsRef.current.getBoundingClientRect())
+      : { top: 0, left: 0, right: view?.innerWidth ?? 0, bottom: view?.innerHeight ?? 0 };
+    const next = placePopover(
+      target.rect,
+      { width: root.offsetWidth, height: root.offsetHeight },
+      bounds,
+    );
+    setPosition((current) =>
+      current?.for === target && current.top === next.top && current.left === next.left
+        ? current
+        : { top: next.top, left: next.left, for: target },
+    );
+    setPlacement(next.placement);
   }, [target, boundsRef]);
 
   const placed = target !== null && position?.for === target;
@@ -124,13 +118,31 @@ export function EmbeddedAnnotationPopover({
       if (node instanceof Node && rootRef.current?.contains(node)) return;
       onDismiss();
     };
+    // Close immediately on window resize or split-pane drag (ResizeObserver on boundsRef)
+    // so the card never lingers at stale coordinates while the reader pane reflows (#228).
+    const onWindowResize = () => onDismiss();
+    let observer: ResizeObserver | null = null;
+    const boundsEl = boundsRef.current;
+    if (boundsEl && typeof ResizeObserver !== 'undefined') {
+      const initialWidth = boundsEl.clientWidth;
+      const initialHeight = boundsEl.clientHeight;
+      observer = new ResizeObserver(() => {
+        if (boundsEl.clientWidth !== initialWidth || boundsEl.clientHeight !== initialHeight) {
+          onDismiss();
+        }
+      });
+      observer.observe(boundsEl);
+    }
     view?.addEventListener('pointerdown', onPointerDown, true);
     view?.addEventListener('scroll', onScroll, true);
+    view?.addEventListener('resize', onWindowResize);
     return () => {
+      observer?.disconnect();
       view?.removeEventListener('pointerdown', onPointerDown, true);
       view?.removeEventListener('scroll', onScroll, true);
+      view?.removeEventListener('resize', onWindowResize);
     };
-  }, [shown, target, onDismiss]);
+  }, [shown, target, boundsRef, onDismiss]);
 
   const close = () => {
     const wasPinned = target?.pinned ?? false;

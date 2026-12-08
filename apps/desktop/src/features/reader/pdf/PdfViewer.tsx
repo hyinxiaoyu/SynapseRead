@@ -157,7 +157,7 @@ import {
   EmbeddedAnnotationPopover,
   type EmbeddedAnnotationTarget,
 } from './EmbeddedAnnotationPopover';
-import { buildEmbeddedAnnotationTriggers } from './embeddedAnnotations';
+import { buildEmbeddedAnnotationTriggers, EMBEDDED_MARKER_HEIGHT_PX } from './embeddedAnnotations';
 import {
   effectivePdfRotation,
   mergeLineRects,
@@ -742,12 +742,20 @@ function PdfPage({
     () =>
       buildEmbeddedAnnotationTriggers(
         pageAnnotations.embeddedAnnotations,
+        pageAnnotations.links,
         pageIndex,
         rotation,
         pageWidthPx,
         pageHeightPx,
       ),
-    [pageAnnotations.embeddedAnnotations, pageIndex, rotation, pageWidthPx, pageHeightPx],
+    [
+      pageAnnotations.embeddedAnnotations,
+      pageAnnotations.links,
+      pageIndex,
+      rotation,
+      pageWidthPx,
+      pageHeightPx,
+    ],
   );
 
   return (
@@ -958,12 +966,14 @@ function PdfPage({
             onMouseLeave={onLeaveEmbeddedAnnotation}
             onClick={togglePinned}
             className={cn(
-              'absolute z-10 flex h-4 -translate-x-1/2 -translate-y-1/2 cursor-pointer items-center justify-center gap-0.5 rounded-full border border-amber-700/60 bg-background/95 text-amber-800 shadow-sm transition-transform hover:scale-110 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none dark:border-amber-400/60 dark:text-amber-300',
-              count > 1 ? 'min-w-4 px-1' : 'w-4',
+              'absolute z-10 flex -translate-x-1/2 -translate-y-1/2 cursor-pointer items-center justify-center gap-0.5 rounded-full border border-amber-700/60 bg-background/95 text-amber-800 shadow-sm transition-transform hover:scale-110 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none dark:border-amber-400/60 dark:text-amber-300',
+              count > 1 && 'px-1',
             )}
             style={{
               left: `${group.marker.x * 100}%`,
               top: `${group.marker.y * 100}%`,
+              width: group.badgeWidthPx ?? EMBEDDED_MARKER_HEIGHT_PX,
+              height: EMBEDDED_MARKER_HEIGHT_PX,
             }}
           >
             <MessageSquare aria-hidden="true" className="size-2.5 shrink-0" />
@@ -2069,7 +2079,7 @@ function PdfPages({
     [],
   );
 
-  const embeddedAnnotationContext = `${isActive}|${currentPageIndex}|${displayMode}|${zoomMode}|${customScale}|${rotation}|${coverPageAlone}|${captureMode}`;
+  const embeddedAnnotationContext = `${isActive}|${currentPageIndex}|${displayMode}|${zoomMode}|${customScale}|${rotation}|${coverPageAlone}|${captureMode}|${width}|${height}`;
   const [embeddedAnnotationTarget, setEmbeddedAnnotationTarget] =
     useState<EmbeddedAnnotationTarget | null>(null);
   const [seenEmbeddedContext, setSeenEmbeddedContext] = useState(embeddedAnnotationContext);

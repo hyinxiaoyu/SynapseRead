@@ -5006,6 +5006,15 @@ describe('PdfViewer', () => {
       'data-orientation',
       'horizontal',
     );
+
+    // Resizing the window while a popover is pinned closes it immediately so it never anchors at stale coordinates.
+    const triggersAfterRotate = await within(page0).findAllByTestId(
+      'pdf-embedded-annotation-trigger',
+    );
+    fireEvent.click(triggersAfterRotate[0]!);
+    await screen.findByTestId('pdf-embedded-annotation-popover');
+    fireEvent(window, new Event('resize'));
+    await waitFor(() => expect(screen.queryByTestId('pdf-embedded-annotation-popover')).toBeNull());
   });
 
   it('qualifies the no-text notice when only leading pages were checked and upgrades or clears after full inspection (#216)', async () => {

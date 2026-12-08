@@ -1590,16 +1590,18 @@ export async function pdfAnnotationsAndNoTextFlow(page, server) {
     }
   };
 
-  // ---- Part 1 (#228): Overlapping Highlight + StrikeOut, separate Text note, Link, keyboard focus & Cmd/Ctrl+R ----
-  const sharedRect = [72, 672, 370, 704];
-  const sharedQuadPoints = [72, 704, 370, 704, 72, 672, 370, 672];
+  // ---- Part 1 (#228): Overlapping Highlight+StrikeOut+Link, crossing FreeText with open corner, keyboard focus, resize & split-pane drag ----
+  const sharedRect = [72, 680, 370, 712];
+  const sharedQuadPoints = [72, 712, 370, 712, 72, 680, 370, 680];
+  const cornerRect = [180, 540, 390, 572];
+  const cornerQuadPoints = [180, 572, 390, 572, 180, 540, 390, 540];
   const annotationsPdf = buildMixedSizePdf([
     {
       width: 612,
       height: 792,
       runs: [
-        { x: 72, y: 680, text: 'Highlighted passage stays selectable' },
-        { x: 72, y: 580, text: 'Jump target link line' },
+        { x: 72, y: 688, text: 'Highlighted passage stays selectable' },
+        { x: 180, y: 548, text: 'Corner prose stays selectable' },
       ],
       annots: [
         {
@@ -1618,17 +1620,41 @@ export async function pdfAnnotationsAndNoTextFlow(page, server) {
           contents: 'Delete this phrase',
           color: [0.9, 0.1, 0.2],
         },
+        // Internal link shares the EXACT same rect as Highlight + StrikeOut (#228).
+        {
+          subtype: 'Link',
+          rect: sharedRect,
+          destPageIndex: 1,
+        },
         {
           subtype: 'Text',
-          rect: [440, 672, 468, 700],
+          rect: [470, 680, 498, 708],
           author: 'Editor',
           contents: 'Sticky note body',
           color: [1, 0.85, 0.2],
         },
+        // Two L-shaped crossing FreeText rects; bottom-right corner of their bounding box holds cornerRect.
         {
-          subtype: 'Link',
-          rect: [72, 572, 260, 600],
-          destPageIndex: 1,
+          subtype: 'FreeText',
+          rect: [72, 600, 420, 636],
+          author: 'Author A',
+          contents: 'Horizontal FreeText note',
+          color: [1, 0.9, 0.2],
+        },
+        {
+          subtype: 'FreeText',
+          rect: [72, 520, 120, 636],
+          author: 'Author B',
+          contents: 'Vertical FreeText note',
+          color: [1, 0.9, 0.2],
+        },
+        {
+          subtype: 'Highlight',
+          rect: cornerRect,
+          quadPoints: cornerQuadPoints,
+          author: 'Corner Reviewer',
+          contents: 'Independent corner highlight',
+          color: [1, 0.9, 0.2],
         },
       ],
     },
@@ -1642,27 +1668,37 @@ export async function pdfAnnotationsAndNoTextFlow(page, server) {
   await openPdf(page);
   await page.hideSidebar();
   await page.waitFor(
-    `[...document.querySelectorAll(${JSON.stringify(TEXT)})].some((e) => e.textContent.includes('Highlighted passage stays selectable'))`,
+    `[...document.querySelectorAll(${JSON.stringify(TEXT)})].some((e) => e.textContent.includes('Corner prose stays selectable'))`,
     'embedded annotations fixture text layer',
   );
-  // Overlapping Highlight + StrikeOut merge into 1 trigger, plus the separate Text trigger = 2 triggers.
+  // 4 triggers on page 1: Highlight+StrikeOut (merged, shifted outside Link), Text, FreeText+FreeText (merged compact), Corner Highlight.
   await page.waitFor(
-    `document.querySelectorAll('[data-page-index="0"] [data-testid="pdf-embedded-annotation-trigger"]').length === 2`,
-    'merged overlapping trigger plus separate Text trigger',
+    `document.querySelectorAll('[data-page-index="0"] [data-testid="pdf-embedded-annotation-trigger"]').length === 4`,
+    'all four embedded annotation triggers on page 1',
   );
 
-  // Real pointer click on the merged trigger reveals BOTH overlapping annotations (Highlight + StrikeOut).
+  // Real pointer hit-test and click on the merged Highlight+StrikeOut trigger (shifted outside the intersecting Link).
   const mergedHit = await page.evaluate(`(() => {
-    const trigger = document.querySelector('[data-page-index="0"] [data-testid="pdf-embedded-annotation-trigger"][data-embedded-annotation-count="2"]');
-    const r = trigger.getBoundingClientRect();
-    const cx = r.left + r.width / 2;
-    const cy = r.top + r.height / 2;
+    const trigger = document.querySelector('[data-page-index="0"] [data-testid="pdf-embedded-annotation-trigger"][data-annotation-subtype="Highlight+StrikeOut"]');
+    const link = document.querySelector('[data-page-index="0"] [data-testid="pdf-internal-link"]');
+    const tr = trigger.getBoundingClientRect();
+    const lr = link.getBoundingClientRect();
+    const cx = tr.left + tr.width / 2;
+    const cy = tr.top + tr.height / 2;
     const hit = document.elementFromPoint(cx, cy);
-    return { cx, cy, hitIsTrigger: trigger.contains(hit), key: trigger.dataset.embeddedAnnotationKey };
+    return {
+      cx,
+      cy,
+      hitIsTrigger: trigger.contains(hit),
+      key: trigger.dataset.embeddedAnnotationKey,
+      linkCx: lr.left + lr.width / 2,
+      linkCy: lr.top + lr.height / 2,
+      linkHitIsLink: link.contains(document.elementFromPoint(lr.left + lr.width / 2, lr.top + lr.height / 2)),
+    };
   })()`);
   assert(
-    mergedHit.hitIsTrigger,
-    `merged overlapping annotation trigger must be hit-testable above .textLayer: ${JSON.stringify(mergedHit)}`,
+    mergedHit.hitIsTrigger && mergedHit.linkHitIsLink,
+    `both the link-avoiding annotation trigger and the intersecting internal link must be independently hit-testable: ${JSON.stringify(mergedHit)}`,
   );
   await page.click({ x: mergedHit.cx, y: mergedHit.cy });
   const mergedItems = await page.waitFor(
@@ -1689,7 +1725,7 @@ export async function pdfAnnotationsAndNoTextFlow(page, server) {
     `expected both overlapping annotations in popover, got: ${JSON.stringify(mergedItems)}`,
   );
 
-  // Keyboard flow: Escape restores focus to trigger 1, Tab moves to trigger 2, Enter opens trigger 2,
+  // Keyboard flow: Escape restores focus to trigger 1, Tab moves to trigger 2 (Text), Enter opens trigger 2,
   // and Cmd/Ctrl+R rotates the PDF and immediately dismisses the stale pinned popover.
   await page.press('Escape');
   await page.waitFor(
@@ -1721,18 +1757,87 @@ export async function pdfAnnotationsAndNoTextFlow(page, server) {
     `${viewer}?.dataset.rotation === '90' && !document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')`,
     'rotate shortcut to rotate page and close stale pinned popover',
   );
-  // Rotate back to 0° for text drag selection and link checks.
   for (let step = 0; step < 3; step += 1) {
     await page.press('r', 'KeyR', primaryModifier);
   }
   await page.waitFor(`${viewer}?.dataset.rotation === '0'`, 'rotation back to 0°');
 
-  // Underlying text beneath the overlapping Highlight + StrikeOut remains selectable.
-  await page.selectText('[data-page-index="0"] .textLayer span', 'Highlighted passage');
-  const selectedText = await page.evaluate(`window.getSelection()?.toString() ?? ''`);
+  // Crossing FreeText group renders a compact badge: both FreeText notes are readable, while the empty
+  // corner of their bounding box keeps prose drag-selectable AND the independent Highlight clickable.
+  const freeTextHit = await page.evaluate(`(() => {
+    const group = document.querySelector('[data-page-index="0"] [data-testid="pdf-embedded-annotation-trigger"][data-annotation-subtype="FreeText+FreeText"]');
+    const corner = document.querySelector('[data-page-index="0"] [data-testid="pdf-embedded-annotation-trigger"][data-annotation-subtype="Highlight"]');
+    const gr = group.getBoundingClientRect();
+    const cr = corner.getBoundingClientRect();
+    return {
+      groupCx: gr.left + gr.width / 2,
+      groupCy: gr.top + gr.height / 2,
+      groupHit: group.contains(document.elementFromPoint(gr.left + gr.width / 2, gr.top + gr.height / 2)),
+      cornerCx: cr.left + cr.width / 2,
+      cornerCy: cr.top + cr.height / 2,
+      cornerHit: corner.contains(document.elementFromPoint(cr.left + cr.width / 2, cr.top + cr.height / 2)),
+    };
+  })()`);
   assert(
-    selectedText.includes('Highlighted passage'),
-    `text under overlapping Highlight+StrikeOut must remain selectable, got: ${JSON.stringify(selectedText)}`,
+    freeTextHit.groupHit && freeTextHit.cornerHit,
+    `crossing FreeText group and independent corner Highlight must both be hit-testable: ${JSON.stringify(freeTextHit)}`,
+  );
+  await page.click({ x: freeTextHit.groupCx, y: freeTextHit.groupCy });
+  await page.waitFor(
+    `document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')?.textContent.includes('Horizontal FreeText note') && document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')?.textContent.includes('Vertical FreeText note')`,
+    'crossing FreeText group popover listing both FreeText comments',
+  );
+  await page.click({ x: freeTextHit.cornerCx, y: freeTextHit.cornerCy });
+  await page.waitFor(
+    `document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')?.textContent.includes('Independent corner highlight')`,
+    'independent Highlight trigger in FreeText bounding-box corner',
+  );
+
+  // Resizing the window from 1440px -> 960px closes the pinned popover instead of leaving it at stale coordinates.
+  await page.setViewport(960, 900);
+  await page.waitFor(
+    `!document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')`,
+    'window resize to close pinned popover',
+  );
+  await page.setViewport(1440, 900);
+  await page.waitForReaderLayout();
+
+  // Dragging the split-pane separator closes an open pinned popover immediately.
+  await page.clickButton('Show MindMap');
+  await page.waitFor(
+    `Boolean(document.querySelector('[role="separator"]'))`,
+    'split-pane separator',
+  );
+  await page.waitForReaderLayout();
+  const cornerAfterSplit = await page.evaluate(`(() => {
+    const corner = document.querySelector('[data-page-index="0"] [data-testid="pdf-embedded-annotation-trigger"][data-annotation-subtype="Highlight"]');
+    const r = corner.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  })()`);
+  await page.click(cornerAfterSplit);
+  await page.waitFor(
+    `document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')?.dataset.pinned === 'true'`,
+    'pinned popover before split-pane drag',
+  );
+  const sepPoint = await page.evaluate(`(() => {
+    const sep = document.querySelector('[role="separator"]');
+    const r = sep.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  })()`);
+  await page.drag(sepPoint, { x: sepPoint.x - 140, y: sepPoint.y });
+  await page.waitFor(
+    `!document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')`,
+    'split-pane drag to close pinned popover',
+  );
+  await page.clickButton('Hide MindMap');
+  await page.waitForReaderLayout();
+
+  // Dragging across prose inside the empty corner of the crossing FreeText bounding box selects text cleanly.
+  await page.selectText('[data-page-index="0"] .textLayer span', 'Corner prose');
+  const cornerSelected = await page.evaluate(`window.getSelection()?.toString() ?? ''`);
+  assert(
+    cornerSelected.includes('Corner prose'),
+    `prose in crossing FreeText bounding-box corner must remain selectable, got: ${JSON.stringify(cornerSelected)}`,
   );
 
   // StrikeOut at 0° draws a horizontal line through the vertical midpoint, not a bottom border.
@@ -1760,11 +1865,17 @@ export async function pdfAnnotationsAndNoTextFlow(page, server) {
     `0° StrikeOut must draw a centered horizontal line: ${JSON.stringify(strikeGeometry)}`,
   );
 
-  // Internal link on the same page remains clickable.
-  await page.evaluate(
-    `document.querySelector('[data-page-index="0"] [data-testid="pdf-internal-link"]').click()`,
+  // Real pointer click on the intersecting internal link jumps to page 2.
+  const linkCenter = await page.evaluate(`(() => {
+    const link = document.querySelector('[data-page-index="0"] [data-testid="pdf-internal-link"]');
+    const r = link.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  })()`);
+  await page.click(linkCenter);
+  await page.waitFor(
+    `${pageField} === '2'`,
+    'real pointer click on intersecting internal link to jump to page 2',
   );
-  await page.waitFor(`${pageField} === '2'`, 'internal link jump to page 2');
 
   // ---- Part 2 (#228): Intrinsic /Rotate 90 and /Rotate 270 StrikeOut orientation ----
   await page.evaluate(closeActiveTab);
