@@ -709,6 +709,9 @@ fn index_text_file(
         cancelled,
     };
     scanner.finish_with_context(Some(&finish_overflow_ctx))?;
+    if cancelled.load(Ordering::Acquire) {
+        return Err(CoreError::StreamCancelled);
+    }
     let total_rows = row_index + 1;
     let total_lines = line_index + 1;
 
@@ -2769,6 +2772,9 @@ struct HeadingScanner {
     headings: Vec<HeadingCandidate>,
     pending_tail: Vec<HeadingCandidate>,
     has_toc_prefix: bool,
+    level_counts: [usize; 2],
+    run_has_ambiguous: bool,
+    first_evicted_pair: Vec<HeadingCandidate>,
     listed_levels: u8,
     listed_keys: std::collections::HashSet<String>,
     toc_keys_saturated: bool,
@@ -2784,6 +2790,9 @@ impl Default for HeadingScanner {
             headings: Vec::new(),
             pending_tail: Vec::new(),
             has_toc_prefix: false,
+            level_counts: [0, 0],
+            run_has_ambiguous: false,
+            first_evicted_pair: Vec::new(),
             listed_levels: 0,
             listed_keys: std::collections::HashSet::new(),
             toc_keys_saturated: false,
@@ -2805,7 +2814,18 @@ struct HeadingCandidate {
     level: u8,
     numbered: bool,
     titled: bool,
+    has_inline_title: bool,
+    ambiguous_chinese: bool,
     joined: bool,
+}
+
+#[derive(Debug)]
+struct MatchedHeading {
+    level: u8,
+    label: String,
+    key: String,
+    has_inline_title: bool,
+    ambiguous_chinese: bool,
 }
 
 impl HeadingScanner {
@@ -2845,15 +2865,17 @@ impl HeadingScanner {
             return Ok(());
         }
 
-        if let Some((level, label, key)) = match_heading_line(trimmed) {
+        if let Some(matched) = match_heading_line(trimmed) {
             self.push_candidate(HeadingCandidate {
                 row,
                 start_byte,
-                label,
-                key,
-                level,
+                label: matched.label,
+                key: matched.key,
+                level: matched.level,
                 numbered: true,
                 titled: false,
+                has_inline_title: matched.has_inline_title,
+                ambiguous_chinese: matched.ambiguous_chinese,
                 joined: false,
             });
             return Ok(());
@@ -2869,8 +2891,9 @@ impl HeadingScanner {
         {
             let tidy = collapse_spaces(trimmed);
             last.titled = true;
-            if !has_title_separator(&last.label) {
+            if !last.has_inline_title {
                 last.label = format!("{}: {}", last.label, tidy);
+                last.has_inline_title = true;
             }
             return Ok(());
         }
@@ -2886,6 +2909,8 @@ impl HeadingScanner {
                 level: 1,
                 numbered: false,
                 titled: false,
+                has_inline_title: false,
+                ambiguous_chinese: false,
                 joined: false,
             });
             return Ok(());
@@ -2919,18 +2944,26 @@ impl HeadingScanner {
         {
             // `CHAPTER I` then `THE STORM`: one heading, titled.
             last.titled = true;
-            if !has_title_separator(&last.label) {
+            if !last.has_inline_title {
                 last.label = format!("{}: {}", last.label, candidate.label);
+                last.has_inline_title = true;
             }
             return;
         }
+        let level_idx = usize::from(candidate.level.min(1));
+        self.level_counts[level_idx] += 1;
+        self.run_has_ambiguous |= candidate.ambiguous_chinese;
         if let Some(dup_idx) = self
             .pending_tail
             .iter()
             .position(|item| item.level == candidate.level)
         {
+            let was_toc = self.has_toc_prefix;
             self.has_toc_prefix = true;
             for evicted in self.pending_tail.drain(..=dup_idx) {
+                if !was_toc {
+                    self.first_evicted_pair.push(evicted.clone());
+                }
                 self.listed_levels |= 1_u8 << evicted.level;
                 if self.listed_keys.contains(evicted.key.as_str()) {
                     continue;
@@ -2959,6 +2992,9 @@ impl HeadingScanner {
     ) -> CoreResult<()> {
         if self.pending_tail.is_empty() {
             self.has_toc_prefix = false;
+            self.level_counts = [0, 0];
+            self.run_has_ambiguous = false;
+            self.first_evicted_pair.clear();
             self.listed_levels = 0;
             self.listed_keys.clear();
             self.toc_keys_saturated = false;
@@ -2968,11 +3004,45 @@ impl HeadingScanner {
         }
         let tail = std::mem::take(&mut self.pending_tail);
         let has_toc = std::mem::replace(&mut self.has_toc_prefix, false);
+        let level_counts = std::mem::take(&mut self.level_counts);
+        let run_has_ambiguous = std::mem::replace(&mut self.run_has_ambiguous, false);
+        let first_evicted_pair = std::mem::take(&mut self.first_evicted_pair);
         let mut listed_levels = std::mem::replace(&mut self.listed_levels, 0);
         let mut listed_keys = std::mem::take(&mut self.listed_keys);
         let saturated = std::mem::replace(&mut self.toc_keys_saturated, false);
         let overflow_start = self.toc_overflow_start_byte.take();
         let overflow_end = std::mem::replace(&mut self.toc_overflow_end_byte, 0);
+
+        // Separator-less Chinese lines like `第二章讲的是渡海` right after `第一章风起`
+        // can look like a 2-item same-level run; avoid dropping the real chapter entry
+        // unless we have a genuine 3+ entry TOC or a repeated heading key.
+        let is_ambiguous_pair = has_toc
+            && run_has_ambiguous
+            && ((level_counts[0] <= 1 && level_counts[1] == 2)
+                || (level_counts[1] <= 1 && level_counts[0] == 2))
+            && !tail
+                .iter()
+                .any(|cand| first_evicted_pair.iter().any(|ev| ev.key == cand.key));
+        if is_ambiguous_pair {
+            let mut emitted = 0_usize;
+            for mut item in first_evicted_pair {
+                if self.headings.len() >= MAX_HEADINGS {
+                    break;
+                }
+                item.joined = emitted > 0;
+                self.headings.push(item);
+                emitted += 1;
+            }
+            for mut item in tail {
+                if item.ambiguous_chinese || self.headings.len() >= MAX_HEADINGS {
+                    continue;
+                }
+                item.joined = emitted > 0;
+                self.headings.push(item);
+                emitted += 1;
+            }
+            return Ok(());
+        }
 
         let mut first = 0_usize;
         if has_toc {
@@ -3063,6 +3133,9 @@ fn scan_toc_overflow_keys(
     end_byte: u64,
     needles: &[&str],
 ) -> CoreResult<std::collections::HashSet<String>> {
+    if ctx.cancelled.load(Ordering::Acquire) {
+        return Err(CoreError::StreamCancelled);
+    }
     let mut found = std::collections::HashSet::new();
     if needles.is_empty() || start_byte > end_byte {
         return Ok(found);
@@ -3122,10 +3195,10 @@ fn scan_toc_overflow_keys(
             *last_was_untitled_numbered = false;
             return false;
         }
-        if let Some((_, _, key)) = match_heading_line(trimmed) {
+        if let Some(matched) = match_heading_line(trimmed) {
             *last_was_untitled_numbered = true;
-            if needle_set.contains(key.as_str()) {
-                found.insert(key);
+            if needle_set.contains(matched.key.as_str()) {
+                found.insert(matched.key);
                 if found.len() == needle_set.len() {
                     return true;
                 }
@@ -3241,6 +3314,10 @@ fn scan_toc_overflow_keys(
         Err(err) => return Err(err),
     }
 
+    if ctx.cancelled.load(Ordering::Acquire) {
+        return Err(CoreError::StreamCancelled);
+    }
+
     if let Some(caps_key) = pending_caps_key.take()
         && !last_was_untitled_numbered
         && needle_set.contains(caps_key.as_str())
@@ -3255,16 +3332,24 @@ fn collapse_spaces(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn has_title_separator(label: &str) -> bool {
-    for (idx, ch) in label.char_indices() {
-        if matches!(ch, ':' | '.' | '-' | '–' | '—') {
-            let rest = &label[idx + ch.len_utf8()..];
-            if !rest.trim_start().is_empty() {
-                return true;
-            }
-        }
-    }
-    false
+/// True when text following a parsed heading numeral/name contains an inline title
+/// (ignoring separator punctuation like `.`, `:`, `-`, `—`, or `)`).
+fn tail_has_inline_title(tail: &str) -> bool {
+    !tail
+        .trim_matches(|ch: char| {
+            ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '.' | ':' | '-' | '–' | '—' | ')' | '：' | '、' | '．' | '·' | '－'
+                )
+        })
+        .is_empty()
+}
+
+fn starts_with_chinese_separator(tail: &str) -> bool {
+    tail.chars().next().is_some_and(|ch| {
+        ch.is_whitespace() || matches!(ch, ':' | '：' | '、' | '.' | '．' | '·' | '—' | '-' | '－')
+    })
 }
 
 fn heading_key(text: &str) -> String {
@@ -3428,7 +3513,7 @@ fn heading_numeral_value(numeral: &str) -> Option<u64> {
     chinese_number_value(&normalized)
 }
 
-fn match_heading_line(line: &str) -> Option<(u8, String, String)> {
+fn match_heading_line(line: &str) -> Option<MatchedHeading> {
     if line.ends_with([',', ';', '，', '；', '。']) {
         return None;
     }
@@ -3454,6 +3539,7 @@ fn match_heading_line(line: &str) -> Option<(u8, String, String)> {
                     '章' | '回' | '节' | '節' | '卷' | '部' | '篇' | '集'
                 )
             {
+                let after_marker = &after_num[marker.len_utf8()..];
                 let level = if matches!(marker, '卷' | '部' | '篇' | '集') {
                     0
                 } else {
@@ -3464,7 +3550,15 @@ fn match_heading_line(line: &str) -> Option<(u8, String, String)> {
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| heading_key(numeral));
                 let key = format!("第 {num_key} {canonical_marker}");
-                return Some((level, collapse_spaces(line), key));
+                let ambiguous_chinese =
+                    !after_marker.trim().is_empty() && !starts_with_chinese_separator(after_marker);
+                return Some(MatchedHeading {
+                    level,
+                    label: collapse_spaces(line),
+                    key,
+                    has_inline_title: tail_has_inline_title(after_marker),
+                    ambiguous_chinese,
+                });
             }
         }
     }
@@ -3478,7 +3572,13 @@ fn match_heading_line(line: &str) -> Option<(u8, String, String)> {
         if let Some(tail) = line.strip_prefix(prefix)
             && matches_chinese_after_named(tail)
         {
-            return Some((1, collapse_spaces(line), heading_key(prefix)));
+            return Some(MatchedHeading {
+                level: 1,
+                label: collapse_spaces(line),
+                key: heading_key(prefix),
+                has_inline_title: tail_has_inline_title(tail),
+                ambiguous_chinese: false,
+            });
         }
     }
 
@@ -3522,10 +3622,22 @@ fn match_heading_line(line: &str) -> Option<(u8, String, String)> {
                     && matches_after_name(tail)
                 {
                     let key = format!("appendix {}", suffix.to_ascii_lowercase());
-                    return Some((1, collapse_spaces(line), key));
+                    return Some(MatchedHeading {
+                        level: 1,
+                        label: collapse_spaces(line),
+                        key,
+                        has_inline_title: tail_has_inline_title(tail),
+                        ambiguous_chinese: false,
+                    });
                 }
                 if matches_after_name(rest) {
-                    return Some((1, collapse_spaces(line), (*word).to_owned()));
+                    return Some(MatchedHeading {
+                        level: 1,
+                        label: collapse_spaces(line),
+                        key: (*word).to_owned(),
+                        has_inline_title: tail_has_inline_title(rest),
+                        ambiguous_chinese: false,
+                    });
                 }
             }
         }
@@ -3534,11 +3646,18 @@ fn match_heading_line(line: &str) -> Option<(u8, String, String)> {
 
     let after_num_ws = after_kind.trim_start();
     let numeral = parse_english_heading_number(after_num_ws)?;
+    let after_numeral = &after_num_ws[numeral.len()..];
     let num_key = heading_numeral_value(numeral)
         .map(|v| v.to_string())
         .unwrap_or_else(|| heading_key(numeral));
     let key = format!("{kind} {num_key}");
-    Some((level, collapse_spaces(line), key))
+    Some(MatchedHeading {
+        level,
+        label: collapse_spaces(line),
+        key,
+        has_inline_title: tail_has_inline_title(after_numeral),
+        ambiguous_chinese: false,
+    })
 }
 
 fn matches_chinese_after_named(tail: &str) -> bool {
@@ -5383,10 +5502,10 @@ mod tests {
         assert!(!info.headings[0].joined);
 
         // Direct key equivalence across space, hyphen, and digit spellings.
-        let k_space = match_heading_line("Chapter Twenty One").unwrap().2;
-        let k_hyphen = match_heading_line("Chapter Twenty-One").unwrap().2;
-        let k_digit = match_heading_line("Chapter 21").unwrap().2;
-        let k_next = match_heading_line("Chapter Twenty Two").unwrap().2;
+        let k_space = match_heading_line("Chapter Twenty One").unwrap().key;
+        let k_hyphen = match_heading_line("Chapter Twenty-One").unwrap().key;
+        let k_digit = match_heading_line("Chapter 21").unwrap().key;
+        let k_next = match_heading_line("Chapter Twenty Two").unwrap().key;
         assert_eq!(k_space, "chapter 21");
         assert_eq!(k_hyphen, "chapter 21");
         assert_eq!(k_digit, "chapter 21");
@@ -5641,5 +5760,236 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(pure_info.headings.is_empty());
+    }
+
+    #[test]
+    fn heading_scanner_preserves_chinese_chapter_before_chapter_prefixed_prose_and_filters_pure_toc()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = TextWindowSessionRegistry::new();
+        let decoders = DecoderRegistry::default();
+        let never = AtomicBool::new(false);
+
+        // 1. Trigger case: `第一章风起` immediately followed by prose starting with `第二章`
+        // must keep row 0 (`第一章风起`, `joined: false`) instead of wiping the outline.
+        let trigger_path = dir.path().join("chinese_prose_after_chapter.txt");
+        let trigger_body =
+            "第一章风起\n第二章讲的是渡海\n随后是普通的正文段落，叙述风暴前的准备。\n";
+        std::fs::write(&trigger_path, trigger_body.as_bytes()).unwrap();
+        let trigger_info = registry
+            .open_session(&trigger_path, None, &decoders, 10, &never)
+            .unwrap()
+            .unwrap();
+        let trigger_summary: Vec<(u64, u64, &str, bool)> = trigger_info
+            .headings
+            .iter()
+            .map(|h| (h.row, h.start_byte, h.label.as_str(), h.joined))
+            .collect();
+        assert_eq!(trigger_summary, vec![(0, 0, "第一章风起", false)]);
+
+        // 2. Both `第一章风起` and `第二章归来` followed by prose stay distinct chapters.
+        let normal_path = dir.path().join("chinese_chapters_with_prose.txt");
+        let ch1 = "第一章风起\n天色渐暗，城门将闭。\n";
+        let ch2_offset = ch1.len() as u64;
+        let normal_body = format!("{ch1}第二章归来\n远方的钟声响起。\n");
+        std::fs::write(&normal_path, normal_body.as_bytes()).unwrap();
+        let normal_info = registry
+            .open_session(&normal_path, None, &decoders, 10, &never)
+            .unwrap()
+            .unwrap();
+        let normal_summary: Vec<(u64, u64, &str, bool)> = normal_info
+            .headings
+            .iter()
+            .map(|h| (h.row, h.start_byte, h.label.as_str(), h.joined))
+            .collect();
+        assert_eq!(
+            normal_summary,
+            vec![
+                (0, 0, "第一章风起", false),
+                (2, ch2_offset, "第二章归来", false),
+            ]
+        );
+
+        // 3. A pure 3+ entry separator-less Chinese TOC is still filtered out completely.
+        let pure_toc_path = dir.path().join("chinese_no_sep_pure_toc.txt");
+        let pure_toc_body = "第一章风起\n第二章归来\n第三章渡海\n\n献给所有在风暴中前行的人。\n";
+        std::fs::write(&pure_toc_path, pure_toc_body.as_bytes()).unwrap();
+        let pure_toc_info = registry
+            .open_session(&pure_toc_path, None, &decoders, 10, &never)
+            .unwrap()
+            .unwrap();
+        assert!(pure_toc_info.headings.is_empty());
+
+        // 4. A separator-less Chinese TOC directly followed by repeated body `第一章风起` keeps only body row 3.
+        let toc_into_body_path = dir.path().join("chinese_no_sep_toc_into_body.txt");
+        let prefix = "第一章风起\n第二章归来\n第三章渡海\n";
+        let body_offset = prefix.len() as u64;
+        let toc_into_body = format!("{prefix}第一章风起\n正文从这里开始。\n");
+        std::fs::write(&toc_into_body_path, toc_into_body.as_bytes()).unwrap();
+        let toc_into_body_info = registry
+            .open_session(&toc_into_body_path, None, &decoders, 10, &never)
+            .unwrap()
+            .unwrap();
+        let toc_body_summary: Vec<(u64, u64, &str, bool)> = toc_into_body_info
+            .headings
+            .iter()
+            .map(|h| (h.row, h.start_byte, h.label.as_str(), h.joined))
+            .collect();
+        assert_eq!(
+            toc_body_summary,
+            vec![(3, body_offset, "第一章风起", false)]
+        );
+    }
+
+    #[test]
+    fn heading_scanner_uses_parsed_numeral_boundary_for_subtitle_absorption() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = TextWindowSessionRegistry::new();
+        let decoders = DecoderRegistry::default();
+        let never = AtomicBool::new(false);
+
+        let path = dir.path().join("subtitle_boundaries.txt");
+        let body = concat!(
+            // Abbreviation with dot (`CHAP.`): dot is NOT an inline title separator.
+            "CHAP. I\n",
+            "THE STORM\n",
+            "Rain beat against the lighthouse glass.\n",
+            "\n",
+            "CHAP. IV.\n",
+            "\n",
+            "THE HARBOR\n",
+            "\n",
+            "Morning fog rolled across the quay.\n",
+            "\n",
+            // Hyphenated compound numeral (`TWENTY-ONE`): hyphen is NOT an inline title separator.
+            "CHAPTER TWENTY-ONE\n",
+            "THE CROSSING\n",
+            "They weighed anchor before sunrise.\n",
+            "\n",
+            "CHAPTER TWENTY-TWO\n",
+            "\n",
+            "THE RETURN\n",
+            "\n",
+            "The bell tower appeared through the mist.\n",
+            "\n",
+            // Headings that ALREADY carry an inline title absorb the all-caps line without overwriting.
+            "Chapter 1. Loomings\n",
+            "CALL ME ISHMAEL\n",
+            "Some years ago—never mind how long precisely.\n",
+            "\n",
+            "Chapter Twenty-One: Loomings\n",
+            "\n",
+            "THE SECOND WATCH\n",
+            "\n",
+            "The deck was slick with salt spray.\n",
+            "\n",
+            "Chapter 3 The Storm\n",
+            "AFTER THE GALE\n",
+            "By noon the sky cleared.\n",
+        );
+        std::fs::write(&path, body.as_bytes()).unwrap();
+        let info = registry
+            .open_session(&path, None, &decoders, 10, &never)
+            .unwrap()
+            .unwrap();
+        let summary: Vec<(&str, bool)> = info
+            .headings
+            .iter()
+            .map(|h| (h.label.as_str(), h.joined))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("CHAP. I: THE STORM", false),
+                ("CHAP. IV.: THE HARBOR", false),
+                ("CHAPTER TWENTY-ONE: THE CROSSING", false),
+                ("CHAPTER TWENTY-TWO: THE RETURN", false),
+                ("Chapter 1. Loomings", false),
+                ("Chapter Twenty-One: Loomings", false),
+                ("Chapter 3 The Storm", false),
+            ]
+        );
+    }
+
+    #[test]
+    fn open_session_returns_stream_cancelled_and_registers_nothing_when_cancelled_during_toc_overflow_rescan()
+     {
+        use std::sync::atomic::AtomicUsize;
+
+        use crate::fs_reader::{
+            StreamDecoder, TextDecoderService, UTF8_LABEL, Utf8LossyDecoderService,
+            Utf8OnlyDetector,
+        };
+
+        struct CancelOnSecondStreamDecoder {
+            cancel_flag: Arc<AtomicBool>,
+            stream_calls: AtomicUsize,
+        }
+
+        impl TextDecoderService for CancelOnSecondStreamDecoder {
+            fn label(&self) -> &'static str {
+                UTF8_LABEL
+            }
+
+            fn accepts(&self, label: &str) -> bool {
+                Utf8LossyDecoderService.accepts(label)
+            }
+
+            fn new_stream(&self) -> Box<dyn StreamDecoder> {
+                if self.stream_calls.fetch_add(1, Ordering::AcqRel) == 1 {
+                    self.cancel_flag.store(true, Ordering::Release);
+                }
+                Utf8LossyDecoderService.new_stream()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut crlf_toc = String::with_capacity((MAX_TOC_KEYS + 2) * 18);
+        for i in 1..=(MAX_TOC_KEYS + 1) {
+            crlf_toc.push_str(&format!("第{i}章\r\n"));
+        }
+        let repeated = format!("第{}章", MAX_TOC_KEYS + 1);
+
+        // 1. Mid-file overflow rescan cancellation (body heading followed by prose).
+        let mid_path = dir.path().join("toc_overflow_cancel_mid.txt");
+        let mid_content = format!("{crlf_toc}{repeated}\r\n正文段落触发目录结算。\r\n");
+        std::fs::write(&mid_path, mid_content.as_bytes()).unwrap();
+
+        let mid_cancel = Arc::new(AtomicBool::new(false));
+        let mid_decoders = DecoderRegistry::new(
+            vec![Box::new(CancelOnSecondStreamDecoder {
+                cancel_flag: Arc::clone(&mid_cancel),
+                stream_calls: AtomicUsize::new(0),
+            })],
+            Box::new(Utf8OnlyDetector),
+        );
+        let mid_registry = TextWindowSessionRegistry::new();
+        let mid_result = mid_registry.open_session(&mid_path, None, &mid_decoders, 10, &mid_cancel);
+        assert!(
+            matches!(mid_result, Err(CoreError::StreamCancelled)),
+            "mid-file overflow rescan cancellation must return StreamCancelled, got {mid_result:?}"
+        );
+        assert_eq!(mid_registry.active_count(), 0);
+
+        // 2. EOF overflow rescan cancellation (repeated body heading is the final line at EOF).
+        let eof_path = dir.path().join("toc_overflow_cancel_eof.txt");
+        let eof_content = format!("{crlf_toc}{repeated}");
+        std::fs::write(&eof_path, eof_content.as_bytes()).unwrap();
+
+        let eof_cancel = Arc::new(AtomicBool::new(false));
+        let eof_decoders = DecoderRegistry::new(
+            vec![Box::new(CancelOnSecondStreamDecoder {
+                cancel_flag: Arc::clone(&eof_cancel),
+                stream_calls: AtomicUsize::new(0),
+            })],
+            Box::new(Utf8OnlyDetector),
+        );
+        let eof_registry = TextWindowSessionRegistry::new();
+        let eof_result = eof_registry.open_session(&eof_path, None, &eof_decoders, 10, &eof_cancel);
+        assert!(
+            matches!(eof_result, Err(CoreError::StreamCancelled)),
+            "EOF overflow rescan cancellation must return StreamCancelled, got {eof_result:?}"
+        );
+        assert_eq!(eof_registry.active_count(), 0);
     }
 }
