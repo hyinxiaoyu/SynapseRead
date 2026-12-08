@@ -2775,12 +2775,14 @@ struct HeadingScanner {
     pending_tail: Vec<HeadingCandidate>,
     has_toc_prefix: bool,
     run_count: usize,
+    rank_counts: [usize; 3],
     run_has_ambiguous: bool,
     run_has_prose_like: bool,
     run_has_toc_header: bool,
     saw_toc_header: bool,
     current_chapter_key: Option<String>,
     first_evicted_prefix: Vec<HeadingCandidate>,
+    single_chapter_extra_sections: Vec<HeadingCandidate>,
     listed_ranks: u8,
     listed_keys: std::collections::HashSet<String>,
     toc_keys_saturated: bool,
@@ -2798,12 +2800,14 @@ impl Default for HeadingScanner {
             pending_tail: Vec::new(),
             has_toc_prefix: false,
             run_count: 0,
+            rank_counts: [0, 0, 0],
             run_has_ambiguous: false,
             run_has_prose_like: false,
             run_has_toc_header: false,
             saw_toc_header: false,
             current_chapter_key: None,
             first_evicted_prefix: Vec::new(),
+            single_chapter_extra_sections: Vec::new(),
             listed_ranks: 0,
             listed_keys: std::collections::HashSet::new(),
             toc_keys_saturated: false,
@@ -2885,6 +2889,14 @@ impl HeadingScanner {
             return Ok(());
         }
 
+        // Recognize explicit TOC headers (`CONTENTS`, `Contents`, `目录`, `TABLE OF CONTENTS`)
+        // before the all-caps heading branch so uppercase `CONTENTS` is never promoted to a chapter.
+        if is_toc_header_line(trimmed) {
+            self.flush_run_with_context(overflow_ctx, was_blank)?;
+            self.saw_toc_header = true;
+            return Ok(());
+        }
+
         if let Some(matched) = match_heading_line(trimmed) {
             self.push_candidate(HeadingCandidate {
                 row,
@@ -2943,7 +2955,7 @@ impl HeadingScanner {
         }
 
         self.flush_run_with_context(overflow_ctx, was_blank)?;
-        self.saw_toc_header = is_toc_header_line(trimmed);
+        self.saw_toc_header = false;
         Ok(())
     }
 
@@ -3001,22 +3013,38 @@ impl HeadingScanner {
         }
 
         self.run_count += 1;
+        let rank_idx = usize::from(candidate.rank.min(2));
+        self.rank_counts[rank_idx] += 1;
         self.run_has_ambiguous |= candidate.ambiguous_chinese;
         self.run_has_prose_like |= candidate.prose_like_chinese;
 
-        // `pending_tail` keeps strictly ascending structural ranks (`0 < 1 < 2`).
-        // Any candidate with `rank <= last.rank` ends the prior nested opening and
-        // marks a repeated-rank run (candidate TOC).
-        if let Some(evict_end) = self
+        // Only treat a run as a candidate TOC when a rank actually repeats (or we are
+        // already inside a repeated-rank TOC run and return to a coarser/equal rank).
+        // A non-repeating rank decrease like `序章` (rank 1) -> `第一卷 风起` (rank 0)
+        // stays intact without triggering TOC eviction.
+        let same_rank_in_tail = self
             .pending_tail
             .iter()
-            .rposition(|item| item.rank >= candidate.rank)
-        {
+            .any(|item| item.rank == candidate.rank);
+        let evict_end = if same_rank_in_tail || self.has_toc_prefix {
+            self.pending_tail
+                .iter()
+                .rposition(|item| item.rank >= candidate.rank)
+        } else {
+            None
+        };
+        if let Some(evict_end) = evict_end {
             let was_toc = self.has_toc_prefix;
             self.has_toc_prefix = true;
             for evicted in self.pending_tail.drain(..=evict_end) {
                 if !was_toc {
                     self.first_evicted_prefix.push(evicted.clone());
+                } else if self.rank_counts[0] <= 1
+                    && self.rank_counts[1] == 1
+                    && evicted.rank == 2
+                    && self.single_chapter_extra_sections.len() < 8
+                {
+                    self.single_chapter_extra_sections.push(evicted.clone());
                 }
                 self.listed_ranks |= 1_u8 << evicted.rank;
                 if self.listed_keys.contains(evicted.key.as_str()) {
@@ -3039,11 +3067,12 @@ impl HeadingScanner {
 
     /// Prose settles the buffered heading run, matching `headings.ts`'s `prose()`.
     ///
-    /// A run with strictly ascending structural ranks (`Part One` -> `Chapter 1`,
+    /// A run with no repeated structural rank (`Part One` -> `Chapter 1`, `序章` -> `第一卷`,
     /// `第一章` -> `第一节`) stays whole with subsequent entries marked `joined: true`.
     /// A run that repeats a rank is a table of contents; at most its tail heading the
     /// text that follows survives. Runs containing separator-less Chinese candidates
-    /// require independent TOC evidence before dropping the opening chapter entry.
+    /// or only repeated sections under a single chapter require independent TOC evidence
+    /// before dropping the opening chapter entry.
     fn flush_run_with_context(
         &mut self,
         overflow_ctx: Option<&TocOverflowContext<'_>>,
@@ -3052,11 +3081,13 @@ impl HeadingScanner {
         if self.pending_tail.is_empty() {
             self.has_toc_prefix = false;
             self.run_count = 0;
+            self.rank_counts = [0, 0, 0];
             self.run_has_ambiguous = false;
             self.run_has_prose_like = false;
             self.run_has_toc_header = false;
             self.current_chapter_key = None;
             self.first_evicted_prefix.clear();
+            self.single_chapter_extra_sections.clear();
             self.listed_ranks = 0;
             self.listed_keys.clear();
             self.toc_keys_saturated = false;
@@ -3068,17 +3099,70 @@ impl HeadingScanner {
         let tail = std::mem::take(&mut self.pending_tail);
         let has_toc = std::mem::replace(&mut self.has_toc_prefix, false);
         let run_count = std::mem::take(&mut self.run_count);
+        let rank_counts = std::mem::take(&mut self.rank_counts);
         let run_has_ambiguous = std::mem::replace(&mut self.run_has_ambiguous, false);
         let run_has_prose_like = std::mem::replace(&mut self.run_has_prose_like, false);
         let run_has_toc_header = std::mem::replace(&mut self.run_has_toc_header, false);
         self.current_chapter_key = None;
         let first_evicted_prefix = std::mem::take(&mut self.first_evicted_prefix);
+        let single_chapter_extra_sections = std::mem::take(&mut self.single_chapter_extra_sections);
         let mut listed_ranks = std::mem::replace(&mut self.listed_ranks, 0);
         let mut listed_keys = std::mem::take(&mut self.listed_keys);
         let saturated = std::mem::replace(&mut self.toc_keys_saturated, false);
         let overflow_start = self.toc_overflow_start_byte.take();
         let overflow_end = std::mem::replace(&mut self.toc_overflow_end_byte, 0);
         let overflow_initial_chapter = self.toc_overflow_initial_chapter_key.take();
+
+        // Repeated sections (`第一节`, `第二节`, ...) under a single chapter heading with no
+        // explicit TOC header and no repeated chapter/part do not justify dropping the chapter.
+        if has_toc
+            && !run_has_toc_header
+            && !saturated
+            && rank_counts[0] <= 1
+            && rank_counts[1] == 1
+            && rank_counts[2] >= 2
+        {
+            let tail_repeats_section = tail
+                .iter()
+                .any(|cand| listed_keys.contains(cand.key.as_str()));
+            let mut emitted = 0_usize;
+            for mut item in first_evicted_prefix {
+                if (tail_repeats_section && item.rank == 2) || item.prose_like_chinese {
+                    continue;
+                }
+                if self.headings.len() >= MAX_HEADINGS {
+                    break;
+                }
+                item.joined = emitted > 0;
+                self.headings.push(item);
+                emitted += 1;
+            }
+            if !tail_repeats_section {
+                for mut item in single_chapter_extra_sections {
+                    if item.prose_like_chinese {
+                        continue;
+                    }
+                    if self.headings.len() >= MAX_HEADINGS {
+                        break;
+                    }
+                    item.joined = emitted > 0;
+                    self.headings.push(item);
+                    emitted += 1;
+                }
+            }
+            for mut item in tail {
+                if item.prose_like_chinese {
+                    continue;
+                }
+                if self.headings.len() >= MAX_HEADINGS {
+                    break;
+                }
+                item.joined = emitted > 0;
+                self.headings.push(item);
+                emitted += 1;
+            }
+            return Ok(());
+        }
 
         if has_toc && run_has_ambiguous {
             // Separator-less Chinese prose starting with chapter numbers (`第一章讲的是渡海`,
@@ -3284,7 +3368,7 @@ fn scan_toc_overflow_keys(
         }
         let was_blank = *previous_blank;
         *previous_blank = false;
-        if trimmed.chars().count() > MAX_HEADING_CHARS {
+        if trimmed.chars().count() > MAX_HEADING_CHARS || is_toc_header_line(trimmed) {
             *last_was_untitled_numbered = false;
             *current_chapter_key = None;
             return false;
@@ -6191,6 +6275,173 @@ mod tests {
                 (6, sec1_body_off, "第一节 起航", 1, true),
             ]
         );
+
+        // 4. Single chapter followed by two consecutive sections before prose, then Chapter 2:
+        // both chapters remain navigable at their original rows/bytes, and Chapter 1 keeps both sections.
+        let multi_sec_lines = [
+            "第一章 风起",
+            "第一节 起航",
+            "第二节 靠岸",
+            "江风渐息，船只系缆停泊。",
+            "第二章 归来",
+            "岸上的灯火陆续亮起。",
+        ];
+        let mut multi_sec_body = String::new();
+        let mut multi_sec_offsets = Vec::new();
+        for line in multi_sec_lines {
+            multi_sec_offsets.push(multi_sec_body.len() as u64);
+            multi_sec_body.push_str(line);
+            multi_sec_body.push('\n');
+        }
+        let multi_sec_path = dir.path().join("chapter_two_sections_then_ch2.txt");
+        std::fs::write(&multi_sec_path, multi_sec_body.as_bytes()).unwrap();
+        let multi_sec_info = registry
+            .open_session(&multi_sec_path, None, &decoders, 10, &never)
+            .unwrap()
+            .unwrap();
+        let multi_sec_summary: Vec<(u64, u64, &str, u8, bool)> = multi_sec_info
+            .headings
+            .iter()
+            .map(|h| (h.row, h.start_byte, h.label.as_str(), h.level, h.joined))
+            .collect();
+        assert_eq!(
+            multi_sec_summary,
+            vec![
+                (0, multi_sec_offsets[0], "第一章 风起", 1, false),
+                (1, multi_sec_offsets[1], "第一节 起航", 1, true),
+                (2, multi_sec_offsets[2], "第二节 靠岸", 1, true),
+                (4, multi_sec_offsets[4], "第二章 归来", 1, false),
+            ]
+        );
+
+        // 5. Pure TOC with multiple sections per chapter (and pure section-only TOC) are still filtered.
+        for (name, content) in [
+            (
+                "multi_chapter_multi_section_toc.txt",
+                "第一章 风起\n第一节 起航\n第二节 渡海\n第二章 归来\n第一节 靠岸\n第二节 归途\n\n献给读者。\n",
+            ),
+            (
+                "section_only_pure_toc.txt",
+                "第一节 起航\n第二节 渡海\n第三节 靠岸\n\n献给读者。\n",
+            ),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, content.as_bytes()).unwrap();
+            let info = registry
+                .open_session(&path, None, &decoders, 10, &never)
+                .unwrap()
+                .unwrap();
+            assert!(info.headings.is_empty(), "case {name}");
+        }
+    }
+
+    #[test]
+    fn heading_scanner_preserves_prologue_then_part_and_volume_chapter_section_openings() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = TextWindowSessionRegistry::new();
+        let decoders = DecoderRegistry::default();
+        let never = AtomicBool::new(false);
+
+        // 1. `序章` followed directly by `第一卷 风起` then prose: non-repeating rank decrease keeps row 0.
+        let prologue_line = "序章\n";
+        let vol_offset = prologue_line.len() as u64;
+        let prologue_body = format!("{prologue_line}第一卷 风起\n风暴在黎明前抵达港口。\n");
+        let prologue_path = dir.path().join("prologue_then_volume.txt");
+        std::fs::write(&prologue_path, prologue_body.as_bytes()).unwrap();
+        let prologue_info = registry
+            .open_session(&prologue_path, None, &decoders, 10, &never)
+            .unwrap()
+            .unwrap();
+        let prologue_summary: Vec<(u64, u64, &str, u8, bool)> = prologue_info
+            .headings
+            .iter()
+            .map(|h| (h.row, h.start_byte, h.label.as_str(), h.level, h.joined))
+            .collect();
+        assert_eq!(
+            prologue_summary,
+            vec![
+                (0, 0, "序章", 1, false),
+                (1, vol_offset, "第一卷 风起", 0, true),
+            ]
+        );
+
+        // 2. `第一卷` -> `第一章` -> `第一节` -> prose keeps all three nested opening headings.
+        let nested_lines = [
+            "第一卷 潜龙",
+            "第一章 初见",
+            "第一节 起航",
+            "清晨的雾气笼罩着码头。",
+        ];
+        let mut nested_body = String::new();
+        let mut nested_offsets = Vec::new();
+        for line in nested_lines {
+            nested_offsets.push(nested_body.len() as u64);
+            nested_body.push_str(line);
+            nested_body.push('\n');
+        }
+        let nested_path = dir.path().join("volume_chapter_section.txt");
+        std::fs::write(&nested_path, nested_body.as_bytes()).unwrap();
+        let nested_info = registry
+            .open_session(&nested_path, None, &decoders, 10, &never)
+            .unwrap()
+            .unwrap();
+        let nested_summary: Vec<(u64, u64, &str, u8, bool)> = nested_info
+            .headings
+            .iter()
+            .map(|h| (h.row, h.start_byte, h.label.as_str(), h.level, h.joined))
+            .collect();
+        assert_eq!(
+            nested_summary,
+            vec![
+                (0, nested_offsets[0], "第一卷 潜龙", 0, false),
+                (1, nested_offsets[1], "第一章 初见", 1, true),
+                (2, nested_offsets[2], "第一节 起航", 1, true),
+            ]
+        );
+
+        // 3. Same-rank pure TOC (`第一卷` / `第二卷` / `第三卷`) is still filtered out.
+        let vol_toc_path = dir.path().join("volume_same_rank_toc.txt");
+        std::fs::write(
+            &vol_toc_path,
+            "第一卷 潜龙\n第二卷 风起\n第三卷 归来\n\n献给所有同行者。\n".as_bytes(),
+        )
+        .unwrap();
+        let vol_toc_info = registry
+            .open_session(&vol_toc_path, None, &decoders, 10, &never)
+            .unwrap()
+            .unwrap();
+        assert!(vol_toc_info.headings.is_empty());
+    }
+
+    #[test]
+    fn heading_scanner_recognizes_toc_headers_regardless_of_case_or_blank_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = TextWindowSessionRegistry::new();
+        let decoders = DecoderRegistry::default();
+        let never = AtomicBool::new(false);
+
+        let toc_entries = "Chapter 1. Loomings\nChapter 2. The Carpet-Bag\nChapter 3. The Spouter-Inn\n\nFor my father, who never read past the first page.\n";
+        for (name, header) in [
+            ("contents_title_tight.txt", "Contents\n"),
+            ("contents_title_blank.txt", "Contents\n\n"),
+            ("contents_upper_tight.txt", "CONTENTS\n"),
+            ("contents_upper_blank.txt", "CONTENTS\n\n"),
+            ("table_of_contents_upper_blank.txt", "TABLE OF CONTENTS\n\n"),
+            ("chinese_toc_blank.txt", "目录\n\n"),
+        ] {
+            let path = dir.path().join(name);
+            let content = format!("{header}{toc_entries}");
+            std::fs::write(&path, content.as_bytes()).unwrap();
+            let info = registry
+                .open_session(&path, None, &decoders, 10, &never)
+                .unwrap()
+                .unwrap();
+            assert!(
+                info.headings.is_empty(),
+                "TOC header case {name} must suppress TOC and not promote header, got {:?}",
+                info.headings
+            );
+        }
     }
 
     #[test]
