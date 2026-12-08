@@ -147,6 +147,12 @@ vi.mock('./pdfEngine', () => ({
         ? {
             getPageSearchText: async (pageIndex: number): Promise<PdfPageText> => {
               engineState.pageSearchTextCalls += 1;
+              const rawOverride = engineState.overridePageText.get(pageIndex);
+              if (rawOverride) return rawOverride;
+              const overridden = engineState.overrideRuns.get(pageIndex);
+              if (overridden) {
+                return { pageIndex, hasGlyphGeometry: false, runs: overridden };
+              }
               return {
                 pageIndex,
                 hasGlyphGeometry: false,
@@ -171,10 +177,14 @@ vi.mock('./pdfEngine', () => ({
       renderPage: done,
       renderTextLayer(pageIndex: number, container: HTMLElement) {
         container.replaceChildren();
-        for (const line of [
-          `First line of page ${pageIndex}`,
-          `Second line of page ${pageIndex}`,
-        ]) {
+        const rawOverride = engineState.overridePageText.get(pageIndex);
+        const overridden = engineState.overrideRuns.get(pageIndex);
+        const lines = rawOverride
+          ? rawOverride.runs.map((run) => run.text)
+          : overridden
+            ? overridden.map((run) => run.text)
+            : [`First line of page ${pageIndex}`, `Second line of page ${pageIndex}`];
+        for (const line of lines) {
           const span = document.createElement('span');
           span.textContent = line;
           container.append(span, document.createElement('br'));
@@ -4682,5 +4692,207 @@ describe('PdfViewer', () => {
     expect(pane.scrollLeft).toBeGreaterThan(500);
 
     viewer.unmount();
+  });
+
+  it('places embedded annotation triggers above .textLayer and renders StrikeOut as a centered strikethrough (#228)', async () => {
+    engineState.pageAnnotations.set(0, {
+      links: [],
+      embeddedAnnotations: [
+        {
+          id: 'embed-highlight',
+          subtype: 'Highlight',
+          rects: [{ x: 0.15, y: 0.2, width: 0.4, height: 0.03 }],
+          contents: 'Embedded highlight review note',
+          author: 'Reviewer',
+          color: 'rgba(255, 217, 51, 0.38)',
+        },
+        {
+          id: 'embed-text',
+          subtype: 'Text',
+          rects: [{ x: 0.72, y: 0.35, width: 0.04, height: 0.04 }],
+          contents: 'Sticky note comment',
+          author: 'Editor',
+          color: '#fde047',
+        },
+        {
+          id: 'embed-strikeout',
+          subtype: 'StrikeOut',
+          rects: [{ x: 0.15, y: 0.45, width: 0.35, height: 0.03 }],
+          contents: 'Remove this sentence',
+          author: 'Copyeditor',
+          color: '#e11d48',
+        },
+      ],
+      unsupportedSubtypes: [],
+    });
+
+    const { store, documentId } = await setup();
+    render(<Harness store={store} documentId={documentId} />);
+    const page0 = await pageElement(0);
+    const textLayer = within(page0).getByTestId('pdf-text-layer');
+
+    const triggers = await within(page0).findAllByTestId('pdf-embedded-annotation-trigger');
+    expect(triggers).toHaveLength(3);
+
+    // Every trigger is rendered AFTER .textLayer in DOM order and elevated with z-10.
+    for (const trigger of triggers) {
+      expect(
+        Boolean(textLayer.compareDocumentPosition(trigger) & Node.DOCUMENT_POSITION_FOLLOWING),
+      ).toBe(true);
+      expect(trigger.className).toContain('z-10');
+    }
+
+    // Visual overlays stay pointer-events-none so underlying text remains selectable.
+    const visuals = within(page0).getAllByTestId('pdf-embedded-annotation');
+    for (const visual of visuals) {
+      expect(visual.className).toContain('pointer-events-none');
+    }
+
+    // StrikeOut renders a centered horizontal line (no border-b-2 underline) and rotates vertically at 90°.
+    const strikeVisual = visuals.find(
+      (el) => el.getAttribute('data-annotation-subtype') === 'StrikeOut',
+    );
+    expect(strikeVisual).toBeDefined();
+    expect(strikeVisual?.className).not.toContain('border-b-2');
+    const strikeLine = within(strikeVisual!).getByTestId('pdf-embedded-strikeout-line');
+    expect(strikeLine.className).toContain('top-1/2');
+    expect(strikeLine.className).not.toContain('border-b-2');
+
+    // Hovering the Highlight trigger reveals author and comment text.
+    const highlightTrigger = triggers.find(
+      (el) => el.getAttribute('data-annotation-subtype') === 'Highlight',
+    )!;
+    expect(highlightTrigger).toHaveAttribute('title', 'Reviewer: Embedded highlight review note');
+    fireEvent.mouseEnter(highlightTrigger);
+    const popover = await screen.findByTestId('pdf-embedded-annotation-popover');
+    expect(popover).toHaveAttribute('data-pinned', 'false');
+    expect(within(popover).getByTestId('pdf-embedded-annotation-author')).toHaveTextContent(
+      'Reviewer',
+    );
+    expect(
+      within(popover).getByTestId('pdf-embedded-annotation-popover-contents'),
+    ).toHaveTextContent('Embedded highlight review note');
+
+    // Clicking the Text sticky-note trigger pins the popover; Escape dismisses it.
+    const textTrigger = triggers.find(
+      (el) => el.getAttribute('data-annotation-subtype') === 'Text',
+    )!;
+    fireEvent.click(textTrigger);
+    const pinnedPopover = await screen.findByTestId('pdf-embedded-annotation-popover');
+    expect(pinnedPopover).toHaveAttribute('data-pinned', 'true');
+    expect(within(pinnedPopover).getByTestId('pdf-embedded-annotation-author')).toHaveTextContent(
+      'Editor',
+    );
+    expect(
+      within(pinnedPopover).getByTestId('pdf-embedded-annotation-popover-contents'),
+    ).toHaveTextContent('Sticky note comment');
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByTestId('pdf-embedded-annotation-popover')).toBeNull());
+
+    // Selecting text underneath the embedded highlight still works cleanly.
+    const node = textNode(page0, 0);
+    select([node, 0], [node, 10]);
+    expect(await screen.findByRole('button', { name: 'Yellow highlight' })).toBeInTheDocument();
+
+    // Rotating 90° turns the StrikeOut line vertical through the horizontal midpoint.
+    fireEvent.click(screen.getByTestId('pdf-rotate-button'));
+    expect(screen.getByTestId('pdf-viewer')).toHaveAttribute('data-rotation', '90');
+    const rotatedStrikeLine = within(page0).getByTestId('pdf-embedded-strikeout-line');
+    expect(rotatedStrikeLine.className).toContain('left-1/2');
+  });
+
+  it('announces image-only PDFs with a Capture Area action and reports no searchable text in Find (#216)', async () => {
+    engineState.pageCount = 3;
+    engineState.useFastSearchText = true;
+    for (let index = 0; index < 3; index += 1) {
+      engineState.overrideRuns.set(index, []);
+    }
+
+    const { store, documentId } = await setup();
+    render(<Harness store={store} documentId={documentId} />);
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-page-index="0"] [data-testid="pdf-text-layer"]'),
+      ).not.toBeNull(),
+    );
+
+    // One-time notice is announced via role="status" and offers Capture Area.
+    const notice = await screen.findByTestId('pdf-no-text-notice');
+    expect(notice).toHaveAttribute('data-tone', 'warning');
+    expect(within(notice).getByRole('status')).toHaveTextContent(
+      /This PDF has no selectable text\. It may be scanned\. Use Capture Area/,
+    );
+
+    // Find in an image-only PDF reports no searchable text instead of "No matches".
+    fireEvent.keyDown(window, { key: 'f', metaKey: true });
+    const searchInput = await screen.findByTestId('search-input');
+    fireEvent.change(searchInput, { target: { value: 'quick' } });
+    await waitFor(() =>
+      expect(screen.getByTestId('search-status')).toHaveTextContent(
+        'No searchable text in this PDF',
+      ),
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Show search results' }));
+    expect(await screen.findByTestId('search-results-no-text')).toHaveTextContent(
+      /No searchable text in this PDF.*Capture Area/,
+    );
+
+    // Clicking the notice's Capture Area button enters capture mode and dismisses the notice.
+    fireEvent.click(within(notice).getByRole('button', { name: 'Capture Area' }));
+    await waitFor(() => expect(screen.queryByTestId('pdf-no-text-notice')).toBeNull());
+    expect(await screen.findAllByTestId('pdf-capture-surface')).not.toHaveLength(0);
+  });
+
+  it('skips the no-text notice on mixed PDFs and mentions pages without text in Find (#216)', async () => {
+    engineState.pageCount = 4;
+    engineState.useFastSearchText = true;
+    // Pages 0 and 2 are image-only; pages 1 and 3 contain text.
+    engineState.overrideRuns.set(0, []);
+    engineState.overrideRuns.set(1, [
+      {
+        text: 'Chapter One has searchable words',
+        rect: { x: 0.1, y: 0.2, width: 0.5, height: 0.03 },
+      },
+    ]);
+    engineState.overrideRuns.set(2, []);
+    engineState.overrideRuns.set(3, [
+      { text: 'Appendix notes on page four', rect: { x: 0.1, y: 0.2, width: 0.5, height: 0.03 } },
+    ]);
+
+    const { store, documentId } = await setup();
+    render(<Harness store={store} documentId={documentId} />);
+    await pageElement(1);
+
+    // Give the sample probe a chance to settle; page 1 has text so no scanned-PDF notice appears.
+    await waitFor(() => expect(engineState.pageSearchTextCalls).toBeGreaterThanOrEqual(0));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.queryByTestId('pdf-no-text-notice')).toBeNull();
+
+    // Searching for a missing term mentions the 2 pages without text.
+    fireEvent.keyDown(window, { key: 'f', metaKey: true });
+    const searchInput = await screen.findByTestId('search-input');
+    fireEvent.change(searchInput, { target: { value: 'missing-word' } });
+    await waitFor(() =>
+      expect(screen.getByTestId('search-status')).toHaveTextContent(
+        'No matches · 2 pages have no text',
+      ),
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Show search results' }));
+    expect(await screen.findByTestId('search-results-partial-no-text')).toHaveTextContent(
+      /2 pages have no text/,
+    );
+
+    // Searching for an existing term still finds it AND mentions the 2 unsearchable pages.
+    fireEvent.change(searchInput, { target: { value: 'searchable' } });
+    await waitFor(() =>
+      expect(screen.getByTestId('search-status')).toHaveTextContent(
+        '1 of 1 · 2 pages have no text',
+      ),
+    );
+    expect(screen.getByTestId('search-results-partial-no-text')).toHaveTextContent(
+      '2 pages have no text and could not be searched.',
+    );
   });
 });
