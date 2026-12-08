@@ -2761,11 +2761,11 @@ struct TocOverflowContext<'a> {
 /// `第一章` -> `第一节`) stay joined, and repeated-rank front-matter TOC blocks are
 /// suppressed.
 ///
-/// Internally headings have three structural ranks (`0` = part/volume, `1` = chapter,
-/// `2` = section `节`/`節`), so `pending_tail` holds strictly ascending ranks (at most
-/// 3 entries) regardless of TOC length. Evicted TOC entries are tracked in
-/// `listed_ranks` and a bounded `listed_keys` set so long TOC blocks never hit
-/// `MAX_HEADINGS` before filtering or grow memory without bound. If `listed_keys`
+/// Internally headings have four structural ranks (`0` = named front/back-matter like
+/// `序章`/`Prologue`, `1` = part/volume, `2` = numbered chapter, `3` = section `节`/`節`),
+/// so `pending_tail` holds at most 4 entries regardless of TOC length. Evicted TOC entries
+/// are tracked in `listed_ranks` and a bounded `listed_keys` set so long TOC blocks never
+/// hit `MAX_HEADINGS` before filtering or grow memory without bound. If `listed_keys`
 /// saturates, the byte range of unrecorded evicted TOC entries is remembered and
 /// streamed once on settlement for at most the tail candidates, keeping deduplication
 /// exact in bounded memory.
@@ -2775,7 +2775,7 @@ struct HeadingScanner {
     pending_tail: Vec<HeadingCandidate>,
     has_toc_prefix: bool,
     run_count: usize,
-    rank_counts: [usize; 3],
+    rank_counts: [usize; 4],
     run_has_ambiguous: bool,
     run_has_prose_like: bool,
     run_has_toc_header: bool,
@@ -2800,7 +2800,7 @@ impl Default for HeadingScanner {
             pending_tail: Vec::new(),
             has_toc_prefix: false,
             run_count: 0,
-            rank_counts: [0, 0, 0],
+            rank_counts: [0, 0, 0, 0],
             run_has_ambiguous: false,
             run_has_prose_like: false,
             run_has_toc_header: false,
@@ -2829,7 +2829,8 @@ struct HeadingCandidate {
     key: String,
     /// Display level emitted to the frontend (`0` = part/volume, `1` = chapter/section).
     level: u8,
-    /// Structural rank used for TOC repetition detection (`0` = part, `1` = chapter, `2` = section).
+    /// Structural rank used for TOC repetition detection:
+    /// `0` = named (`序章`/`Prologue`), `1` = part/volume, `2` = numbered chapter, `3` = section (`节`/`節`).
     rank: u8,
     enclosing_chapter_key: Option<String>,
     numbered: bool,
@@ -2942,7 +2943,7 @@ impl HeadingScanner {
                 label,
                 key,
                 level: 1,
-                rank: 1,
+                rank: 2,
                 enclosing_chapter_key: None,
                 numbered: false,
                 titled: false,
@@ -2997,14 +2998,14 @@ impl HeadingScanner {
             self.run_has_toc_header = self.saw_toc_header;
             self.saw_toc_header = false;
         }
-        // Scope section keys (`rank == 2`, e.g. `第一节`) under their enclosing chapter so
+        // Scope section keys (`rank == 3`, e.g. `第一节`) under their enclosing chapter so
         // `第一章 / 第一节` and `第二章 / 第一节` in a TOC stay distinct while still matching
         // when the body restarts at `第一章 / 第一节`.
         candidate.enclosing_chapter_key = self.current_chapter_key.clone();
         match candidate.rank {
-            0 => self.current_chapter_key = None,
-            1 => self.current_chapter_key = Some(candidate.key.clone()),
-            2 => {
+            1 => self.current_chapter_key = None,
+            0 | 2 => self.current_chapter_key = Some(candidate.key.clone()),
+            3 => {
                 if let Some(chapter_key) = &self.current_chapter_key {
                     candidate.key = format!("{chapter_key} / {}", candidate.key);
                 }
@@ -3013,15 +3014,18 @@ impl HeadingScanner {
         }
 
         self.run_count += 1;
-        let rank_idx = usize::from(candidate.rank.min(2));
+        let rank_idx = usize::from(candidate.rank.min(3));
         self.rank_counts[rank_idx] += 1;
+        if self.rank_counts[0] > 1 || self.rank_counts[1] > 1 || self.rank_counts[2] > 1 {
+            self.single_chapter_extra_sections.clear();
+        }
         self.run_has_ambiguous |= candidate.ambiguous_chinese;
         self.run_has_prose_like |= candidate.prose_like_chinese;
 
         // Only treat a run as a candidate TOC when a rank actually repeats (or we are
         // already inside a repeated-rank TOC run and return to a coarser/equal rank).
-        // A non-repeating rank decrease like `序章` (rank 1) -> `第一卷 风起` (rank 0)
-        // stays intact without triggering TOC eviction.
+        // Distinct opening ranks like `序章` (0) -> `第一卷` (1) -> `第一章` (2) -> `第一节` (3)
+        // stay intact without triggering TOC eviction.
         let same_rank_in_tail = self
             .pending_tail
             .iter()
@@ -3040,9 +3044,13 @@ impl HeadingScanner {
                 if !was_toc {
                     self.first_evicted_prefix.push(evicted.clone());
                 } else if self.rank_counts[0] <= 1
-                    && self.rank_counts[1] == 1
-                    && evicted.rank == 2
-                    && self.single_chapter_extra_sections.len() < 8
+                    && self.rank_counts[1] <= 1
+                    && self.rank_counts[2] == 1
+                    && evicted.rank == 3
+                    && self.headings.len()
+                        + self.first_evicted_prefix.len()
+                        + self.single_chapter_extra_sections.len()
+                        < MAX_HEADINGS
                 {
                     self.single_chapter_extra_sections.push(evicted.clone());
                 }
@@ -3067,7 +3075,7 @@ impl HeadingScanner {
 
     /// Prose settles the buffered heading run, matching `headings.ts`'s `prose()`.
     ///
-    /// A run with no repeated structural rank (`Part One` -> `Chapter 1`, `序章` -> `第一卷`,
+    /// A run with no repeated structural rank (`Part One` -> `Chapter 1`, `序章` -> `第一卷` ->
     /// `第一章` -> `第一节`) stays whole with subsequent entries marked `joined: true`.
     /// A run that repeats a rank is a table of contents; at most its tail heading the
     /// text that follows survives. Runs containing separator-less Chinese candidates
@@ -3081,7 +3089,7 @@ impl HeadingScanner {
         if self.pending_tail.is_empty() {
             self.has_toc_prefix = false;
             self.run_count = 0;
-            self.rank_counts = [0, 0, 0];
+            self.rank_counts = [0, 0, 0, 0];
             self.run_has_ambiguous = false;
             self.run_has_prose_like = false;
             self.run_has_toc_header = false;
@@ -3114,20 +3122,22 @@ impl HeadingScanner {
         let overflow_initial_chapter = self.toc_overflow_initial_chapter_key.take();
 
         // Repeated sections (`第一节`, `第二节`, ...) under a single chapter heading with no
-        // explicit TOC header and no repeated chapter/part do not justify dropping the chapter.
+        // explicit TOC header and no repeated named/part/chapter rank do not justify dropping
+        // the chapter; preserve all sections in order up to `MAX_HEADINGS`.
         if has_toc
             && !run_has_toc_header
             && !saturated
             && rank_counts[0] <= 1
-            && rank_counts[1] == 1
-            && rank_counts[2] >= 2
+            && rank_counts[1] <= 1
+            && rank_counts[2] == 1
+            && rank_counts[3] >= 2
         {
             let tail_repeats_section = tail
                 .iter()
                 .any(|cand| listed_keys.contains(cand.key.as_str()));
             let mut emitted = 0_usize;
             for mut item in first_evicted_prefix {
-                if (tail_repeats_section && item.rank == 2) || item.prose_like_chinese {
+                if (tail_repeats_section && item.rank == 3) || item.prose_like_chinese {
                     continue;
                 }
                 if self.headings.len() >= MAX_HEADINGS {
@@ -3376,9 +3386,9 @@ fn scan_toc_overflow_keys(
         if let Some(mut matched) = match_heading_line(trimmed) {
             *last_was_untitled_numbered = true;
             match matched.rank {
-                0 => *current_chapter_key = None,
-                1 => *current_chapter_key = Some(matched.key.clone()),
-                2 => {
+                1 => *current_chapter_key = None,
+                0 | 2 => *current_chapter_key = Some(matched.key.clone()),
+                3 => {
                     if let Some(chapter_key) = current_chapter_key.as_deref() {
                         matched.key = format!("{chapter_key} / {}", matched.key);
                     }
@@ -3827,9 +3837,9 @@ fn match_heading_line(line: &str) -> Option<MatchedHeading> {
             {
                 let after_marker = &after_num[marker.len_utf8()..];
                 let (level, rank) = match marker {
-                    '卷' | '部' | '篇' | '集' => (0_u8, 0_u8),
-                    '节' | '節' => (1_u8, 2_u8),
-                    _ => (1_u8, 1_u8),
+                    '卷' | '部' | '篇' | '集' => (0_u8, 1_u8),
+                    '节' | '節' => (1_u8, 3_u8),
+                    _ => (1_u8, 2_u8),
                 };
                 let canonical_marker = if marker == '節' { '节' } else { marker };
                 let num_key = heading_numeral_value(numeral)
@@ -3863,7 +3873,7 @@ fn match_heading_line(line: &str) -> Option<MatchedHeading> {
         {
             return Some(MatchedHeading {
                 level: 1,
-                rank: 1,
+                rank: 0,
                 label: collapse_spaces(line),
                 key: heading_key(prefix),
                 has_inline_title: tail_has_inline_title(tail),
@@ -3915,7 +3925,7 @@ fn match_heading_line(line: &str) -> Option<MatchedHeading> {
                     let key = format!("appendix {}", suffix.to_ascii_lowercase());
                     return Some(MatchedHeading {
                         level: 1,
-                        rank: 1,
+                        rank: 0,
                         label: collapse_spaces(line),
                         key,
                         has_inline_title: tail_has_inline_title(tail),
@@ -3926,7 +3936,7 @@ fn match_heading_line(line: &str) -> Option<MatchedHeading> {
                 if matches_after_name(rest) {
                     return Some(MatchedHeading {
                         level: 1,
-                        rank: 1,
+                        rank: 0,
                         label: collapse_spaces(line),
                         key: (*word).to_owned(),
                         has_inline_title: tail_has_inline_title(rest),
@@ -3948,7 +3958,7 @@ fn match_heading_line(line: &str) -> Option<MatchedHeading> {
     let key = format!("{kind} {num_key}");
     Some(MatchedHeading {
         level,
-        rank: level,
+        rank: if level == 0 { 1 } else { 2 },
         label: collapse_spaces(line),
         key,
         has_inline_title: tail_has_inline_title(after_numeral),
@@ -6314,7 +6324,56 @@ mod tests {
             ]
         );
 
-        // 5. Pure TOC with multiple sections per chapter (and pure section-only TOC) are still filtered.
+        // 5. Single chapter with 10, 11, and 12 consecutive sections before prose:
+        // every section stays in exact order with exact row and source byte offset (no 8-section drop).
+        for section_count in [10_usize, 11, 12] {
+            let mut content = String::new();
+            let mut expected: Vec<(u64, u64, String, u8, bool)> = Vec::new();
+            let mut row = 0_u64;
+
+            let ch1 = "第一章 风起";
+            expected.push((row, content.len() as u64, ch1.to_owned(), 1, false));
+            content.push_str(ch1);
+            content.push('\n');
+            row += 1;
+
+            for sec in 1..=section_count {
+                let sec_line = format!("第{sec}节 场景{sec}");
+                expected.push((row, content.len() as u64, sec_line.clone(), 1, true));
+                content.push_str(&sec_line);
+                content.push('\n');
+                row += 1;
+            }
+
+            content.push_str("正文段落一。\n");
+            row += 1;
+
+            let ch2 = "第二章 归来";
+            expected.push((row, content.len() as u64, ch2.to_owned(), 1, false));
+            content.push_str(ch2);
+            content.push('\n');
+            content.push_str("正文段落二。\n");
+
+            let path = dir
+                .path()
+                .join(format!("chapter_{section_count}_sections.txt"));
+            std::fs::write(&path, content.as_bytes()).unwrap();
+            let info = registry
+                .open_session(&path, None, &decoders, 10, &never)
+                .unwrap()
+                .unwrap();
+            let actual: Vec<(u64, u64, String, u8, bool)> = info
+                .headings
+                .iter()
+                .map(|h| (h.row, h.start_byte, h.label.clone(), h.level, h.joined))
+                .collect();
+            assert_eq!(
+                actual, expected,
+                "section_count={section_count} must preserve every section in order"
+            );
+        }
+
+        // 6. Pure TOC with multiple sections per chapter (and pure section-only TOC) are still filtered.
         for (name, content) in [
             (
                 "multi_chapter_multi_section_toc.txt",
@@ -6399,18 +6458,62 @@ mod tests {
             ]
         );
 
-        // 3. Same-rank pure TOC (`第一卷` / `第二卷` / `第三卷`) is still filtered out.
-        let vol_toc_path = dir.path().join("volume_same_rank_toc.txt");
-        std::fs::write(
-            &vol_toc_path,
-            "第一卷 潜龙\n第二卷 风起\n第三卷 归来\n\n献给所有同行者。\n".as_bytes(),
-        )
-        .unwrap();
-        let vol_toc_info = registry
-            .open_session(&vol_toc_path, None, &decoders, 10, &never)
+        // 3. Full 4-level opening (`序章` -> `第一卷 风起` -> `第一章 启程` -> `第一节 起航` -> prose)
+        // preserves all four entries starting at row 0, byte 0, `joined: false`.
+        let four_level_lines = [
+            "序章",
+            "第一卷 风起",
+            "第一章 启程",
+            "第一节 起航",
+            "海面吹来清晨的第一阵风。",
+        ];
+        let mut four_level_body = String::new();
+        let mut four_level_offsets = Vec::new();
+        for line in four_level_lines {
+            four_level_offsets.push(four_level_body.len() as u64);
+            four_level_body.push_str(line);
+            four_level_body.push('\n');
+        }
+        let four_level_path = dir.path().join("prologue_volume_chapter_section.txt");
+        std::fs::write(&four_level_path, four_level_body.as_bytes()).unwrap();
+        let four_level_info = registry
+            .open_session(&four_level_path, None, &decoders, 10, &never)
             .unwrap()
             .unwrap();
-        assert!(vol_toc_info.headings.is_empty());
+        let four_level_summary: Vec<(u64, u64, &str, u8, bool)> = four_level_info
+            .headings
+            .iter()
+            .map(|h| (h.row, h.start_byte, h.label.as_str(), h.level, h.joined))
+            .collect();
+        assert_eq!(
+            four_level_summary,
+            vec![
+                (0, 0, "序章", 1, false),
+                (1, four_level_offsets[1], "第一卷 风起", 0, true),
+                (2, four_level_offsets[2], "第一章 启程", 1, true),
+                (3, four_level_offsets[3], "第一节 起航", 1, true),
+            ]
+        );
+
+        // 4. True repeated-chapter/volume TOCs (including one prefixed by `序章`) are still filtered out.
+        for (name, content) in [
+            (
+                "volume_same_rank_toc.txt",
+                "第一卷 潜龙\n第二卷 风起\n第三卷 归来\n\n献给所有同行者。\n",
+            ),
+            (
+                "prologue_plus_repeated_chapters_toc.txt",
+                "序章\n第一卷 风起\n第一章 启程\n第一节 起航\n第二章 归来\n\n献给所有同行者。\n",
+            ),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, content.as_bytes()).unwrap();
+            let info = registry
+                .open_session(&path, None, &decoders, 10, &never)
+                .unwrap()
+                .unwrap();
+            assert!(info.headings.is_empty(), "case {name}");
+        }
     }
 
     #[test]
