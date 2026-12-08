@@ -1661,7 +1661,41 @@ export async function pdfAnnotationsAndNoTextFlow(page, server) {
     {
       width: 612,
       height: 792,
-      runs: [{ x: 72, y: 680, text: 'Second page destination' }],
+      runs: [
+        { x: 72, y: 700, text: 'Surrounding prose stays selectable' },
+        { x: 72, y: 668, text: 'Second page destination' },
+      ],
+      annots: [
+        // 3x3 adjacent internal links covering x in [120, 300], y in [560, 650], jumping back to page 1.
+        ...Array.from({ length: 9 }, (_, idx) => {
+          const row = Math.floor(idx / 3);
+          const col = idx % 3;
+          const x1 = 120 + col * 60;
+          const y1 = 560 + row * 30;
+          return {
+            subtype: 'Link',
+            rect: [x1, y1, x1 + 60, y1 + 30],
+            destPageIndex: 0,
+          };
+        }),
+        // Highlight centered inside the middle cell of the 3x3 adjacent link grid.
+        {
+          subtype: 'Highlight',
+          rect: [186, 594, 234, 616],
+          quadPoints: [186, 616, 234, 616, 186, 594, 234, 594],
+          author: 'Grid Reviewer',
+          contents: 'Center cell highlight note',
+          color: [1, 0.9, 0.2],
+        },
+        // FreeText partially covered on the left by the bottom-right link cell, uncovered on [300..430].
+        {
+          subtype: 'FreeText',
+          rect: [260, 548, 430, 596],
+          author: 'Partial Author',
+          contents: 'Partially covered FreeText note',
+          color: [1, 0.9, 0.2],
+        },
+      ],
     },
   ]);
   overrideSamplePdf(annotationsPdf);
@@ -1875,6 +1909,89 @@ export async function pdfAnnotationsAndNoTextFlow(page, server) {
   await page.waitFor(
     `${pageField} === '2'`,
     'real pointer click on intersecting internal link to jump to page 2',
+  );
+
+  // ---- Part 1b (#228): 3x3 adjacent link grid + partially covered FreeText on page 2 ----
+  await page.waitFor(
+    `document.querySelectorAll('[data-page-index="1"] [data-testid="pdf-embedded-annotation-trigger"]').length === 2 && document.querySelectorAll('[data-page-index="1"] [data-testid="pdf-internal-link"]').length === 9`,
+    '3x3 adjacent links and two embedded annotation triggers on page 2',
+  );
+  // Ensure page 2's top half is scrolled cleanly into view before hit-testing.
+  await page.evaluate(
+    `document.querySelector('[data-page-index="1"]').scrollIntoView({ block: 'start' })`,
+  );
+  await page.waitFor(
+    `(() => {
+      const r = document.querySelector('[data-page-index="1"] [data-testid="pdf-embedded-annotation-trigger"]')?.getBoundingClientRect();
+      return r && r.top >= 40 && r.bottom <= window.innerHeight - 20;
+    })()`,
+    'page 2 triggers visible inside viewport',
+  );
+
+  const page2Hits = await page.evaluate(`(() => {
+    const gridHl = document.querySelector('[data-page-index="1"] [data-testid="pdf-embedded-annotation-trigger"][data-annotation-subtype="Highlight"]');
+    const partialFt = document.querySelector('[data-page-index="1"] [data-testid="pdf-embedded-annotation-trigger"][data-annotation-subtype="FreeText"]');
+    const partialFtVisual = document.querySelector('[data-page-index="1"] [data-testid="pdf-embedded-annotation"][data-annotation-subtype="FreeText"]');
+    const centerLink = document.querySelectorAll('[data-page-index="1"] [data-testid="pdf-internal-link"]')[4];
+    const gr = gridHl.getBoundingClientRect();
+    const fr = partialFt.getBoundingClientRect();
+    const fvr = partialFtVisual.getBoundingClientRect();
+    const lr = centerLink.getBoundingClientRect();
+    const gridCx = gr.left + gr.width / 2;
+    const gridCy = gr.top + gr.height / 2;
+    const ftCx = fr.left + fr.width / 2;
+    const ftCy = fr.top + fr.height / 2;
+    const linkCx = lr.left + lr.width / 2;
+    const linkCy = lr.top + lr.height / 2;
+    return {
+      gridCx,
+      gridCy,
+      gridHit: gridHl.contains(document.elementFromPoint(gridCx, gridCy)),
+      ftCx,
+      ftCy,
+      ftHit: partialFt.contains(document.elementFromPoint(ftCx, ftCy)),
+      ftInsideOwnVisual:
+        ftCx >= fvr.left && ftCx <= fvr.right && ftCy >= fvr.top && ftCy <= fvr.bottom,
+      linkCx,
+      linkCy,
+      linkHit: centerLink.contains(document.elementFromPoint(linkCx, linkCy)),
+    };
+  })()`);
+  assert(
+    page2Hits.gridHit && page2Hits.ftHit && page2Hits.ftInsideOwnVisual && page2Hits.linkHit,
+    `3x3-escaped Highlight, partially-covered FreeText (inside its uncovered area), and center link must all be independently hit-testable: ${JSON.stringify(page2Hits)}`,
+  );
+
+  // Real pointer clicks open both annotations and do not trigger link jumps.
+  await page.click({ x: page2Hits.gridCx, y: page2Hits.gridCy });
+  await page.waitFor(
+    `document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')?.textContent.includes('Center cell highlight note') && ${pageField} === '2'`,
+    'clicking 3x3-escaped Highlight trigger opens its comment without jumping',
+  );
+  await page.click({ x: page2Hits.ftCx, y: page2Hits.ftCy });
+  await page.waitFor(
+    `document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')?.textContent.includes('Partially covered FreeText note') && ${pageField} === '2'`,
+    'clicking partially-covered FreeText trigger opens its comment without jumping',
+  );
+  await page.press('Escape');
+  await page.waitFor(
+    `!document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')`,
+    'Escape closes page 2 annotation popover',
+  );
+
+  // Surrounding prose on page 2 remains drag-selectable.
+  await page.selectText('[data-page-index="1"] .textLayer span', 'Surrounding prose');
+  const surroundingSelected = await page.evaluate(`window.getSelection()?.toString() ?? ''`);
+  assert(
+    surroundingSelected.includes('Surrounding prose'),
+    `surrounding prose on page 2 must remain drag-selectable, got: ${JSON.stringify(surroundingSelected)}`,
+  );
+
+  // Real pointer click on the center link of the 3x3 grid still jumps back to page 1.
+  await page.click({ x: page2Hits.linkCx, y: page2Hits.linkCy });
+  await page.waitFor(
+    `${pageField} === '1'`,
+    'real pointer click on center cell of 3x3 link grid to jump back to page 1',
   );
 
   // ---- Part 2 (#228): Intrinsic /Rotate 90 and /Rotate 270 StrikeOut orientation ----

@@ -966,7 +966,8 @@ function PdfPage({
             onMouseLeave={onLeaveEmbeddedAnnotation}
             onClick={togglePinned}
             className={cn(
-              'absolute z-10 flex -translate-x-1/2 -translate-y-1/2 cursor-pointer items-center justify-center gap-0.5 rounded-full border border-amber-700/60 bg-background/95 text-amber-800 shadow-sm transition-transform hover:scale-110 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none dark:border-amber-400/60 dark:text-amber-300',
+              'absolute flex -translate-x-1/2 -translate-y-1/2 cursor-pointer items-center justify-center gap-0.5 rounded-full border border-amber-700/60 bg-background/95 text-amber-800 shadow-sm transition-transform hover:scale-110 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none dark:border-amber-400/60 dark:text-amber-300',
+              group.aboveLinks ? 'z-20' : 'z-10',
               count > 1 && 'px-1',
             )}
             style={{
@@ -1029,7 +1030,7 @@ function PdfPage({
       {captureMode && (
         <div
           data-testid="pdf-capture-surface"
-          className="absolute inset-0 z-10 cursor-crosshair touch-none"
+          className="absolute inset-0 z-30 cursor-crosshair touch-none"
           onPointerDown={(event) => {
             event.preventDefault();
             event.currentTarget.setPointerCapture?.(event.pointerId);

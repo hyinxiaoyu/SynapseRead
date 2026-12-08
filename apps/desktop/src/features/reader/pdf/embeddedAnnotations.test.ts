@@ -158,6 +158,95 @@ describe('embeddedAnnotations', () => {
     ).toBe(true);
   });
 
+  it('escapes a 3x3 grid of adjacent links, keeps partially-covered FreeText inside its uncovered area, and elevates only when the whole page is covered', () => {
+    const pageW = 612;
+    const pageH = 792;
+    // 3x3 adjacent link cells covering x in [0.2, 0.5], y in [0.2, 0.35].
+    const gridLinks: PdfInternalLink[] = [];
+    for (let row = 0; row < 3; row += 1) {
+      for (let col = 0; col < 3; col += 1) {
+        gridLinks.push({
+          id: `grid-${row}-${col}`,
+          rect: {
+            x: 0.2 + col * 0.1,
+            y: 0.2 + row * 0.05,
+            width: 0.1,
+            height: 0.05,
+          },
+          targetPageIndex: 1,
+        });
+      }
+    }
+
+    // Center-cell Highlight: initial marker sits inside the middle cell surrounded by 8 neighbors.
+    const centerAnnot: PdfEmbeddedAnnotation = {
+      id: 'hl-center',
+      subtype: 'Highlight',
+      rects: [{ x: 0.31, y: 0.26, width: 0.08, height: 0.03 }],
+      author: 'Reviewer',
+      contents: 'Surrounded by 3x3 links',
+      color: '#fde047',
+    };
+    const [escaped] = buildEmbeddedAnnotationTriggers([centerAnnot], gridLinks, 0, 0, pageW, pageH);
+    expect(escaped?.kind).toBe('marker');
+    expect(escaped?.aboveLinks).toBeUndefined();
+    const escW = escaped!.badgeWidthPx ?? EMBEDDED_MARKER_HEIGHT_PX;
+    const escLeft = escaped!.marker!.x * pageW - escW / 2;
+    const escRight = escaped!.marker!.x * pageW + escW / 2;
+    const escTop = escaped!.marker!.y * pageH - EMBEDDED_MARKER_HEIGHT_PX / 2;
+    const escBottom = escaped!.marker!.y * pageH + EMBEDDED_MARKER_HEIGHT_PX / 2;
+    for (const link of gridLinks) {
+      const lLeft = link.rect.x * pageW;
+      const lRight = (link.rect.x + link.rect.width) * pageW;
+      const lTop = link.rect.y * pageH;
+      const lBottom = (link.rect.y + link.rect.height) * pageH;
+      const overlaps =
+        escLeft < lRight + 0.5 &&
+        escRight + 0.5 > lLeft &&
+        escTop < lBottom + 0.5 &&
+        escBottom + 0.5 > lTop;
+      expect(overlaps).toBe(false);
+    }
+
+    // Partially covered FreeText: left half overlaps the 3x3 link grid, right half [0.5..0.72] is open.
+    const partialFreeText: PdfEmbeddedAnnotation = {
+      id: 'ft-partial',
+      subtype: 'FreeText',
+      rects: [{ x: 0.35, y: 0.24, width: 0.37, height: 0.08 }],
+      author: 'Editor',
+      contents: 'Partially covered FreeText note',
+      color: '#fde047',
+    };
+    const [ftTrigger] = buildEmbeddedAnnotationTriggers(
+      [partialFreeText],
+      gridLinks,
+      0,
+      0,
+      pageW,
+      pageH,
+    );
+    expect(ftTrigger?.kind).toBe('marker');
+    expect(ftTrigger?.aboveLinks).toBeUndefined();
+    // Placed strictly inside the FreeText's uncovered right portion [0.5..0.72, 0.24..0.32].
+    const ftX = ftTrigger!.marker!.x * pageW;
+    const ftY = ftTrigger!.marker!.y * pageH;
+    expect(ftX - EMBEDDED_MARKER_HEIGHT_PX / 2).toBeGreaterThanOrEqual(0.5 * pageW);
+    expect(ftX + EMBEDDED_MARKER_HEIGHT_PX / 2).toBeLessThanOrEqual(0.72 * pageW);
+    expect(ftY - EMBEDDED_MARKER_HEIGHT_PX / 2).toBeGreaterThanOrEqual(0.24 * pageH);
+    expect(ftY + EMBEDDED_MARKER_HEIGHT_PX / 2).toBeLessThanOrEqual(0.32 * pageH);
+
+    // Extreme fallback: a full-page link leaves no link-free pixel anywhere -> badge elevates via aboveLinks.
+    const [fullPageFallback] = buildEmbeddedAnnotationTriggers(
+      [centerAnnot],
+      [{ id: 'full-page-link', rect: { x: 0, y: 0, width: 1, height: 1 }, targetPageIndex: 1 }],
+      0,
+      0,
+      pageW,
+      pageH,
+    );
+    expect(fullPageFallback?.aboveLinks).toBe(true);
+  });
+
   it('normalizes intrinsic PDF /Rotate angles and combines them with reader rotation', () => {
     expect(normalizePdfRotation(0)).toBe(0);
     expect(normalizePdfRotation(90)).toBe(90);
