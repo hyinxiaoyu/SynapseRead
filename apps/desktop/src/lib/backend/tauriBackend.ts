@@ -94,7 +94,7 @@ export function createTauriBackend(): StudyBackend {
     onFileDrop(listener) {
       let disposed = false;
       const unlisteners: UnlistenFn[] = [];
-      const bind = <T>(event: string, handler: (payload: T) => void) => {
+      const bind = <T>(event: string, handler: (payload: T) => void, onReady?: () => void) => {
         void listen<T>(event, (target) => {
           if (!disposed) handler(target.payload);
         }).then((unlisten) => {
@@ -102,20 +102,29 @@ export function createTauriBackend(): StudyBackend {
             unlisten();
           } else {
             unlisteners.push(unlisten);
+            onReady?.();
           }
         });
       };
       bind(TauriEvent.DRAG_ENTER, () => listener({ type: 'enter' }));
       bind(TauriEvent.DRAG_LEAVE, () => listener({ type: 'leave' }));
       bind(TauriEvent.DRAG_DROP, () => listener({ type: 'leave' }));
-      bind<DroppedDocumentsPayload>(DOCUMENTS_DROPPED_EVENT, (payload) => {
-        listener({
-          type: 'drop',
-          documents: payload.documents,
-          errors: payload.errors,
-          ...(payload.batchSeq !== undefined ? { batchSeq: payload.batchSeq } : {}),
-        });
-      });
+      bind<DroppedDocumentsPayload>(
+        DOCUMENTS_DROPPED_EVENT,
+        (payload) => {
+          listener({
+            type: 'drop',
+            documents: payload.documents,
+            errors: payload.errors,
+            ...(payload.batchSeq !== undefined ? { batchSeq: payload.batchSeq } : {}),
+          });
+        },
+        () => {
+          // Signal Rust only after the event listener is live so cold-launch
+          // Finder / Dock open events are never dropped (#215).
+          void invoke('flush_pending_open_files').catch(() => undefined);
+        },
+      );
       return () => {
         disposed = true;
         for (const unlisten of unlisteners) unlisten();

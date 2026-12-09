@@ -7,6 +7,7 @@ mod error;
 mod menu;
 #[cfg(not(target_os = "macos"))]
 mod menu_bar;
+mod open_files;
 #[cfg(feature = "perf-smoke")]
 mod perf_smoke;
 mod state;
@@ -84,6 +85,7 @@ macro_rules! build_invoke_handler {
             commands::lan::lan_import_disconnect,
             menu::set_menu_item_states,
             close_flush::confirm_flush_before_close,
+            open_files::flush_pending_open_files,
             $($extra,)*
         ]
     };
@@ -108,109 +110,113 @@ fn with_commands<R: Runtime>(builder: Builder<R>) -> Builder<R> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let app = with_commands(Builder::default().plugin(tauri_plugin_dialog::init()))
-        .setup(|app| {
-            #[cfg(feature = "perf-smoke")]
-            let smoke_config = perf_smoke::load_config_from_env()
-                .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
+    let app = with_commands(
+        Builder::default()
+            .plugin(tauri_plugin_dialog::init())
+            // Managed on the builder (not inside `setup`) because macOS can
+            // deliver cold-launch `RunEvent::Opened` before `setup` runs (#215).
+            .manage(open_files::PendingOpenFiles::default()),
+    )
+    .setup(|app| {
+        #[cfg(feature = "perf-smoke")]
+        let smoke_config = perf_smoke::load_config_from_env()
+            .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
 
-            #[cfg(feature = "perf-smoke")]
-            let data_dir = match &smoke_config {
-                Some(config) => config.data_dir.clone(),
-                None => app.path().app_data_dir()?,
-            };
-            #[cfg(not(feature = "perf-smoke"))]
-            let data_dir = app.path().app_data_dir()?;
+        #[cfg(feature = "perf-smoke")]
+        let data_dir = match &smoke_config {
+            Some(config) => config.data_dir.clone(),
+            None => app.path().app_data_dir()?,
+        };
+        #[cfg(not(feature = "perf-smoke"))]
+        let data_dir = app.path().app_data_dir()?;
 
-            std::fs::create_dir_all(&data_dir)?;
-            let state = AppState::open(&data_dir.join(DATABASE_FILE))?;
-            access::grant_all(app, &state)?;
-            app.manage(state);
-            app.manage(CloseFlushCoordinator::default());
+        std::fs::create_dir_all(&data_dir)?;
+        let state = AppState::open(&data_dir.join(DATABASE_FILE))?;
+        access::grant_all(app, &state)?;
+        app.manage(state);
+        app.manage(CloseFlushCoordinator::default());
 
-            #[cfg(feature = "perf-smoke")]
-            let smoke_active = if let Some(config) = &smoke_config {
-                let smoke_state = perf_smoke::prepare_state(app.handle(), config)
-                    .map_err(std::io::Error::other)?;
-                app.manage(smoke_state);
-                true
-            } else {
-                app.manage(perf_smoke::PerfSmokeState::inactive());
-                false
-            };
-            #[cfg(not(feature = "perf-smoke"))]
-            let smoke_active = false;
+        #[cfg(feature = "perf-smoke")]
+        let smoke_active = if let Some(config) = &smoke_config {
+            let smoke_state =
+                perf_smoke::prepare_state(app.handle(), config).map_err(std::io::Error::other)?;
+            app.manage(smoke_state);
+            true
+        } else {
+            app.manage(perf_smoke::PerfSmokeState::inactive());
+            false
+        };
+        #[cfg(not(feature = "perf-smoke"))]
+        let smoke_active = false;
 
-            let (menu, menu_items) = menu::build(app)?;
-            app.set_menu(menu)?;
-            app.manage(menu_items);
-            create_main_window(app, smoke_active)?;
-            Ok(())
-        })
-        .on_menu_event(|app, event| {
-            if event.id().as_ref() == menu::QUIT_MENU_ID {
-                request_app_exit(app);
-                return;
-            }
-            if let Some(payload) = menu::menu_command_payload(event.id().as_ref()) {
-                let _ = tauri::Emitter::emit(app, menu::MENU_COMMAND_EVENT, &payload);
-            }
-        })
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                let app = window.app_handle().clone();
-                // Tear down active LAN sharing and receiver imports immediately
-                // so closing the last window on macOS never leaves a socket or
-                // background import running (`R2-03`, `R3-05`, `T-10`).
-                app.state::<AppState>().lan.shutdown_all();
-                let coordinator = app.state::<CloseFlushCoordinator>();
-                match coordinator.begin_close() {
-                    CloseDecision::Proceed => {}
-                    CloseDecision::AlreadyWaiting => {
-                        api.prevent_close();
-                    }
-                    CloseDecision::StartFlush(token) => {
-                        api.prevent_close();
-                        let _ = tauri::Emitter::emit(
-                            window,
-                            BEFORE_CLOSE_EVENT,
-                            &BeforeClosePayload { token },
-                        );
-                        let window = window.clone();
-                        tauri::async_runtime::spawn_blocking(move || {
-                            let coordinator = app.state::<CloseFlushCoordinator>();
-                            coordinator.wait_for_flush(token, FLUSH_TIMEOUT);
-                            app.state::<AppState>().lan.shutdown_all();
-                            coordinator.mark_allow_close();
-                            let _ = window.close();
-                        });
-                    }
+        let (menu, menu_items) = menu::build(app)?;
+        app.set_menu(menu)?;
+        app.manage(menu_items);
+        create_main_window(app, smoke_active)?;
+        Ok(())
+    })
+    .on_menu_event(|app, event| {
+        if event.id().as_ref() == menu::QUIT_MENU_ID {
+            request_app_exit(app);
+            return;
+        }
+        if let Some(payload) = menu::menu_command_payload(event.id().as_ref()) {
+            let _ = tauri::Emitter::emit(app, menu::MENU_COMMAND_EVENT, &payload);
+        }
+    })
+    .on_window_event(|window, event| {
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            let app = window.app_handle().clone();
+            // Tear down active LAN sharing and receiver imports immediately
+            // so closing the last window on macOS never leaves a socket or
+            // background import running (`R2-03`, `R3-05`, `T-10`).
+            app.state::<AppState>().lan.shutdown_all();
+            let coordinator = app.state::<CloseFlushCoordinator>();
+            match coordinator.begin_close() {
+                CloseDecision::Proceed => {}
+                CloseDecision::AlreadyWaiting => {
+                    api.prevent_close();
+                }
+                CloseDecision::StartFlush(token) => {
+                    api.prevent_close();
+                    let _ = tauri::Emitter::emit(
+                        window,
+                        BEFORE_CLOSE_EVENT,
+                        &BeforeClosePayload { token },
+                    );
+                    let window = window.clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        let coordinator = app.state::<CloseFlushCoordinator>();
+                        coordinator.wait_for_flush(token, FLUSH_TIMEOUT);
+                        app.state::<AppState>().lan.shutdown_all();
+                        coordinator.mark_allow_close();
+                        let _ = window.close();
+                    });
                 }
             }
-            if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
-                let app = window.app_handle().clone();
-                let paths = paths.clone();
-                let batch_seq = access::next_drop_batch_seq();
-                tauri::async_runtime::spawn_blocking(move || {
-                    let payload =
-                        access::register_dropped_paths_with_seq(&app, &paths, Some(batch_seq));
-                    let _ = tauri::Emitter::emit(&app, access::DOCUMENTS_DROPPED_EVENT, &payload);
-                });
+        }
+        if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+            let app = window.app_handle().clone();
+            open_files::dispatch_paths(&app, paths.clone());
+        }
+        // Full screen has no window event of its own: entering and leaving it
+        // both arrive as a resize.
+        #[cfg(not(target_os = "macos"))]
+        {
+            if matches!(event, tauri::WindowEvent::Resized(_)) {
+                menu_bar::follow_fullscreen(window);
             }
-            // Full screen has no window event of its own: entering and leaving it
-            // both arrive as a resize.
-            #[cfg(not(target_os = "macos"))]
-            {
-                if matches!(event, tauri::WindowEvent::Resized(_)) {
-                    menu_bar::follow_fullscreen(window);
-                }
-            }
-        })
-        .build(tauri::generate_context!())
-        .expect("failed to build SynapseRead");
+        }
+    })
+    .build(tauri::generate_context!())
+    .expect("failed to build SynapseRead");
 
     app.run(|app_handle, event| {
         match event {
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+            tauri::RunEvent::Opened { urls } => {
+                open_files::handle_os_open_paths(app_handle, open_files::urls_to_paths(&urls));
+            }
             tauri::RunEvent::ExitRequested { api, code, .. } => {
                 // Always tear down active LAN sharing and receiver imports
                 // before any early return (including programmatic `code.is_some()`

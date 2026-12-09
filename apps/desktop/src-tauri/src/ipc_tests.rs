@@ -13,12 +13,13 @@ use tauri::webview::InvokeRequest;
 use tauri::{App, Manager, WebviewWindow, WebviewWindowBuilder};
 
 use crate::access::{
-    grant_all, next_drop_batch_seq, register_and_grant, register_and_grant_with_hasher,
-    register_dropped_paths, register_dropped_paths_with_seq, relink_and_grant,
-    relink_and_grant_with_hasher,
+    DOCUMENTS_DROPPED_EVENT, grant_all, next_drop_batch_seq, register_and_grant,
+    register_and_grant_with_hasher, register_dropped_paths, register_dropped_paths_with_seq,
+    relink_and_grant, relink_and_grant_with_hasher,
 };
 use crate::close_flush::{CloseDecision, CloseFlushCoordinator};
 use crate::commands::db::verify_document_source_with_hasher;
+use crate::open_files::{PendingOpenFiles, handle_os_open_paths, urls_to_paths};
 use crate::state::AppState;
 
 /// Where bundled app content is served from on the mock runtime.
@@ -49,6 +50,7 @@ impl Harness {
         let app = crate::with_commands(mock_builder())
             .manage(state)
             .manage(CloseFlushCoordinator::default())
+            .manage(PendingOpenFiles::default())
             .build(mock_context(noop_assets()))
             .unwrap();
         let window = WebviewWindowBuilder::new(&app, "main", Default::default())
@@ -4331,4 +4333,242 @@ fn relative_symlink_pdf_and_epub_register_relink_and_startup_grant_asset_scope()
             "unsupported_format"
         );
     }
+}
+
+/// Every extension in `fixtures/contract/document-formats.json` must be
+/// declared in `tauri.conf.json`'s `bundle.fileAssociations` with the Viewer
+/// role and Alternate rank so macOS Finder Open With and Dock drops accept
+/// exactly the formats the app opens without hijacking existing defaults (#215).
+#[test]
+fn file_associations_match_document_format_contract() {
+    use std::collections::HashSet;
+
+    let config: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+    let contract: Value = serde_json::from_str(include_str!(
+        "../../../../fixtures/contract/document-formats.json"
+    ))
+    .unwrap();
+
+    let expected_extensions: Vec<String> = contract["formats"]
+        .as_array()
+        .expect("document-formats.json must have a formats array")
+        .iter()
+        .flat_map(|entry| {
+            entry["extensions"]
+                .as_array()
+                .expect("each format entry must list extensions")
+                .iter()
+                .map(|ext| ext.as_str().expect("extension must be a string").to_owned())
+        })
+        .collect();
+
+    let associations = config["bundle"]["fileAssociations"]
+        .as_array()
+        .expect("tauri.conf.json must declare bundle.fileAssociations");
+    assert!(
+        !associations.is_empty(),
+        "bundle.fileAssociations must not be empty"
+    );
+
+    let mut declared_extensions = Vec::new();
+    let mut seen = HashSet::new();
+    for assoc in associations {
+        assert_eq!(
+            assoc["role"], "Viewer",
+            "file association {assoc} must declare role Viewer"
+        );
+        assert_eq!(
+            assoc["rank"], "Alternate",
+            "file association {assoc} must declare rank Alternate"
+        );
+        assert!(
+            assoc.get("exportedType").is_none(),
+            "file association {assoc} must not export standard document types"
+        );
+        let exts = assoc["ext"]
+            .as_array()
+            .expect("each file association must list ext");
+        assert!(!exts.is_empty(), "file association {assoc} has empty ext");
+        for ext in exts {
+            let ext = ext.as_str().expect("ext entry must be a string");
+            assert!(
+                !ext.starts_with('.'),
+                "extension {ext} should omit leading dot"
+            );
+            assert!(
+                seen.insert(ext.to_owned()),
+                "duplicate file association extension: {ext}"
+            );
+            declared_extensions.push(ext.to_owned());
+        }
+    }
+
+    assert_eq!(
+        declared_extensions, expected_extensions,
+        "bundle.fileAssociations extensions must stay equal to document-formats.json"
+    );
+}
+
+#[test]
+fn os_open_files_buffer_during_cold_launch_then_register_grant_and_emit_on_flush() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use tauri::{Listener, Url};
+
+    let h = Harness::new();
+    let pdf = h.dir.path().join("Paper One.pdf");
+    let md = h.dir.path().join("Lecture Notes.md");
+    let docx = h.dir.path().join("Unsupported.docx");
+    let folder = h.dir.path().join("Readings Folder");
+    std::fs::write(&pdf, b"%PDF-1.4 sample").unwrap();
+    std::fs::write(&md, "# Lecture notes\n").unwrap();
+    std::fs::write(&docx, b"not supported").unwrap();
+    std::fs::create_dir(&folder).unwrap();
+
+    // Cold launch: OS delivers URLs before the frontend registers its listener.
+    let cold_urls = vec![
+        Url::from_file_path(&pdf).unwrap(),
+        Url::parse("https://example.com/ignored.pdf").unwrap(),
+        Url::from_file_path(&docx).unwrap(),
+        Url::from_file_path(&folder).unwrap(),
+        Url::from_file_path(&md).unwrap(),
+    ];
+    handle_os_open_paths(h.app.handle(), urls_to_paths(&cold_urls));
+
+    // Nothing has been registered or granted yet while waiting for the webview.
+    assert!(
+        h.ok("list_documents", json!({}))
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!h.asset_allowed(&pdf));
+    assert!(!h.asset_allowed(&md));
+
+    let (tx, rx) = mpsc::channel::<Value>();
+    let _unlisten = h.app.listen(DOCUMENTS_DROPPED_EVENT, move |event| {
+        let payload: Value = serde_json::from_str(event.payload()).unwrap();
+        let _ = tx.send(payload);
+    });
+
+    // Frontend subscribes and flushes pending open files (no paths cross IPC).
+    h.ok("flush_pending_open_files", json!({}));
+
+    let cold_payload = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("cold-launch documents-dropped event must arrive after flush");
+
+    let documents = cold_payload["documents"].as_array().unwrap();
+    assert_eq!(documents.len(), 2);
+    assert_eq!(documents[0]["title"], "Paper One");
+    assert_eq!(documents[0]["format"], "pdf");
+    assert_eq!(documents[1]["title"], "Lecture Notes");
+    assert_eq!(documents[1]["format"], "txt");
+
+    let errors = cold_payload["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 2);
+    assert_eq!(errors[0]["fileName"], "Unsupported.docx");
+    assert_eq!(errors[0]["code"], "unsupported_format");
+    assert_eq!(errors[1]["fileName"], "Readings Folder");
+    assert_eq!(errors[1]["code"], "is_directory");
+
+    let cold_seq = cold_payload["batchSeq"].as_u64().unwrap();
+    assert!(cold_seq > 0);
+    assert!(h.asset_allowed(&pdf));
+    assert!(h.asset_allowed(&md));
+    assert!(!h.asset_allowed(&docx));
+    assert!(!h.asset_allowed(&folder));
+
+    // Repeated flush is a no-op and emits nothing.
+    h.ok("flush_pending_open_files", json!({}));
+    assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+
+    // Warm open: once ready, new Finder / Dock events dispatch immediately.
+    let epub = h.dir.path().join("Course Book.epub");
+    std::fs::write(&epub, b"PK\x03\x04epub").unwrap();
+    let warm_urls = vec![Url::from_file_path(&epub).unwrap()];
+    handle_os_open_paths(h.app.handle(), urls_to_paths(&warm_urls));
+
+    let warm_payload = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("warm OS open must emit documents-dropped immediately");
+    let warm_docs = warm_payload["documents"].as_array().unwrap();
+    assert_eq!(warm_docs.len(), 1);
+    assert_eq!(warm_docs[0]["title"], "Course Book");
+    assert_eq!(warm_docs[0]["format"], "epub");
+    assert!(warm_payload["errors"].as_array().unwrap().is_empty());
+    assert!(warm_payload["batchSeq"].as_u64().unwrap() > cold_seq);
+    assert!(h.asset_allowed(&epub));
+    assert_eq!(
+        h.ok("list_documents", json!({})).as_array().unwrap().len(),
+        3
+    );
+
+    // Remote origins must never be able to invoke the flush command.
+    assert!(
+        h.call_from("https://example.com", "flush_pending_open_files", json!({}))
+            .is_err()
+    );
+}
+
+/// macOS delivers cold-launch `RunEvent::Opened` before `Builder::setup` has
+/// opened `AppState` or created the main window (#215). Verify queuing works
+/// when only `PendingOpenFiles` is managed, then succeeds once setup finishes.
+#[test]
+fn os_open_files_before_setup_buffer_without_app_state_or_window() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use tauri::{Listener, Url};
+
+    let dir = tempfile::tempdir().unwrap();
+    let epub = dir.path().join("Cold Start.epub");
+    std::fs::write(&epub, b"PK\x03\x04cold").unwrap();
+
+    let app = crate::with_commands(mock_builder())
+        .manage(PendingOpenFiles::default())
+        .build(mock_context(noop_assets()))
+        .unwrap();
+
+    // Arrives before `AppState` or the main window exist.
+    handle_os_open_paths(
+        app.handle(),
+        urls_to_paths(&[Url::from_file_path(&epub).unwrap()]),
+    );
+
+    // Setup later opens the DB and builds the main window.
+    let state = AppState::open(&dir.path().join("test.sqlite3")).unwrap();
+    app.manage(state);
+    app.manage(CloseFlushCoordinator::default());
+    let window = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+
+    let (tx, rx) = mpsc::channel::<Value>();
+    let _unlisten = app.listen(DOCUMENTS_DROPPED_EVENT, move |event| {
+        let payload: Value = serde_json::from_str(event.payload()).unwrap();
+        let _ = tx.send(payload);
+    });
+
+    get_ipc_response(
+        &window,
+        InvokeRequest {
+            cmd: "flush_pending_open_files".into(),
+            callback: CallbackFn(0),
+            error: CallbackFn(1),
+            url: LOCAL_ORIGIN.parse().unwrap(),
+            body: InvokeBody::Json(json!({})),
+            headers: Default::default(),
+            invoke_key: INVOKE_KEY.to_string(),
+        },
+    )
+    .unwrap();
+
+    let payload = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("pre-setup cold-launch file must emit after flush");
+    let docs = payload["documents"].as_array().unwrap();
+    assert_eq!(docs.len(), 1);
+    assert_eq!(docs[0]["title"], "Cold Start");
+    assert_eq!(docs[0]["format"], "epub");
+    assert!(app.asset_protocol_scope().is_allowed(&epub));
 }

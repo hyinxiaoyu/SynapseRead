@@ -1791,6 +1791,13 @@ export function createStudySyncStore(backend: StudyBackend) {
       }
     };
 
+    type QueuedNativeDrop = {
+      documents: readonly StudyDocument[];
+      errors: readonly DroppedDocumentError[];
+      batchSeq?: number;
+    };
+    let pendingNativeDrops: QueuedNativeDrop[] = [];
+
     backend.onFileDrop((event) => {
       if (event.type === 'enter') {
         set({ isDraggingFile: true });
@@ -1798,6 +1805,14 @@ export function createStudySyncStore(backend: StudyBackend) {
         set({ isDraggingFile: false });
       } else {
         set({ isDraggingFile: false });
+        if (get().status !== 'ready') {
+          pendingNativeDrops.push({
+            documents: event.documents,
+            errors: event.errors,
+            ...(event.batchSeq !== undefined ? { batchSeq: event.batchSeq } : {}),
+          });
+          return;
+        }
         openNativeDroppedDocuments(event.documents, event.errors, event.batchSeq);
       }
     });
@@ -2024,6 +2039,13 @@ export function createStudySyncStore(backend: StudyBackend) {
             bookmarks,
             ...graph,
           });
+          if (pendingNativeDrops.length > 0) {
+            const queued = pendingNativeDrops;
+            pendingNativeDrops = [];
+            for (const drop of queued) {
+              openNativeDroppedDocuments(drop.documents, drop.errors, drop.batchSeq);
+            }
+          }
         } catch (error) {
           set({ status: 'error', error: describeError(error) });
         }

@@ -1067,6 +1067,115 @@ describe('useStudySyncStore', () => {
       expect(nativeStore.getState().openDocumentIds).toEqual(['doc-native-1']);
     });
 
+    it('buffers cold-launch native open events until initialize finishes and preserves restored tabs (#215)', async () => {
+      // Seed one already-open document in the persisted session.
+      const existing = await backend.pickDocument();
+      expect(existing).not.toBeNull();
+      await backend.saveWorkspaceSession({
+        openDocumentIds: [existing!.id],
+        activeDocumentId: existing!.id,
+        immersive: false,
+      });
+
+      let emitDrop: ((event: FileDropEvent) => void) | undefined;
+      let releaseListDocuments: (() => void) | undefined;
+      const listGate = new Promise<void>((resolve) => {
+        releaseListDocuments = resolve;
+      });
+      const customBackend: StudyBackend = {
+        ...backend,
+        async listDocuments() {
+          await listGate;
+          return backend.listDocuments();
+        },
+        onFileDrop(listener) {
+          emitDrop = listener;
+          return () => undefined;
+        },
+      };
+
+      const coldStore = createStudySyncStore(customBackend);
+      const initPromise = coldStore.getState().initialize();
+
+      // OS open event arrives while `initialize()` is still loading the saved session.
+      emitDrop?.({
+        type: 'drop',
+        batchSeq: 1,
+        documents: [
+          {
+            id: 'doc-finder-cold',
+            title: 'course-reading',
+            filePath: '/finder/course-reading.epub',
+            fileHash: 'hash-cold-1',
+            format: 'epub',
+            encoding: 'utf-8',
+            lastCursorAnchor: null,
+            createdAt: '2026-01-01T00:00:00Z',
+          },
+        ],
+        errors: [
+          {
+            fileName: 'slides.docx',
+            code: 'unsupported_format',
+            message: 'unsupported document format: docx',
+          },
+        ],
+      });
+
+      // Still loading: not yet applied before initialize commits.
+      expect(coldStore.getState().status).toBe('loading');
+      expect(coldStore.getState().openDocumentIds).toEqual([]);
+
+      releaseListDocuments?.();
+      await initPromise;
+
+      // Restored tab stays open, cold-launched Finder document opens on top and
+      // becomes active, and partial errors are surfaced in dropFeedback.
+      expect(coldStore.getState().status).toBe('ready');
+      expect(coldStore.getState().openDocumentIds).toEqual([existing!.id, 'doc-finder-cold']);
+      expect(coldStore.getState().activeDocumentId).toBe('doc-finder-cold');
+      expect(coldStore.getState().dropFeedback?.kind).toBe('partial');
+      expect(coldStore.getState().dropFeedback?.message).toContain('slides.docx');
+    });
+
+    it('verifies already-registered documents opened during cold launch before activating (#215, #214)', async () => {
+      const existing = await backend.pickDocument();
+      expect(existing).not.toBeNull();
+      const verifySpy = vi.spyOn(backend, 'verifyDocumentSource').mockResolvedValue({
+        documentId: existing!.id,
+        state: 'changed',
+        currentFileHash: 'hash-edited-on-disk',
+        fileSizeBytes: 123,
+      });
+
+      let emitDrop: ((event: FileDropEvent) => void) | undefined;
+      const customBackend: StudyBackend = {
+        ...backend,
+        verifyDocumentSource: (id) => backend.verifyDocumentSource(id),
+        onFileDrop(listener) {
+          emitDrop = listener;
+          return () => undefined;
+        },
+      };
+
+      const coldStore = createStudySyncStore(customBackend);
+      // Fires even before `initialize()` starts (`status === 'idle'`).
+      emitDrop?.({
+        type: 'drop',
+        batchSeq: 1,
+        documents: [existing!],
+        errors: [],
+      });
+
+      await coldStore.getState().initialize();
+      await vi.waitFor(() => {
+        expect(coldStore.getState().activeDocumentId).toBe(existing!.id);
+        expect(coldStore.getState().documentSourceStatuses[existing!.id]?.state).toBe('changed');
+      });
+      expect(verifySpy).toHaveBeenCalledWith(existing!.id);
+      verifySpy.mockRestore();
+    });
+
     it('reopens the most recently closed tab first, and only once', async () => {
       const first = await openDocument();
       const second = await openDocument();
