@@ -70,8 +70,20 @@ export interface SearchMatchOptions {
   matchDiacritics: boolean;
 }
 
+export interface DocumentSearchTextCoverage {
+  /** Total pages examined during the completed search. */
+  totalPages: number;
+  /** Pages that contained no searchable text (for example, image-only scanned PDF pages). */
+  pagesWithoutText: number;
+}
+
 export type DocumentSearchOutcome<TMatch> =
-  readonly TMatch[] | { matches: readonly TMatch[]; truncated: boolean };
+  | readonly TMatch[]
+  | {
+      matches: readonly TMatch[];
+      truncated?: boolean;
+      textCoverage?: DocumentSearchTextCoverage;
+    };
 
 export type RunDocumentSearch<TMatch> = (
   query: string,
@@ -112,6 +124,7 @@ export interface DocumentSearchController<TMatch extends DocumentSearchResultIte
   status: DocumentSearchStatus;
   results: readonly TMatch[];
   truncated: boolean;
+  textCoverage: DocumentSearchTextCoverage | null;
   activeIndex: number;
   activeMatch: TMatch | null;
   focusSearch: () => void;
@@ -145,6 +158,7 @@ export function useDocumentSearch<TMatch extends DocumentSearchResultItem>({
   const [status, setStatus] = useState<DocumentSearchStatus>('idle');
   const [results, setResults] = useState<readonly TMatch[]>([]);
   const [truncated, setTruncated] = useState(false);
+  const [textCoverage, setTextCoverage] = useState<DocumentSearchTextCoverage | null>(null);
   const [activeIndex, setActiveIndex] = useState(-1);
 
   const abortRef = useRef<AbortController | null>(null);
@@ -215,6 +229,7 @@ export function useDocumentSearch<TMatch extends DocumentSearchResultItem>({
         setStatus('idle');
         setResults([]);
         setTruncated(false);
+        setTextCoverage(null);
         setActiveIndex(-1);
         return;
       }
@@ -226,6 +241,7 @@ export function useDocumentSearch<TMatch extends DocumentSearchResultItem>({
       setStatus('searching');
       setResults([]);
       setTruncated(false);
+      setTextCoverage(null);
       setActiveIndex(-1);
 
       const isCurrent = () => !controller.signal.aborted && runIdRef.current === runId;
@@ -254,8 +270,10 @@ export function useDocumentSearch<TMatch extends DocumentSearchResultItem>({
           if (!isCurrent()) return;
           abortRef.current = null;
           const matches = 'matches' in outcome ? outcome.matches : outcome;
-          const isTruncated = 'matches' in outcome && outcome.truncated;
+          const isTruncated = 'matches' in outcome && Boolean(outcome.truncated);
+          const coverage = 'matches' in outcome ? (outcome.textCoverage ?? null) : null;
           setTruncated(isTruncated);
+          setTextCoverage(coverage);
           show(matches, true);
           if (matches.length === 0) setActiveIndex(-1);
           setStatus('done');
@@ -264,6 +282,7 @@ export function useDocumentSearch<TMatch extends DocumentSearchResultItem>({
           if (!isCurrent()) return;
           abortRef.current = null;
           setTruncated(false);
+          setTextCoverage(null);
           // Keep any matches already streamed via onProgress so partial results are not lost.
           setStatus('error');
         });
@@ -299,6 +318,7 @@ export function useDocumentSearch<TMatch extends DocumentSearchResultItem>({
       setStatus('searching');
       setResults([]);
       setTruncated(false);
+      setTextCoverage(null);
       setActiveIndex(-1);
       debounceRef.current = window.setTimeout(() => {
         debounceRef.current = null;
@@ -441,6 +461,7 @@ export function useDocumentSearch<TMatch extends DocumentSearchResultItem>({
     status,
     results,
     truncated,
+    textCoverage,
     activeIndex,
     activeMatch,
     focusSearch,
@@ -458,11 +479,15 @@ export function useDocumentSearch<TMatch extends DocumentSearchResultItem>({
   };
 }
 
+export function formatPagesWithoutText(count: number): string {
+  return count === 1 ? '1 page has no text' : `${count} pages have no text`;
+}
+
 export function searchStatusLabel(
   search: Pick<
     DocumentSearchController<DocumentSearchResultItem>,
     'active' | 'status' | 'results' | 'activeIndex'
-  > & { truncated?: boolean },
+  > & { truncated?: boolean; textCoverage?: DocumentSearchTextCoverage | null },
 ): string {
   if (!search.active) return '';
   const count = search.results.length;
@@ -476,9 +501,27 @@ export function searchStatusLabel(
       return count > 0 ? `Search cancelled · ${count} found` : 'Search cancelled';
     case 'error':
       return count > 0 ? `Search failed · ${count} found` : 'Search failed';
-    case 'done':
-      if (count === 0) return 'No matches';
-      return search.truncated ? `${position}+` : position;
+    case 'done': {
+      const coverage = search.textCoverage;
+      const hasNoSearchableText = Boolean(
+        coverage && coverage.totalPages > 0 && coverage.pagesWithoutText >= coverage.totalPages,
+      );
+      const partialNoTextCount =
+        coverage && coverage.pagesWithoutText > 0 && !hasNoSearchableText
+          ? coverage.pagesWithoutText
+          : 0;
+      if (count === 0) {
+        if (hasNoSearchableText) return 'No searchable text in this PDF';
+        if (partialNoTextCount > 0) {
+          return `No matches · ${formatPagesWithoutText(partialNoTextCount)}`;
+        }
+        return 'No matches';
+      }
+      const base = search.truncated ? `${position}+` : position;
+      return partialNoTextCount > 0
+        ? `${base} · ${formatPagesWithoutText(partialNoTextCount)}`
+        : base;
+    }
   }
 }
 
@@ -520,6 +563,9 @@ export function ToolbarSearchField<TMatch extends DocumentSearchResultItem>({
 
   const hasResults = search.results.length > 0;
   const searching = search.status === 'searching';
+  const statusText = searchStatusLabel(search);
+  const hasCoverageNotice =
+    search.active && search.status === 'done' && (search.textCoverage?.pagesWithoutText ?? 0) > 0;
 
   const onInputKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
     if (event.key === 'Enter') {
@@ -553,6 +599,7 @@ export function ToolbarSearchField<TMatch extends DocumentSearchResultItem>({
         data-command="edit.find edit.findNext edit.findPrevious edit.useSelectionForFind"
         className={cn(
           'absolute inset-y-0 right-0 flex w-full items-center rounded-md border bg-background text-xs text-foreground transition-[width] duration-150 focus-within:z-20 focus-within:w-72 focus-within:shadow-md focus-within:ring-2 focus-within:ring-ring motion-reduce:transition-none',
+          hasCoverageNotice && 'w-80 focus-within:w-96',
           disabled && 'opacity-50',
         )}
       >
@@ -625,13 +672,14 @@ export function ToolbarSearchField<TMatch extends DocumentSearchResultItem>({
           role="status"
           aria-live="polite"
           data-testid="search-status"
+          title={statusText || undefined}
           className={cn(
             'shrink-0 px-1 text-[11px] whitespace-nowrap text-muted-foreground tabular-nums',
             search.status === 'error' && 'text-destructive',
             !search.active && 'sr-only',
           )}
         >
-          {searchStatusLabel(search)}
+          {statusText}
         </span>
         {search.active && (
           <>
@@ -712,6 +760,12 @@ export function SearchResultsList<TMatch extends DocumentSearchResultItem>({
   const roving = useRovingList(search.results.length);
   const searching = search.status === 'searching';
   const count = search.results.length;
+  const coverage = search.status === 'done' ? search.textCoverage : null;
+  const noSearchableText = Boolean(
+    coverage && coverage.totalPages > 0 && coverage.pagesWithoutText >= coverage.totalPages,
+  );
+  const partialNoTextCount =
+    coverage && coverage.pagesWithoutText > 0 && !noSearchableText ? coverage.pagesWithoutText : 0;
 
   let summary = search.truncated
     ? `${count}+ matches`
@@ -720,6 +774,7 @@ export function SearchResultsList<TMatch extends DocumentSearchResultItem>({
   else if (search.status === 'cancelled') summary = `Cancelled · ${summary}`;
   else if (search.status === 'error')
     summary = count > 0 ? `Search failed · ${summary}` : 'Search failed';
+  else if (noSearchableText && count === 0) summary = 'No searchable text';
 
   const rows: { item: TMatch; index: number; groupStart: boolean }[] = search.results.map(
     (item, index) => ({
@@ -757,6 +812,22 @@ export function SearchResultsList<TMatch extends DocumentSearchResultItem>({
           <p data-testid="search-results-error" className="px-3 py-3 text-[13px] text-destructive">
             Search failed before completing. Try searching again.
           </p>
+        ) : noSearchableText ? (
+          <p
+            data-testid="search-results-no-text"
+            className="px-3 py-3 text-[13px] text-muted-foreground"
+          >
+            No searchable text in this PDF. It may be scanned — use{' '}
+            {commandTooltip('Capture Area', 'edit.captureArea')} to excerpt part of a page.
+          </p>
+        ) : partialNoTextCount > 0 ? (
+          <p
+            data-testid="search-results-partial-no-text"
+            className="px-3 py-3 text-[13px] text-muted-foreground"
+          >
+            No matches ({formatPagesWithoutText(partialNoTextCount)}). Check the spelling, or adjust
+            Match Case, Whole Word, or Match Diacritics in the search field’s menu.
+          </p>
         ) : (
           <p className="px-3 py-3 text-[13px] text-muted-foreground">
             No matches. Check the spelling, or adjust Match Case, Whole Word, or Match Diacritics in
@@ -772,6 +843,14 @@ export function SearchResultsList<TMatch extends DocumentSearchResultItem>({
             >
               Search did not finish. Showing {count} {count === 1 ? 'match' : 'matches'} found
               before it failed.
+            </p>
+          )}
+          {partialNoTextCount > 0 && !searching && (
+            <p
+              data-testid="search-results-partial-no-text"
+              className="border-b bg-muted/40 px-3 py-1.5 text-[11px] text-muted-foreground"
+            >
+              {formatPagesWithoutText(partialNoTextCount)} and could not be searched.
             </p>
           )}
           {search.truncated && !searching && (

@@ -482,4 +482,117 @@ describe('useDocumentSearch', () => {
     expect(screen.getByTestId('search-results-error')).toHaveTextContent('Search did not finish');
     expect(screen.getAllByTestId('search-result-item')).toHaveLength(1);
   });
+
+  it('reports no searchable text and partial unsearchable pages distinctly in status and results (#216)', async () => {
+    const runSearch: RunDocumentSearch<DocumentSearchResultItem> = (query) => {
+      if (query === 'all-empty') {
+        return {
+          matches: [],
+          textCoverage: { totalPages: 4, pagesWithoutText: 4 },
+        };
+      }
+      if (query === 'mixed-miss-plural') {
+        return {
+          matches: [],
+          textCoverage: { totalPages: 15, pagesWithoutText: 12 },
+        };
+      }
+      if (query === 'mixed-miss-singular') {
+        return {
+          matches: [],
+          textCoverage: { totalPages: 3, pagesWithoutText: 1 },
+        };
+      }
+      if (query === 'mixed-hit') {
+        return {
+          matches: [match('1'), match('2')],
+          truncated: false,
+          textCoverage: { totalPages: 5, pagesWithoutText: 2 },
+        };
+      }
+      return {
+        matches: [],
+        textCoverage: { totalPages: 5, pagesWithoutText: 0 },
+      };
+    };
+
+    function Harness() {
+      const search = useDocumentSearch({
+        isActive: true,
+        runSearch,
+        onNavigateToMatch: vi.fn(),
+        debounceMs: 0,
+      });
+      return (
+        <>
+          <ToolbarSearchField search={search} />
+          <SearchResultsList search={search} grouped={false} />
+          <button type="button" onClick={() => search.setQuery('all-empty')}>
+            All empty
+          </button>
+          <button type="button" onClick={() => search.setQuery('mixed-miss-plural')}>
+            Mixed miss plural
+          </button>
+          <button type="button" onClick={() => search.setQuery('mixed-miss-singular')}>
+            Mixed miss singular
+          </button>
+          <button type="button" onClick={() => search.setQuery('mixed-hit')}>
+            Mixed hit
+          </button>
+          <button type="button" onClick={() => search.setQuery('normal-miss')}>
+            Normal miss
+          </button>
+        </>
+      );
+    }
+
+    render(<Harness />);
+
+    act(() => screen.getByText('All empty').click());
+    await waitFor(() =>
+      expect(screen.getByTestId('search-status')).toHaveTextContent(
+        'No searchable text in this PDF',
+      ),
+    );
+    expect(screen.getByTestId('search-results-no-text')).toHaveTextContent(
+      /No searchable text in this PDF.*Capture Area/,
+    );
+    expect(screen.queryByText(/Check the spelling/)).toBeNull();
+
+    act(() => screen.getByText('Mixed miss plural').click());
+    await waitFor(() =>
+      expect(screen.getByTestId('search-status')).toHaveTextContent(
+        'No matches · 12 pages have no text',
+      ),
+    );
+    expect(screen.getByTestId('search-results-partial-no-text')).toHaveTextContent(
+      /12 pages have no text/,
+    );
+
+    act(() => screen.getByText('Mixed miss singular').click());
+    await waitFor(() =>
+      expect(screen.getByTestId('search-status')).toHaveTextContent(
+        'No matches · 1 page has no text',
+      ),
+    );
+    expect(screen.getByTestId('search-results-partial-no-text')).toHaveTextContent(
+      /1 page has no text/,
+    );
+
+    act(() => screen.getByText('Mixed hit').click());
+    await waitFor(() =>
+      expect(screen.getByTestId('search-status')).toHaveTextContent(
+        '1 of 2 · 2 pages have no text',
+      ),
+    );
+    expect(screen.getByTestId('search-results-partial-no-text')).toHaveTextContent(
+      '2 pages have no text and could not be searched.',
+    );
+
+    act(() => screen.getByText('Normal miss').click());
+    await waitFor(() =>
+      expect(screen.getByTestId('search-status')).toHaveTextContent('No matches'),
+    );
+    expect(screen.getByTestId('search-status').textContent).toBe('No matches');
+  });
 });

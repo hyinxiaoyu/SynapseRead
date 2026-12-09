@@ -75,6 +75,24 @@ export function canvasRegion(
 
 export type { PdfRotation };
 
+/** Normalizes any PDF `/Rotate` angle (including negatives or multiples of 360) to 0 | 90 | 180 | 270. */
+export function normalizePdfRotation(raw: number): PdfRotation {
+  const normalized = (((Math.round(raw / 90) * 90) % 360) + 360) % 360;
+  if (normalized === 90 || normalized === 180 || normalized === 270) return normalized;
+  return 0;
+}
+
+/**
+ * Total rendered rotation combining a PDF page's intrinsic `/Rotate` and the
+ * reader's view rotation (`(page.rotate + readerRotation) % 360`, #228).
+ */
+export function effectivePdfRotation(
+  pageRotate: PdfRotation | undefined,
+  readerRotation: PdfRotation,
+): PdfRotation {
+  return normalizePdfRotation((pageRotate ?? 0) + readerRotation);
+}
+
 function clampedNormalizedRect(
   x: number,
   y: number,

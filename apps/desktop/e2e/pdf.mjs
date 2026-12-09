@@ -1189,11 +1189,21 @@ export async function pdfZoomFlow(page) {
   );
 }
 
-/** Builds a valid multi-page Helvetica PDF with custom page sizes (in points) and text runs. */
+/**
+ * Builds a valid multi-page Helvetica PDF with custom page sizes (in points), optional
+ * `/Rotate`, optional text runs, optional vector graphics commands (for image-only/no-text
+ * pages), and optional embedded annotations (Highlight, Text, StrikeOut, Underline, FreeText, Link).
+ */
 function buildMixedSizePdf(pages) {
   const esc = (text) => text.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
   const objects = [];
-  // 1: Catalog, 2: Pages, 3: Helvetica font, then pairs of (Page, Content) per page.
+  // 1: Catalog, 2: Pages, 3: Helvetica font, then per-page (Page, Content, ...Annots).
+  const pageIds = [];
+  let cursorId = 4;
+  for (const spec of pages) {
+    pageIds.push(cursorId);
+    cursorId += 2 + (spec.annots?.length ?? 0);
+  }
   const kids = [];
   const pageObjects = [];
   let nextId = 4;
@@ -1201,16 +1211,43 @@ function buildMixedSizePdf(pages) {
     const pageId = nextId;
     const contentId = nextId + 1;
     nextId += 2;
+    const annotIds = [];
+    const annotObjects = [];
+    for (const annot of spec.annots ?? []) {
+      const annotId = nextId;
+      nextId += 1;
+      annotIds.push(`${annotId} 0 R`);
+      const parts = [
+        '/Type /Annot',
+        `/Subtype /${annot.subtype}`,
+        `/Rect [${annot.rect.join(' ')}]`,
+      ];
+      if (annot.contents) parts.push(`/Contents (${esc(annot.contents)})`);
+      if (annot.author) parts.push(`/T (${esc(annot.author)})`);
+      if (annot.color) parts.push(`/C [${annot.color.join(' ')}]`);
+      if (annot.quadPoints) parts.push(`/QuadPoints [${annot.quadPoints.join(' ')}]`);
+      if (annot.destPageIndex !== undefined) {
+        parts.push(`/Dest [${pageIds[annot.destPageIndex]} 0 R /Fit]`);
+      }
+      annotObjects.push(`${annotId} 0 obj\n<< ${parts.join(' ')} >>\nendobj\n`);
+    }
     kids.push(`${pageId} 0 R`);
-    const stream = spec.runs
-      .map((run) => `BT /F1 ${run.size ?? 18} Tf ${run.x} ${run.y} Td (${esc(run.text)}) Tj ET`)
-      .join('\n');
+    const lines = [
+      ...(spec.graphics ?? []),
+      ...(spec.runs ?? []).map(
+        (run) => `BT /F1 ${run.size ?? 18} Tf ${run.x} ${run.y} Td (${esc(run.text)}) Tj ET`,
+      ),
+    ];
+    const stream = lines.join('\n');
+    const annotsEntry = annotIds.length > 0 ? ` /Annots [${annotIds.join(' ')}]` : '';
+    const rotateEntry = spec.rotate ? ` /Rotate ${spec.rotate}` : '';
     pageObjects.push(
-      `${pageId} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${spec.width} ${spec.height}] /Resources << /Font << /F1 3 0 R >> >> /Contents ${contentId} 0 R >>\nendobj\n`,
+      `${pageId} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${spec.width} ${spec.height}]${rotateEntry} /Resources << /Font << /F1 3 0 R >> >> /Contents ${contentId} 0 R${annotsEntry} >>\nendobj\n`,
     );
     pageObjects.push(
       `${contentId} 0 obj\n<< /Length ${Buffer.byteLength(stream, 'utf8')} >>\nstream\n${stream}\nendstream\nendobj\n`,
     );
+    pageObjects.push(...annotObjects);
   }
   objects.push('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n');
   objects.push(
@@ -1375,6 +1412,13 @@ export async function pdfRotatedNavigationFlow(page, server) {
       `${viewer}?.checkVisibility({ visibilityProperty: true })`,
       'updated PDF viewer',
     );
+    for (const other of ['sample-labels', 'sample-footnotes']) {
+      await page.evaluate(closeTab(other));
+      await page.waitFor(
+        `!document.querySelector('[aria-label="Close ${other}"]')`,
+        `${other}, passed on the way, to close`,
+      );
+    }
   };
 
   // Reopen sample.pdf with our mixed-size PDF bytes, configure Two pages + Actual size + 180°
@@ -1502,5 +1546,942 @@ export async function pdfRotatedNavigationFlow(page, server) {
   assert(
     wideHit.inVertical && wideHit.inHorizontal,
     `first Continuous Find to an unmounted wide page must reveal overlay on both axes: ${JSON.stringify(wideHit)}`,
+  );
+}
+
+/**
+ * Real-browser regression for #228 (overlapping embedded annotation triggers above .textLayer,
+ * intrinsic /Rotate StrikeOut orientation, keyboard focus & rotate lifecycle) and #216
+ * (partial vs full no-text notice scoping and image-only/mixed PDF Find status).
+ */
+export async function pdfAnnotationsAndNoTextFlow(page, server) {
+  const primaryModifier = process.platform === 'darwin' ? 4 : 2;
+  const viewer = `[...document.querySelectorAll('[data-testid="pdf-viewer"]')].find((e) => e.checkVisibility({ visibilityProperty: true }))`;
+  const pageField = `document.querySelector('[data-testid="unified-toolbar"] input[aria-label="Page number"]')?.value`;
+  const goToPageNumber = async (pageNum) => {
+    const selector = '[data-testid="unified-toolbar"] input[aria-label="Page number"]';
+    await page.evaluate(`(() => {
+      const input = document.querySelector(${JSON.stringify(selector)});
+      input?.focus();
+    })()`);
+    await page.waitFor(
+      `document.activeElement === document.querySelector(${JSON.stringify(selector)})`,
+      `focus Page number input before entering ${pageNum}`,
+    );
+    await page.setInputValue(selector, String(pageNum));
+    await page.press('Enter');
+    await page.waitFor(
+      `${pageField} === ${JSON.stringify(String(pageNum))} && document.activeElement !== document.querySelector(${JSON.stringify(selector)}) && Boolean(document.querySelector('[data-page-index="${pageNum - 1}"]'))`,
+      `navigate to page ${pageNum} via focused Page number input`,
+    );
+  };
+  const overrideSamplePdf = (bytes) => {
+    server.clearAssetOverrides();
+    server.addAssetOverride((relative) => {
+      if (
+        relative.endsWith('.pdf') &&
+        !relative.includes('footnotes') &&
+        !relative.includes('labels')
+      ) {
+        return bytes;
+      }
+      return null;
+    });
+  };
+  const reopenUpdatedPdf = async () => {
+    await page.openUntil(
+      `document.querySelector('[data-testid="source-recovery-dialog"]')?.checkVisibility({ visibilityProperty: true })`,
+      'changed-file recovery dialog for overridden sample.pdf',
+    );
+    await page.clickButton('Use updated file');
+    await page.waitFor(
+      `${viewer}?.checkVisibility({ visibilityProperty: true })`,
+      'updated PDF viewer',
+    );
+    for (const other of ['sample-labels', 'sample-footnotes']) {
+      await page.evaluate(closeTab(other));
+      await page.waitFor(
+        `!document.querySelector('[aria-label="Close ${other}"]')`,
+        `${other}, passed on the way, to close`,
+      );
+    }
+  };
+
+  // ---- Part 1 (#228): Overlapping Highlight+StrikeOut+Link, crossing FreeText with open corner, keyboard focus, resize & split-pane drag ----
+  const sharedRect = [72, 680, 370, 712];
+  const sharedQuadPoints = [72, 712, 370, 712, 72, 680, 370, 680];
+  const cornerRect = [180, 540, 390, 572];
+  const cornerQuadPoints = [180, 572, 390, 572, 180, 540, 390, 540];
+  const annotationsPdf = buildMixedSizePdf([
+    {
+      width: 612,
+      height: 792,
+      runs: [
+        { x: 72, y: 688, text: 'Highlighted passage stays selectable' },
+        { x: 180, y: 548, text: 'Corner prose stays selectable' },
+      ],
+      annots: [
+        {
+          subtype: 'Highlight',
+          rect: sharedRect,
+          quadPoints: sharedQuadPoints,
+          author: 'Reviewer',
+          contents: 'Highlight comment text',
+          color: [1, 0.9, 0.2],
+        },
+        {
+          subtype: 'StrikeOut',
+          rect: sharedRect,
+          quadPoints: sharedQuadPoints,
+          author: 'Copyeditor',
+          contents: 'Delete this phrase',
+          color: [0.9, 0.1, 0.2],
+        },
+        // Internal link shares the EXACT same rect as Highlight + StrikeOut (#228).
+        {
+          subtype: 'Link',
+          rect: sharedRect,
+          destPageIndex: 1,
+        },
+        {
+          subtype: 'Text',
+          rect: [470, 680, 498, 708],
+          author: 'Editor',
+          contents: 'Sticky note body',
+          color: [1, 0.85, 0.2],
+        },
+        // Two L-shaped crossing FreeText rects; bottom-right corner of their bounding box holds cornerRect.
+        {
+          subtype: 'FreeText',
+          rect: [72, 600, 420, 636],
+          author: 'Author A',
+          contents: 'Horizontal FreeText note',
+          color: [1, 0.9, 0.2],
+        },
+        {
+          subtype: 'FreeText',
+          rect: [72, 520, 120, 636],
+          author: 'Author B',
+          contents: 'Vertical FreeText note',
+          color: [1, 0.9, 0.2],
+        },
+        {
+          subtype: 'Highlight',
+          rect: cornerRect,
+          quadPoints: cornerQuadPoints,
+          author: 'Corner Reviewer',
+          contents: 'Independent corner highlight',
+          color: [1, 0.9, 0.2],
+        },
+      ],
+    },
+    {
+      width: 612,
+      height: 792,
+      runs: [
+        { x: 72, y: 700, text: 'Surrounding prose stays selectable' },
+        { x: 72, y: 668, text: 'Second page destination' },
+      ],
+      annots: [
+        // 3x3 adjacent internal links covering x in [120, 300], y in [560, 650], jumping back to page 1.
+        ...Array.from({ length: 9 }, (_, idx) => {
+          const row = Math.floor(idx / 3);
+          const col = idx % 3;
+          const x1 = 120 + col * 60;
+          const y1 = 560 + row * 30;
+          return {
+            subtype: 'Link',
+            rect: [x1, y1, x1 + 60, y1 + 30],
+            destPageIndex: 0,
+          };
+        }),
+        // Highlight centered inside the middle cell of the 3x3 adjacent link grid.
+        {
+          subtype: 'Highlight',
+          rect: [186, 594, 234, 616],
+          quadPoints: [186, 616, 234, 616, 186, 594, 234, 594],
+          author: 'Grid Reviewer',
+          contents: 'Center cell highlight note',
+          color: [1, 0.9, 0.2],
+        },
+        // FreeText partially covered on the left by the bottom-right link cell, uncovered on [300..430].
+        {
+          subtype: 'FreeText',
+          rect: [260, 548, 430, 596],
+          author: 'Partial Author',
+          contents: 'Partially covered FreeText note',
+          color: [1, 0.9, 0.2],
+        },
+      ],
+    },
+  ]);
+  overrideSamplePdf(annotationsPdf);
+  await openPdf(page);
+  await page.hideSidebar();
+  await page.waitFor(
+    `[...document.querySelectorAll(${JSON.stringify(TEXT)})].some((e) => e.textContent.includes('Corner prose stays selectable'))`,
+    'embedded annotations fixture text layer',
+  );
+  // 4 triggers on page 1: Highlight+StrikeOut (merged, shifted outside Link), Text, FreeText+FreeText (merged compact), Corner Highlight.
+  await page.waitFor(
+    `document.querySelectorAll('[data-page-index="0"] [data-testid="pdf-embedded-annotation-trigger"]').length === 4`,
+    'all four embedded annotation triggers on page 1',
+  );
+
+  // Real pointer hit-test and click on the merged Highlight+StrikeOut trigger (shifted outside the intersecting Link).
+  const mergedHit = await page.evaluate(`(() => {
+    const trigger = document.querySelector('[data-page-index="0"] [data-testid="pdf-embedded-annotation-trigger"][data-annotation-subtype="Highlight+StrikeOut"]');
+    const link = document.querySelector('[data-page-index="0"] [data-testid="pdf-internal-link"]');
+    const tr = trigger.getBoundingClientRect();
+    const lr = link.getBoundingClientRect();
+    const cx = tr.left + tr.width / 2;
+    const cy = tr.top + tr.height / 2;
+    const hit = document.elementFromPoint(cx, cy);
+    return {
+      cx,
+      cy,
+      hitIsTrigger: trigger.contains(hit),
+      key: trigger.dataset.embeddedAnnotationKey,
+      linkCx: lr.left + lr.width / 2,
+      linkCy: lr.top + lr.height / 2,
+      linkHitIsLink: link.contains(document.elementFromPoint(lr.left + lr.width / 2, lr.top + lr.height / 2)),
+    };
+  })()`);
+  assert(
+    mergedHit.hitIsTrigger && mergedHit.linkHitIsLink,
+    `both the link-avoiding annotation trigger and the intersecting internal link must be independently hit-testable: ${JSON.stringify(mergedHit)}`,
+  );
+  await page.click({ x: mergedHit.cx, y: mergedHit.cy });
+  const mergedItems = await page.waitFor(
+    `(() => {
+      const popover = document.querySelector('[data-testid="pdf-embedded-annotation-popover"]');
+      if (!popover || popover.dataset.pinned !== 'true') return null;
+      const items = [...popover.querySelectorAll('[data-testid="pdf-embedded-annotation-item"]')];
+      if (items.length !== 2) return null;
+      return items.map((item) => ({
+        subtype: item.dataset.annotationSubtype,
+        author: item.querySelector('[data-testid="pdf-embedded-annotation-author"]')?.textContent ?? '',
+        body: item.querySelector('[data-testid="pdf-embedded-annotation-popover-contents"]')?.textContent ?? '',
+      }));
+    })()`,
+    'merged popover listing both Highlight and StrikeOut annotations',
+  );
+  assert(
+    mergedItems[0].subtype === 'Highlight' &&
+      mergedItems[0].author === 'Reviewer' &&
+      mergedItems[0].body === 'Highlight comment text' &&
+      mergedItems[1].subtype === 'StrikeOut' &&
+      mergedItems[1].author === 'Copyeditor' &&
+      mergedItems[1].body === 'Delete this phrase',
+    `expected both overlapping annotations in popover, got: ${JSON.stringify(mergedItems)}`,
+  );
+
+  // Keyboard flow: Escape restores focus to trigger 1, Tab moves to trigger 2 (Text), Enter opens trigger 2,
+  // and Cmd/Ctrl+R rotates the PDF and immediately dismisses the stale pinned popover.
+  await page.press('Escape');
+  await page.waitFor(
+    `!document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')`,
+    'Escape to dismiss merged popover',
+  );
+  const focusAfterEsc = await page.evaluate(
+    `document.activeElement?.getAttribute('data-embedded-annotation-key')`,
+  );
+  assert(
+    focusAfterEsc === mergedHit.key,
+    `Escape must return focus to the triggering button (${mergedHit.key}), got: ${focusAfterEsc}`,
+  );
+  await page.press('Tab');
+  const focusAfterTab = await page.evaluate(
+    `document.activeElement?.getAttribute('data-annotation-subtype')`,
+  );
+  assert(
+    focusAfterTab === 'Text',
+    `Tab after Escape must advance directly to the next embedded annotation trigger (Text), got: ${focusAfterTab}`,
+  );
+  await page.press('Enter');
+  await page.waitFor(
+    `document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')?.dataset.pinned === 'true' && document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')?.textContent.includes('Sticky note body')`,
+    'Enter on second trigger to open pinned sticky note popover',
+  );
+  await page.press('r', 'KeyR', primaryModifier);
+  await page.waitFor(
+    `${viewer}?.dataset.rotation === '90' && !document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')`,
+    'rotate shortcut to rotate page and close stale pinned popover',
+  );
+  for (let step = 0; step < 3; step += 1) {
+    await page.press('r', 'KeyR', primaryModifier);
+  }
+  await page.waitFor(`${viewer}?.dataset.rotation === '0'`, 'rotation back to 0°');
+
+  // Crossing FreeText group renders a compact badge: both FreeText notes are readable, while the empty
+  // corner of their bounding box keeps prose drag-selectable AND the independent Highlight clickable.
+  const freeTextHit = await page.evaluate(`(() => {
+    const group = document.querySelector('[data-page-index="0"] [data-testid="pdf-embedded-annotation-trigger"][data-annotation-subtype="FreeText+FreeText"]');
+    const corner = document.querySelector('[data-page-index="0"] [data-testid="pdf-embedded-annotation-trigger"][data-annotation-subtype="Highlight"]');
+    const gr = group.getBoundingClientRect();
+    const cr = corner.getBoundingClientRect();
+    return {
+      groupCx: gr.left + gr.width / 2,
+      groupCy: gr.top + gr.height / 2,
+      groupHit: group.contains(document.elementFromPoint(gr.left + gr.width / 2, gr.top + gr.height / 2)),
+      cornerCx: cr.left + cr.width / 2,
+      cornerCy: cr.top + cr.height / 2,
+      cornerHit: corner.contains(document.elementFromPoint(cr.left + cr.width / 2, cr.top + cr.height / 2)),
+    };
+  })()`);
+  assert(
+    freeTextHit.groupHit && freeTextHit.cornerHit,
+    `crossing FreeText group and independent corner Highlight must both be hit-testable: ${JSON.stringify(freeTextHit)}`,
+  );
+  await page.click({ x: freeTextHit.groupCx, y: freeTextHit.groupCy });
+  await page.waitFor(
+    `document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')?.textContent.includes('Horizontal FreeText note') && document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')?.textContent.includes('Vertical FreeText note')`,
+    'crossing FreeText group popover listing both FreeText comments',
+  );
+  await page.click({ x: freeTextHit.cornerCx, y: freeTextHit.cornerCy });
+  await page.waitFor(
+    `document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')?.textContent.includes('Independent corner highlight')`,
+    'independent Highlight trigger in FreeText bounding-box corner',
+  );
+
+  // Resizing the window from 1440px -> 960px closes the pinned popover instead of leaving it at stale coordinates.
+  await page.setViewport(960, 900);
+  await page.waitFor(
+    `!document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')`,
+    'window resize to close pinned popover',
+  );
+  await page.setViewport(1440, 900);
+  await page.waitForReaderLayout();
+
+  // Dragging the split-pane separator closes an open pinned popover immediately.
+  await page.clickButton('Show MindMap');
+  await page.waitFor(
+    `Boolean(document.querySelector('[role="separator"]'))`,
+    'split-pane separator',
+  );
+  await page.waitForReaderLayout();
+  const cornerAfterSplit = await page.evaluate(`(() => {
+    const corner = document.querySelector('[data-page-index="0"] [data-testid="pdf-embedded-annotation-trigger"][data-annotation-subtype="Highlight"]');
+    const r = corner.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  })()`);
+  await page.click(cornerAfterSplit);
+  await page.waitFor(
+    `document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')?.dataset.pinned === 'true'`,
+    'pinned popover before split-pane drag',
+  );
+  const sepPoint = await page.evaluate(`(() => {
+    const sep = document.querySelector('[role="separator"]');
+    const r = sep.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  })()`);
+  await page.drag(sepPoint, { x: sepPoint.x - 140, y: sepPoint.y });
+  await page.waitFor(
+    `!document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')`,
+    'split-pane drag to close pinned popover',
+  );
+  await page.clickButton('Hide MindMap');
+  await page.waitForReaderLayout();
+
+  // Dragging across prose inside the empty corner of the crossing FreeText bounding box selects text cleanly.
+  await page.selectText('[data-page-index="0"] .textLayer span', 'Corner prose');
+  const cornerSelected = await page.evaluate(`window.getSelection()?.toString() ?? ''`);
+  assert(
+    cornerSelected.includes('Corner prose'),
+    `prose in crossing FreeText bounding-box corner must remain selectable, got: ${JSON.stringify(cornerSelected)}`,
+  );
+
+  // StrikeOut at 0° draws a horizontal line through the vertical midpoint, not a bottom border.
+  const strikeGeometry = await page.evaluate(`(() => {
+    const visual = document.querySelector('[data-page-index="0"] [data-testid="pdf-embedded-annotation"][data-annotation-subtype="StrikeOut"]');
+    const line = visual?.querySelector('[data-testid="pdf-embedded-strikeout-line"]');
+    if (!visual || !line) return null;
+    const vr = visual.getBoundingClientRect();
+    const lr = line.getBoundingClientRect();
+    return {
+      borderBottomWidth: getComputedStyle(visual).borderBottomWidth,
+      orientation: line.dataset.orientation,
+      visualMidY: vr.top + vr.height / 2,
+      lineMidY: lr.top + lr.height / 2,
+      lineWidth: lr.width,
+      lineHeight: lr.height,
+    };
+  })()`);
+  assert(
+    strikeGeometry &&
+      strikeGeometry.borderBottomWidth === '0px' &&
+      strikeGeometry.orientation === 'horizontal' &&
+      strikeGeometry.lineWidth > strikeGeometry.lineHeight * 4 &&
+      Math.abs(strikeGeometry.lineMidY - strikeGeometry.visualMidY) < 2,
+    `0° StrikeOut must draw a centered horizontal line: ${JSON.stringify(strikeGeometry)}`,
+  );
+
+  // Real pointer click on the intersecting internal link jumps to page 2.
+  const linkCenter = await page.evaluate(`(() => {
+    const link = document.querySelector('[data-page-index="0"] [data-testid="pdf-internal-link"]');
+    const r = link.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  })()`);
+  await page.click(linkCenter);
+  await page.waitFor(
+    `${pageField} === '2'`,
+    'real pointer click on intersecting internal link to jump to page 2',
+  );
+
+  // ---- Part 1b (#228): 3x3 adjacent link grid + partially covered FreeText on page 2 ----
+  await page.waitFor(
+    `document.querySelectorAll('[data-page-index="1"] [data-testid="pdf-embedded-annotation-trigger"]').length === 2 && document.querySelectorAll('[data-page-index="1"] [data-testid="pdf-internal-link"]').length === 9`,
+    '3x3 adjacent links and two embedded annotation triggers on page 2',
+  );
+  // Ensure page 2's top half is scrolled cleanly into view before hit-testing.
+  await page.evaluate(
+    `document.querySelector('[data-page-index="1"]').scrollIntoView({ block: 'start' })`,
+  );
+  await page.waitFor(
+    `(() => {
+      const r = document.querySelector('[data-page-index="1"] [data-testid="pdf-embedded-annotation-trigger"]')?.getBoundingClientRect();
+      return r && r.top >= 40 && r.bottom <= window.innerHeight - 20;
+    })()`,
+    'page 2 triggers visible inside viewport',
+  );
+
+  const page2Hits = await page.evaluate(`(() => {
+    const gridHl = document.querySelector('[data-page-index="1"] [data-testid="pdf-embedded-annotation-trigger"][data-annotation-subtype="Highlight"]');
+    const partialFt = document.querySelector('[data-page-index="1"] [data-testid="pdf-embedded-annotation-trigger"][data-annotation-subtype="FreeText"]');
+    const partialFtVisual = document.querySelector('[data-page-index="1"] [data-testid="pdf-embedded-annotation"][data-annotation-subtype="FreeText"]');
+    const centerLink = document.querySelectorAll('[data-page-index="1"] [data-testid="pdf-internal-link"]')[4];
+    const gr = gridHl.getBoundingClientRect();
+    const fr = partialFt.getBoundingClientRect();
+    const fvr = partialFtVisual.getBoundingClientRect();
+    const lr = centerLink.getBoundingClientRect();
+    const gridCx = gr.left + gr.width / 2;
+    const gridCy = gr.top + gr.height / 2;
+    const ftCx = fr.left + fr.width / 2;
+    const ftCy = fr.top + fr.height / 2;
+    const linkCx = lr.left + lr.width / 2;
+    const linkCy = lr.top + lr.height / 2;
+    return {
+      gridCx,
+      gridCy,
+      gridHit: gridHl.contains(document.elementFromPoint(gridCx, gridCy)),
+      ftCx,
+      ftCy,
+      ftHit: partialFt.contains(document.elementFromPoint(ftCx, ftCy)),
+      ftInsideOwnVisual:
+        ftCx >= fvr.left && ftCx <= fvr.right && ftCy >= fvr.top && ftCy <= fvr.bottom,
+      linkCx,
+      linkCy,
+      linkHit: centerLink.contains(document.elementFromPoint(linkCx, linkCy)),
+    };
+  })()`);
+  assert(
+    page2Hits.gridHit && page2Hits.ftHit && page2Hits.ftInsideOwnVisual && page2Hits.linkHit,
+    `3x3-escaped Highlight, partially-covered FreeText (inside its uncovered area), and center link must all be independently hit-testable: ${JSON.stringify(page2Hits)}`,
+  );
+
+  // Real pointer clicks open both annotations and do not trigger link jumps.
+  await page.click({ x: page2Hits.gridCx, y: page2Hits.gridCy });
+  await page.waitFor(
+    `document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')?.textContent.includes('Center cell highlight note') && ${pageField} === '2'`,
+    'clicking 3x3-escaped Highlight trigger opens its comment without jumping',
+  );
+  await page.click({ x: page2Hits.ftCx, y: page2Hits.ftCy });
+  await page.waitFor(
+    `document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')?.textContent.includes('Partially covered FreeText note') && ${pageField} === '2'`,
+    'clicking partially-covered FreeText trigger opens its comment without jumping',
+  );
+  await page.press('Escape');
+  await page.waitFor(
+    `!document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')`,
+    'Escape closes page 2 annotation popover',
+  );
+
+  // Surrounding prose on page 2 remains drag-selectable.
+  await page.selectText('[data-page-index="1"] .textLayer span', 'Surrounding prose');
+  const surroundingSelected = await page.evaluate(`window.getSelection()?.toString() ?? ''`);
+  assert(
+    surroundingSelected.includes('Surrounding prose'),
+    `surrounding prose on page 2 must remain drag-selectable, got: ${JSON.stringify(surroundingSelected)}`,
+  );
+
+  // Real pointer click on the center link of the 3x3 grid still jumps back to page 1.
+  await page.click({ x: page2Hits.linkCx, y: page2Hits.linkCy });
+  await page.waitFor(
+    `${pageField} === '1'`,
+    'real pointer click on center cell of 3x3 link grid to jump back to page 1',
+  );
+
+  // ---- Part 1c (#228): /Annots order invariance (Highlight+Link next to fixed FreeText in both orders) ----
+  await page.evaluate(closeActiveTab);
+  await page.waitFor(`!${viewer}`, 'first annotations PDF tab to close');
+
+  const linkNearFtRect = [72, 680, 300, 712];
+  const linkNearFtQuad = [72, 712, 300, 712, 72, 680, 300, 680];
+  const adjacentFtRect = [308, 668, 460, 720];
+  const orderInvariancePdf = buildMixedSizePdf([
+    {
+      width: 612,
+      height: 792,
+      runs: [{ x: 72, y: 688, text: 'Order A linked highlight next to FreeText' }],
+      annots: [
+        { subtype: 'Link', rect: linkNearFtRect, destPageIndex: 2 },
+        {
+          subtype: 'Highlight',
+          rect: linkNearFtRect,
+          quadPoints: linkNearFtQuad,
+          author: 'Reviewer A',
+          contents: 'Order A highlight comment',
+          color: [1, 0.9, 0.2],
+        },
+        {
+          subtype: 'FreeText',
+          rect: adjacentFtRect,
+          author: 'Editor A',
+          contents: 'Order A FreeText comment',
+          color: [1, 0.9, 0.2],
+        },
+      ],
+    },
+    {
+      width: 612,
+      height: 792,
+      runs: [{ x: 72, y: 688, text: 'Order B linked highlight next to FreeText' }],
+      annots: [
+        { subtype: 'Link', rect: linkNearFtRect, destPageIndex: 2 },
+        {
+          subtype: 'FreeText',
+          rect: adjacentFtRect,
+          author: 'Editor B',
+          contents: 'Order B FreeText comment',
+          color: [1, 0.9, 0.2],
+        },
+        {
+          subtype: 'Highlight',
+          rect: linkNearFtRect,
+          quadPoints: linkNearFtQuad,
+          author: 'Reviewer B',
+          contents: 'Order B highlight comment',
+          color: [1, 0.9, 0.2],
+        },
+      ],
+    },
+    {
+      width: 612,
+      height: 792,
+      runs: [{ x: 72, y: 688, text: 'Page three target' }],
+    },
+  ]);
+  overrideSamplePdf(orderInvariancePdf);
+  await reopenUpdatedPdf();
+  await page.hideSidebar();
+
+  for (const [pageIdx, label] of [
+    [0, 'A'],
+    [1, 'B'],
+  ]) {
+    await goToPageNumber(pageIdx + 1);
+    await page.waitFor(
+      `document.querySelectorAll('[data-page-index="${pageIdx}"] [data-testid="pdf-embedded-annotation-trigger"]').length === 2`,
+      `Order ${label} triggers`,
+    );
+    await page.evaluate(
+      `document.querySelector('[data-page-index="${pageIdx}"]').scrollIntoView({ block: 'start' })`,
+    );
+    const hits = await page.evaluate(`(() => {
+      const hl = document.querySelector('[data-page-index="${pageIdx}"] [data-testid="pdf-embedded-annotation-trigger"][data-annotation-subtype="Highlight"]');
+      const ft = document.querySelector('[data-page-index="${pageIdx}"] [data-testid="pdf-embedded-annotation-trigger"][data-annotation-subtype="FreeText"]');
+      const link = document.querySelector('[data-page-index="${pageIdx}"] [data-testid="pdf-internal-link"]');
+      const hr = hl.getBoundingClientRect();
+      const fr = ft.getBoundingClientRect();
+      const lr = link.getBoundingClientRect();
+      const hCx = hr.left + hr.width / 2;
+      const hCy = hr.top + hr.height / 2;
+      const fCx = fr.left + fr.width / 2;
+      const fCy = fr.top + fr.height / 2;
+      const lCx = lr.left + lr.width / 2;
+      const lCy = lr.top + lr.height / 2;
+      return {
+        hCx,
+        hCy,
+        hlHit: hl.contains(document.elementFromPoint(hCx, hCy)),
+        fCx,
+        fCy,
+        ftHit: ft.contains(document.elementFromPoint(fCx, fCy)),
+        lCx,
+        lCy,
+        linkHit: link.contains(document.elementFromPoint(lCx, lCy)),
+      };
+    })()`);
+    assert(
+      hits.hlHit && hits.ftHit && hits.linkHit,
+      `Order ${label}: Highlight, adjacent FreeText, and Link must all be independently hit-testable: ${JSON.stringify(hits)}`,
+    );
+    await page.click({ x: hits.hCx, y: hits.hCy });
+    await page.waitFor(
+      `document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')?.textContent.includes('Order ${label} highlight comment')`,
+      `Order ${label} Highlight click opens Highlight comment (not FreeText)`,
+    );
+    await page.click({ x: hits.fCx, y: hits.fCy });
+    await page.waitFor(
+      `document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')?.textContent.includes('Order ${label} FreeText comment')`,
+      `Order ${label} FreeText click opens FreeText comment`,
+    );
+    await page.press('Escape');
+    await page.waitFor(
+      `!document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')`,
+      `Order ${label} Escape closes popover`,
+    );
+    await page.click({ x: hits.lCx, y: hits.lCy });
+    await page.waitFor(`${pageField} === '3'`, `Order ${label} Link click jumps to page 3`);
+  }
+
+  // ---- Part 1d (#228): Full-page link (-> p. 2) + nested small link (-> p. 3) + 20 docked notes at 960x600 with MindMap & Inspector ----
+  await page.evaluate(closeActiveTab);
+  await page.waitFor(`!${viewer}`, 'order invariance PDF tab to close');
+
+  const smallLinkRect = [200, 620, 320, 660];
+  const twentyDockedAnnots = Array.from({ length: 20 }, (_, idx) => {
+    const col = idx % 4;
+    const row = Math.floor(idx / 4);
+    const x1 = 40 + col * 130;
+    const y1 = 700 - row * 110;
+    const x2 = x1 + 90;
+    const y2 = y1 + 24;
+    return {
+      subtype: 'Highlight',
+      rect: [x1, y1, x2, y2],
+      quadPoints: [x1, y2, x2, y2, x1, y1, x2, y1],
+      author: `Dock Reviewer ${idx + 1}`,
+      contents: `Docked comment #${idx + 1}`,
+      color: [1, 0.9, 0.2],
+    };
+  });
+  const fullPageLinkPdf = buildMixedSizePdf([
+    {
+      width: 612,
+      height: 792,
+      runs: [{ x: 200, y: 632, text: 'Small link inside full-page link' }],
+      annots: [
+        { subtype: 'Link', rect: [0, 0, 612, 792], destPageIndex: 1 },
+        { subtype: 'Link', rect: smallLinkRect, destPageIndex: 2 },
+        ...twentyDockedAnnots,
+      ],
+    },
+    {
+      width: 612,
+      height: 792,
+      runs: [{ x: 72, y: 688, text: 'Full-page link destination page two' }],
+    },
+    {
+      width: 612,
+      height: 792,
+      runs: [{ x: 72, y: 688, text: 'Small nested link destination page three' }],
+    },
+  ]);
+  overrideSamplePdf(fullPageLinkPdf);
+  await reopenUpdatedPdf();
+  await page.hideSidebar();
+  await page.clickButton('Show MindMap');
+  await page.clickButton('Show inspector');
+  await page.setViewport(960, 600);
+  await page.waitForReaderLayout();
+  await page.waitFor(
+    `document.querySelectorAll('[data-testid="pdf-embedded-annotation-dock"] [data-testid="pdf-embedded-annotation-trigger"]').length === 20 && document.querySelectorAll('[data-page-index="0"] [data-testid="pdf-internal-link"]').length === 2`,
+    '20 off-page dock triggers and both full-page + nested small links at 960x600',
+  );
+  assert(
+    await page.evaluate(
+      `document.querySelectorAll('[data-page-index="0"] [data-testid="pdf-embedded-annotation-trigger"]').length === 0`,
+    ),
+    'no in-page badge may sit over links when routed to the off-page dock',
+  );
+
+  // Verify the dock stays bounded and scrollable while keeping a healthy PDF scroll viewport height.
+  const dockMetrics = await page.evaluate(`(() => {
+    const dock = document.querySelector('[data-testid="pdf-embedded-annotation-dock"]');
+    const scroller = ${visibleScroller};
+    return {
+      dockHeight: Math.round(dock.getBoundingClientRect().height),
+      dockScrollHeight: dock.scrollHeight,
+      dockClientHeight: dock.clientHeight,
+      pdfViewportHeight: Math.round(scroller.getBoundingClientRect().height),
+    };
+  })()`);
+  assert(
+    dockMetrics.dockHeight <= 120 &&
+      dockMetrics.dockScrollHeight > dockMetrics.dockClientHeight &&
+      dockMetrics.pdfViewportHeight >= 240,
+    `off-page dock must cap height and scroll without squeezing the PDF viewport at 960x600: ${JSON.stringify(dockMetrics)}`,
+  );
+
+  // 1. Scroll the dock to reveal the 20th (last) note and open it with a real pointer click.
+  const lastDockPoint = await page.evaluate(`(() => {
+    const dock = document.querySelector('[data-testid="pdf-embedded-annotation-dock"]');
+    dock.scrollTop = dock.scrollHeight;
+    const triggers = [...dock.querySelectorAll('[data-testid="pdf-embedded-annotation-trigger"]')];
+    const last = triggers.at(-1);
+    last.scrollIntoView({ block: 'nearest' });
+    const r = last.getBoundingClientRect();
+    const x = r.left + r.width / 2;
+    const y = r.top + r.height / 2;
+    return { x, y, hit: last.contains(document.elementFromPoint(x, y)) };
+  })()`);
+  assert(
+    lastDockPoint.hit,
+    `20th docked annotation trigger must be hit-testable after scrolling dock: ${JSON.stringify(lastDockPoint)}`,
+  );
+  await page.click(lastDockPoint);
+  await page.waitFor(
+    `document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')?.textContent.includes('Docked comment #20') && ${pageField} === '1'`,
+    'clicking 20th docked trigger opens its comment popover on page 1',
+  );
+  await page.press('Escape');
+  await page.waitFor(
+    `!document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')`,
+    'Escape closes docked comment popover',
+  );
+
+  // 2. Real pointer click on the small nested link jumps to page 3 (unblocked by any badge or dock).
+  await page.evaluate(
+    `document.querySelector('[data-page-index="0"] [data-testid="pdf-internal-link"][data-target-page="2"]').scrollIntoView({ block: 'center' })`,
+  );
+  const smallLinkPoint = await page.evaluate(`(() => {
+    const link = document.querySelector('[data-page-index="0"] [data-testid="pdf-internal-link"][data-target-page="2"]');
+    const r = link.getBoundingClientRect();
+    const x = r.left + r.width / 2;
+    const y = r.top + r.height / 2;
+    return { x, y, hit: link.contains(document.elementFromPoint(x, y)) };
+  })()`);
+  assert(
+    smallLinkPoint.hit,
+    `small nested link must remain 100% hit-testable at 960x600: ${JSON.stringify(smallLinkPoint)}`,
+  );
+  await page.click(smallLinkPoint);
+  await page.waitFor(`${pageField} === '3'`, 'small nested link jumps to page 3');
+
+  // 3. Return to page 1 via focused Page number input + Enter, then click the full-page link -> page 2.
+  await goToPageNumber(1);
+  await page.evaluate(
+    `document.querySelector('[data-page-index="0"]').scrollIntoView({ block: 'start' })`,
+  );
+  const fullLinkPoint = await page.evaluate(`(() => {
+    const scroller = ${visibleScroller};
+    const sr = scroller.getBoundingClientRect();
+    const link = document.querySelector('[data-page-index="0"] [data-testid="pdf-internal-link"][data-target-page="1"]');
+    const r = link.getBoundingClientRect();
+    const x = Math.max(r.left, sr.left) + 24;
+    const y = Math.max(r.top, sr.top) + 24;
+    return { x, y, hit: link.contains(document.elementFromPoint(x, y)) };
+  })()`);
+  assert(
+    fullLinkPoint.hit,
+    `full-page link must remain hit-testable at 960x600: ${JSON.stringify(fullLinkPoint)}`,
+  );
+  await page.click(fullLinkPoint);
+  await page.waitFor(`${pageField} === '2'`, 'full-page link jumps to page 2');
+
+  // Restore standard viewport and hide MindMap & Inspector before subsequent parts.
+  await page.setViewport(1440, 900);
+  await page.clickButton('Hide inspector');
+  await page.clickButton('Hide MindMap');
+  await page.waitForReaderLayout();
+
+  // ---- Part 2 (#228): Intrinsic /Rotate 90 and /Rotate 270 StrikeOut orientation ----
+  await page.evaluate(closeActiveTab);
+  await page.waitFor(`!${viewer}`, 'annotations PDF tab to close');
+
+  const rotatedStrikePdf = buildMixedSizePdf([
+    {
+      width: 612,
+      height: 792,
+      rotate: 90,
+      runs: [{ x: 100, y: 500, text: 'Rotated 90 strikeout text' }],
+      annots: [
+        {
+          subtype: 'StrikeOut',
+          rect: [100, 492, 340, 524],
+          quadPoints: [100, 524, 340, 524, 100, 492, 340, 492],
+          contents: 'Rotated 90 note',
+          color: [0.9, 0.1, 0.2],
+        },
+      ],
+    },
+    {
+      width: 612,
+      height: 792,
+      rotate: 270,
+      runs: [{ x: 100, y: 500, text: 'Rotated 270 strikeout text' }],
+      annots: [
+        {
+          subtype: 'StrikeOut',
+          rect: [100, 492, 340, 524],
+          quadPoints: [100, 524, 340, 524, 100, 492, 340, 492],
+          contents: 'Rotated 270 note',
+          color: [0.9, 0.1, 0.2],
+        },
+      ],
+    },
+  ]);
+  overrideSamplePdf(rotatedStrikePdf);
+  await reopenUpdatedPdf();
+  await page.hideSidebar();
+  await page.waitFor(
+    `document.querySelector('[data-page-index="0"] [data-testid="pdf-embedded-strikeout-line"]') && document.querySelector('[data-page-index="1"] [data-testid="pdf-embedded-strikeout-line"]')`,
+    '/Rotate 90 and /Rotate 270 StrikeOut lines',
+  );
+
+  const measureStrike = (pageIndex) =>
+    page.evaluate(`(() => {
+      const visual = document.querySelector('[data-page-index="${pageIndex}"] [data-testid="pdf-embedded-annotation"][data-annotation-subtype="StrikeOut"]');
+      const line = visual?.querySelector('[data-testid="pdf-embedded-strikeout-line"]');
+      if (!visual || !line) return null;
+      const vr = visual.getBoundingClientRect();
+      const lr = line.getBoundingClientRect();
+      return {
+        orientation: line.dataset.orientation,
+        visualMidX: vr.left + vr.width / 2,
+        lineMidX: lr.left + lr.width / 2,
+        visualMidY: vr.top + vr.height / 2,
+        lineMidY: lr.top + lr.height / 2,
+        lineWidth: lr.width,
+        lineHeight: lr.height,
+      };
+    })()`);
+
+  for (const pageIndex of [0, 1]) {
+    const vertical = await measureStrike(pageIndex);
+    assert(
+      vertical &&
+        vertical.orientation === 'vertical' &&
+        vertical.lineHeight > vertical.lineWidth * 4 &&
+        Math.abs(vertical.lineMidX - vertical.visualMidX) < 2,
+      `page ${pageIndex} (/Rotate ${pageIndex === 0 ? 90 : 270}) at 0° reader view must render vertical centered StrikeOut: ${JSON.stringify(vertical)}`,
+    );
+  }
+
+  // Rotate +90° in the reader: total rotation becomes 180° (page 1) and 0° (page 2) -> both horizontal!
+  await page.press('r', 'KeyR', primaryModifier);
+  await page.waitFor(`${viewer}?.dataset.rotation === '90'`, 'reader rotated +90°');
+  for (const pageIndex of [0, 1]) {
+    const horizontal = await measureStrike(pageIndex);
+    assert(
+      horizontal &&
+        horizontal.orientation === 'horizontal' &&
+        horizontal.lineWidth > horizontal.lineHeight * 4 &&
+        Math.abs(horizontal.lineMidY - horizontal.visualMidY) < 2,
+      `page ${pageIndex} (/Rotate ${pageIndex === 0 ? 90 : 270}) after +90° reader rotation must render horizontal centered StrikeOut: ${JSON.stringify(horizontal)}`,
+    );
+  }
+
+  // ---- Part 3 (#216): 6-page all-empty PDF (partial wording -> upgrades to full after Find) ----
+  await page.evaluate(closeActiveTab);
+  await page.waitFor(`!${viewer}`, 'rotated PDF tab to close');
+
+  const sixPageImageOnlyPdf = buildMixedSizePdf(
+    Array.from({ length: 6 }, (_, index) => ({
+      width: 612,
+      height: 792,
+      graphics: [`0.1 0.2 ${(0.2 + index * 0.1).toFixed(1)} rg 72 560 420 120 re f`],
+    })),
+  );
+  overrideSamplePdf(sixPageImageOnlyPdf);
+  await reopenUpdatedPdf();
+  await page.hideSidebar();
+  await page.waitFor(`${inkOn(0)} > 1000`, '6-page image-only page 1 canvas to paint');
+  const noTextSpanCount = await page.evaluate(
+    `${viewer}.querySelectorAll('[data-page-index="0"] .textLayer span').length`,
+  );
+  assert(noTextSpanCount === 0, `image-only PDF must have 0 text spans, got ${noTextSpanCount}`);
+
+  // Only 5 of 6 pages were probed on open -> partial wording with Capture Area action.
+  const partialNotice = await page.waitFor(
+    `(() => {
+      const notice = document.querySelector('[data-testid="pdf-no-text-notice"]');
+      if (!notice) return null;
+      return {
+        scope: notice.querySelector('[data-no-text-scope]')?.getAttribute('data-no-text-scope') ?? '',
+        statusText: notice.querySelector('[role="status"]')?.textContent ?? '',
+        hasCaptureButton: Boolean([...notice.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Capture Area')),
+      };
+    })()`,
+    'partial no-text PDF notice on 6-page image-only PDF',
+  );
+  assert(
+    partialNotice.scope === 'partial' &&
+      partialNotice.statusText.includes('The checked pages have no selectable text') &&
+      partialNotice.hasCaptureButton,
+    `expected partial no-text notice with Capture Area button: ${JSON.stringify(partialNotice)}`,
+  );
+
+  // Find inspects all 6 pages -> reports no searchable text and upgrades notice to whole-PDF wording.
+  await page.setInputValue('[data-testid="search-input"]', 'quick');
+  await page.waitFor(
+    statusIs('No searchable text in this PDF'),
+    'Find status for 6-page image-only PDF',
+  );
+  await page.waitFor(
+    `document.querySelector('[data-testid="pdf-no-text-notice"] [data-no-text-scope]')?.getAttribute('data-no-text-scope') === 'all' && document.querySelector('[data-testid="pdf-no-text-notice"] [role="status"]')?.textContent.includes('This PDF has no selectable text')`,
+    'notice to upgrade to full-document wording once all 6 pages are confirmed empty',
+  );
+  await page.clickButton('Show search results');
+  await page.waitFor(
+    `document.querySelector('[data-testid="search-results-no-text"]')?.textContent.includes('No searchable text in this PDF')`,
+    'Search Results sidebar message for image-only PDF',
+  );
+  await page.leaveSearch();
+  await page.hideSidebar();
+
+  // Notice button starts Capture Area and dismisses the notice.
+  await page.evaluate(
+    `[...document.querySelectorAll('[data-testid="pdf-no-text-notice"] button')].find((b) => b.textContent.trim() === 'Capture Area').click()`,
+  );
+  await page.waitFor(
+    `!document.querySelector('[data-testid="pdf-no-text-notice"]') && Boolean(document.querySelector('[data-testid="pdf-capture-surface"]'))`,
+    'Capture Area button in notice to start Capture Area and dismiss notice',
+  );
+
+  // ---- Part 4 (#216): 6-page PDF with text starting on page 6 (partial notice -> clears on Find, hit & miss) ----
+  await page.evaluate(closeActiveTab);
+  await page.waitFor(`!${viewer}`, '6-page image-only PDF tab to close');
+
+  const textOnSixthPagePdf = buildMixedSizePdf([
+    ...Array.from({ length: 5 }, () => ({
+      width: 612,
+      height: 792,
+      graphics: ['0.1 0.2 0.5 rg 72 560 420 120 re f'],
+    })),
+    {
+      width: 612,
+      height: 792,
+      runs: [{ x: 72, y: 680, text: 'Sixth page searchable prose' }],
+    },
+  ]);
+  overrideSamplePdf(textOnSixthPagePdf);
+  await reopenUpdatedPdf();
+  await page.hideSidebar();
+  await page.waitFor(
+    `document.querySelector('[data-testid="pdf-no-text-notice"] [data-no-text-scope]')?.getAttribute('data-no-text-scope') === 'partial'`,
+    'partial notice on open when pages 1-5 are empty and page 6 has text',
+  );
+
+  // Searching finds text on page 6, mentions the 5 unsearchable pages, and clears the no-text notice.
+  await page.setInputValue('[data-testid="search-input"]', 'searchable');
+  await page.waitFor(
+    statusIs('1 of 1 · 5 pages have no text'),
+    'mixed 6-page PDF hit status mentioning 5 pages without text',
+  );
+  await page.waitFor(
+    `!document.querySelector('[data-testid="pdf-no-text-notice"]')`,
+    'partial no-text notice to clear once Find discovers text on page 6',
+  );
+  await page.clickButton('Show search results');
+  await page.waitFor(
+    `document.querySelector('[data-testid="search-results-partial-no-text"]')?.textContent.includes('5 pages have no text')`,
+    'mixed PDF Search Results note mentioning 5 pages without text',
+  );
+  await page.setInputValue('[data-testid="search-input"]', 'absentword');
+  await page.waitFor(
+    statusIs('No matches · 5 pages have no text'),
+    'mixed 6-page PDF zero-match status mentioning 5 pages without text',
   );
 }

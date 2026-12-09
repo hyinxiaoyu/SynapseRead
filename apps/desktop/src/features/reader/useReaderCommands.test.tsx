@@ -32,6 +32,7 @@ function stubSearch(): DocumentSearchController<DocumentSearchResultItem> {
     status: 'idle',
     results: [],
     truncated: false,
+    textCoverage: null,
     activeIndex: -1,
     activeMatch: null,
     focusSearch: noop,

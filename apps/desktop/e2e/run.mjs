@@ -18,7 +18,13 @@ import { mindmapFlow } from './mindmap.mjs';
 import { ownCardsFlow } from './ownCards.mjs';
 import { pagingFlow } from './paging.mjs';
 import { pagingModesFlow } from './pagingModes.mjs';
-import { pdfFlow, pdfLayoutFlow, pdfRotatedNavigationFlow, pdfZoomFlow } from './pdf.mjs';
+import {
+  pdfAnnotationsAndNoTextFlow,
+  pdfFlow,
+  pdfLayoutFlow,
+  pdfRotatedNavigationFlow,
+  pdfZoomFlow,
+} from './pdf.mjs';
 import { recentListFlow } from './recentList.mjs';
 import { scrollPagingFlow } from './scrollPaging.mjs';
 import { tabLabelsFlow } from './tabLabels.mjs';
@@ -37,6 +43,7 @@ const FLOWS = {
   'consecutive-clicks': consecutiveClicksFlow,
   txt: txtFlow,
   pdf: pdfFlow,
+  'pdf-annotations-no-text': pdfAnnotationsAndNoTextFlow,
   'pdf-layout': pdfLayoutFlow,
   'pdf-rotated-nav': pdfRotatedNavigationFlow,
   'pdf-zoom': pdfZoomFlow,
