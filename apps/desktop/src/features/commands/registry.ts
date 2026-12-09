@@ -34,6 +34,14 @@ export interface CommandHandler {
    * shortcut everywhere.
    */
   keyboardScope?: () => Element | null;
+  /**
+   * Confines the command — keyboard shortcuts, menu execution, and menu state/title —
+   * to when focus lies inside this element (#217). A matching `focusScope` handler
+   * takes precedence over unscoped handlers regardless of registration order, and
+   * falls through to other registrations when focus is outside its scope. Return
+   * `null` to keep the handler inactive everywhere.
+   */
+  focusScope?: () => Element | null;
 }
 
 export type CommandHandlers = Partial<Record<CommandId, CommandHandler>>;
@@ -62,21 +70,71 @@ const DUPLICATE_WINDOW_MS = 150;
 const isKeyEquivalent = (source: CommandSource) => source === 'keyboard' || source === 'menu';
 const lastRun = new Map<CommandId, { at: number; source: CommandSource }>();
 
-function resolve(id: CommandId): CommandHandler | null {
+function activeFocusTarget(target?: EventTarget | null): EventTarget | null {
+  if (target && typeof (target as Partial<Node>).nodeType === 'number') {
+    return target;
+  }
+  return typeof document !== 'undefined' ? document.activeElement : null;
+}
+
+function resolve(id: CommandId, target?: EventTarget | null): CommandHandler | null {
+  const focusTarget = activeFocusTarget(target);
+  let fallback: CommandHandler | null = null;
   for (let index = registrations.length - 1; index >= 0; index -= 1) {
     const handler = registrations[index]?.read()[id];
-    if (handler) return handler;
+    if (!handler) continue;
+    if (handler.focusScope) {
+      if (isWithinScope(handler.focusScope(), focusTarget)) return handler;
+      continue;
+    }
+    if (!fallback) fallback = handler;
   }
-  return null;
+  return fallback;
+}
+
+function hasFocusScopedHandler(): boolean {
+  for (let index = registrations.length - 1; index >= 0; index -= 1) {
+    const handlers = registrations[index]?.read();
+    if (!handlers) continue;
+    for (const handler of Object.values(handlers)) {
+      if (handler?.focusScope) return true;
+    }
+  }
+  return false;
 }
 
 let lastModalOpen: boolean | null = null;
 let modalObserver: MutationObserver | null = null;
+let focusObserverInstalled = false;
+let pendingFocusOutNotify = false;
 
 function notifyStateListeners() {
   lastModalOpen = hasOpenModalDialog();
   for (const listener of stateListeners) listener();
 }
+
+const handleDocumentFocusIn = () => {
+  pendingFocusOutNotify = false;
+  if (hasFocusScopedHandler()) notifyStateListeners();
+};
+
+const handleDocumentFocusOut = (event: FocusEvent) => {
+  if (!hasFocusScopedHandler()) return;
+  if (event.relatedTarget !== null) return;
+  if (document.activeElement !== event.target) {
+    notifyStateListeners();
+    return;
+  }
+  if (pendingFocusOutNotify) return;
+  pendingFocusOutNotify = true;
+  queueMicrotask(() => {
+    if (!pendingFocusOutNotify) return;
+    pendingFocusOutNotify = false;
+    if (stateListeners.size > 0 && hasFocusScopedHandler()) {
+      notifyStateListeners();
+    }
+  });
+};
 
 function syncModalObserver() {
   if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return;
@@ -99,6 +157,16 @@ function syncModalObserver() {
     modalObserver.disconnect();
     modalObserver = null;
     lastModalOpen = null;
+  }
+  if (needsObserver && !focusObserverInstalled) {
+    focusObserverInstalled = true;
+    document.addEventListener('focusin', handleDocumentFocusIn);
+    document.addEventListener('focusout', handleDocumentFocusOut);
+  } else if (!needsObserver && focusObserverInstalled) {
+    focusObserverInstalled = false;
+    pendingFocusOutNotify = false;
+    document.removeEventListener('focusin', handleDocumentFocusIn);
+    document.removeEventListener('focusout', handleDocumentFocusOut);
   }
 }
 
@@ -154,11 +222,15 @@ export function forgetRecentCommandRuns() {
 }
 
 /** Runs a command if something currently handles it; reports whether it ran. */
-export function runCommand(id: CommandId, source: CommandSource): boolean {
+export function runCommand(
+  id: CommandId,
+  source: CommandSource,
+  target?: EventTarget | null,
+): boolean {
   // Reject all background commands synchronously across keyboard, native menu, and
   // toolbar routes while a modal dialog is open (`#168`: menu state IPC lags).
   if (hasOpenModalDialog()) return false;
-  const handler = resolve(id);
+  const handler = resolve(id, target);
   if (!handler || handler.enabled === false) return false;
   const now = performance.now();
   const previous = lastRun.get(id);
@@ -379,7 +451,7 @@ function dispatchToCommand(event: KeyboardEvent): KeydownResult {
       }
       return 'passed';
     }
-    const handler = resolve(id);
+    const handler = resolve(id, event.target);
     if (handler?.keyboardScope && !isWithinScope(handler.keyboardScope(), event.target)) {
       // Out of scope, the key is the page's own: Backspace and Return in the
       // reader must reach the reader, not the selected MindMap card.
@@ -387,7 +459,7 @@ function dispatchToCommand(event: KeyboardEvent): KeydownResult {
       return 'passed';
     }
     if (binding !== definition.shortcut && handler?.nativeAliases) return 'passed';
-    if (runCommand(id, 'keyboard')) {
+    if (runCommand(id, 'keyboard', event.target)) {
       event.preventDefault();
       return 'ran';
     }

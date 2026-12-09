@@ -190,7 +190,7 @@ export function LinkCardPicker({
         id={listboxId}
         role="listbox"
         aria-label="Cards"
-        className="mt-1.5 max-h-48 overflow-y-auto rounded-md border bg-card/40 p-1"
+        className="mt-1.5 max-h-48 overflow-y-auto overscroll-contain rounded-md border bg-card/40 p-1"
       >
         {emptyMessage ? (
           <p className="px-2 py-2 text-center text-xs text-muted-foreground">{emptyMessage}</p>
