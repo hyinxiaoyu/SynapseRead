@@ -369,10 +369,28 @@ pub fn register_dropped_paths_with_seq<R: Runtime>(
     paths: &[PathBuf],
     batch_seq: Option<u64>,
 ) -> DroppedDocumentsPayload {
+    register_dropped_paths_with_seq_and_hasher(
+        app,
+        paths,
+        batch_seq,
+        hash_document_for_registration,
+    )
+}
+
+pub(crate) fn register_dropped_paths_with_seq_and_hasher<R, F>(
+    app: &impl Manager<R>,
+    paths: &[PathBuf],
+    batch_seq: Option<u64>,
+    mut hasher: F,
+) -> DroppedDocumentsPayload
+where
+    R: Runtime,
+    F: FnMut(&Path) -> CoreResult<String>,
+{
     let mut documents = Vec::with_capacity(paths.len());
     let mut errors = Vec::new();
     for path in paths {
-        match register_and_grant(app, path) {
+        match register_and_grant_with_hasher(app, path, |target| hasher(target)) {
             Ok(document) => documents.push(document),
             Err(err) => errors.push(DroppedDocumentError {
                 file_name: dropped_file_name(path),

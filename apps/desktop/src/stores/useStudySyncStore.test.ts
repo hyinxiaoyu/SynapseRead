@@ -7,6 +7,7 @@ import {
   type Annotation,
   type Bookmark,
   DEFAULT_PDF_LAYOUT,
+  type DocumentSourceStatus,
   type PdfLayout,
   type ReaderSelection,
   type StudyDocument,
@@ -1065,6 +1066,424 @@ describe('useStudySyncStore', () => {
       expect(nativeStore.getState().isDraggingFile).toBe(false);
       expect(nativeStore.getState().activeDocumentId).toBe('doc-native-1');
       expect(nativeStore.getState().openDocumentIds).toEqual(['doc-native-1']);
+    });
+
+    it('buffers cold-launch native open events until initialize finishes and preserves restored tabs (#215)', async () => {
+      // Seed one already-open document in the persisted session.
+      const existing = await backend.pickDocument();
+      expect(existing).not.toBeNull();
+      await backend.saveWorkspaceSession({
+        openDocumentIds: [existing!.id],
+        activeDocumentId: existing!.id,
+        immersive: false,
+      });
+
+      let emitDrop: ((event: FileDropEvent) => void) | undefined;
+      let releaseListDocuments: (() => void) | undefined;
+      const listGate = new Promise<void>((resolve) => {
+        releaseListDocuments = resolve;
+      });
+      const customBackend: StudyBackend = {
+        ...backend,
+        async listDocuments() {
+          await listGate;
+          return backend.listDocuments();
+        },
+        onFileDrop(listener) {
+          emitDrop = listener;
+          return () => undefined;
+        },
+      };
+
+      const coldStore = createStudySyncStore(customBackend);
+      const initPromise = coldStore.getState().initialize();
+
+      // OS open event arrives while `initialize()` is still loading the saved session.
+      emitDrop?.({
+        type: 'drop',
+        batchSeq: 1,
+        documents: [
+          {
+            id: 'doc-finder-cold',
+            title: 'course-reading',
+            filePath: '/finder/course-reading.epub',
+            fileHash: 'hash-cold-1',
+            format: 'epub',
+            encoding: 'utf-8',
+            lastCursorAnchor: null,
+            createdAt: '2026-01-01T00:00:00Z',
+          },
+        ],
+        errors: [
+          {
+            fileName: 'slides.docx',
+            code: 'unsupported_format',
+            message: 'unsupported document format: docx',
+          },
+        ],
+      });
+
+      // Still loading: not yet applied before initialize commits.
+      expect(coldStore.getState().status).toBe('loading');
+      expect(coldStore.getState().openDocumentIds).toEqual([]);
+
+      releaseListDocuments?.();
+      await initPromise;
+
+      // Restored tab stays open, cold-launched Finder document opens on top and
+      // becomes active, and partial errors are surfaced in dropFeedback.
+      expect(coldStore.getState().status).toBe('ready');
+      expect(coldStore.getState().openDocumentIds).toEqual([existing!.id, 'doc-finder-cold']);
+      expect(coldStore.getState().activeDocumentId).toBe('doc-finder-cold');
+      expect(coldStore.getState().dropFeedback?.kind).toBe('partial');
+      expect(coldStore.getState().dropFeedback?.message).toContain('slides.docx');
+    });
+
+    it('verifies already-registered documents opened during cold launch before activating (#215, #214)', async () => {
+      const existing = await backend.pickDocument();
+      expect(existing).not.toBeNull();
+      const verifySpy = vi.spyOn(backend, 'verifyDocumentSource').mockResolvedValue({
+        documentId: existing!.id,
+        state: 'changed',
+        currentFileHash: 'hash-edited-on-disk',
+        fileSizeBytes: 123,
+      });
+
+      let emitDrop: ((event: FileDropEvent) => void) | undefined;
+      const customBackend: StudyBackend = {
+        ...backend,
+        verifyDocumentSource: (id) => backend.verifyDocumentSource(id),
+        onFileDrop(listener) {
+          emitDrop = listener;
+          return () => undefined;
+        },
+      };
+
+      const coldStore = createStudySyncStore(customBackend);
+      // Fires even before `initialize()` starts (`status === 'idle'`).
+      emitDrop?.({
+        type: 'drop',
+        batchSeq: 1,
+        documents: [existing!],
+        errors: [],
+      });
+
+      await coldStore.getState().initialize();
+      await vi.waitFor(() => {
+        expect(coldStore.getState().activeDocumentId).toBe(existing!.id);
+        expect(coldStore.getState().documentSourceStatuses[existing!.id]?.state).toBe('changed');
+      });
+      expect(verifySpy).toHaveBeenCalledWith(existing!.id);
+      verifySpy.mockRestore();
+    });
+
+    it('keeps newer active tab, selection, and persisted session when an older native batch finishes hashing later (#241)', async () => {
+      const { documents: olderRegistered } = await backend.dropFiles([
+        new File(['older large text'], 'Older.txt', { type: 'text/plain' }),
+      ]);
+      const { documents: newerRegistered } = await backend.dropFiles([
+        new File(['newer tiny text'], 'Newer.txt', { type: 'text/plain' }),
+      ]);
+      const olderDoc = olderRegistered[0]!;
+      const newerDoc = newerRegistered[0]!;
+
+      let emitDrop: ((event: FileDropEvent) => void) | undefined;
+      const customBackend: StudyBackend = {
+        ...backend,
+        onFileDrop(listener) {
+          emitDrop = listener;
+          return () => undefined;
+        },
+      };
+      const nativeStore = createStudySyncStore(customBackend);
+      await nativeStore.getState().initialize();
+
+      // Newer batch (seq 2) finishes hashing first and becomes active.
+      emitDrop?.({
+        type: 'drop',
+        batchSeq: 2,
+        documents: [newerDoc],
+        errors: [],
+      });
+      await vi.waitFor(() => {
+        expect(nativeStore.getState().activeDocumentId).toBe(newerDoc.id);
+      });
+
+      // Reader builds a selection inside Newer before Older finishes.
+      nativeStore.getState().setSelection({
+        documentId: newerDoc.id,
+        text: 'selected phrase',
+        imagePng: null,
+        anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 15, lineIndex: 0 },
+      });
+
+      // Older batch (seq 1) finishes hashing later.
+      emitDrop?.({
+        type: 'drop',
+        batchSeq: 1,
+        documents: [olderDoc],
+        errors: [],
+      });
+
+      await vi.waitFor(() => {
+        expect(nativeStore.getState().openDocumentIds).toEqual([newerDoc.id, olderDoc.id]);
+      });
+      expect(nativeStore.getState().activeDocumentId).toBe(newerDoc.id);
+      expect(nativeStore.getState().selection?.documentId).toBe(newerDoc.id);
+      expect(nativeStore.getState().selection?.text).toBe('selected phrase');
+      expect(nativeStore.getState().documentSourceStatuses[olderDoc.id]?.state).toBe('ok');
+
+      await vi.waitFor(async () => {
+        const saved = await backend.getWorkspaceSession();
+        expect(saved.openDocumentIds).toEqual([newerDoc.id, olderDoc.id]);
+        expect(saved.activeDocumentId).toBe(newerDoc.id);
+      });
+    });
+
+    it('keeps newer active tab and selection during cold launch when older known-doc verification resolves later (#241)', async () => {
+      const restored = await backend.pickDocument();
+      const olderKnown = await backend.pickDocument();
+      expect(restored).not.toBeNull();
+      expect(olderKnown).not.toBeNull();
+      await backend.saveWorkspaceSession({
+        openDocumentIds: [restored!.id],
+        activeDocumentId: restored!.id,
+        immersive: false,
+      });
+
+      let resolveOlderVerify: ((status: DocumentSourceStatus) => void) | undefined;
+      const olderVerifyPromise = new Promise<DocumentSourceStatus>((resolve) => {
+        resolveOlderVerify = resolve;
+      });
+      let emitDrop: ((event: FileDropEvent) => void) | undefined;
+      const customBackend: StudyBackend = {
+        ...backend,
+        verifyDocumentSource(id) {
+          if (id === olderKnown!.id) return olderVerifyPromise;
+          return backend.verifyDocumentSource(id);
+        },
+        onFileDrop(listener) {
+          emitDrop = listener;
+          return () => undefined;
+        },
+      };
+
+      const coldStore = createStudySyncStore(customBackend);
+
+      // Register NewerCold in the backend as Rust does right before emitting the event,
+      // while `initialize()` has not run yet (and keep it absent from the pre-drop snapshot).
+      const { documents: newerColdRegistered } = await backend.dropFiles([
+        new File(['newer cold text'], 'NewerCold.txt', { type: 'text/plain' }),
+      ]);
+      const newerCold = newerColdRegistered[0]!;
+
+      // Cold-launch batches queued before initialize finishes:
+      // seq 1 is an already-registered doc (slow verify); seq 2 is a newer partial batch.
+      emitDrop?.({
+        type: 'drop',
+        batchSeq: 1,
+        documents: [olderKnown!],
+        errors: [],
+      });
+      emitDrop?.({
+        type: 'drop',
+        batchSeq: 2,
+        documents: [newerCold],
+        errors: [
+          {
+            fileName: 'slides.docx',
+            code: 'unsupported_format',
+            message: 'unsupported document format: docx',
+          },
+        ],
+      });
+
+      await coldStore.getState().initialize();
+
+      // Restored tab stays open, NewerCold activates once verified, partial feedback is shown.
+      await vi.waitFor(() => {
+        expect(coldStore.getState().openDocumentIds).toEqual([restored!.id, newerCold.id]);
+        expect(coldStore.getState().activeDocumentId).toBe(newerCold.id);
+      });
+      expect(coldStore.getState().dropFeedback?.kind).toBe('partial');
+      expect(coldStore.getState().dropFeedback?.message).toContain('slides.docx');
+
+      coldStore.getState().setSelection({
+        documentId: newerCold.id,
+        text: 'keep selection',
+        imagePng: null,
+        anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 14, lineIndex: 0 },
+      });
+
+      // Now older known doc's source verification finishes with `changed`.
+      resolveOlderVerify?.({
+        documentId: olderKnown!.id,
+        state: 'changed',
+        currentFileHash: 'hash-older-edited',
+        fileSizeBytes: 512,
+      });
+
+      await vi.waitFor(() => {
+        expect(coldStore.getState().openDocumentIds).toEqual([
+          restored!.id,
+          newerCold.id,
+          olderKnown!.id,
+        ]);
+      });
+
+      expect(coldStore.getState().documentSourceStatuses[olderKnown!.id]?.state).toBe('changed');
+      expect(coldStore.getState().activeDocumentId).toBe(newerCold.id);
+      expect(coldStore.getState().selection?.text).toBe('keep selection');
+      expect(coldStore.getState().dropFeedback?.kind).toBe('partial');
+      expect(coldStore.getState().dropFeedback?.message).toContain('slides.docx');
+
+      await vi.waitFor(async () => {
+        const saved = await backend.getWorkspaceSession();
+        expect(saved.openDocumentIds).toEqual([restored!.id, newerCold.id, olderKnown!.id]);
+        expect(saved.activeDocumentId).toBe(newerCold.id);
+      });
+    });
+
+    it('still activates an older successful batch when a newer native batch failed completely (#241)', async () => {
+      const { documents: olderRegistered } = await backend.dropFiles([
+        new File(['older valid text'], 'OlderOk.txt', { type: 'text/plain' }),
+      ]);
+      const olderOk = olderRegistered[0]!;
+
+      let emitDrop: ((event: FileDropEvent) => void) | undefined;
+      const customBackend: StudyBackend = {
+        ...backend,
+        onFileDrop(listener) {
+          emitDrop = listener;
+          return () => undefined;
+        },
+      };
+      const nativeStore = createStudySyncStore(customBackend);
+      await nativeStore.getState().initialize();
+
+      // Newer batch (seq 2) fails completely.
+      emitDrop?.({
+        type: 'drop',
+        batchSeq: 2,
+        documents: [],
+        errors: [
+          {
+            fileName: 'unsupported.docx',
+            code: 'unsupported_format',
+            message: 'unsupported document format: docx',
+          },
+        ],
+      });
+      expect(nativeStore.getState().dropFeedback?.kind).toBe('error');
+      expect(nativeStore.getState().dropFeedback?.message).toContain('unsupported.docx');
+      expect(nativeStore.getState().activeDocumentId).toBeNull();
+
+      // Older batch (seq 1) finishes later with a valid document: must activate,
+      // while preserving the newer batch's error feedback.
+      emitDrop?.({
+        type: 'drop',
+        batchSeq: 1,
+        documents: [olderOk],
+        errors: [],
+      });
+
+      await vi.waitFor(() => {
+        expect(nativeStore.getState().openDocumentIds).toEqual([olderOk.id]);
+        expect(nativeStore.getState().activeDocumentId).toBe(olderOk.id);
+      });
+      expect(nativeStore.getState().dropFeedback?.kind).toBe('error');
+      expect(nativeStore.getState().dropFeedback?.message).toContain('unsupported.docx');
+
+      await vi.waitFor(async () => {
+        const saved = await backend.getWorkspaceSession();
+        expect(saved.openDocumentIds).toEqual([olderOk.id]);
+        expect(saved.activeDocumentId).toBe(olderOk.id);
+      });
+    });
+
+    it('does not let an older overlapping batch invalidate a newer in-flight verification for a shared document (#241)', async () => {
+      // `Shared.txt` is already registered before the two native open batches arrive.
+      const { documents: sharedRegistered } = await backend.dropFiles([
+        new File(['shared original text'], 'Shared.txt', { type: 'text/plain' }),
+      ]);
+      const sharedDoc = sharedRegistered[0]!;
+
+      let resolveSharedVerify: ((status: DocumentSourceStatus) => void) | undefined;
+      const sharedVerifyPromise = new Promise<DocumentSourceStatus>((resolve) => {
+        resolveSharedVerify = resolve;
+      });
+      let sharedVerifyCalls = 0;
+      let emitDrop: ((event: FileDropEvent) => void) | undefined;
+      const customBackend: StudyBackend = {
+        ...backend,
+        verifyDocumentSource(id) {
+          if (id === sharedDoc.id) {
+            sharedVerifyCalls += 1;
+            return sharedVerifyPromise;
+          }
+          return backend.verifyDocumentSource(id);
+        },
+        onFileDrop(listener) {
+          emitDrop = listener;
+          return () => undefined;
+        },
+      };
+
+      const nativeStore = createStudySyncStore(customBackend);
+      await nativeStore.getState().initialize();
+
+      // Rust registers `Big.txt` and `OlderOnly.txt` right before emitting batch 1.
+      const { documents: olderUniqueRegistered } = await backend.dropFiles([
+        new File(['big file bytes'], 'Big.txt', { type: 'text/plain' }),
+        new File(['older only bytes'], 'OlderOnly.txt', { type: 'text/plain' }),
+      ]);
+      const bigDoc = olderUniqueRegistered[0]!;
+      const olderOnlyDoc = olderUniqueRegistered[1]!;
+
+      // 1. Newer batch (seq 2) for `Shared.txt` arrives first and starts verifying `Shared.txt`.
+      emitDrop?.({
+        type: 'drop',
+        batchSeq: 2,
+        documents: [sharedDoc],
+        errors: [],
+      });
+      expect(sharedVerifyCalls).toBe(1);
+
+      // 2. Older batch (seq 1) containing `[Big, Shared, OlderOnly]` arrives while seq 2's
+      //    verification is still in flight. It must open its unique files without bumping
+      //    `Shared.txt`'s refresh sequence.
+      emitDrop?.({
+        type: 'drop',
+        batchSeq: 1,
+        documents: [bigDoc, sharedDoc, olderOnlyDoc],
+        errors: [],
+      });
+      expect(sharedVerifyCalls).toBe(1);
+      expect(nativeStore.getState().openDocumentIds).toEqual([bigDoc.id, olderOnlyDoc.id]);
+
+      // 3. Release newer batch's `verifyDocumentSource` for `Shared.txt`.
+      resolveSharedVerify?.({
+        documentId: sharedDoc.id,
+        state: 'changed',
+        currentFileHash: 'hash-shared-edited',
+        fileSizeBytes: 256,
+      });
+
+      await vi.waitFor(() => {
+        expect(nativeStore.getState().openDocumentIds).toEqual([
+          bigDoc.id,
+          olderOnlyDoc.id,
+          sharedDoc.id,
+        ]);
+        expect(nativeStore.getState().activeDocumentId).toBe(sharedDoc.id);
+      });
+      expect(nativeStore.getState().documentSourceStatuses[sharedDoc.id]?.state).toBe('changed');
+
+      await vi.waitFor(async () => {
+        const saved = await backend.getWorkspaceSession();
+        expect(saved.openDocumentIds).toEqual([bigDoc.id, olderOnlyDoc.id, sharedDoc.id]);
+        expect(saved.activeDocumentId).toBe(sharedDoc.id);
+      });
     });
 
     it('reopens the most recently closed tab first, and only once', async () => {
