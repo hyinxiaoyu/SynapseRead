@@ -1401,6 +1401,91 @@ describe('useStudySyncStore', () => {
       });
     });
 
+    it('does not let an older overlapping batch invalidate a newer in-flight verification for a shared document (#241)', async () => {
+      // `Shared.txt` is already registered before the two native open batches arrive.
+      const { documents: sharedRegistered } = await backend.dropFiles([
+        new File(['shared original text'], 'Shared.txt', { type: 'text/plain' }),
+      ]);
+      const sharedDoc = sharedRegistered[0]!;
+
+      let resolveSharedVerify: ((status: DocumentSourceStatus) => void) | undefined;
+      const sharedVerifyPromise = new Promise<DocumentSourceStatus>((resolve) => {
+        resolveSharedVerify = resolve;
+      });
+      let sharedVerifyCalls = 0;
+      let emitDrop: ((event: FileDropEvent) => void) | undefined;
+      const customBackend: StudyBackend = {
+        ...backend,
+        verifyDocumentSource(id) {
+          if (id === sharedDoc.id) {
+            sharedVerifyCalls += 1;
+            return sharedVerifyPromise;
+          }
+          return backend.verifyDocumentSource(id);
+        },
+        onFileDrop(listener) {
+          emitDrop = listener;
+          return () => undefined;
+        },
+      };
+
+      const nativeStore = createStudySyncStore(customBackend);
+      await nativeStore.getState().initialize();
+
+      // Rust registers `Big.txt` and `OlderOnly.txt` right before emitting batch 1.
+      const { documents: olderUniqueRegistered } = await backend.dropFiles([
+        new File(['big file bytes'], 'Big.txt', { type: 'text/plain' }),
+        new File(['older only bytes'], 'OlderOnly.txt', { type: 'text/plain' }),
+      ]);
+      const bigDoc = olderUniqueRegistered[0]!;
+      const olderOnlyDoc = olderUniqueRegistered[1]!;
+
+      // 1. Newer batch (seq 2) for `Shared.txt` arrives first and starts verifying `Shared.txt`.
+      emitDrop?.({
+        type: 'drop',
+        batchSeq: 2,
+        documents: [sharedDoc],
+        errors: [],
+      });
+      expect(sharedVerifyCalls).toBe(1);
+
+      // 2. Older batch (seq 1) containing `[Big, Shared, OlderOnly]` arrives while seq 2's
+      //    verification is still in flight. It must open its unique files without bumping
+      //    `Shared.txt`'s refresh sequence.
+      emitDrop?.({
+        type: 'drop',
+        batchSeq: 1,
+        documents: [bigDoc, sharedDoc, olderOnlyDoc],
+        errors: [],
+      });
+      expect(sharedVerifyCalls).toBe(1);
+      expect(nativeStore.getState().openDocumentIds).toEqual([bigDoc.id, olderOnlyDoc.id]);
+
+      // 3. Release newer batch's `verifyDocumentSource` for `Shared.txt`.
+      resolveSharedVerify?.({
+        documentId: sharedDoc.id,
+        state: 'changed',
+        currentFileHash: 'hash-shared-edited',
+        fileSizeBytes: 256,
+      });
+
+      await vi.waitFor(() => {
+        expect(nativeStore.getState().openDocumentIds).toEqual([
+          bigDoc.id,
+          olderOnlyDoc.id,
+          sharedDoc.id,
+        ]);
+        expect(nativeStore.getState().activeDocumentId).toBe(sharedDoc.id);
+      });
+      expect(nativeStore.getState().documentSourceStatuses[sharedDoc.id]?.state).toBe('changed');
+
+      await vi.waitFor(async () => {
+        const saved = await backend.getWorkspaceSession();
+        expect(saved.openDocumentIds).toEqual([bigDoc.id, olderOnlyDoc.id, sharedDoc.id]);
+        expect(saved.activeDocumentId).toBe(sharedDoc.id);
+      });
+    });
+
     it('reopens the most recently closed tab first, and only once', async () => {
       const first = await openDocument();
       const second = await openDocument();

@@ -1399,6 +1399,7 @@ export function createStudySyncStore(backend: StudyBackend) {
     let nextFallbackNativeDropSeq = 0;
     let latestAppliedNativeDropSeq = 0;
     let latestActivatedNativeDropSeq = 0;
+    const latestReceivedNativeDropSeqByDocId = new Map<string, number>();
 
     type DropBatchMeta = { source: 'html' | 'native'; seq: number };
 
@@ -1695,7 +1696,17 @@ export function createStudySyncStore(backend: StudyBackend) {
           : ++nextFallbackNativeDropSeq;
       const dropBatch: DropBatchMeta = { source: 'native', seq: resolvedSeq };
       commitDropFeedback(dropped.length, dropErrors, dropBatch);
-      const liveDropped = dropped.filter((doc) => !removedDocumentIds.has(doc.id));
+      const liveDropped = dropped.filter((doc) => {
+        if (removedDocumentIds.has(doc.id)) return false;
+        const latestDocSeq = latestReceivedNativeDropSeqByDocId.get(doc.id) ?? 0;
+        // A strictly newer native batch has already claimed this document: leave
+        // its refresh sequence, verification, and activation to the newer batch,
+        // while this older batch still handles any unique documents (#241).
+        return resolvedSeq >= latestDocSeq;
+      });
+      for (const doc of liveDropped) {
+        latestReceivedNativeDropSeqByDocId.set(doc.id, resolvedSeq);
+      }
       if (liveDropped.length === 0) return;
       const knownIds = new Set(get().documents.map((doc) => doc.id));
       const hasUnlockedKnownDocument = liveDropped.some(
