@@ -1929,4 +1929,256 @@ export async function mindmapFlow(page) {
   } finally {
     await page.cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false });
   }
+
+  // 16. Issue #217: With MindMap focused (card or empty canvas), ⌘+, ⌘−, and ⌘0
+  // zoom the canvas and leave the reader's font size untouched; returning focus
+  // to the reader restores reader text sizing.
+  const CTRL = 2;
+  const META = 4;
+  const readCanvasViewport = () =>
+    page.evaluate(`(() => {
+      const t = document.querySelector('.react-flow__viewport')?.style.transform ?? '';
+      const m = /translate\\(([-\\d.]+)px,\\s*([-\\d.]+)px\\)\\s*scale\\(([-\\d.]+)\\)/.exec(t);
+      return m ? { x: Number(m[1]), y: Number(m[2]), scale: Number(m[3]) } : null;
+    })()`);
+  const readReaderFontSize = () =>
+    page.evaluate(`(() => {
+      const unit = [...document.querySelectorAll('[data-testid="txt-scroll"] [data-unit]')].find(
+        (el) => el.checkVisibility({ visibilityProperty: true }),
+      );
+      return unit ? getComputedStyle(unit).fontSize : null;
+    })()`);
+  const findEmptyCanvasPoint = () =>
+    page.evaluate(`(() => {
+      const pane = document.querySelector('.react-flow__pane')?.getBoundingClientRect();
+      if (!pane) return null;
+      for (const fx of [0.15, 0.5, 0.85, 0.25, 0.75]) {
+        for (const fy of [0.15, 0.5, 0.85, 0.25, 0.75]) {
+          const x = pane.left + pane.width * fx;
+          const y = pane.top + pane.height * fy;
+          if (document.elementFromPoint(x, y)?.classList.contains('react-flow__pane')) {
+            return { x, y };
+          }
+        }
+      }
+      return null;
+    })()`);
+
+  const readerFontBefore = await readReaderFontSize();
+  assert(readerFontBefore !== null, 'visible TXT reader font size should be measurable');
+  await page.evaluate(`document.querySelector('.react-flow__node')?.focus()`);
+  await page.waitFor(
+    `Boolean(document.activeElement?.classList.contains('react-flow__node'))`,
+    'card to hold focus before ⌘+ zoom',
+  );
+  const vpStart = await readCanvasViewport();
+  assert(vpStart !== null, 'canvas viewport transform should be readable');
+
+  await page.press('=', 'Equal', META);
+  await page.waitFor(
+    `(() => {
+      const t = document.querySelector('.react-flow__viewport')?.style.transform ?? '';
+      const m = /scale\\(([-\\d.]+)\\)/.exec(t);
+      return m ? Number(m[1]) > ${vpStart.scale + 0.1} : false;
+    })()`,
+    '⌘+ on focused card to zoom the MindMap canvas in',
+  );
+  assert(
+    (await readReaderFontSize()) === readerFontBefore,
+    `⌘+ on MindMap card must leave reader font size at ${readerFontBefore}`,
+  );
+
+  await page.press('-', 'Minus', META);
+  await page.waitFor(
+    `(() => {
+      const t = document.querySelector('.react-flow__viewport')?.style.transform ?? '';
+      const m = /scale\\(([-\\d.]+)\\)/.exec(t);
+      return m ? Math.abs(Number(m[1]) - ${vpStart.scale}) < 0.05 : false;
+    })()`,
+    '⌘− on focused card to zoom the MindMap canvas out',
+  );
+  assert(
+    (await readReaderFontSize()) === readerFontBefore,
+    `⌘− on MindMap card must leave reader font size at ${readerFontBefore}`,
+  );
+
+  await page.press('=', 'Equal', META);
+  await page.press('0', 'Digit0', META);
+  await page.waitFor(
+    `(() => {
+      const t = document.querySelector('.react-flow__viewport')?.style.transform ?? '';
+      const m = /scale\\(([-\\d.]+)\\)/.exec(t);
+      return m ? Math.abs(Number(m[1]) - 1) < 0.01 : false;
+    })()`,
+    '⌘0 on focused card to reset the MindMap canvas scale to 1',
+  );
+  assert(
+    (await readReaderFontSize()) === readerFontBefore,
+    `⌘0 on MindMap card must leave reader font size at ${readerFontBefore}`,
+  );
+
+  // Clicking empty canvas keeps focus inside MindMap so ⌘+ still zooms the canvas (#217).
+  const emptyCanvasPoint = await findEmptyCanvasPoint();
+  assert(emptyCanvasPoint !== null, 'should locate an unobstructed point on the MindMap pane');
+  await page.click(emptyCanvasPoint);
+  await page.waitFor(
+    `document.activeElement === document.querySelector('section[aria-label="MindMap canvas"]')`,
+    'clicking empty canvas to focus the MindMap canvas section',
+  );
+  await page.press('=', 'Equal', META);
+  await page.waitFor(
+    `(() => {
+      const t = document.querySelector('.react-flow__viewport')?.style.transform ?? '';
+      const m = /scale\\(([-\\d.]+)\\)/.exec(t);
+      return m ? Number(m[1]) > 1.1 : false;
+    })()`,
+    '⌘+ after clicking empty canvas to zoom the MindMap canvas',
+  );
+  assert(
+    (await readReaderFontSize()) === readerFontBefore,
+    `⌘+ on empty MindMap canvas must leave reader font size at ${readerFontBefore}`,
+  );
+  await page.press('0', 'Digit0', META);
+  await page.waitFor(
+    `(() => {
+      const t = document.querySelector('.react-flow__viewport')?.style.transform ?? '';
+      const m = /scale\\(([-\\d.]+)\\)/.exec(t);
+      return m ? Math.abs(Number(m[1]) - 1) < 0.01 : false;
+    })()`,
+    '⌘0 on empty canvas to return scale to 1',
+  );
+
+  // Focusing back in the TXT reader restores reader Bigger Text / Actual Text Size.
+  const txtPoint = await page.evaluate(`(() => {
+    const el = [...document.querySelectorAll('[data-testid="txt-scroll"]')].find((e) =>
+      e.checkVisibility({ visibilityProperty: true }),
+    );
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  })()`);
+  assert(txtPoint !== null, 'visible TXT reader should be clickable');
+  await page.click(txtPoint);
+  await page.press('=', 'Equal', META);
+  await page.waitFor(
+    `(() => {
+      const unit = [...document.querySelectorAll('[data-testid="txt-scroll"] [data-unit]')].find(
+        (el) => el.checkVisibility({ visibilityProperty: true }),
+      );
+      return unit ? getComputedStyle(unit).fontSize !== ${JSON.stringify(readerFontBefore)} : false;
+    })()`,
+    '⌘+ in the TXT reader to increase reader font size',
+  );
+  const vpAfterReaderZoom = await readCanvasViewport();
+  assert(
+    Math.abs(vpAfterReaderZoom.scale - 1) < 0.01,
+    `⌘+ in reader must leave canvas scale at 1, got ${JSON.stringify(vpAfterReaderZoom)}`,
+  );
+  await page.press('0', 'Digit0', META);
+  await page.waitFor(
+    `(() => {
+      const unit = [...document.querySelectorAll('[data-testid="txt-scroll"] [data-unit]')].find(
+        (el) => el.checkVisibility({ visibilityProperty: true }),
+      );
+      return unit ? getComputedStyle(unit).fontSize === ${JSON.stringify(readerFontBefore)} : false;
+    })()`,
+    '⌘0 in the TXT reader to reset reader font size',
+  );
+
+  // 17. Issue #199: Plain wheel pans vertically and horizontally without changing
+  // scale, Shift+wheel pans sideways, Ctrl+wheel and ⌘+wheel zoom, and scrolling
+  // inside LinkCardPicker does not move the canvas.
+  const panPoint = await findEmptyCanvasPoint();
+  assert(panPoint !== null, 'empty canvas point for wheel tests');
+  const vpBeforePan = await readCanvasViewport();
+
+  await page.wheel(panPoint, 60);
+  await page.waitFor(
+    `(() => {
+      const t = document.querySelector('.react-flow__viewport')?.style.transform ?? '';
+      const m = /translate\\(([-\\d.]+)px,\\s*([-\\d.]+)px\\)\\s*scale\\(([-\\d.]+)\\)/.exec(t);
+      return m ? Number(m[2]) < ${vpBeforePan.y - 1} : false;
+    })()`,
+    'plain vertical wheel to pan MindMap canvas vertically',
+  );
+  const vpAfterVertical = await readCanvasViewport();
+  assert(
+    Math.abs(vpAfterVertical.scale - vpBeforePan.scale) < 0.001,
+    `plain vertical wheel must not change scale: ${JSON.stringify({ vpBeforePan, vpAfterVertical })}`,
+  );
+
+  await page.swipe(panPoint, 60);
+  await page.waitFor(
+    `(() => {
+      const t = document.querySelector('.react-flow__viewport')?.style.transform ?? '';
+      const m = /translate\\(([-\\d.]+)px,\\s*([-\\d.]+)px\\)\\s*scale\\(([-\\d.]+)\\)/.exec(t);
+      return m ? Number(m[1]) < ${vpAfterVertical.x - 1} : false;
+    })()`,
+    'plain horizontal wheel to pan MindMap canvas sideways',
+  );
+  const vpAfterHorizontal = await readCanvasViewport();
+  assert(
+    Math.abs(vpAfterHorizontal.scale - vpBeforePan.scale) < 0.001,
+    `plain horizontal wheel must not change scale: ${JSON.stringify({ vpBeforePan, vpAfterHorizontal })}`,
+  );
+
+  await page.wheel(panPoint, 60, SHIFT);
+  await page.waitFor(
+    `(() => {
+      const t = document.querySelector('.react-flow__viewport')?.style.transform ?? '';
+      const m = /translate\\(([-\\d.]+)px,\\s*([-\\d.]+)px\\)\\s*scale\\(([-\\d.]+)\\)/.exec(t);
+      return m ? Number(m[1]) < ${vpAfterHorizontal.x - 1} : false;
+    })()`,
+    'Shift+wheel to pan MindMap canvas sideways',
+  );
+  const vpAfterShift = await readCanvasViewport();
+  assert(
+    Math.abs(vpAfterShift.scale - vpBeforePan.scale) < 0.001,
+    `Shift+wheel must not change scale: ${JSON.stringify({ vpBeforePan, vpAfterShift })}`,
+  );
+
+  await page.wheel(panPoint, -40, CTRL);
+  await page.waitFor(
+    `(() => {
+      const t = document.querySelector('.react-flow__viewport')?.style.transform ?? '';
+      const m = /scale\\(([-\\d.]+)\\)/.exec(t);
+      return m ? Number(m[1]) > ${vpAfterShift.scale + 0.05} : false;
+    })()`,
+    'Ctrl+wheel (Chromium pinch) to zoom MindMap canvas in',
+  );
+  const vpAfterCtrlWheel = await readCanvasViewport();
+
+  await page.wheel(panPoint, -40, META);
+  await page.waitFor(
+    `(() => {
+      const t = document.querySelector('.react-flow__viewport')?.style.transform ?? '';
+      const m = /scale\\(([-\\d.]+)\\)/.exec(t);
+      return m ? Number(m[1]) > ${vpAfterCtrlWheel.scale + 0.05} : false;
+    })()`,
+    '⌘+wheel to zoom MindMap canvas in',
+  );
+
+  // Scrolling over the LinkCardPicker list must not pan or zoom the canvas.
+  await page.evaluate(`document.querySelector('.react-flow__node')?.focus()`);
+  await page.press('l', 'KeyL', META | SHIFT);
+  await page.waitFor(
+    `Boolean(document.querySelector('[data-testid="link-card-picker"] [role="listbox"]'))`,
+    'LinkCardPicker listbox to open',
+  );
+  const vpBeforePickerWheel = await readCanvasViewport();
+  const pickerPoint = await page.evaluate(`(() => {
+    const r = document.querySelector('[data-testid="link-card-picker"] [role="listbox"]')?.getBoundingClientRect();
+    return r ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : null;
+  })()`);
+  assert(pickerPoint !== null, 'LinkCardPicker listbox bounding box should exist');
+  await page.wheel(pickerPoint, 80);
+  await new Promise((done) => setTimeout(done, 120));
+  const vpAfterPickerWheel = await readCanvasViewport();
+  assert(
+    Math.abs(vpAfterPickerWheel.x - vpBeforePickerWheel.x) < 0.01 &&
+      Math.abs(vpAfterPickerWheel.y - vpBeforePickerWheel.y) < 0.01 &&
+      Math.abs(vpAfterPickerWheel.scale - vpBeforePickerWheel.scale) < 0.001,
+    `wheel inside LinkCardPicker must not move the canvas: ${JSON.stringify({ vpBeforePickerWheel, vpAfterPickerWheel })}`,
+  );
+  await page.press('Escape');
 }

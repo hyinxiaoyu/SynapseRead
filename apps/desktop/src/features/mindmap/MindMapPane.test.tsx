@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { PanOnScrollMode } from '@xyflow/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { commandDefinition, formatShortcut } from '@/features/commands/commands';
@@ -8,6 +9,7 @@ import {
   dispatchCommandKeydown,
   forgetRecentCommandRuns,
   onCommandRun,
+  registerCommands,
   runCommand,
 } from '@/features/commands/registry';
 import { flushBeforeClose } from '@/lib/flushBeforeClose';
@@ -21,7 +23,11 @@ import type {
   StudyNotebook,
 } from '@/types/domain';
 
-import { KEYBOARD_MOVE_COMMIT_DEBOUNCE_MS, MindMapPane } from './MindMapPane';
+import {
+  KEYBOARD_MOVE_COMMIT_DEBOUNCE_MS,
+  MINDMAP_VIEWPORT_PROPS,
+  MindMapPane,
+} from './MindMapPane';
 
 const initialState = useStudySyncStore.getState();
 const PANE = { width: 800, height: 600 };
@@ -2522,6 +2528,301 @@ describe('MindMapPane', () => {
           stopObserving();
         }
       });
+    });
+  });
+
+  describe('canvas keyboard zoom and View menu scoping (#217)', () => {
+    function parseViewport(transform: string): { x: number; y: number; zoom: number } {
+      const match = /translate\(([-\d.]+)px,\s*([-\d.]+)px\)\s*scale\(([-\d.]+)\)/.exec(transform);
+      if (!match) {
+        throw new Error(`Unexpected viewport transform: ${transform}`);
+      }
+      return {
+        x: Number(match[1]),
+        y: Number(match[2]),
+        zoom: Number(match[3]),
+      };
+    }
+
+    it('routes ⌘+, ⌘−, ⌘0, and ⌘8 (keyboard and menu) to the canvas while focused, leaving the reader alone', () => {
+      const readerZoomIn = vi.fn();
+      const readerZoomOut = vi.fn();
+      const readerActualSize = vi.fn();
+      const readerZoomToFit = vi.fn();
+
+      seed([node('a', 40, 40)], {});
+      render(
+        <>
+          <div data-testid="fake-reader" tabIndex={-1}>
+            Reader
+          </div>
+          <MindMapPane open />
+        </>,
+      );
+
+      // Register reader commands AFTER MindMapPane mounted to mirror opening
+      // or switching a reader tab while MindMap is already open.
+      const unregisterReader = registerCommands(() => ({
+        'view.zoomIn': { run: readerZoomIn, title: 'Bigger Text' },
+        'view.zoomOut': { run: readerZoomOut, title: 'Smaller Text' },
+        'view.actualSize': { run: readerActualSize, title: 'Actual Text Size' },
+        'view.zoomToFit': { run: readerZoomToFit, title: 'Zoom to Fit' },
+      }));
+
+      try {
+        const reader = screen.getByTestId('fake-reader');
+        const cardA = cardElement('a');
+        const pane = document.querySelector('.react-flow__pane') as HTMLElement;
+        const section = screen.getByLabelText('MindMap canvas');
+
+        // 1. Reader focused -> reader keeps zoom shortcuts and View menu titles.
+        reader.focus();
+        expect(commandState('view.zoomIn').title).toBe('Bigger Text');
+        expect(commandState('view.zoomOut').title).toBe('Smaller Text');
+        expect(commandState('view.actualSize').title).toBe('Actual Text Size');
+        fireEvent.keyDown(reader, { key: '=', code: 'Equal', metaKey: true });
+        expect(readerZoomIn).toHaveBeenCalledTimes(1);
+        expect(parseViewport(viewportTransform()).zoom).toBeCloseTo(1, 5);
+
+        // 2. Card focused -> View menu titles switch to canvas and ⌘+/⌘−/⌘0 zoom the canvas.
+        cardA.focus();
+        expect(commandState('view.zoomIn')).toMatchObject({ enabled: true, title: 'Zoom In' });
+        expect(commandState('view.zoomOut')).toMatchObject({ enabled: true, title: 'Zoom Out' });
+        expect(commandState('view.actualSize')).toMatchObject({
+          enabled: true,
+          title: 'Actual Size',
+        });
+        expect(commandState('view.zoomToFit')).toMatchObject({
+          enabled: true,
+          title: 'Zoom to Fit',
+        });
+
+        fireEvent.keyDown(cardA, { key: '=', code: 'Equal', metaKey: true });
+        const afterZoomIn = parseViewport(viewportTransform()).zoom;
+        expect(afterZoomIn).toBeGreaterThan(1.1);
+        expect(readerZoomIn).toHaveBeenCalledTimes(1);
+
+        fireEvent.keyDown(cardA, { key: '-', code: 'Minus', metaKey: true });
+        const afterZoomOut = parseViewport(viewportTransform()).zoom;
+        expect(afterZoomOut).toBeCloseTo(1, 3);
+        expect(readerZoomOut).not.toHaveBeenCalled();
+
+        // Zoom in via native menu while focused on card, then reset via ⌘0.
+        forgetRecentCommandRuns();
+        expect(runCommand('view.zoomIn', 'menu')).toBe(true);
+        expect(parseViewport(viewportTransform()).zoom).toBeGreaterThan(1.1);
+        expect(readerZoomIn).toHaveBeenCalledTimes(1);
+
+        fireEvent.keyDown(cardA, { key: '0', code: 'Digit0', metaKey: true });
+        expect(parseViewport(viewportTransform()).zoom).toBeCloseTo(1, 5);
+        expect(readerActualSize).not.toHaveBeenCalled();
+
+        // 3. Clicking empty canvas keeps focus on the canvas section so ⌘+ still zooms it.
+        forgetRecentCommandRuns();
+        fireEvent.click(pane);
+        expect(document.activeElement).toBe(section);
+        expect(commandState('view.zoomIn').title).toBe('Zoom In');
+        fireEvent.keyDown(section, { key: '=', code: 'Equal', metaKey: true });
+        expect(parseViewport(viewportTransform()).zoom).toBeGreaterThan(1.1);
+        expect(readerZoomIn).toHaveBeenCalledTimes(1);
+
+        // ⌘8 runs canvas Fit View without calling the reader's Fit Page.
+        fireEvent.keyDown(section, { key: '8', code: 'Digit8', metaKey: true });
+        expect(readerZoomToFit).not.toHaveBeenCalled();
+
+        // 4. Returning focus to the reader restores reader zoom shortcuts & titles.
+        reader.focus();
+        expect(commandState('view.zoomIn').title).toBe('Bigger Text');
+        fireEvent.keyDown(reader, { key: '-', code: 'Minus', metaKey: true });
+        expect(readerZoomOut).toHaveBeenCalledTimes(1);
+      } finally {
+        unregisterReader();
+      }
+    });
+
+    it('yields zoom commands back to the reader when MindMap is collapsed', () => {
+      const readerZoomIn = vi.fn();
+      seed([node('a', 40, 40)], {});
+      const unregisterReader = registerCommands(() => ({
+        'view.zoomIn': { run: readerZoomIn, title: 'Bigger Text' },
+      }));
+      try {
+        render(<MindMapPane open={false} />);
+        const section = screen.getByLabelText('MindMap canvas');
+        section.focus();
+        expect(commandState('view.zoomIn').title).toBe('Bigger Text');
+        fireEvent.keyDown(section, { key: '=', code: 'Equal', metaKey: true });
+        expect(readerZoomIn).toHaveBeenCalledTimes(1);
+      } finally {
+        unregisterReader();
+      }
+    });
+  });
+
+  describe('scroll panning and pinch zoom (#199)', () => {
+    function parseViewport(transform: string): { x: number; y: number; zoom: number } {
+      const match = /translate\(([-\d.]+)px,\s*([-\d.]+)px\)\s*scale\(([-\d.]+)\)/.exec(transform);
+      if (!match) {
+        throw new Error(`Unexpected viewport transform: ${transform}`);
+      }
+      return {
+        x: Number(match[1]),
+        y: Number(match[2]),
+        zoom: Number(match[3]),
+      };
+    }
+
+    it('configures React Flow for free scroll panning with wheel zoom off and pinch zoom on', () => {
+      expect(MINDMAP_VIEWPORT_PROPS).toMatchObject({
+        panOnScroll: true,
+        panOnScrollMode: PanOnScrollMode.Free,
+        zoomOnScroll: false,
+        zoomOnPinch: true,
+        zoomOnDoubleClick: false,
+      });
+    });
+
+    it('pans vertically, horizontally, and with Shift+wheel without zooming', () => {
+      seed([node('a', 40, 40)], {});
+      render(<MindMapPane open />);
+
+      const pane = document.querySelector('.react-flow__pane') as HTMLElement;
+      expect(parseViewport(viewportTransform())).toEqual({ x: 0, y: 0, zoom: 1 });
+
+      // Vertical two-finger scroll pans Y and never changes scale.
+      fireEvent.wheel(pane, { deltaX: 0, deltaY: 60, clientX: 300, clientY: 200 });
+      const afterVertical = parseViewport(viewportTransform());
+      expect(afterVertical.y).toBeLessThan(0);
+      expect(afterVertical.x).toBe(0);
+      expect(afterVertical.zoom).toBe(1);
+
+      // Horizontal two-finger scroll pans X and never changes scale.
+      fireEvent.wheel(pane, { deltaX: 40, deltaY: 0, clientX: 300, clientY: 200 });
+      const afterHorizontal = parseViewport(viewportTransform());
+      expect(afterHorizontal.x).toBeLessThan(0);
+      expect(afterHorizontal.y).toBeCloseTo(afterVertical.y, 5);
+      expect(afterHorizontal.zoom).toBe(1);
+
+      // Shift+wheel with vertical delta pans horizontally and keeps scale at 1.
+      fireEvent.wheel(pane, {
+        deltaX: 0,
+        deltaY: 40,
+        shiftKey: true,
+        clientX: 300,
+        clientY: 200,
+      });
+      const afterShiftWheel = parseViewport(viewportTransform());
+      expect(afterShiftWheel.x).toBeLessThan(afterHorizontal.x);
+      expect(afterShiftWheel.y).toBeCloseTo(afterHorizontal.y, 5);
+      expect(afterShiftWheel.zoom).toBe(1);
+    });
+
+    it('zooms around the pointer on Ctrl+wheel, ⌘+wheel, and WebKit gesture pinch without double-zooming', () => {
+      seed([node('a', 40, 40)], {});
+      render(<MindMapPane open />);
+
+      const pane = document.querySelector('.react-flow__pane') as HTMLElement;
+      const renderer = document.querySelector('.react-flow__renderer') as HTMLElement;
+
+      // 1. Ctrl+wheel (Chromium pinch / mouse Ctrl+wheel) zooms.
+      fireEvent.wheel(pane, { deltaY: -20, ctrlKey: true, clientX: 250, clientY: 180 });
+      const afterCtrlWheel = parseViewport(viewportTransform());
+      expect(afterCtrlWheel.zoom).toBeGreaterThan(1);
+
+      // 2. ⌘+wheel zooms around pointer, keeping the flow point beneath (300, 200) fixed.
+      const beforeMeta = parseViewport(viewportTransform());
+      const metaPointer = { x: 300, y: 200 };
+      const metaFlowPoint = {
+        x: (metaPointer.x - beforeMeta.x) / beforeMeta.zoom,
+        y: (metaPointer.y - beforeMeta.y) / beforeMeta.zoom,
+      };
+      fireEvent.wheel(pane, {
+        deltaY: -40,
+        metaKey: true,
+        clientX: metaPointer.x,
+        clientY: metaPointer.y,
+      });
+      const afterMeta = parseViewport(viewportTransform());
+      expect(afterMeta.zoom).toBeGreaterThan(beforeMeta.zoom);
+      expect(afterMeta.x + metaFlowPoint.x * afterMeta.zoom).toBeCloseTo(metaPointer.x, 3);
+      expect(afterMeta.y + metaFlowPoint.y * afterMeta.zoom).toBeCloseTo(metaPointer.y, 3);
+
+      // 3. WebKit gesturestart / gesturechange / gestureend zooms around pointer,
+      // prevents default, and suppresses duplicate ctrl+wheel events mid-gesture.
+      const beforeGesture = parseViewport(viewportTransform());
+      const pinchPointer = { x: 240, y: 160 };
+      const pinchFlowPoint = {
+        x: (pinchPointer.x - beforeGesture.x) / beforeGesture.zoom,
+        y: (pinchPointer.y - beforeGesture.y) / beforeGesture.zoom,
+      };
+      const makeGesture = (type: string, scale: number) => {
+        const event = new UIEvent(type, { bubbles: true, cancelable: true });
+        Object.defineProperties(event, {
+          scale: { value: scale },
+          clientX: { value: pinchPointer.x },
+          clientY: { value: pinchPointer.y },
+        });
+        return event;
+      };
+
+      const startEvent = makeGesture('gesturestart', 1);
+      renderer.dispatchEvent(startEvent);
+      expect(startEvent.defaultPrevented).toBe(true);
+
+      const changeEvent = makeGesture('gesturechange', 1.25);
+      renderer.dispatchEvent(changeEvent);
+      expect(changeEvent.defaultPrevented).toBe(true);
+      const afterGestureChange = parseViewport(viewportTransform());
+      expect(afterGestureChange.zoom).toBeCloseTo(Math.min(2.5, beforeGesture.zoom * 1.25), 4);
+      expect(afterGestureChange.x + pinchFlowPoint.x * afterGestureChange.zoom).toBeCloseTo(
+        pinchPointer.x,
+        3,
+      );
+      expect(afterGestureChange.y + pinchFlowPoint.y * afterGestureChange.zoom).toBeCloseTo(
+        pinchPointer.y,
+        3,
+      );
+
+      // A synthetic ctrl+wheel while the WebKit gesture is active is swallowed.
+      const dupWheel = new WheelEvent('wheel', {
+        bubbles: true,
+        cancelable: true,
+        ctrlKey: true,
+        deltaY: -40,
+        clientX: pinchPointer.x,
+        clientY: pinchPointer.y,
+      });
+      pane.dispatchEvent(dupWheel);
+      expect(dupWheel.defaultPrevented).toBe(true);
+      expect(parseViewport(viewportTransform()).zoom).toBeCloseTo(afterGestureChange.zoom, 5);
+
+      const endEvent = makeGesture('gestureend', 1.25);
+      renderer.dispatchEvent(endEvent);
+      expect(endEvent.defaultPrevented).toBe(true);
+    });
+
+    it('leaves scrolling inside the LinkCardPicker list to the list rather than panning the canvas', () => {
+      seed([node('a', 40, 40), node('b', 340, 40), node('c', 640, 40)], { selectedNodeId: 'a' });
+      render(<MindMapPane open />);
+
+      act(() => {
+        expect(runCommand('edit.linkCard', 'menu')).toBe(true);
+      });
+      const picker = screen.getByTestId('link-card-picker');
+      const listbox = within(picker).getByRole('listbox', { name: 'Cards' });
+      const before = viewportTransform();
+
+      const wheel = new WheelEvent('wheel', {
+        bubbles: true,
+        cancelable: true,
+        deltaY: 80,
+        clientX: 400,
+        clientY: 120,
+      });
+      listbox.dispatchEvent(wheel);
+
+      expect(wheel.defaultPrevented).toBe(false);
+      expect(viewportTransform()).toBe(before);
     });
   });
 });

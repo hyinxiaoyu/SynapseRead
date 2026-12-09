@@ -8,6 +8,7 @@ import {
   type EdgeChange,
   MiniMap,
   type NodeChange,
+  PanOnScrollMode,
   ReactFlow,
   useReactFlow,
   useStore,
@@ -43,6 +44,7 @@ import {
   REVEAL_DURATION_MS,
   viewportRevealing,
 } from '@/features/mindmap/reveal';
+import { useCanvasGestures } from '@/features/mindmap/useCanvasGestures';
 import { registerBeforeCloseFlush } from '@/lib/flushBeforeClose';
 import { formatCardSource } from '@/lib/sourceAttribution';
 import {
@@ -60,6 +62,19 @@ type Measured = NonNullable<CardFlowNode['measured']>;
 const UNMEASURED_CARD = { width: 240, height: 96 };
 /** Coalesces rapid arrow-key nudges into one layout write (#182). */
 export const KEYBOARD_MOVE_COMMIT_DEBOUNCE_MS = 300;
+/**
+ * React Flow viewport navigation props (#199): two-finger scroll pans freely in
+ * any direction without zooming, while pinch (and Ctrl/⌘+wheel) zooms around the
+ * pointer.
+ */
+export const MINDMAP_VIEWPORT_PROPS = {
+  panOnScroll: true,
+  panOnScrollMode: PanOnScrollMode.Free,
+  zoomOnScroll: false,
+  zoomOnPinch: true,
+  zoomOnDoubleClick: false,
+  zoomActivationKeyCode: null,
+} as const;
 
 type CanvasMenuState =
   | { kind: 'card'; nodeId: string; x: number; y: number }
@@ -1018,6 +1033,27 @@ export function MindMapPane({
       : null,
   );
 
+  const focusCanvasSection = useCallback(() => {
+    const section = sectionRef.current;
+    if (!section || document.activeElement === section) return;
+    section.focus({ preventScroll: true });
+  }, []);
+
+  const handleSectionMouseDown = useCallback(
+    (event: ReactMouseEvent<HTMLElement>) => {
+      if (event.button !== 0 || !(event.target instanceof Element)) return;
+      // Clicking or dragging empty canvas keeps keyboard focus inside the MindMap
+      // section so canvas shortcuts (⌘+/−/0/8) reach it instead of the reader (#217).
+      if (
+        event.target.classList.contains('react-flow__pane') ||
+        event.target.classList.contains('react-flow__renderer')
+      ) {
+        focusCanvasSection();
+      }
+    },
+    [focusCanvasSection],
+  );
+
   const handleSectionDoubleClick = useCallback(
     (event: ReactMouseEvent<HTMLElement>) => {
       if (!notebook) return;
@@ -1042,8 +1078,10 @@ export function MindMapPane({
   return (
     <section
       ref={sectionRef}
+      tabIndex={-1}
       aria-label="MindMap canvas"
-      className="relative h-full"
+      className="relative h-full focus:outline-none"
+      onMouseDown={handleSectionMouseDown}
       onFocus={handleSectionFocus}
       onBlur={handleSectionBlur}
       onKeyDownCapture={handleSectionKeyDownCapture}
@@ -1059,7 +1097,7 @@ export function MindMapPane({
         onNodesChange={onNodesChange}
         onEdgesChange={onEdgesChange}
         onConnect={onConnect}
-        zoomOnDoubleClick={false}
+        {...MINDMAP_VIEWPORT_PROPS}
         // React Flow reports no change for a click on a card that is already
         // selected, as one an excerpt selected is; a plain click still chooses it.
         onNodeClick={(event, node) => {
@@ -1133,6 +1171,7 @@ export function MindMapPane({
           setContextMenu({ kind: 'edge', edgeId: edge.id, x: event.clientX, y: event.clientY });
         }}
         onPaneClick={() => {
+          focusCanvasSection();
           clickSequenceRef.current = null;
           closeContextMenu();
           if (activeLinkingSourceNode) {
@@ -1246,7 +1285,12 @@ export function MindMapPane({
         <Controls />
         {!isEmpty && <MiniMap pannable zoomable />}
         <RevealOnRequest open={open} />
-        <FlowBridge screenToFlowRef={screenToFlowRef} />
+        <FlowBridge
+          open={open}
+          nodeCount={nodes.length}
+          sectionRef={sectionRef}
+          screenToFlowRef={screenToFlowRef}
+        />
       </ReactFlow>
       {cardsNeedingReviewCount > 0 && (
         <div
@@ -1629,21 +1673,92 @@ function EdgeContextMenu({
   );
 }
 
-/** Exposes React Flow's `screenToFlowPosition` to the enclosing pane. */
+/**
+ * Bridges React Flow's viewport instance to the enclosing pane:
+ * - exposes `screenToFlowPosition` for double-click and pane context menus
+ * - registers focus-scoped canvas zoom commands (`view.zoomIn`, `view.zoomOut`,
+ *   `view.actualSize`, `view.zoomToFit`) so ⌘+/−/0/8 zoom the canvas while focus
+ *   is in the MindMap instead of resizing the reader (#217)
+ * - handles WebKit trackpad pinch (`gesture*`) and ⌘/Shift wheel gestures (#199)
+ */
 function FlowBridge({
+  open,
+  nodeCount,
+  sectionRef,
   screenToFlowRef,
 }: {
+  open: boolean;
+  nodeCount: number;
+  sectionRef: RefObject<HTMLElement | null>;
   screenToFlowRef: RefObject<
     ((position: { x: number; y: number }) => { x: number; y: number }) | null
   >;
 }) {
-  const { screenToFlowPosition } = useReactFlow();
+  const { screenToFlowPosition, zoomIn, zoomOut, zoomTo, fitView, getViewport, setViewport } =
+    useReactFlow();
+  const domNode = useStore((state) => state.domNode);
+  const zoom = useStore((state) => state.transform[2]);
+  const minZoom = useStore((state) => state.minZoom);
+  const maxZoom = useStore((state) => state.maxZoom);
+
   useEffect(() => {
     screenToFlowRef.current = screenToFlowPosition;
     return () => {
       screenToFlowRef.current = null;
     };
   }, [screenToFlowPosition, screenToFlowRef]);
+
+  useCanvasGestures({
+    open,
+    domNode,
+    minZoom,
+    maxZoom,
+    getViewport,
+    setViewport,
+  });
+
+  const canvasFocusScope = () => (open ? sectionRef.current : null);
+  const canZoomIn = zoom < maxZoom - 1e-4;
+  const canZoomOut = zoom > minZoom + 1e-4;
+
+  useCommands(
+    {
+      'view.zoomIn': {
+        run: () => {
+          void zoomIn();
+        },
+        enabled: canZoomIn,
+        title: 'Zoom In',
+        focusScope: canvasFocusScope,
+      },
+      'view.zoomOut': {
+        run: () => {
+          void zoomOut();
+        },
+        enabled: canZoomOut,
+        title: 'Zoom Out',
+        focusScope: canvasFocusScope,
+      },
+      'view.actualSize': {
+        run: () => {
+          void zoomTo(1);
+        },
+        enabled: true,
+        title: 'Actual Size',
+        focusScope: canvasFocusScope,
+      },
+      'view.zoomToFit': {
+        run: () => {
+          void fitView();
+        },
+        enabled: nodeCount > 0,
+        title: 'Zoom to Fit',
+        focusScope: canvasFocusScope,
+      },
+    },
+    open,
+  );
+
   return null;
 }
 

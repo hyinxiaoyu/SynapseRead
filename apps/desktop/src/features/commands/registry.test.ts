@@ -32,6 +32,7 @@ const key = (init: KeyboardEventInit & { key: string }) =>
 const cleanups: (() => void)[] = [];
 afterEach(() => {
   for (const cleanup of cleanups.splice(0)) cleanup();
+  forgetRecentCommandRuns();
   document.body.innerHTML = '';
 });
 
@@ -824,5 +825,157 @@ describe('modal dialog shortcut isolation (R3-04, T-56)', () => {
     forgetRecentCommandRuns();
     expect(runCommand('file.closeTab', 'menu')).toBe(true);
     expect(closeTab).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('focus scope fall-through (#217)', () => {
+  it('routes keyboard, menu, and titles to a matching focusScope regardless of registration order', async () => {
+    const canvasZoomIn = vi.fn();
+    const readerZoomIn = vi.fn();
+
+    const canvas = document.createElement('section');
+    canvas.tabIndex = -1;
+    const card = document.createElement('div');
+    card.tabIndex = 0;
+    canvas.append(card);
+    const reader = document.createElement('div');
+    reader.tabIndex = -1;
+    document.body.append(canvas, reader);
+
+    // Register canvas BEFORE reader (as happens when MindMap mounts once and
+    // reader tabs switch later): focus inside canvas must still beat the newer
+    // unscoped reader registration.
+    register(() => ({
+      'view.zoomIn': {
+        run: canvasZoomIn,
+        title: 'Zoom In',
+        focusScope: () => canvas,
+      },
+    }));
+    register(() => ({
+      'view.zoomIn': {
+        run: readerZoomIn,
+        title: 'Bigger Text',
+      },
+    }));
+
+    const stateChanges = vi.fn();
+    cleanups.push(onCommandStatesChange(stateChanges));
+
+    // Focus in reader -> falls through to reader and reports reader title.
+    reader.focus();
+    expect(commandState('view.zoomIn')).toMatchObject({ enabled: true, title: 'Bigger Text' });
+    reader.dispatchEvent(key({ key: '=', code: 'Equal', metaKey: true, bubbles: true }));
+    expect(readerZoomIn).toHaveBeenCalledTimes(1);
+    expect(canvasZoomIn).not.toHaveBeenCalled();
+
+    // Focus on a card inside canvas -> notifies listeners, updates title, and routes to canvas.
+    stateChanges.mockClear();
+    card.focus();
+    expect(stateChanges).toHaveBeenCalled();
+    expect(commandState('view.zoomIn')).toMatchObject({ enabled: true, title: 'Zoom In' });
+    card.dispatchEvent(key({ key: '=', code: 'Equal', metaKey: true, bubbles: true }));
+    expect(canvasZoomIn).toHaveBeenCalledTimes(1);
+    expect(readerZoomIn).toHaveBeenCalledTimes(1);
+
+    // Menu invocation also follows active focus.
+    forgetRecentCommandRuns();
+    expect(runCommand('view.zoomIn', 'menu')).toBe(true);
+    expect(canvasZoomIn).toHaveBeenCalledTimes(2);
+    expect(readerZoomIn).toHaveBeenCalledTimes(1);
+
+    // Blurring back to body notifies listeners and yields to the reader again.
+    stateChanges.mockClear();
+    card.blur();
+    await Promise.resolve();
+    expect(stateChanges).toHaveBeenCalled();
+    expect(commandState('view.zoomIn')).toMatchObject({ enabled: true, title: 'Bigger Text' });
+    forgetRecentCommandRuns();
+    expect(runCommand('view.zoomIn', 'menu')).toBe(true);
+    expect(readerZoomIn).toHaveBeenCalledTimes(2);
+  });
+
+  it('falls through when a newer focusScope handler is out of scope or returns null', () => {
+    const readerZoomOut = vi.fn();
+    const canvasZoomOut = vi.fn();
+    let scope: Element | null = document.createElement('section');
+    const reader = document.createElement('div');
+    reader.tabIndex = -1;
+    document.body.append(scope, reader);
+
+    register(() => ({
+      'view.zoomOut': { run: readerZoomOut, title: 'Smaller Text' },
+    }));
+    register(() => ({
+      'view.zoomOut': { run: canvasZoomOut, title: 'Zoom Out', focusScope: () => scope },
+    }));
+
+    // Outside the newer focusScope -> falls through to the reader below.
+    reader.focus();
+    expect(commandState('view.zoomOut').title).toBe('Smaller Text');
+    reader.dispatchEvent(key({ key: '-', code: 'Minus', metaKey: true, bubbles: true }));
+    expect(readerZoomOut).toHaveBeenCalledTimes(1);
+    expect(canvasZoomOut).not.toHaveBeenCalled();
+
+    // When focusScope returns null, even targets inside the former element fall through.
+    const formerScope = scope;
+    scope = null;
+    formerScope.dispatchEvent(key({ key: '-', code: 'Minus', metaKey: true, bubbles: true }));
+    expect(readerZoomOut).toHaveBeenCalledTimes(2);
+    expect(canvasZoomOut).not.toHaveBeenCalled();
+  });
+
+  it('does not leak a disabled focus-scoped command to the unscoped fallback', () => {
+    const readerZoomIn = vi.fn();
+    const canvasZoomIn = vi.fn();
+    const canvas = document.createElement('section');
+    canvas.tabIndex = -1;
+    document.body.append(canvas);
+
+    register(() => ({
+      'view.zoomIn': { run: readerZoomIn, title: 'Bigger Text' },
+    }));
+    register(() => ({
+      'view.zoomIn': {
+        run: canvasZoomIn,
+        enabled: false,
+        title: 'Zoom In',
+        focusScope: () => canvas,
+      },
+    }));
+
+    canvas.focus();
+    expect(commandState('view.zoomIn')).toEqual({
+      id: 'view.zoomIn',
+      enabled: false,
+      title: 'Zoom In',
+    });
+    const event = key({ key: '=', code: 'Equal', metaKey: true, bubbles: true });
+    canvas.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+    expect(canvasZoomIn).not.toHaveBeenCalled();
+    expect(readerZoomIn).not.toHaveBeenCalled();
+  });
+
+  it('never matches a host focusScope for keys forwarded from an EPUB iframe', () => {
+    const readerZoomIn = vi.fn();
+    const canvasZoomIn = vi.fn();
+    const canvas = document.createElement('section');
+    const frame = document.createElement('iframe');
+    document.body.append(canvas, frame);
+    const frameDoc = frame.contentDocument as Document;
+    const paragraph = frameDoc.createElement('p');
+    frameDoc.body.append(paragraph);
+
+    register(() => ({ 'view.zoomIn': { run: readerZoomIn, title: 'Bigger Text' } }));
+    register(() => ({
+      'view.zoomIn': { run: canvasZoomIn, title: 'Zoom In', focusScope: () => canvas },
+    }));
+
+    const event = key({ key: '=', code: 'Equal', metaKey: true, bubbles: true });
+    paragraph.dispatchEvent(event);
+    expect(dispatchCommandKeydown(event)).toBe(true);
+    expect(readerZoomIn).toHaveBeenCalledTimes(1);
+    expect(canvasZoomIn).not.toHaveBeenCalled();
   });
 });
