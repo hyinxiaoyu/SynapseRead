@@ -19,7 +19,9 @@ use crate::access::{
 };
 use crate::close_flush::{CloseDecision, CloseFlushCoordinator};
 use crate::commands::db::verify_document_source_with_hasher;
-use crate::open_files::{PendingOpenFiles, handle_os_open_paths, urls_to_paths};
+use crate::open_files::{
+    PendingOpenFiles, dispatch_batch_with_hasher, handle_os_open_paths, urls_to_paths,
+};
 use crate::state::AppState;
 
 /// Where bundled app content is served from on the mock runtime.
@@ -4571,4 +4573,88 @@ fn os_open_files_before_setup_buffer_without_app_state_or_window() {
     assert_eq!(docs[0]["title"], "Cold Start");
     assert_eq!(docs[0]["format"], "epub");
     assert!(app.asset_protocol_scope().is_allowed(&epub));
+}
+
+#[test]
+fn os_open_batches_preserve_arrival_sequences_when_older_hash_finishes_last() {
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+    use synapse_core::db::hash_document_for_registration;
+    use tauri::{Listener, Url};
+
+    let h = Harness::new();
+    let older = h.dir.path().join("Older.txt");
+    let newer = h.dir.path().join("Newer.txt");
+    std::fs::write(&older, "older large content").unwrap();
+    std::fs::write(&newer, "newer tiny content").unwrap();
+
+    // Two distinct cold-launch OS open events arrive before readiness.
+    handle_os_open_paths(
+        h.app.handle(),
+        urls_to_paths(&[Url::from_file_path(&older).unwrap()]),
+    );
+    handle_os_open_paths(
+        h.app.handle(),
+        urls_to_paths(&[Url::from_file_path(&newer).unwrap()]),
+    );
+
+    let batches = h.app.state::<PendingOpenFiles>().mark_ready_and_take();
+    assert_eq!(batches.len(), 2);
+    assert_eq!(batches[0].paths, vec![older.clone()]);
+    assert_eq!(batches[1].paths, vec![newer.clone()]);
+    assert!(
+        batches[1].batch_seq > batches[0].batch_seq,
+        "newer batch must receive a strictly larger arrival-time batchSeq"
+    );
+
+    let (event_tx, event_rx) = mpsc::channel::<Value>();
+    let _unlisten = h.app.listen(DOCUMENTS_DROPPED_EVENT, move |event| {
+        let payload: Value = serde_json::from_str(event.payload()).unwrap();
+        let _ = event_tx.send(payload);
+    });
+
+    // Block the older batch inside its file hasher until after the newer batch emits.
+    let (older_started_tx, older_started_rx) = mpsc::channel::<()>();
+    let (release_older_tx, release_older_rx) = mpsc::channel::<()>();
+    let release_older_rx = Arc::new(Mutex::new(release_older_rx));
+
+    let older_batch = batches[0].clone();
+    let newer_batch = batches[1].clone();
+    let release_for_older = Arc::clone(&release_older_rx);
+    dispatch_batch_with_hasher(h.app.handle(), older_batch.clone(), move |path| {
+        let _ = older_started_tx.send(());
+        let _ = release_for_older
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5));
+        hash_document_for_registration(path)
+    });
+    older_started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("older batch hasher should start");
+
+    dispatch_batch_with_hasher(
+        h.app.handle(),
+        newer_batch.clone(),
+        hash_document_for_registration,
+    );
+
+    let first_emitted = event_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("newer batch must emit first while older batch is still hashing");
+    assert_eq!(first_emitted["batchSeq"], newer_batch.batch_seq);
+    assert_eq!(first_emitted["documents"][0]["title"], "Newer");
+
+    let _ = release_older_tx.send(());
+
+    let second_emitted = event_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("older batch must emit second after release");
+    assert_eq!(second_emitted["batchSeq"], older_batch.batch_seq);
+    assert_eq!(second_emitted["documents"][0]["title"], "Older");
+    assert!(
+        first_emitted["batchSeq"].as_u64().unwrap() > second_emitted["batchSeq"].as_u64().unwrap()
+    );
+    assert!(h.asset_allowed(&older));
+    assert!(h.asset_allowed(&newer));
 }
