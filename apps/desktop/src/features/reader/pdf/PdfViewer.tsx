@@ -4729,7 +4729,7 @@ function PdfPages({
             <div
               data-testid="pdf-embedded-annotation-dock"
               aria-label="Page embedded notes"
-              className="flex flex-wrap items-center gap-1.5 border-t bg-muted/40 px-3 py-1 text-xs"
+              className="flex max-h-24 shrink-0 flex-wrap items-center gap-1.5 overflow-y-auto border-t bg-muted/40 px-3 py-1 text-xs"
             >
               <span className="text-[11px] font-medium text-muted-foreground">Embedded notes:</span>
               {visibleDockedTriggers.map(({ pageIndex, group }) => {

@@ -1558,6 +1558,23 @@ export async function pdfAnnotationsAndNoTextFlow(page, server) {
   const primaryModifier = process.platform === 'darwin' ? 4 : 2;
   const viewer = `[...document.querySelectorAll('[data-testid="pdf-viewer"]')].find((e) => e.checkVisibility({ visibilityProperty: true }))`;
   const pageField = `document.querySelector('[data-testid="unified-toolbar"] input[aria-label="Page number"]')?.value`;
+  const goToPageNumber = async (pageNum) => {
+    const selector = '[data-testid="unified-toolbar"] input[aria-label="Page number"]';
+    await page.evaluate(`(() => {
+      const input = document.querySelector(${JSON.stringify(selector)});
+      input?.focus();
+    })()`);
+    await page.waitFor(
+      `document.activeElement === document.querySelector(${JSON.stringify(selector)})`,
+      `focus Page number input before entering ${pageNum}`,
+    );
+    await page.setInputValue(selector, String(pageNum));
+    await page.press('Enter');
+    await page.waitFor(
+      `${pageField} === ${JSON.stringify(String(pageNum))} && document.activeElement !== document.querySelector(${JSON.stringify(selector)}) && Boolean(document.querySelector('[data-page-index="${pageNum - 1}"]'))`,
+      `navigate to page ${pageNum} via focused Page number input`,
+    );
+  };
   const overrideSamplePdf = (bytes) => {
     server.clearAssetOverrides();
     server.addAssetOverride((relative) => {
@@ -2062,12 +2079,7 @@ export async function pdfAnnotationsAndNoTextFlow(page, server) {
     [0, 'A'],
     [1, 'B'],
   ]) {
-    await page.setInputValue(
-      '[data-testid="unified-toolbar"] input[aria-label="Page number"]',
-      String(pageIdx + 1),
-    );
-    await page.press('Enter');
-    await page.waitFor(`${pageField} === '${pageIdx + 1}'`, `navigate to Order ${label} page`);
+    await goToPageNumber(pageIdx + 1);
     await page.waitFor(
       `document.querySelectorAll('[data-page-index="${pageIdx}"] [data-testid="pdf-embedded-annotation-trigger"]').length === 2`,
       `Order ${label} triggers`,
@@ -2123,28 +2135,36 @@ export async function pdfAnnotationsAndNoTextFlow(page, server) {
     await page.waitFor(`${pageField} === '3'`, `Order ${label} Link click jumps to page 3`);
   }
 
-  // ---- Part 1d (#228): Full-page link (-> p. 2) + nested small link (-> p. 3) + off-page docked note ----
+  // ---- Part 1d (#228): Full-page link (-> p. 2) + nested small link (-> p. 3) + 20 docked notes at 960x600 with MindMap & Inspector ----
   await page.evaluate(closeActiveTab);
   await page.waitFor(`!${viewer}`, 'order invariance PDF tab to close');
 
-  const smallLinkRect = [200, 580, 290, 612];
-  const smallLinkQuad = [200, 612, 290, 612, 200, 580, 290, 580];
+  const smallLinkRect = [200, 620, 320, 660];
+  const twentyDockedAnnots = Array.from({ length: 20 }, (_, idx) => {
+    const col = idx % 4;
+    const row = Math.floor(idx / 4);
+    const x1 = 40 + col * 130;
+    const y1 = 700 - row * 110;
+    const x2 = x1 + 90;
+    const y2 = y1 + 24;
+    return {
+      subtype: 'Highlight',
+      rect: [x1, y1, x2, y2],
+      quadPoints: [x1, y2, x2, y2, x1, y1, x2, y1],
+      author: `Dock Reviewer ${idx + 1}`,
+      contents: `Docked comment #${idx + 1}`,
+      color: [1, 0.9, 0.2],
+    };
+  });
   const fullPageLinkPdf = buildMixedSizePdf([
     {
       width: 612,
       height: 792,
-      runs: [{ x: 200, y: 588, text: 'Small link inside full-page link' }],
+      runs: [{ x: 200, y: 632, text: 'Small link inside full-page link' }],
       annots: [
         { subtype: 'Link', rect: [0, 0, 612, 792], destPageIndex: 1 },
         { subtype: 'Link', rect: smallLinkRect, destPageIndex: 2 },
-        {
-          subtype: 'Highlight',
-          rect: smallLinkRect,
-          quadPoints: smallLinkQuad,
-          author: 'Dock Reviewer',
-          contents: 'Docked comment on fully linked page',
-          color: [1, 0.9, 0.2],
-        },
+        ...twentyDockedAnnots,
       ],
     },
     {
@@ -2161,9 +2181,13 @@ export async function pdfAnnotationsAndNoTextFlow(page, server) {
   overrideSamplePdf(fullPageLinkPdf);
   await reopenUpdatedPdf();
   await page.hideSidebar();
+  await page.clickButton('Show MindMap');
+  await page.clickButton('Show inspector');
+  await page.setViewport(960, 600);
+  await page.waitForReaderLayout();
   await page.waitFor(
-    `document.querySelector('[data-testid="pdf-embedded-annotation-dock"] [data-testid="pdf-embedded-annotation-trigger"]') && document.querySelectorAll('[data-page-index="0"] [data-testid="pdf-internal-link"]').length === 2`,
-    'off-page dock trigger and both full-page + nested small links',
+    `document.querySelectorAll('[data-testid="pdf-embedded-annotation-dock"] [data-testid="pdf-embedded-annotation-trigger"]').length === 20 && document.querySelectorAll('[data-page-index="0"] [data-testid="pdf-internal-link"]').length === 2`,
+    '20 off-page dock triggers and both full-page + nested small links at 960x600',
   );
   assert(
     await page.evaluate(
@@ -2172,22 +2196,44 @@ export async function pdfAnnotationsAndNoTextFlow(page, server) {
     'no in-page badge may sit over links when routed to the off-page dock',
   );
 
-  // 1. Real pointer click on the docked annotation entry opens the comment without leaving page 1.
-  const dockPoint = await page.evaluate(`(() => {
-    const trigger = document.querySelector('[data-testid="pdf-embedded-annotation-dock"] [data-testid="pdf-embedded-annotation-trigger"]');
-    const r = trigger.getBoundingClientRect();
-    const x = r.left + r.width / 2;
-    const y = r.top + r.height / 2;
-    return { x, y, hit: trigger.contains(document.elementFromPoint(x, y)) };
+  // Verify the dock stays bounded and scrollable while keeping a healthy PDF scroll viewport height.
+  const dockMetrics = await page.evaluate(`(() => {
+    const dock = document.querySelector('[data-testid="pdf-embedded-annotation-dock"]');
+    const scroller = ${visibleScroller};
+    return {
+      dockHeight: Math.round(dock.getBoundingClientRect().height),
+      dockScrollHeight: dock.scrollHeight,
+      dockClientHeight: dock.clientHeight,
+      pdfViewportHeight: Math.round(scroller.getBoundingClientRect().height),
+    };
   })()`);
   assert(
-    dockPoint.hit,
-    `docked annotation trigger must be hit-testable: ${JSON.stringify(dockPoint)}`,
+    dockMetrics.dockHeight <= 120 &&
+      dockMetrics.dockScrollHeight > dockMetrics.dockClientHeight &&
+      dockMetrics.pdfViewportHeight >= 240,
+    `off-page dock must cap height and scroll without squeezing the PDF viewport at 960x600: ${JSON.stringify(dockMetrics)}`,
   );
-  await page.click(dockPoint);
+
+  // 1. Scroll the dock to reveal the 20th (last) note and open it with a real pointer click.
+  const lastDockPoint = await page.evaluate(`(() => {
+    const dock = document.querySelector('[data-testid="pdf-embedded-annotation-dock"]');
+    dock.scrollTop = dock.scrollHeight;
+    const triggers = [...dock.querySelectorAll('[data-testid="pdf-embedded-annotation-trigger"]')];
+    const last = triggers.at(-1);
+    last.scrollIntoView({ block: 'nearest' });
+    const r = last.getBoundingClientRect();
+    const x = r.left + r.width / 2;
+    const y = r.top + r.height / 2;
+    return { x, y, hit: last.contains(document.elementFromPoint(x, y)) };
+  })()`);
+  assert(
+    lastDockPoint.hit,
+    `20th docked annotation trigger must be hit-testable after scrolling dock: ${JSON.stringify(lastDockPoint)}`,
+  );
+  await page.click(lastDockPoint);
   await page.waitFor(
-    `document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')?.textContent.includes('Docked comment on fully linked page') && ${pageField} === '1'`,
-    'clicking docked trigger opens comment popover on page 1',
+    `document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')?.textContent.includes('Docked comment #20') && ${pageField} === '1'`,
+    'clicking 20th docked trigger opens its comment popover on page 1',
   );
   await page.press('Escape');
   await page.waitFor(
@@ -2195,7 +2241,10 @@ export async function pdfAnnotationsAndNoTextFlow(page, server) {
     'Escape closes docked comment popover',
   );
 
-  // 2. Real pointer click on the small nested link jumps to page 3 (unblocked by any badge).
+  // 2. Real pointer click on the small nested link jumps to page 3 (unblocked by any badge or dock).
+  await page.evaluate(
+    `document.querySelector('[data-page-index="0"] [data-testid="pdf-internal-link"][data-target-page="2"]').scrollIntoView({ block: 'center' })`,
+  );
   const smallLinkPoint = await page.evaluate(`(() => {
     const link = document.querySelector('[data-page-index="0"] [data-testid="pdf-internal-link"][data-target-page="2"]');
     const r = link.getBoundingClientRect();
@@ -2205,31 +2254,37 @@ export async function pdfAnnotationsAndNoTextFlow(page, server) {
   })()`);
   assert(
     smallLinkPoint.hit,
-    `small nested link must remain 100% hit-testable: ${JSON.stringify(smallLinkPoint)}`,
+    `small nested link must remain 100% hit-testable at 960x600: ${JSON.stringify(smallLinkPoint)}`,
   );
   await page.click(smallLinkPoint);
   await page.waitFor(`${pageField} === '3'`, 'small nested link jumps to page 3');
 
-  // 3. Return to page 1 and click the full-page link outside the small link -> jumps to page 2.
-  await page.setInputValue('[data-testid="unified-toolbar"] input[aria-label="Page number"]', '1');
-  await page.press('Enter');
-  await page.waitFor(`${pageField} === '1'`, 'return to page 1');
+  // 3. Return to page 1 via focused Page number input + Enter, then click the full-page link -> page 2.
+  await goToPageNumber(1);
   await page.evaluate(
     `document.querySelector('[data-page-index="0"]').scrollIntoView({ block: 'start' })`,
   );
   const fullLinkPoint = await page.evaluate(`(() => {
+    const scroller = ${visibleScroller};
+    const sr = scroller.getBoundingClientRect();
     const link = document.querySelector('[data-page-index="0"] [data-testid="pdf-internal-link"][data-target-page="1"]');
     const r = link.getBoundingClientRect();
-    const x = r.left + 40;
-    const y = Math.max(r.top + 40, 120);
+    const x = Math.max(r.left, sr.left) + 24;
+    const y = Math.max(r.top, sr.top) + 24;
     return { x, y, hit: link.contains(document.elementFromPoint(x, y)) };
   })()`);
   assert(
     fullLinkPoint.hit,
-    `full-page link must remain hit-testable: ${JSON.stringify(fullLinkPoint)}`,
+    `full-page link must remain hit-testable at 960x600: ${JSON.stringify(fullLinkPoint)}`,
   );
   await page.click(fullLinkPoint);
   await page.waitFor(`${pageField} === '2'`, 'full-page link jumps to page 2');
+
+  // Restore standard viewport and hide MindMap & Inspector before subsequent parts.
+  await page.setViewport(1440, 900);
+  await page.clickButton('Hide inspector');
+  await page.clickButton('Hide MindMap');
+  await page.waitForReaderLayout();
 
   // ---- Part 2 (#228): Intrinsic /Rotate 90 and /Rotate 270 StrikeOut orientation ----
   await page.evaluate(closeActiveTab);

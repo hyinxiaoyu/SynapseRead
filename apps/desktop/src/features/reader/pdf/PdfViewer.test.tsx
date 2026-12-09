@@ -5126,6 +5126,8 @@ describe('PdfViewer', () => {
     const page0 = await pageElement(0);
 
     const dock = await screen.findByTestId('pdf-embedded-annotation-dock');
+    expect(dock.className).toContain('max-h-24');
+    expect(dock.className).toContain('overflow-y-auto');
     const dockTrigger = within(dock).getByTestId('pdf-embedded-annotation-trigger');
     expect(dockTrigger).toHaveAttribute('data-trigger-placement', 'dock');
     // Zero in-page trigger buttons render over the page's full-page and small nested links.
