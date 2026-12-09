@@ -2682,39 +2682,65 @@ describe('MindMapPane', () => {
       });
     });
 
-    it('pans vertically, horizontally, and with Shift+wheel without zooming', () => {
-      seed([node('a', 40, 40)], {});
-      render(<MindMapPane open />);
+    it('pans vertically, horizontally, diagonally, and with Shift+wheel without losing existing deltaX or zooming', () => {
+      const uaSpy = vi
+        .spyOn(navigator, 'userAgent', 'get')
+        .mockReturnValue(
+          'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
+        );
+      try {
+        seed([node('a', 40, 40)], {});
+        render(<MindMapPane open />);
 
-      const pane = document.querySelector('.react-flow__pane') as HTMLElement;
-      expect(parseViewport(viewportTransform())).toEqual({ x: 0, y: 0, zoom: 1 });
+        const pane = document.querySelector('.react-flow__pane') as HTMLElement;
+        expect(parseViewport(viewportTransform())).toEqual({ x: 0, y: 0, zoom: 1 });
 
-      // Vertical two-finger scroll pans Y and never changes scale.
-      fireEvent.wheel(pane, { deltaX: 0, deltaY: 60, clientX: 300, clientY: 200 });
-      const afterVertical = parseViewport(viewportTransform());
-      expect(afterVertical.y).toBeLessThan(0);
-      expect(afterVertical.x).toBe(0);
-      expect(afterVertical.zoom).toBe(1);
+        // Vertical two-finger scroll pans Y and never changes scale.
+        fireEvent.wheel(pane, { deltaX: 0, deltaY: 60, clientX: 300, clientY: 200 });
+        const afterVertical = parseViewport(viewportTransform());
+        expect(afterVertical.y).toBeLessThan(0);
+        expect(afterVertical.x).toBe(0);
+        expect(afterVertical.zoom).toBe(1);
 
-      // Horizontal two-finger scroll pans X and never changes scale.
-      fireEvent.wheel(pane, { deltaX: 40, deltaY: 0, clientX: 300, clientY: 200 });
-      const afterHorizontal = parseViewport(viewportTransform());
-      expect(afterHorizontal.x).toBeLessThan(0);
-      expect(afterHorizontal.y).toBeCloseTo(afterVertical.y, 5);
-      expect(afterHorizontal.zoom).toBe(1);
+        // Horizontal two-finger scroll pans X and never changes scale.
+        fireEvent.wheel(pane, { deltaX: 40, deltaY: 0, clientX: 300, clientY: 200 });
+        const afterHorizontal = parseViewport(viewportTransform());
+        expect(afterHorizontal.x).toBeLessThan(0);
+        expect(afterHorizontal.y).toBeCloseTo(afterVertical.y, 5);
+        expect(afterHorizontal.zoom).toBe(1);
 
-      // Shift+wheel with vertical delta pans horizontally and keeps scale at 1.
-      fireEvent.wheel(pane, {
-        deltaX: 0,
-        deltaY: 40,
-        shiftKey: true,
-        clientX: 300,
-        clientY: 200,
-      });
-      const afterShiftWheel = parseViewport(viewportTransform());
-      expect(afterShiftWheel.x).toBeLessThan(afterHorizontal.x);
-      expect(afterShiftWheel.y).toBeCloseTo(afterHorizontal.y, 5);
-      expect(afterShiftWheel.zoom).toBe(1);
+        // Plain diagonal scroll (no Shift) moves both X and Y without zooming.
+        fireEvent.wheel(pane, { deltaX: 40, deltaY: 60, clientX: 300, clientY: 200 });
+        const afterDiagonal = parseViewport(viewportTransform());
+        expect(afterDiagonal.x).toBeCloseTo(afterHorizontal.x - 20, 5);
+        expect(afterDiagonal.y).toBeCloseTo(afterHorizontal.y - 30, 5);
+        expect(afterDiagonal.zoom).toBe(1);
+
+        // On non-macOS, Shift+wheel with (70, 0), (70, 20), and (0, 70) must each
+        // pan X by -35px (at 0.5 speed), preserving Y and scale without React Flow
+        // overwriting an existing deltaX with deltaY.
+        let prev = afterDiagonal;
+        for (const [deltaX, deltaY] of [
+          [70, 0],
+          [70, 20],
+          [0, 70],
+        ] as const) {
+          fireEvent.wheel(pane, {
+            deltaX,
+            deltaY,
+            shiftKey: true,
+            clientX: 300,
+            clientY: 200,
+          });
+          const next = parseViewport(viewportTransform());
+          expect(next.x).toBeCloseTo(prev.x - 35, 5);
+          expect(next.y).toBeCloseTo(prev.y, 5);
+          expect(next.zoom).toBe(1);
+          prev = next;
+        }
+      } finally {
+        uaSpy.mockRestore();
+      }
     });
 
     it('zooms around the pointer on Ctrl+wheel, ⌘+wheel, and WebKit gesture pinch without double-zooming', () => {

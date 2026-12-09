@@ -28,8 +28,10 @@ function isNoWheelTarget(target: EventTarget | null): boolean {
  *   suppressing any duplicate `ctrlKey` wheel events WebKit emits mid-gesture.
  * - Handles `⌘+wheel` (`metaKey`) to zoom around the pointer even without React
  *   Flow's keydown-based `zoomActivationKeyCode`.
- * - Converts `Shift+wheel` with vertical-only delta (`deltaX === 0`) into a
- *   horizontal pan consistently across macOS, Windows, and Linux.
+ * - Unifies `Shift+wheel` (without Ctrl/⌘) into a single horizontal pan that
+ *   prefers any existing non-zero `deltaX` before falling back to `deltaY`, so
+ *   React Flow's non-macOS handler cannot overwrite an already-horizontal delta
+ *   with `deltaY`.
  */
 export function useCanvasGestures({
   open,
@@ -141,17 +143,16 @@ export function useCanvasGestures({
         void latest.current.setViewport(next, { duration: 0 });
         return;
       }
-      if (
-        event.shiftKey &&
-        !event.ctrlKey &&
-        !event.metaKey &&
-        event.deltaX === 0 &&
-        event.deltaY !== 0
-      ) {
+      if (event.shiftKey && !event.ctrlKey && !event.metaKey) {
         event.preventDefault();
         event.stopImmediatePropagation();
+        // Prefer an existing horizontal delta (native Shift+wheel or trackpad
+        // swipe) before falling back to deltaY, and stop React Flow's non-macOS
+        // handler from overwriting deltaX with deltaY (#199).
+        const horizontalDelta = event.deltaX !== 0 ? event.deltaX : event.deltaY;
+        if (horizontalDelta === 0) return;
         const current = latest.current.getViewport();
-        const next = panViewportByWheel(current, event.deltaY, 0, event.deltaMode);
+        const next = panViewportByWheel(current, horizontalDelta, 0, event.deltaMode);
         void latest.current.setViewport(next, { duration: 0 });
       }
     };

@@ -2122,20 +2122,87 @@ export async function mindmapFlow(page) {
     `plain horizontal wheel must not change scale: ${JSON.stringify({ vpBeforePan, vpAfterHorizontal })}`,
   );
 
-  await page.wheel(panPoint, 60, SHIFT);
-  await page.waitFor(
-    `(() => {
-      const t = document.querySelector('.react-flow__viewport')?.style.transform ?? '';
-      const m = /translate\\(([-\\d.]+)px,\\s*([-\\d.]+)px\\)\\s*scale\\(([-\\d.]+)\\)/.exec(t);
-      return m ? Number(m[1]) < ${vpAfterHorizontal.x - 1} : false;
-    })()`,
-    'Shift+wheel to pan MindMap canvas sideways',
-  );
-  const vpAfterShift = await readCanvasViewport();
-  assert(
-    Math.abs(vpAfterShift.scale - vpBeforePan.scale) < 0.001,
-    `Shift+wheel must not change scale: ${JSON.stringify({ vpBeforePan, vpAfterShift })}`,
-  );
+  // Under a non-macOS user agent, Shift+wheel with (70, 0), (70, 20), and (0, 70)
+  // must each shift X by -35px (0.5 pan speed) while keeping Y and scale intact,
+  // and plain diagonal wheel without Shift must still move both X and Y (#199).
+  const originalUa = await page.evaluate(`navigator.userAgent`);
+  const originalPlatform = await page.evaluate(`navigator.platform`);
+  let vpAfterShift = vpAfterHorizontal;
+  try {
+    await page.cdp.send('Emulation.setUserAgentOverride', {
+      userAgent:
+        'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
+      platform: 'Linux x86_64',
+    });
+    assert(
+      await page.evaluate(`!navigator.userAgent.includes('Mac')`),
+      'expected non-macOS user agent override to take effect',
+    );
+
+    for (const [deltaX, deltaY] of [
+      [70, 0],
+      [70, 20],
+      [0, 70],
+    ]) {
+      const before = await readCanvasViewport();
+      await page.cdp.send('Input.dispatchMouseEvent', {
+        type: 'mouseWheel',
+        x: panPoint.x,
+        y: panPoint.y,
+        deltaX,
+        deltaY,
+        modifiers: SHIFT,
+      });
+      await page.waitFor(
+        `(() => {
+          const t = document.querySelector('.react-flow__viewport')?.style.transform ?? '';
+          const m = /translate\\(([-\\d.]+)px,\\s*([-\\d.]+)px\\)\\s*scale\\(([-\\d.]+)\\)/.exec(t);
+          return m ? Math.abs(Number(m[1]) - ${before.x - 35}) < 0.05 : false;
+        })()`,
+        `Shift+wheel (${deltaX}, ${deltaY}) under non-macOS UA to pan X by -35px`,
+      );
+      const after = await readCanvasViewport();
+      assert(
+        Math.abs(after.x - (before.x - 35)) < 0.05 &&
+          Math.abs(after.y - before.y) < 0.05 &&
+          Math.abs(after.scale - before.scale) < 0.001,
+        `Shift+wheel (${deltaX}, ${deltaY}) expected dX=-35, dY=0, unchanged scale: ${JSON.stringify({ before, after })}`,
+      );
+      vpAfterShift = after;
+    }
+
+    // Plain diagonal scroll (no Shift) still moves both X and Y with scale unchanged.
+    const beforeDiag = vpAfterShift;
+    await page.cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseWheel',
+      x: panPoint.x,
+      y: panPoint.y,
+      deltaX: 40,
+      deltaY: 60,
+      modifiers: 0,
+    });
+    await page.waitFor(
+      `(() => {
+        const t = document.querySelector('.react-flow__viewport')?.style.transform ?? '';
+        const m = /translate\\(([-\\d.]+)px,\\s*([-\\d.]+)px\\)\\s*scale\\(([-\\d.]+)\\)/.exec(t);
+        return m ? Number(m[1]) < ${beforeDiag.x - 1} && Number(m[2]) < ${beforeDiag.y - 1} : false;
+      })()`,
+      'plain diagonal wheel without Shift to pan both X and Y',
+    );
+    const afterDiag = await readCanvasViewport();
+    assert(
+      Math.abs(afterDiag.x - (beforeDiag.x - 20)) < 0.05 &&
+        Math.abs(afterDiag.y - (beforeDiag.y - 30)) < 0.05 &&
+        Math.abs(afterDiag.scale - beforeDiag.scale) < 0.001,
+      `plain diagonal wheel expected dX=-20, dY=-30, unchanged scale: ${JSON.stringify({ beforeDiag, afterDiag })}`,
+    );
+    vpAfterShift = afterDiag;
+  } finally {
+    await page.cdp.send('Emulation.setUserAgentOverride', {
+      userAgent: originalUa,
+      platform: originalPlatform,
+    });
+  }
 
   await page.wheel(panPoint, -40, CTRL);
   await page.waitFor(
