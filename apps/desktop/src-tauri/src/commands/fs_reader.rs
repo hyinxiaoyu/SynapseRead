@@ -64,9 +64,12 @@ pub async fn open_text_window_session(
     let decoders = Arc::clone(&state.decoders);
     let sessions = Arc::clone(&state.text_windows);
     let ticket = state.streams.register(stream_id.as_deref());
-    let doc = state.database()?.get_document(&document_id)?;
-    let path = std::path::PathBuf::from(doc.file_path);
-    let expected_hash = doc.file_hash;
+    let (path, expected_hash) = {
+        let db = state.database()?;
+        let path = db.document_path(&document_id)?;
+        let doc = db.get_document(&document_id)?;
+        (path, doc.file_hash)
+    };
     let info = tauri::async_runtime::spawn_blocking(move || {
         sessions.open_session_with_expected_hash(
             &path,

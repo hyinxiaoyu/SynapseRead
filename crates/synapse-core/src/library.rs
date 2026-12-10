@@ -233,6 +233,108 @@ impl ManagedLibrary {
         }
     }
 
+    /// Returns `true` when `path` addresses a direct child slot inside
+    /// `<app-data>/library/` (based on its parent directory, NEVER following
+    /// a leaf symlink at `path`), regardless of whether `path` is missing,
+    /// a regular file, a directory, or a symlink (#225).
+    pub fn path_in_library_dir_nofollow(&self, path: &Path) -> bool {
+        let Some(file_name) = path.file_name() else {
+            return false;
+        };
+        let mut components = Path::new(file_name).components();
+        if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
+            return false;
+        }
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        let raw_library_dir = self.library_dir();
+        if parent == raw_library_dir {
+            return true;
+        }
+        if let Ok(Some(canonical_library_dir)) = self.resolve_safe_managed_dir(LIBRARY_DIR)
+            && fs::canonicalize(parent).ok().as_deref() == Some(canonical_library_dir.as_path())
+        {
+            return true;
+        }
+        fs::canonicalize(&self.data_dir)
+            .ok()
+            .is_some_and(|canon| parent == canon.join(LIBRARY_DIR))
+    }
+
+    /// Returns `true` when `path` addresses a `<app-data>/library/<name>` slot
+    /// whose `<name>` is in `filenames`, without following a leaf symlink (#225).
+    pub fn path_targets_library_filename(
+        &self,
+        path: &Path,
+        filenames: &HashSet<OsString>,
+    ) -> bool {
+        if filenames.is_empty() {
+            return false;
+        }
+        let Some(file_name) = path.file_name() else {
+            return false;
+        };
+        filenames.contains(file_name) && self.path_in_library_dir_nofollow(path)
+    }
+
+    /// Scans `<app-data>/sync-staging/` for uncommitted staged deletions whose
+    /// `.trash` payload is still waiting to be restored into `<app-data>/library/`
+    /// and returns their original managed-library filenames (#225).
+    pub fn pending_recovery_filenames(
+        &self,
+        committed_tokens: &HashSet<String>,
+    ) -> CoreResult<HashSet<OsString>> {
+        let mut pending = HashSet::new();
+        let Some(canonical_staging_dir) = self.resolve_safe_managed_dir(SYNC_STAGING_DIR)? else {
+            return Ok(pending);
+        };
+        for entry in fs::read_dir(&canonical_staging_dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !name_str.starts_with(DELETE_INTENT_PREFIX)
+                || !name_str.ends_with(DELETE_INTENT_SUFFIX)
+            {
+                continue;
+            }
+            let intent_path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&intent_path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            let Some(intent) = fs::read(&intent_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<StagedDeletionIntent>(&bytes).ok())
+                .filter(|intent| {
+                    is_safe_single_filename(&intent.staged_file_name)
+                        && is_safe_single_filename(&intent.original_file_name)
+                        && intent.staged_file_name
+                            == format!(
+                                "{DELETE_INTENT_PREFIX}{}{DELETE_TRASH_SUFFIX}",
+                                intent.token
+                            )
+                })
+            else {
+                continue;
+            };
+            if committed_tokens.contains(&intent.token) {
+                continue;
+            }
+            let staged_path = canonical_staging_dir.join(&intent.staged_file_name);
+            if fs::symlink_metadata(&staged_path)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+            {
+                pending.insert(OsString::from(intent.original_file_name));
+            }
+        }
+        Ok(pending)
+    }
+
     /// Safely moves a regular managed-library file into `<app-data>/sync-staging/`
     /// on the same volume while holding an exclusive [`PublishExclusiveLease`],
     /// verifying non-symlink canonical containment inside `<app-data>/library/`.

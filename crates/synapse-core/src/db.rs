@@ -1,6 +1,7 @@
 //! SQLite persistence: migrations and every query the app runs.
 
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use rusqlite::types::Type;
@@ -185,6 +186,16 @@ impl Database {
         self.sole_connection_on_open
     }
 
+    fn committed_deletion_tokens(&self) -> CoreResult<HashSet<String>> {
+        let mut commit_stmt = self
+            .conn
+            .prepare("SELECT token FROM managed_deletion_commits")?;
+        let committed_tokens: HashSet<String> = commit_stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<_, _>>()?;
+        Ok(committed_tokens)
+    }
+
     fn reconcile_managed_library(&self) -> CoreResult<()> {
         let Some(library) = &self.library else {
             return Ok(());
@@ -194,12 +205,7 @@ impl Database {
             .query_map([], |row| row.get::<_, String>(0))?
             .map(|res| res.map(PathBuf::from))
             .collect::<Result<_, _>>()?;
-        let mut commit_stmt = self
-            .conn
-            .prepare("SELECT token FROM managed_deletion_commits")?;
-        let committed_tokens: HashSet<String> = commit_stmt
-            .query_map([], |row| row.get::<_, String>(0))?
-            .collect::<Result<_, _>>()?;
+        let committed_tokens = self.committed_deletion_tokens()?;
         let (_report, retained_tokens) =
             library.reconcile_with_commits(&referenced_paths, &committed_tokens)?;
         for token in committed_tokens {
@@ -211,6 +217,34 @@ impl Database {
             }
         }
         Ok(())
+    }
+
+    /// Returns managed-library filenames that currently have an uncommitted
+    /// staged deletion waiting in `sync-staging/` for recovery (#225).
+    pub fn pending_recovery_library_filenames(&self) -> CoreResult<HashSet<OsString>> {
+        let Some(library) = &self.library else {
+            return Ok(HashSet::new());
+        };
+        let committed_tokens = self.committed_deletion_tokens()?;
+        library.pending_recovery_filenames(&committed_tokens)
+    }
+
+    /// Returns `true` when `path` addresses a `<app-data>/library/<name>` slot
+    /// that is awaiting recovery from `sync-staging/`, or is currently occupied
+    /// by a symlink inside `<app-data>/library/` (which must never be normalized
+    /// to an external file or granted to the webview: #225).
+    pub fn is_managed_path_blocked_for_access(&self, path: &Path) -> CoreResult<bool> {
+        let Some(library) = &self.library else {
+            return Ok(false);
+        };
+        if !library.path_in_library_dir_nofollow(path) {
+            return Ok(false);
+        }
+        if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Ok(true);
+        }
+        let pending = self.pending_recovery_library_filenames()?;
+        Ok(library.path_targets_library_filename(path, &pending))
     }
 
     pub fn schema_version(&self) -> CoreResult<u32> {
@@ -560,7 +594,13 @@ impl Database {
     /// Resolves any already-registered symlink `documents.file_path` rows to
     /// their canonical targets on disk when those targets exist as regular
     /// files (#227), preserving each row's `title` and `file_hash`.
+    ///
+    /// Never normalizes managed-library slots (`<app-data>/library/<name>`) or
+    /// slots awaiting staged-deletion recovery so a conflicting symlink at a
+    /// managed path can never hijack a database row or point it at an external
+    /// unregistered file (#225).
     pub fn normalize_symlink_document_paths(&self) -> CoreResult<usize> {
+        let pending_recovery = self.pending_recovery_library_filenames()?;
         let mut statement = self.conn.prepare("SELECT id, file_path FROM documents")?;
         let rows: Vec<(String, String)> = statement
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
@@ -568,6 +608,12 @@ impl Database {
         let mut updated = 0usize;
         for (id, stored_path) in rows {
             let stored = Path::new(&stored_path);
+            if let Some(library) = &self.library
+                && (library.path_targets_library_filename(stored, &pending_recovery)
+                    || library.path_in_library_dir_nofollow(stored))
+            {
+                continue;
+            }
             let canonical = canonicalize_if_symlink(stored);
             if canonical != stored && is_existing_regular_file(&canonical) {
                 let canonical_str = canonical.to_string_lossy();
@@ -603,7 +649,14 @@ impl Database {
             )
             .optional()?
             .ok_or_else(|| not_found("document", document_id))?;
-        Ok(PathBuf::from(path))
+        let path_buf = PathBuf::from(path);
+        if self.is_managed_path_blocked_for_access(&path_buf)? {
+            return Err(CoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "managed document copy is awaiting recovery",
+            )));
+        }
+        Ok(path_buf)
     }
 
     /// Saves the reading position, and how far through the document it is as a
@@ -781,6 +834,14 @@ impl Database {
     /// recorded SHA-256 `file_hash`, without mutating the database.
     pub fn verify_document_source(&self, document_id: &str) -> CoreResult<DocumentSourceStatus> {
         let document = self.get_document(document_id)?;
+        if self.is_managed_path_blocked_for_access(Path::new(&document.file_path))? {
+            return Ok(DocumentSourceStatus {
+                document_id: document.id,
+                state: DocumentSourceState::Missing,
+                current_file_hash: None,
+                file_size_bytes: None,
+            });
+        }
         verify_document_file(&document)
     }
 

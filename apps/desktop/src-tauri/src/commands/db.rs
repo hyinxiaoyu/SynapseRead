@@ -354,17 +354,36 @@ where
 {
     const MAX_VERIFY_ATTEMPTS: usize = 8;
 
-    let mut snapshot = app
-        .state::<AppState>()
-        .database()?
-        .get_document(document_id)?;
+    let state = app.state::<AppState>();
+    let mut snapshot = {
+        let db = state.database()?;
+        let doc = db.get_document(document_id)?;
+        if db.is_managed_path_blocked_for_access(Path::new(&doc.file_path))? {
+            return Ok(DocumentSourceStatus {
+                document_id: doc.id,
+                state: synapse_core::domain::DocumentSourceState::Missing,
+                current_file_hash: None,
+                file_size_bytes: None,
+            });
+        }
+        doc
+    };
 
     for _ in 0..MAX_VERIFY_ATTEMPTS {
         let result = verify_document_file_with_hasher(&snapshot, &mut hasher);
-        let current = app
-            .state::<AppState>()
-            .database()?
-            .get_document(document_id)?;
+        let current = {
+            let db = state.database()?;
+            let doc = db.get_document(document_id)?;
+            if db.is_managed_path_blocked_for_access(Path::new(&doc.file_path))? {
+                return Ok(DocumentSourceStatus {
+                    document_id: doc.id,
+                    state: synapse_core::domain::DocumentSourceState::Missing,
+                    current_file_hash: None,
+                    file_size_bytes: None,
+                });
+            }
+            doc
+        };
         if current.file_path == snapshot.file_path && current.file_hash == snapshot.file_hash {
             return Ok(result?);
         }
