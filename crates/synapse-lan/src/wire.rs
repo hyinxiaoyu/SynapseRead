@@ -16,6 +16,19 @@ use synapse_core::domain::{AnchorLocation, DocumentFormat};
 pub use crate::http::ErrorResponseBody;
 use crate::session::SharePermissions;
 
+/// Session availability state reported in `GET /v1/hello` independently from
+/// protocol version/capabilities (`#244`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HelloSessionState {
+    Listening,
+    Paired,
+    CodeLocked,
+    Off,
+    #[serde(other)]
+    Unknown,
+}
+
 /// `GET /v1/hello` response payload (unauthenticated; never includes OS
 /// device/host names per `OD-9`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,30 +37,123 @@ pub struct HelloResponse {
     pub protocol: u32,
     pub min_protocol: u32,
     pub app: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_state: Option<HelloSessionState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconnect_challenge: Option<String>,
+}
+
+/// `POST /v1/pair/start` request payload (RFC 9382 SPAKE2 Round 1, `#244`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairStartRequest {
+    pub client_device_id: String,
+    pub client_share: String,
+}
+
+impl fmt::Debug for PairStartRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PairStartRequest")
+            .field("client_device_id", &self.client_device_id)
+            .field("client_share", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// `POST /v1/pair/start` response payload (RFC 9382 SPAKE2 Round 1, `#244`).
+/// Never emits a key confirmation MAC before the client proves knowledge of
+/// the 6-digit code in Round 2.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairStartResponse {
+    pub attempt_id: String,
+    pub server_share: String,
+}
+
+impl fmt::Debug for PairStartResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PairStartResponse")
+            .field("attempt_id", &self.attempt_id)
+            .field("server_share", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// `POST /v1/pair` request payload.
+///
+/// Supports two mutually exclusive modes:
+/// 1. **PAKE-authenticated registration (`#244`)**: supplies `attemptId`,
+///    `clientDeviceId`, `clientPublicKey`, `keyProof`, and `confirmA` (no
+///    plaintext `code`), cryptographically binding the receiver's Ed25519
+///    public key via RFC 9382 SPAKE2 over the 6-digit pairing code.
+/// 2. **Legacy ephemeral-only pairing**: supplies `code` only and establishes
+///    a single ephemeral session without registering any persistent device key.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PairRequest {
-    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_public_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_proof: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_a: Option<String>,
 }
 
 impl fmt::Debug for PairRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PairRequest")
-            .field("code", &"[REDACTED]")
+            .field("code", &self.code.as_ref().map(|_| "[REDACTED]"))
+            .field("attempt_id", &self.attempt_id)
+            .field("client_device_id", &self.client_device_id)
+            .field("client_public_key", &self.client_public_key)
+            .field("key_proof", &self.key_proof.as_ref().map(|_| "[REDACTED]"))
+            .field("confirm_a", &self.confirm_a.as_ref().map(|_| "[REDACTED]"))
             .finish()
     }
 }
 
-/// `POST /v1/pair` success response payload.
+/// Non-secret pairing metadata returned once inside `POST /v1/pair` when the
+/// receiver registered an Ed25519 public key via SPAKE2 (#244). Contains zero
+/// private keys or reusable authentication material.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssuedPairingWire {
+    pub source_id: String,
+    pub pairing_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_confirm: Option<String>,
+}
+
+impl fmt::Debug for IssuedPairingWire {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IssuedPairingWire")
+            .field("source_id", &self.source_id)
+            .field("pairing_id", &self.pairing_id)
+            .field(
+                "server_confirm",
+                &self.server_confirm.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+/// `POST /v1/pair` and `POST /v1/reconnect` success response payload.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PairResponse {
     pub token: String,
     pub idle_timeout_seconds: u64,
     pub permissions: SharePermissions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing: Option<IssuedPairingWire>,
 }
 
 impl fmt::Debug for PairResponse {
@@ -56,6 +162,28 @@ impl fmt::Debug for PairResponse {
             .field("token", &"[REDACTED]")
             .field("idle_timeout_seconds", &self.idle_timeout_seconds)
             .field("permissions", &self.permissions)
+            .field("pairing", &self.pairing)
+            .finish()
+    }
+}
+
+/// `POST /v1/reconnect` request payload (#244).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReconnectRequest {
+    pub pairing_id: String,
+    pub client_device_id: String,
+    pub challenge: String,
+    pub proof: String,
+}
+
+impl fmt::Debug for ReconnectRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReconnectRequest")
+            .field("pairing_id", &self.pairing_id)
+            .field("client_device_id", &self.client_device_id)
+            .field("challenge", &"[REDACTED]")
+            .field("proof", &"[REDACTED]")
             .finish()
     }
 }
@@ -160,6 +288,13 @@ mod tests {
         response: PairResponse,
     }
 
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ReconnectFixture {
+        request: ReconnectRequest,
+        response: PairResponse,
+    }
+
     fn fixture_dir() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/contract/lan-sync-v1")
     }
@@ -229,9 +364,15 @@ mod tests {
         assert_eq!(hello.app, "synapseread");
 
         let pair: PairFixture = assert_round_trip("pair.json");
-        assert_eq!(pair.request.code.len(), 6);
-        assert!(!format!("{:?}", pair.request).contains(&pair.request.code));
+        let code = pair.request.code.as_deref().expect("pair fixture has code");
+        assert_eq!(code.len(), 6);
+        assert!(!format!("{:?}", pair.request).contains(code));
         assert!(!format!("{:?}", pair.response).contains(&pair.response.token));
+
+        let reconnect: ReconnectFixture = assert_round_trip("reconnect.json");
+        assert!(!format!("{:?}", reconnect.request).contains(&reconnect.request.challenge));
+        assert!(!format!("{:?}", reconnect.request).contains(&reconnect.request.proof));
+        assert!(!format!("{:?}", reconnect.response).contains(&reconnect.response.token));
 
         let catalog: CatalogResponse = assert_round_trip("catalog.json");
         assert_eq!(catalog.books.len(), 3);

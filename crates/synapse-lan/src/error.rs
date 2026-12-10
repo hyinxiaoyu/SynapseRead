@@ -46,6 +46,9 @@ pub enum LanError {
     #[error("pairing code or session expired")]
     AuthExpired,
 
+    #[error("pairing code required to connect to this source")]
+    CodeRequired,
+
     #[error("pairing attempt limit exceeded")]
     AttemptsExceeded,
 
@@ -99,6 +102,7 @@ impl LanError {
             Self::SourceStopped(_) => "lan_source_stopped",
             Self::AuthInvalid => "lan_auth_invalid",
             Self::AuthExpired => "lan_auth_expired",
+            Self::CodeRequired => "lan_code_required",
             Self::AttemptsExceeded => "lan_attempts_exceeded",
             Self::SessionBusy => "lan_session_busy",
             Self::ScopeDenied(_) => "lan_scope_denied",
@@ -160,6 +164,7 @@ mod tests {
         );
         assert_eq!(LanError::AuthInvalid.code(), "lan_auth_invalid");
         assert_eq!(LanError::AuthExpired.code(), "lan_auth_expired");
+        assert_eq!(LanError::CodeRequired.code(), "lan_code_required");
         assert_eq!(LanError::AttemptsExceeded.code(), "lan_attempts_exceeded");
         assert_eq!(LanError::SessionBusy.code(), "lan_session_busy");
         assert_eq!(

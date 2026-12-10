@@ -442,6 +442,9 @@ function LanImportDialogBody({
       testId="lan-import-dialog"
       size="lg"
       dismissible={!isBusyTransfer && !isDisconnecting}
+      {...(effectiveStep === 'connect'
+        ? { onBeforeEscape: connectController.dismissSuggestions }
+        : {})}
       dismissBlockedHint={
         isDisconnecting
           ? 'Disconnecting from source device…'

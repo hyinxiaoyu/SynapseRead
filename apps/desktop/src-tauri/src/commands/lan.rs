@@ -13,17 +13,19 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use synapse_core::domain::{Document, ImportLimits};
+use synapse_core::domain::{Document, ImportLimits, LanRecentSourceAddress, LanTrustedReceiver};
 use synapse_lan::{
     AddressPolicy, BookCommitEvent, BookImportDecision, BookImportResult, BookSyncState,
     BookmarkExecutionSummary, BoundListener, CancelHandle, CancelToken, CatalogBookClassification,
-    ComponentOutcome, HttpServerConfig, ImportErrorInfo, ImportExecutionReport, ImportPlan,
-    ImportPlanSummary, ImportProgress, InterfaceProvider, LanClient, LanError, LanHttpHandler,
-    LanInterface, LanListener, LanListenerHandle, LanResult, ListenerConfig, ListenerEvent,
-    ListenerStopReason, OrchestratorConfig, PairedClient, PeerPolicy, PeerRejectReason,
-    PlanProgress, RemoteCatalogBook, SessionConfig, SessionManager, SessionStatus,
-    SharePermissions, SnapshotBook, SqliteSourceApiHandler, SystemInterfaceProvider,
-    TokioMonotonicClock, bind_auto, classify_catalog, execute_import, list_candidate_interfaces,
+    ComponentOutcome, DeviceSigningKey, HttpServerConfig, ImportErrorInfo, ImportExecutionReport,
+    ImportPlan, ImportPlanSummary, ImportProgress, InterfaceProvider, LanClient, LanError,
+    LanHttpHandler, LanInterface, LanListener, LanListenerHandle, LanResult, ListenerConfig,
+    ListenerEvent, ListenerStopReason, OrchestratorConfig, PairedClient, PeerPolicy,
+    PeerRejectReason, PlanProgress, RemoteCatalogBook, SessionConfig, SessionManager,
+    SessionStatus, SharePermissions, SnapshotBook, SqliteSourceApiHandler,
+    SqliteTrustedPairingStore, SystemInterfaceProvider, SystemWallClock, TokioMonotonicClock,
+    WallClock, bind_auto, classify_catalog, execute_import, format_lan_address_preserving_port,
+    list_candidate_interfaces,
 };
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, Runtime, State};
@@ -101,7 +103,7 @@ pub struct LanShareStartInput {
     pub interface_ip: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(
     tag = "state",
     rename_all = "camelCase",
@@ -116,6 +118,8 @@ pub enum LanShareStatus {
     CodeLocked,
     Paired {
         peer_ip: Ipv4Addr,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pairing_id: Option<String>,
     },
 }
 
@@ -131,9 +135,25 @@ impl From<SessionStatus> for LanShareStatus {
                 max_failed_attempts,
             },
             SessionStatus::CodeLocked => Self::CodeLocked,
-            SessionStatus::Paired { peer_ip } => Self::Paired { peer_ip },
+            SessionStatus::Paired {
+                peer_ip,
+                pairing_id,
+            } => Self::Paired {
+                peer_ip,
+                pairing_id,
+            },
         }
     }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanTrustedReceiverUpdateInput {
+    pub pairing_id: String,
+    #[serde(default)]
+    pub allow_code_free_reconnect: Option<bool>,
+    #[serde(default)]
+    pub retention_days: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -203,7 +223,8 @@ pub struct LanShareEventPayload {
 #[serde(rename_all = "camelCase")]
 pub struct LanImportConnectInput {
     pub address: String,
-    pub code: String,
+    #[serde(default)]
+    pub code: Option<String>,
     #[serde(default)]
     pub operation_id: Option<String>,
 }
@@ -215,6 +236,7 @@ pub struct LanImportSessionInfo {
     pub address: String,
     pub idle_timeout_seconds: u64,
     pub permissions: SharePermissions,
+    pub reconnected_without_code: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -504,6 +526,15 @@ impl ShareRuntime {
 
 struct ReceiverSession {
     client: PairedClient,
+    /// Shared `operation_id` from `lan_import_connect`, used to validate and
+    /// idempotently commit `pending_recent_address` once the frontend has
+    /// received the initial catalog and transitioned into the catalog view (`#243`).
+    connect_operation_id: Option<String>,
+    initial_catalog_loaded: bool,
+    /// Deferred `(endpoint, display_address)` committed via
+    /// `lan_import_commit_recent_address` only after the UI confirms catalog entry (`#243`).
+    pending_recent_address: Option<(String, String)>,
+    recent_address_committed: bool,
     catalog_books: Vec<RemoteCatalogBook>,
     plans: HashMap<String, ImportPlan>,
     executing_plans: HashSet<String>,
@@ -663,15 +694,22 @@ impl LanState {
     }
 
     pub fn cancel_operation(&self, operation_id: &str) -> bool {
-        let Ok(receiver) = self.receiver.lock() else {
+        let Ok(mut receiver) = self.receiver.lock() else {
             return false;
         };
+        let mut cancelled_any = false;
         if let Some(op) = receiver.operations.get(operation_id) {
             op.cancel.cancel();
-            true
-        } else {
-            false
+            cancelled_any = true;
         }
+        for session in receiver.sessions.values_mut() {
+            if session.connect_operation_id.as_deref() == Some(operation_id)
+                && session.pending_recent_address.take().is_some()
+            {
+                cancelled_any = true;
+            }
+        }
+        cancelled_any
     }
 
     /// Synchronously stops any active sharing listener/session, invalidates any
@@ -1090,8 +1128,14 @@ pub async fn lan_share_start<R: Runtime>(
             bookmarks: input.bookmarks,
         };
         let shared_book_count = snapshot_books.len();
-        let (session, pairing_code) =
-            SessionManager::new(session_config, clock.clone(), permissions, snapshot_books)?;
+        let pairing_store = Arc::new(SqliteTrustedPairingStore::new(state.database_arc()));
+        let (session, pairing_code) = SessionManager::new_with_pairing_store(
+            session_config,
+            clock.clone(),
+            permissions,
+            snapshot_books,
+            pairing_store,
+        )?;
         let session = Arc::new(session);
 
         let api = Arc::new(SqliteSourceApiHandler::new(state.database_arc()));
@@ -1197,6 +1241,42 @@ pub async fn lan_share_disconnect_peer(state: State<'_, AppState>) -> IpcResult<
     stop_active_share(&state.lan, ListenerStopReason::StoppedByUser).await
 }
 
+/// Lists non-expired source-side paired receivers without exposing secrets (#244).
+#[tauri::command]
+pub fn lan_share_list_trusted_receivers(
+    state: State<'_, AppState>,
+) -> IpcResult<Vec<LanTrustedReceiver>> {
+    let db = state.database()?;
+    Ok(db.list_lan_trusted_receivers(SystemWallClock.now_ms())?)
+}
+
+/// Updates a paired receiver's opt-in code-free reconnect flag and retention
+/// period (#244). Never starts the LAN listener or extends an active session.
+#[tauri::command]
+pub fn lan_share_update_trusted_receiver(
+    input: LanTrustedReceiverUpdateInput,
+    state: State<'_, AppState>,
+) -> IpcResult<LanTrustedReceiver> {
+    let mut db = state.database()?;
+    Ok(db.update_lan_trusted_receiver(
+        &input.pairing_id,
+        input.allow_code_free_reconnect,
+        input.retention_days,
+        SystemWallClock.now_ms(),
+    )?)
+}
+
+/// Permanently forgets a source-side pairing record so the receiver must enter
+/// a 6-digit pairing code on its next connection (#244).
+#[tauri::command]
+pub fn lan_share_forget_trusted_receiver(
+    pairing_id: String,
+    state: State<'_, AppState>,
+) -> IpcResult<bool> {
+    let db = state.database()?;
+    Ok(db.forget_lan_trusted_receiver(&pairing_id)?)
+}
+
 async fn stop_active_share(
     lan: &LanState,
     fallback_reason: ListenerStopReason,
@@ -1268,17 +1348,59 @@ async fn stop_active_share(
 // Import (Receiver) IPC Commands
 // ---------------------------------------------------------------------------
 
-/// Connects to a LAN source by private IPv4 literal (`ip` or `ip:port`) and
-/// pairs using a 6-digit code. The bearer token stays strictly inside Rust.
+/// Lists recently connected LAN source addresses in MRU order (#243).
+/// Stores no pairing codes or credentials.
+#[tauri::command]
+pub fn lan_import_list_recent_addresses(
+    state: State<'_, AppState>,
+) -> IpcResult<Vec<LanRecentSourceAddress>> {
+    let db = state.database()?;
+    Ok(db.list_lan_recent_source_addresses()?)
+}
+
+/// Returns whether this receiver has at least one saved source pairing record
+/// eligible for attempting opt-in code-free reconnect (#244).
+#[tauri::command]
+pub fn lan_import_has_saved_pairings(state: State<'_, AppState>) -> IpcResult<bool> {
+    let db = state.database()?;
+    Ok(db.has_lan_saved_source_pairings()?)
+}
+
+/// Connects to a LAN source by private IPv4 literal (`ip` or `ip:port`) using
+/// either a 6-digit pairing code or, when `code` is omitted/blank, an opt-in
+/// HMAC-SHA256 trusted reconnect proof (#243, #244). All secrets and bearer
+/// tokens stay strictly inside Rust.
 #[tauri::command]
 pub async fn lan_import_connect(
     input: LanImportConnectInput,
     state: State<'_, AppState>,
 ) -> IpcResult<LanImportSessionInfo> {
-    validate_pairing_code_format(&input.code)?;
+    let normalized_code = input
+        .code
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    if let Some(code) = normalized_code.as_deref() {
+        validate_pairing_code_format(code)?;
+    }
 
     // Strictly uses production `AddressPolicy::LanOnly` — loopback is never
     // reachable through IPC (`T-57`).
+    let (target_addr, display_address) =
+        format_lan_address_preserving_port(&input.address, AddressPolicy::lan_only())?;
+    let endpoint = target_addr.to_string();
+
+    if normalized_code.is_none() {
+        let has_saved = {
+            let db = state.database()?;
+            db.has_lan_saved_source_pairings()?
+        };
+        if !has_saved {
+            return Err(LanError::CodeRequired.into());
+        }
+    }
+
     let client = LanClient::with_defaults(&input.address)?;
     let (guard, cancel) = {
         let mut receiver = state.lan.lock_receiver()?;
@@ -1288,8 +1410,76 @@ pub async fn lan_import_connect(
         receiver.register_operation(&state.lan, input.operation_id, None)
     };
 
-    let _hello = client.hello(&cancel).await?;
-    let paired = client.pair(&input.code, &cancel).await?;
+    let hello = client.hello(&cancel).await?;
+    let db_arc = state.database_arc();
+
+    let (paired, saved_pairing_write, reconnected_source_id, reconnected_without_code) =
+        if let Some(code) = normalized_code {
+            let db_for_id = Arc::clone(&db_arc);
+            let client_device_id =
+                tauri::async_runtime::spawn_blocking(move || -> IpcResult<String> {
+                    let mut db = db_for_id
+                        .lock()
+                        .map_err(|_| IpcError::internal("database lock poisoned"))?;
+                    Ok(db.get_or_create_lan_device_id()?)
+                })
+                .await
+                .map_err(|err| IpcError::internal(err.to_string()))??;
+
+            // Always require RFC 9382 SPAKE2-authenticated pairing; never fall
+            // back to plaintext `POST /v1/pair` when `/v1/hello` omits
+            // `sourceId` or `reconnectChallenge` (#244).
+            let signing_key = DeviceSigningKey::generate()?;
+            let (paired, issued) = client
+                .pair_authenticated_from_hello(
+                    &hello,
+                    &code,
+                    &client_device_id,
+                    &signing_key,
+                    &cancel,
+                )
+                .await?;
+            (
+                paired,
+                Some((issued, client_device_id, signing_key.to_private_key_b64())),
+                None,
+                false,
+            )
+        } else {
+            let (source_id, challenge) = hello.ensure_v2_listening()?;
+            let source_id = source_id.to_owned();
+            let challenge = challenge.to_owned();
+            let db_for_lookup = Arc::clone(&db_arc);
+            let lookup_source_id = source_id.clone();
+            let saved = tauri::async_runtime::spawn_blocking(move || {
+                let db = db_for_lookup
+                    .lock()
+                    .map_err(|_| IpcError::internal("database lock poisoned"))?;
+                Ok::<_, IpcError>(db.get_lan_saved_source_pairing(&lookup_source_id)?)
+            })
+            .await
+            .map_err(|err| IpcError::internal(err.to_string()))??;
+            let Some(saved) = saved else {
+                return Err(LanError::CodeRequired.into());
+            };
+            let signing_key = DeviceSigningKey::from_private_key_b64(&saved.private_key_b64)?;
+            let proof = signing_key.sign_reconnect_proof(
+                &saved.source_id,
+                &saved.pairing_id,
+                &saved.receiver_device_id,
+                &challenge,
+            );
+            let paired = client
+                .reconnect(
+                    &saved.pairing_id,
+                    &saved.receiver_device_id,
+                    &challenge,
+                    &proof,
+                    &cancel,
+                )
+                .await?;
+            (paired, None, Some(source_id), true)
+        };
 
     let address = paired.target().to_string();
     let idle_timeout_seconds = paired.idle_timeout_seconds();
@@ -1298,7 +1488,8 @@ pub async fn lan_import_connect(
 
     // Recheck closing latch, cancellation & active registration under the same
     // lock before publishing the new session so a concurrent shutdown/cancel
-    // cannot leak it.
+    // cannot leak it. Recent address history is deferred until the first
+    // `lan_import_catalog` succeeds on this active session (#243).
     let published = {
         let mut receiver = state.lan.lock_receiver()?;
         if receiver.closing || cancel.is_cancelled() || !receiver.is_operation_active(&guard) {
@@ -1308,6 +1499,10 @@ pub async fn lan_import_connect(
                 session_id.clone(),
                 ReceiverSession {
                     client: paired.clone(),
+                    connect_operation_id: Some(guard.key.clone()),
+                    initial_catalog_loaded: false,
+                    pending_recent_address: Some((endpoint, display_address)),
+                    recent_address_committed: false,
                     catalog_books: Vec::new(),
                     plans: HashMap::new(),
                     executing_plans: HashSet::new(),
@@ -1326,24 +1521,54 @@ pub async fn lan_import_connect(
         return Err(LanError::Cancelled.into());
     }
 
+    // Persist the receiver-local Ed25519 private key for future opt-in
+    // reconnects (#244). Address history stays pending until initial catalog
+    // loading completes cleanly.
+    let now_ms = SystemWallClock.now_ms();
+    let db_for_save = Arc::clone(&db_arc);
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        if let Ok(mut db) = db_for_save.lock() {
+            if let Some((issued, client_device_id, private_key_b64)) = saved_pairing_write {
+                let _ = db.upsert_lan_saved_source_pairing(
+                    &issued.source_id,
+                    &issued.pairing_id,
+                    &client_device_id,
+                    &private_key_b64,
+                    now_ms,
+                );
+            } else if let Some(source_id) = reconnected_source_id {
+                let _ = db.touch_lan_saved_source_pairing_connected(&source_id, now_ms);
+            }
+        }
+    })
+    .await;
+
     Ok(LanImportSessionInfo {
         session_id,
         address,
         idle_timeout_seconds,
         permissions,
+        reconnected_without_code,
     })
 }
 
 /// Fetches the remote source catalog and classifies every book against the
 /// local library using DB hash lookups + `stat` only (`F-19`).
+///
+/// Recent source address history is intentionally NOT written here; the
+/// frontend explicitly commits it via [`lan_import_commit_recent_address`]
+/// once the catalog response has been received and the UI has entered the
+/// `catalog` phase without cancellation (`#243`).
 #[tauri::command]
 pub async fn lan_import_catalog(
     session_id: String,
+    operation_id: Option<String>,
     state: State<'_, AppState>,
 ) -> IpcResult<Vec<CatalogBookClassification>> {
     // Atomically validate closing latch, session, clone client, and register
-    // cancellation under one lock so disconnect/shutdown cannot slip in between.
-    let (client, _guard, cancel) = {
+    // cancellation under one lock (reusing `operation_id` from connect when
+    // supplied so Cancel during initial catalog fetch cancels atomically).
+    let (client, guard, cancel) = {
         let mut receiver = state.lan.lock_receiver()?;
         if receiver.closing {
             return Err(LanError::Cancelled.into());
@@ -1354,7 +1579,7 @@ pub async fn lan_import_catalog(
             .map(|s| s.client.clone())
             .ok_or(LanError::AuthExpired)?;
         let (guard, cancel) =
-            receiver.register_operation(&state.lan, None, Some(session_id.clone()));
+            receiver.register_operation(&state.lan, operation_id, Some(session_id.clone()));
         (client, guard, cancel)
     };
 
@@ -1368,7 +1593,7 @@ pub async fn lan_import_catalog(
 
     {
         let mut receiver = state.lan.lock_receiver()?;
-        if cancel.is_cancelled() {
+        if receiver.closing || cancel.is_cancelled() || !receiver.is_operation_active(&guard) {
             return Err(LanError::Cancelled.into());
         }
         let session = receiver
@@ -1376,9 +1601,86 @@ pub async fn lan_import_catalog(
             .get_mut(&session_id)
             .ok_or(LanError::AuthExpired)?;
         session.catalog_books = catalog.books;
+        session.initial_catalog_loaded = true;
     }
 
     Ok(classified)
+}
+
+/// Idempotently commits the pending recent source address for `session_id`
+/// once the frontend has received the initial catalog and switched to the
+/// `catalog` view without cancellation (`#243`).
+///
+/// Validates both `session_id` and the original `operation_id` from
+/// `lan_import_connect`. Decoupled from `lan_import_catalog` so a transient
+/// history write failure never disconnects an established session.
+#[tauri::command]
+pub async fn lan_import_commit_recent_address(
+    session_id: String,
+    operation_id: String,
+    state: State<'_, AppState>,
+) -> IpcResult<bool> {
+    if operation_id.trim().is_empty() {
+        return Ok(false);
+    }
+
+    let pending = {
+        let mut receiver = state.lan.lock_receiver()?;
+        if receiver.closing {
+            return Ok(false);
+        }
+        let Some(session) = receiver.sessions.get_mut(&session_id) else {
+            return Ok(false);
+        };
+        if !session.initial_catalog_loaded
+            || session.connect_operation_id.as_deref() != Some(operation_id.as_str())
+        {
+            return Ok(false);
+        }
+        if session.recent_address_committed {
+            return Ok(true);
+        }
+        let Some(pending) = session.pending_recent_address.take() else {
+            return Ok(false);
+        };
+        pending
+    };
+
+    let db_arc = state.database_arc();
+    let (endpoint, display_address) = pending;
+    let endpoint_for_write = endpoint.clone();
+    let display_for_write = display_address.clone();
+    let write_result = tauri::async_runtime::spawn_blocking(move || -> IpcResult<()> {
+        let mut db = db_arc
+            .lock()
+            .map_err(|_| IpcError::internal("database lock poisoned"))?;
+        let _ = db.record_lan_recent_source_address(&endpoint_for_write, &display_for_write)?;
+        Ok(())
+    })
+    .await
+    .map_err(|err| IpcError::internal(err.to_string()))?;
+
+    match write_result {
+        Ok(()) => {
+            if let Ok(mut receiver) = state.lan.lock_receiver()
+                && let Some(session) = receiver.sessions.get_mut(&session_id)
+            {
+                session.recent_address_committed = true;
+            }
+            Ok(true)
+        }
+        Err(err) => {
+            if let Ok(mut receiver) = state.lan.lock_receiver()
+                && !receiver.closing
+                && let Some(session) = receiver.sessions.get_mut(&session_id)
+                && session.connect_operation_id.as_deref() == Some(operation_id.as_str())
+                && !session.recent_address_committed
+            {
+                session.pending_recent_address = Some((endpoint, display_address));
+            }
+            Err(err)
+        }
+    }
 }
 
 /// Runs Phase 1 (`plan_import`) for the selected catalog book IDs, streaming

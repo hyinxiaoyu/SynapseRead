@@ -1,0 +1,16 @@
+{
+  "request": {
+    "pairingId": "pair-1111-2222-3333",
+    "clientDeviceId": "device-aaaa-bbbb-cccc",
+    "challenge": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+    "proof": "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+  },
+  "response": {
+    "token": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "idleTimeoutSeconds": 600,
+    "permissions": {
+      "positions": true,
+      "bookmarks": true
+    }
+  }
+}

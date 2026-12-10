@@ -932,4 +932,70 @@ export async function lanSyncFlow(page) {
     `document.body.textContent?.includes('LAN Travelogue') && document.body.textContent?.includes('40%')`,
     'Recent documents list showing LAN Travelogue with 40% reading progress',
   );
+  await page.press('Escape', 'Escape', 0);
+
+  // 9. Issues #243 & #244: Recent source addresses in Import dialog and opt-in trusted reconnect.
+  await page.evaluate("window.__synapsePreview.chooseMenuCommand('file.importFromDevice')");
+  await page.waitFor(
+    `document.querySelector('[data-testid="lan-import-address-suggestions"]')?.checkVisibility({ visibilityProperty: true })`,
+    'recent source address suggestions on reopening Import dialog (#243)',
+  );
+  await page.assertContrast(
+    '[data-testid="lan-import-dialog"]',
+    'LAN import dialog with recent address suggestions',
+  );
+  await clickTestId(page, 'lan-import-address-suggestion-0');
+  const filledAddress = await page.evaluate(
+    `document.querySelector('[data-testid="lan-import-address-input"]')?.value ?? ''`,
+  );
+  assert(
+    filledAddress.startsWith('192.168.1.'),
+    `expected selecting suggestion to fill address field, got ${JSON.stringify(filledAddress)}`,
+  );
+
+  // Code-free reconnect is opt-in: attempting without a code while disallowed restores code prompt.
+  await clickTestId(page, 'lan-import-connect-submit');
+  await page.waitFor(
+    `document.querySelector('[data-testid="lan-import-connect-error"]')?.dataset.errorCode === 'lan_code_required'`,
+    'lan_code_required error when source has not enabled code-free reconnect (#244)',
+  );
+
+  // Once the source allows code-free reconnect, clicking Connect with blank code opens the catalog.
+  await page.evaluate('window.__synapsePreview.lan.setPeerTrustedReconnectAllowed(true)');
+  await clickTestId(page, 'lan-import-connect-submit');
+  await page.waitFor(
+    `document.querySelector('[data-testid="lan-import-session-address"]')?.checkVisibility({ visibilityProperty: true })`,
+    'catalog opened via opt-in code-free reconnect (#244)',
+  );
+  await page.press('Escape', 'Escape', 0);
+  await page.waitFor(
+    `!document.querySelector('[data-testid="lan-import-dialog"]')`,
+    'Import dialog closed after code-free reconnect check',
+  );
+
+  // Source Share dialog remembers paired devices while idle and exposes opt-in controls & Forget.
+  await page.evaluate("window.__synapsePreview.chooseMenuCommand('file.shareOnNetwork')");
+  await page.waitFor(
+    `document.querySelector('[data-testid="lan-share-trusted-devices"]')?.checkVisibility({ visibilityProperty: true })`,
+    'Paired devices section in idle Share dialog (#244)',
+  );
+  await page.assertContrast(
+    '[data-testid="lan-share-dialog"]',
+    'LAN share dialog with paired devices controls',
+  );
+  const firstPairingId = await page.evaluate(
+    `document.querySelector('[data-testid^="lan-share-trusted-row-"]')?.dataset.testid?.replace('lan-share-trusted-row-', '') ?? ''`,
+  );
+  assert(firstPairingId.length > 0, 'expected paired device row in Share dialog');
+  await clickTestId(page, `lan-share-trusted-allow-${firstPairingId}`);
+  await page.waitFor(
+    `document.querySelector('[data-testid="lan-share-trusted-allow-${firstPairingId}"]')?.checked === true`,
+    'code-free reconnect checkbox toggled on',
+  );
+  await clickTestId(page, `lan-share-trusted-forget-${firstPairingId}`);
+  await page.waitFor(
+    `!document.querySelector('[data-testid="lan-share-trusted-row-${firstPairingId}"]')`,
+    'forgotten paired device removed from Share dialog',
+  );
+  await page.press('Escape', 'Escape', 0);
 }

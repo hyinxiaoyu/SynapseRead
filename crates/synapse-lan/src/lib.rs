@@ -15,14 +15,16 @@ pub mod error;
 pub mod http;
 pub mod listener;
 pub mod orchestrator;
+pub mod pairing;
 pub mod session;
 pub mod source;
+pub mod spake2;
 pub mod wire;
 
 pub use address::{
     AddressPolicy, InterfaceProvider, Ipv4Subnet, LanInterface, PeerPolicy, PeerRejectReason,
-    RawInterface, SystemInterfaceProvider, is_lan_ipv4, list_candidate_interfaces,
-    parse_lan_address, select_candidate_interfaces,
+    RawInterface, SystemInterfaceProvider, format_lan_address_preserving_port, is_lan_ipv4,
+    list_candidate_interfaces, parse_lan_address, select_candidate_interfaces,
 };
 pub use bind::{BoundListener, DEFAULT_LAN_PORT, LAN_PORT_END, LAN_PORT_START, bind_auto};
 pub use client::{
@@ -37,9 +39,9 @@ pub use error::{LanError, LanResult};
 pub use http::{
     DEFAULT_BODY_READ_TIMEOUT, DEFAULT_HEADER_READ_TIMEOUT, ErrorResponseBody, HttpServerConfig,
     LanBoxBody, LanHttpHandler, LanResponse, MAX_HEADER_BYTES, MAX_POST_BODY_BYTES,
-    MAX_REQUEST_HEADERS, PROTOCOL_HEADER, PROTOCOL_VERSION, SourceApiHandler,
-    UnimplementedSourceApiHandler, empty_body, error_response, finalize_response, full_body,
-    is_valid_sha256_hex, json_response, lan_error_response, no_content_response,
+    MAX_REQUEST_HEADERS, PAKE_PROTOCOL_VERSION, PROTOCOL_HEADER, PROTOCOL_VERSION,
+    SourceApiHandler, UnimplementedSourceApiHandler, empty_body, error_response, finalize_response,
+    full_body, is_valid_sha256_hex, json_response, lan_error_response, no_content_response,
 };
 pub use listener::{
     ConnectionHandler, DEFAULT_CODE_EXPIRY, DEFAULT_IDLE_TIMEOUT, DEFAULT_INTERFACE_POLL_INTERVAL,
@@ -56,13 +58,22 @@ pub use orchestrator::{
     PositionPlanSummary, StageFactory, classify_catalog, execute_import,
     execute_import_with_stage_factory, plan_import,
 };
+pub use pairing::{
+    ClientPairingRegistration, DeviceSigningKey, IssuedPairing, ReconnectChallenge,
+    SqliteTrustedPairingStore, SystemWallClock, TrustedPairingStore, VerifiedReconnect, WallClock,
+    is_valid_opaque_id, verify_pair_proof, verify_reconnect_proof,
+};
 pub use session::{
     AuthorizedContext, BearerToken, DEFAULT_MAX_FAILED_ATTEMPTS, DEFAULT_PER_IP_MAX_ATTEMPTS,
-    DEFAULT_PER_IP_WINDOW, PairOutcome, PairingCode, SessionConfig, SessionManager, SessionStatus,
-    SharePermissions, SnapshotBook, TransferGuard,
+    DEFAULT_PER_IP_WINDOW, HelloMetadata, PairOutcome, PairingCode, PakeStartOutcome,
+    SessionConfig, SessionManager, SessionStatus, SharePermissions, SnapshotBook, TransferGuard,
 };
 pub use source::SqliteSourceApiHandler;
+pub use spake2::{
+    Spake2ClientConfirmation, Spake2ClientState, Spake2PasswordScalar, Spake2ServerPending,
+};
 pub use wire::{
-    BookmarksResponse, CatalogBook, CatalogResponse, HelloResponse, PairRequest, PairResponse,
-    PositionResponse, WireBookmark,
+    BookmarksResponse, CatalogBook, CatalogResponse, HelloResponse, HelloSessionState,
+    IssuedPairingWire, PairRequest, PairResponse, PairStartRequest, PairStartResponse,
+    PositionResponse, ReconnectRequest, WireBookmark,
 };

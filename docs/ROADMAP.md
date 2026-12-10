@@ -187,6 +187,13 @@ instances on the same private IPv4 LAN, with zero SQLite schema migrations.
       with owner-accepted exceptions (`T-44` cached prompt, `T-47` no isolated guest AP,
       `T-49` Developer ID deferred per `OD-2 Rev 2`, `T-50` no Intel hardware) recorded in
       [ADR 0008](adr/0008-lan-book-sync.md) and [`docs/LAN_SYNC_VALIDATION.md`](LAN_SYNC_VALIDATION.md).
+- [x] **Recent source addresses & opt-in trusted-device reconnect (`#243`, `#244`):**
+      MRU recent source address picker (10 entries, committed after catalog entry) and
+      RFC 9382 SPAKE2-authenticated Ed25519 public-key pairing with opt-in code-free
+      reconnect, configurable retention (`1..=365` days), and **Forget**. **Upgrade note:**
+      LAN sync protocol negotiation is bumped to `protocol = 2, minProtocol = 2` on
+      `/v1/hello` to require SPAKE2 pairing; update SynapseRead on both devices together
+      (mixed v1/v2 pairs fail cleanly with `lan_protocol_incompatible` before any code is sent).
 
 ## V1.1 and later
 

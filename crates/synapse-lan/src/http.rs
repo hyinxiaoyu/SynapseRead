@@ -19,10 +19,24 @@ use tokio::sync::watch;
 
 use crate::error::{LanError, LanResult};
 use crate::listener::ConnectionHandler;
-use crate::session::{AuthorizedContext, SessionManager, SharePermissions};
+use crate::pairing::ClientPairingRegistration;
+use crate::session::{AuthorizedContext, SessionManager};
+use crate::wire::{
+    HelloResponse, IssuedPairingWire, PairRequest, PairResponse, PairStartRequest,
+    PairStartResponse, ReconnectRequest,
+};
 
-/// Wire protocol version served under `/v1` (ADR 0008).
+/// HTTP `/v1` transport framing header version (`X-SynapseRead-Protocol: 1`)
+/// and legacy ephemeral compatibility protocol version.
 pub const PROTOCOL_VERSION: u32 = 1;
+/// Negotiated LAN sync protocol version for RFC 9382 SPAKE2-authenticated
+/// pairing and opt-in Ed25519 code-free reconnect (`#244`).
+///
+/// Advertised in `GET /v1/hello` as `protocol = 2, minProtocol = 2` so both
+/// upgrade orders (old v1 receiver -> new v2 source, and new v2 receiver ->
+/// old v1 source) fail cleanly with `lan_protocol_incompatible` before any
+/// pairing code is submitted.
+pub const PAKE_PROTOCOL_VERSION: u32 = 2;
 /// Required request header on every `/v1` request (DNS-rebinding defense `S-5`).
 pub const PROTOCOL_HEADER: &str = "x-synapseread-protocol";
 /// Default HTTP header read timeout (ADR 0008: 10 s).
@@ -71,46 +85,6 @@ impl Default for HttpServerConfig {
 pub struct ErrorResponseBody {
     pub code: String,
     pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct HelloResponse {
-    protocol: u32,
-    min_protocol: u32,
-    app: &'static str,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PairRequest {
-    code: String,
-}
-
-impl std::fmt::Debug for PairRequest {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PairRequest")
-            .field("code", &"[REDACTED]")
-            .finish()
-    }
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct PairResponse {
-    token: String,
-    idle_timeout_seconds: u64,
-    permissions: SharePermissions,
-}
-
-impl std::fmt::Debug for PairResponse {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PairResponse")
-            .field("token", &"[REDACTED]")
-            .field("idle_timeout_seconds", &self.idle_timeout_seconds)
-            .field("permissions", &self.permissions)
-            .finish()
-    }
 }
 
 /// Extension hook for authenticated `/v1` data endpoints (`/catalog`,
@@ -353,7 +327,9 @@ async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
 #[derive(Debug, PartialEq, Eq)]
 enum Route {
     Hello,
+    PairStart,
     Pair,
+    Reconnect,
     SessionEnd,
     Catalog,
     BookFile(String),
@@ -364,7 +340,9 @@ enum Route {
 fn match_route(path: &str) -> Option<Route> {
     match path {
         "/v1/hello" => Some(Route::Hello),
+        "/v1/pair/start" => Some(Route::PairStart),
         "/v1/pair" => Some(Route::Pair),
+        "/v1/reconnect" => Some(Route::Reconnect),
         "/v1/session/end" => Some(Route::SessionEnd),
         "/v1/catalog" => Some(Route::Catalog),
         _ => {
@@ -431,7 +409,7 @@ where
         | Route::BookFile(_)
         | Route::BookPosition(_)
         | Route::BookBookmarks(_) => Method::GET,
-        Route::Pair | Route::SessionEnd => Method::POST,
+        Route::PairStart | Route::Pair | Route::Reconnect | Route::SessionEnd => Method::POST,
     };
 
     if req.method() != expected_method {
@@ -453,14 +431,46 @@ where
     }
 
     match route {
-        Route::Hello => json_response(
-            StatusCode::OK,
-            &HelloResponse {
-                protocol: PROTOCOL_VERSION,
-                min_protocol: PROTOCOL_VERSION,
-                app: "synapseread",
-            },
-        ),
+        Route::Hello => {
+            let meta = session.hello_metadata();
+            json_response(
+                StatusCode::OK,
+                &HelloResponse {
+                    protocol: meta.protocol,
+                    min_protocol: meta.min_protocol,
+                    app: "synapseread".to_owned(),
+                    source_id: meta.source_id,
+                    session_state: meta.session_state,
+                    reconnect_challenge: meta.reconnect_challenge,
+                },
+            )
+        }
+        Route::PairStart => {
+            let body = match read_bounded_body(req, max_post_body_bytes, body_read_timeout).await {
+                Ok(bytes) => bytes,
+                Err(err) => return lan_error_response(&err),
+            };
+            let parsed: PairStartRequest = match serde_json::from_slice(&body) {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        "lan_auth_invalid",
+                        "invalid pairing start request body",
+                    );
+                }
+            };
+            match session.start_pake_pair(peer_ip, &parsed.client_device_id, &parsed.client_share) {
+                Ok(outcome) => json_response(
+                    StatusCode::OK,
+                    &PairStartResponse {
+                        attempt_id: outcome.attempt_id,
+                        server_share: outcome.server_share,
+                    },
+                ),
+                Err(err) => lan_error_response(&err),
+            }
+        }
         Route::Pair => {
             let body = match read_bounded_body(req, max_post_body_bytes, body_read_timeout).await {
                 Ok(bytes) => bytes,
@@ -476,13 +486,89 @@ where
                     );
                 }
             };
-            match session.pair(peer_ip, &parsed.code) {
+            let outcome = match (
+                parsed.code.as_deref(),
+                parsed.attempt_id.as_deref(),
+                parsed.client_device_id.as_deref(),
+                parsed.client_public_key.as_deref(),
+                parsed.key_proof.as_deref(),
+                parsed.confirm_a.as_deref(),
+            ) {
+                // Mode 1: PAKE-authenticated public-key registration (no plaintext code).
+                (
+                    None,
+                    Some(attempt_id),
+                    Some(client_device_id),
+                    Some(client_public_key),
+                    Some(key_proof),
+                    Some(confirm_a),
+                ) => session.complete_pake_pair(
+                    peer_ip,
+                    attempt_id,
+                    ClientPairingRegistration {
+                        client_device_id,
+                        client_public_key,
+                        key_proof,
+                    },
+                    confirm_a,
+                ),
+                // Mode 2: Standalone ephemeral compatibility session (no TrustedPairingStore).
+                // PAKE-enabled sessions strictly reject plaintext code pairing inside `SessionManager::pair`.
+                (Some(code), None, None, None, None, None) => session.pair(peer_ip, code),
+                _ => {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        "lan_auth_invalid",
+                        "invalid or unauthenticated device pairing registration fields",
+                    );
+                }
+            };
+            match outcome {
                 Ok(outcome) => json_response(
                     StatusCode::OK,
                     &PairResponse {
                         token: outcome.token.expose().to_owned(),
                         idle_timeout_seconds: outcome.idle_timeout_seconds,
                         permissions: outcome.permissions,
+                        pairing: outcome.pairing.map(|p| IssuedPairingWire {
+                            source_id: p.source_id,
+                            pairing_id: p.pairing_id,
+                            server_confirm: p.server_confirm,
+                        }),
+                    },
+                ),
+                Err(err) => lan_error_response(&err),
+            }
+        }
+        Route::Reconnect => {
+            let body = match read_bounded_body(req, max_post_body_bytes, body_read_timeout).await {
+                Ok(bytes) => bytes,
+                Err(err) => return lan_error_response(&err),
+            };
+            let parsed: ReconnectRequest = match serde_json::from_slice(&body) {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        "lan_auth_invalid",
+                        "invalid reconnect request body",
+                    );
+                }
+            };
+            match session.reconnect(
+                peer_ip,
+                &parsed.pairing_id,
+                &parsed.client_device_id,
+                &parsed.challenge,
+                &parsed.proof,
+            ) {
+                Ok(outcome) => json_response(
+                    StatusCode::OK,
+                    &PairResponse {
+                        token: outcome.token.expose().to_owned(),
+                        idle_timeout_seconds: outcome.idle_timeout_seconds,
+                        permissions: outcome.permissions,
+                        pairing: None,
                     },
                 ),
                 Err(err) => lan_error_response(&err),
@@ -768,7 +854,7 @@ pub fn error_response(
 /// error body without ever leaking secret tokens or pairing codes.
 pub fn lan_error_response(err: &LanError) -> LanResponse {
     let status = match err {
-        LanError::AuthInvalid => StatusCode::UNAUTHORIZED,
+        LanError::AuthInvalid | LanError::CodeRequired => StatusCode::UNAUTHORIZED,
         LanError::AuthExpired => StatusCode::GONE,
         LanError::AttemptsExceeded => StatusCode::TOO_MANY_REQUESTS,
         LanError::SessionBusy => StatusCode::CONFLICT,
@@ -814,6 +900,7 @@ pub fn finalize_response(mut resp: LanResponse) -> LanResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::SharePermissions;
     use std::sync::atomic::AtomicU64;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1424,7 +1511,12 @@ mod tests {
     #[test]
     fn t03_pair_http_dtos_redact_credentials_in_debug() {
         let req = PairRequest {
-            code: "842913".into(),
+            code: Some("842913".into()),
+            attempt_id: None,
+            client_device_id: None,
+            client_public_key: None,
+            key_proof: None,
+            confirm_a: None,
         };
         let req_dbg = format!("{req:?}");
         assert!(
@@ -1440,6 +1532,7 @@ mod tests {
                 positions: true,
                 bookmarks: false,
             },
+            pairing: None,
         };
         let resp_dbg = format!("{resp:?}");
         assert!(

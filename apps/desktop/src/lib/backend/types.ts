@@ -28,9 +28,12 @@ import type {
   LanImportProgress,
   LanImportSessionInfo,
   LanInterface,
+  LanRecentSourceAddress,
   LanShareEventPayload,
   LanShareSnapshot,
   LanShareStartInput,
+  LanTrustedReceiver,
+  LanTrustedReceiverUpdateInput,
   MarkdownExportResult,
   MindMapEdge,
   NodeLayoutPatch,
@@ -226,10 +229,19 @@ export interface StudyBackend extends DocumentContentReader {
   lanShareRegenerateCode(): Promise<LanShareSnapshot>;
   lanShareStop(): Promise<LanShareSnapshot>;
   lanShareDisconnectPeer(): Promise<LanShareSnapshot>;
+  lanShareListTrustedReceivers(): Promise<LanTrustedReceiver[]>;
+  lanShareUpdateTrustedReceiver(input: LanTrustedReceiverUpdateInput): Promise<LanTrustedReceiver>;
+  lanShareForgetTrustedReceiver(pairingId: string): Promise<boolean>;
   onLanShareEvent(listener: (payload: LanShareEventPayload) => void): () => void;
 
+  lanImportListRecentAddresses(): Promise<LanRecentSourceAddress[]>;
+  lanImportHasSavedPairings(): Promise<boolean>;
   lanImportConnect(input: LanImportConnectInput): Promise<LanImportSessionInfo>;
-  lanImportCatalog(sessionId: string): Promise<CatalogBookClassification[]>;
+  lanImportCatalog(
+    sessionId: string,
+    operationId?: string | null,
+  ): Promise<CatalogBookClassification[]>;
+  lanImportCommitRecentAddress(sessionId: string, operationId: string): Promise<boolean>;
   lanImportPlan(
     input: LanImportPlanInput,
     onProgress: (progress: PlanProgress) => void,

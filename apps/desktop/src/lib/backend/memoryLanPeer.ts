@@ -19,9 +19,12 @@ import {
   type LanImportProgress,
   type LanImportSessionInfo,
   type LanInterface,
+  type LanRecentSourceAddress,
   type LanShareEventPayload,
   type LanShareSnapshot,
   type LanShareStartInput,
+  type LanTrustedReceiver,
+  type LanTrustedReceiverUpdateInput,
   type ListenerStopReason,
   type PeerRejectReason,
   type PlanProgress,
@@ -72,13 +75,24 @@ export interface MemoryLanPeerOptions {
       | 'lanShareStart'
       | 'lanImportConnect'
       | 'lanImportCatalog'
+      | 'lanImportCommitRecentAddress'
       | 'lanImportPlan'
       | 'lanImportExecute',
       IpcError
     >
   >;
+  /** Initial recent source addresses for deterministic UI tests (#243). */
+  initialRecentAddresses?: LanRecentSourceAddress[];
+  /** Initial trusted receivers on the source for deterministic UI tests (#244). */
+  initialTrustedReceivers?: LanTrustedReceiver[];
+  /** Whether the simulated remote peer allows code-free reconnect after pairing (#244, default false). */
+  peerAllowCodeFreeReconnect?: boolean;
+  /** Opaque source ID advertised by the simulated remote peer (#244). */
+  peerSourceId?: string;
   /** Optional async hook called before each book in plan/execute/commit (for deterministic cancellation tests). */
   onBeforeBookStep?: (phase: 'plan' | 'execute' | 'commit', bookId: string) => Promise<void>;
+  /** Optional async hook called before initial/refresh catalog classification (for deterministic cancellation tests). */
+  onBeforeCatalog?: (sessionId: string) => Promise<void>;
 }
 
 export interface MemoryLanHostContext {
@@ -96,6 +110,7 @@ export type MemoryLanCommandName =
   | 'lanShareStart'
   | 'lanImportConnect'
   | 'lanImportCatalog'
+  | 'lanImportCommitRecentAddress'
   | 'lanImportPlan'
   | 'lanImportExecute';
 
@@ -130,10 +145,13 @@ export interface MemoryLanTestController {
   setPermissions(permissions: SharePermissions): void;
   setNextError(command: MemoryLanCommandName, error: IpcError): void;
   setPersistentError(command: MemoryLanCommandName, error: IpcError | null): void;
-  simulateSharePaired(peerIp?: string): LanShareSnapshot;
+  simulateSharePaired(peerIp?: string, deviceId?: string): LanShareSnapshot;
   simulateShareCodeLocked(): LanShareSnapshot;
   simulateSharePeerBlocked(peerIp: string, reason?: PeerRejectReason): LanShareSnapshot;
   simulateShareStopped(reason: ListenerStopReason, errorCode?: string | null): LanShareSnapshot;
+  setPeerTrustedReconnectAllowed(allowed: boolean, sourceId?: string): void;
+  setPeerSourceId(sourceId: string): void;
+  advanceTrustedClockMs(deltaMs: number): void;
   pauseNextTransfer(phase?: MemoryLanStepPhase, bookId?: string): void;
   releasePausedTransfer(): void;
   mutateLocalFile(documentId: string, bytes: Uint8Array): void;
@@ -156,6 +174,9 @@ const DEFAULT_INTERFACES: LanInterface[] = [
 const DEFAULT_PAIRING_CODE = '123456';
 const DEFAULT_PORT = 49319;
 const MAX_FAILED_ATTEMPTS = 5;
+const MAX_RECENT_ADDRESSES = 10;
+const DEFAULT_RETENTION_DAYS = 7;
+const MS_PER_DAY = 86_400_000;
 const SHARE_CODES = ['482913', '739104', '615287', '904321'] as const;
 
 const encodeUtf8 = (text: string): Uint8Array => new TextEncoder().encode(text);
@@ -179,7 +200,9 @@ function isPrivateOrLinkLocalIpv4(ip: string): boolean {
   return false;
 }
 
-function parsePrivateLanAddress(raw: string): string | null {
+function parsePrivateLanAddressWithDisplay(
+  raw: string,
+): { endpoint: string; display: string } | null {
   const trimmed = raw.trim();
   const colonIdx = trimmed.indexOf(':');
   const host = colonIdx === -1 ? trimmed : trimmed.slice(0, colonIdx);
@@ -188,7 +211,18 @@ function parsePrivateLanAddress(raw: string): string | null {
   if (!/^\d{1,5}$/.test(portStr)) return null;
   const port = Number(portStr);
   if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
-  return `${host}:${port}`;
+  return {
+    endpoint: `${host}:${port}`,
+    display: colonIdx === -1 ? host : `${host}:${port}`,
+  };
+}
+
+function opaqueDeviceLabel(deviceId: string): string {
+  const prefix = deviceId
+    .replace(/[^a-zA-Z0-9]/g, '')
+    .slice(0, 6)
+    .toUpperCase();
+  return prefix.length > 0 ? `Device ${prefix}` : 'Device';
 }
 
 function anchorsEqual(a: AnchorLocation | null, b: AnchorLocation | null): boolean {
@@ -307,6 +341,10 @@ interface InternalPlan {
 
 interface InternalReceiverSession {
   address: string;
+  connectOperationId: string;
+  initialCatalogLoaded: boolean;
+  pendingRecentAddress: { endpoint: string; display: string } | null;
+  recentAddressCommitted: boolean;
   permissions: SharePermissions;
   catalog: ResolvedPeerBook[];
   plans: Map<string, InternalPlan>;
@@ -367,8 +405,50 @@ function createMemoryLanAdapterInner(
   const shareListeners = new Set<(payload: LanShareEventPayload) => void>();
 
   let failedPairAttempts = 0;
+  let trustedClockOffsetMs = 0;
+  const currentTrustedNowMs = () => Date.now() + trustedClockOffsetMs;
+  let recentAddresses: LanRecentSourceAddress[] = options.initialRecentAddresses
+    ? options.initialRecentAddresses.slice(0, MAX_RECENT_ADDRESSES).map((entry) => ({ ...entry }))
+    : [];
+  const trustedReceivers = new Map<string, LanTrustedReceiver>(
+    (options.initialTrustedReceivers ?? []).map((entry) => [entry.pairingId, { ...entry }]),
+  );
+  let trustedPairingCounter = 0;
+  let currentPeerSourceId = options.peerSourceId ?? 'memory-source-1';
+  const peerTrustedAllowedBySourceId = new Map<string, boolean>([
+    [currentPeerSourceId, options.peerAllowCodeFreeReconnect ?? false],
+  ]);
+  const savedSourcePairings = new Set<string>();
   const sessions = new Map<string, InternalReceiverSession>();
-  const activeOps = new Map<string, { sessionId: string | null; cancelled: boolean }>();
+  const activeOps = new Map<
+    string,
+    {
+      sessionId: string | null;
+      cancelled: boolean;
+      resolveCancel: () => void;
+      cancelledPromise: Promise<void>;
+    }
+  >();
+
+  const pruneExpiredTrustedReceivers = (nowMs: number) => {
+    for (const [id, record] of trustedReceivers) {
+      if (record.expiresAtMs <= nowMs) {
+        trustedReceivers.delete(id);
+      }
+    }
+  };
+
+  const recordRecentAddress = (endpoint: string, display: string) => {
+    const entry: LanRecentSourceAddress = {
+      endpoint,
+      address: display,
+      lastConnectedAt: host.monotonicNow(),
+    };
+    recentAddresses = [
+      entry,
+      ...recentAddresses.filter((item) => item.endpoint !== endpoint),
+    ].slice(0, MAX_RECENT_ADDRESSES);
+  };
 
   const emitShareEvent = (payload: LanShareEventPayload) => {
     for (const listener of shareListeners) {
@@ -498,11 +578,26 @@ function createMemoryLanAdapterInner(
   const registerOp = (
     operationId?: string | null,
     sessionId: string | null = null,
-  ): { key: string; state: { sessionId: string | null; cancelled: boolean } } => {
+  ): {
+    key: string;
+    state: {
+      sessionId: string | null;
+      cancelled: boolean;
+      resolveCancel: () => void;
+      cancelledPromise: Promise<void>;
+    };
+  } => {
     const key = operationId && operationId.trim().length > 0 ? operationId : crypto.randomUUID();
     const prev = activeOps.get(key);
-    if (prev) prev.cancelled = true;
-    const state = { sessionId, cancelled: false };
+    if (prev) {
+      prev.cancelled = true;
+      prev.resolveCancel();
+    }
+    let resolveCancel = () => {};
+    const cancelledPromise = new Promise<void>((resolve) => {
+      resolveCancel = resolve;
+    });
+    const state = { sessionId, cancelled: false, resolveCancel, cancelledPromise };
     activeOps.set(key, state);
     return { key, state };
   };
@@ -614,6 +709,57 @@ function createMemoryLanAdapterInner(
       return { ...shareSnapshot };
     },
 
+    async lanShareListTrustedReceivers(): Promise<LanTrustedReceiver[]> {
+      const nowMs = currentTrustedNowMs();
+      pruneExpiredTrustedReceivers(nowMs);
+      return [...trustedReceivers.values()]
+        .sort((a, b) => b.lastConnectedAtMs - a.lastConnectedAtMs || b.pairedAtMs - a.pairedAtMs)
+        .map((entry) => ({ ...entry }));
+    },
+
+    async lanShareUpdateTrustedReceiver(
+      input: LanTrustedReceiverUpdateInput,
+    ): Promise<LanTrustedReceiver> {
+      if (input.allowCodeFreeReconnect === undefined && input.retentionDays === undefined) {
+        throw host.fail(
+          'lan_pairing_invalid',
+          'at least one of allowCodeFreeReconnect or retentionDays must be provided',
+        );
+      }
+      if (
+        input.retentionDays !== undefined &&
+        (!Number.isInteger(input.retentionDays) ||
+          input.retentionDays < 1 ||
+          input.retentionDays > 365)
+      ) {
+        throw host.fail('lan_pairing_invalid', 'retentionDays must be between 1 and 365');
+      }
+      const nowMs = currentTrustedNowMs();
+      pruneExpiredTrustedReceivers(nowMs);
+      const existing = trustedReceivers.get(input.pairingId);
+      if (!existing) {
+        throw host.fail('not_found', `paired device not found: ${input.pairingId}`);
+      }
+      const nextAllow = input.allowCodeFreeReconnect ?? existing.allowCodeFreeReconnect;
+      const nextRetentionDays = input.retentionDays ?? existing.retentionDays;
+      const nextExpiresAtMs =
+        input.retentionDays !== undefined && input.retentionDays !== existing.retentionDays
+          ? nowMs + input.retentionDays * MS_PER_DAY
+          : existing.expiresAtMs;
+      const updated: LanTrustedReceiver = {
+        ...existing,
+        allowCodeFreeReconnect: nextAllow,
+        retentionDays: nextRetentionDays,
+        expiresAtMs: nextExpiresAtMs,
+      };
+      trustedReceivers.set(updated.pairingId, updated);
+      return { ...updated };
+    },
+
+    async lanShareForgetTrustedReceiver(pairingId: string): Promise<boolean> {
+      return trustedReceivers.delete(pairingId);
+    },
+
     onLanShareEvent(listener: (payload: LanShareEventPayload) => void): () => void {
       shareListeners.add(listener);
       return () => {
@@ -621,34 +767,58 @@ function createMemoryLanAdapterInner(
       };
     },
 
+    async lanImportListRecentAddresses(): Promise<LanRecentSourceAddress[]> {
+      return recentAddresses.map((entry) => ({ ...entry }));
+    },
+
+    async lanImportHasSavedPairings(): Promise<boolean> {
+      return savedSourcePairings.size > 0;
+    },
+
     async lanImportConnect(input: LanImportConnectInput): Promise<LanImportSessionInfo> {
       stats.connectCount += 1;
       const err = takeCommandError('lanImportConnect');
       if (err) throw err;
-      if (!/^\d{6}$/.test(input.code)) {
+      const normalizedCode = input.code?.trim() ?? '';
+      if (normalizedCode.length > 0 && !/^\d{6}$/.test(normalizedCode)) {
         throw host.fail('lan_auth_invalid', 'pairing code must be exactly 6 digits');
       }
-      const normalized = parsePrivateLanAddress(input.address);
-      if (!normalized) {
+      const parsed = parsePrivateLanAddressWithDisplay(input.address);
+      if (!parsed) {
         throw host.fail('lan_address_invalid', `invalid LAN address: ${input.address}`);
       }
       const op = registerOp(input.operationId, null);
       try {
         if (op.state.cancelled) throw host.fail('lan_cancelled', 'LAN operation cancelled');
-        if (failedPairAttempts >= MAX_FAILED_ATTEMPTS) {
-          throw host.fail('lan_attempts_exceeded', 'pairing attempt limit exceeded');
-        }
-        if (input.code !== expectedCode) {
-          failedPairAttempts += 1;
+        let reconnectedWithoutCode = false;
+        if (normalizedCode.length === 0) {
+          const hasSavedForPeer = savedSourcePairings.has(currentPeerSourceId);
+          const allowedByPeer = peerTrustedAllowedBySourceId.get(currentPeerSourceId) === true;
+          if (!hasSavedForPeer || !allowedByPeer) {
+            throw host.fail('lan_code_required', 'pairing code required to connect to this source');
+          }
+          reconnectedWithoutCode = true;
+        } else {
           if (failedPairAttempts >= MAX_FAILED_ATTEMPTS) {
             throw host.fail('lan_attempts_exceeded', 'pairing attempt limit exceeded');
           }
-          throw host.fail('lan_auth_invalid', 'invalid pairing code');
+          if (normalizedCode !== expectedCode) {
+            failedPairAttempts += 1;
+            if (failedPairAttempts >= MAX_FAILED_ATTEMPTS) {
+              throw host.fail('lan_attempts_exceeded', 'pairing attempt limit exceeded');
+            }
+            throw host.fail('lan_auth_invalid', 'invalid pairing code');
+          }
+          failedPairAttempts = 0;
+          savedSourcePairings.add(currentPeerSourceId);
         }
-        failedPairAttempts = 0;
         const sessionId = crypto.randomUUID();
         sessions.set(sessionId, {
-          address: normalized,
+          address: parsed.endpoint,
+          connectOperationId: op.key,
+          initialCatalogLoaded: false,
+          pendingRecentAddress: { endpoint: parsed.endpoint, display: parsed.display },
+          recentAddressCommitted: false,
           permissions: { ...peerPermissions },
           catalog: [],
           plans: new Map(),
@@ -656,47 +826,88 @@ function createMemoryLanAdapterInner(
         });
         return {
           sessionId,
-          address: normalized,
+          address: parsed.endpoint,
           idleTimeoutSeconds: 600,
           permissions: { ...peerPermissions },
+          reconnectedWithoutCode,
         };
       } finally {
         activeOps.delete(op.key);
       }
     },
 
-    async lanImportCatalog(sessionId: string): Promise<CatalogBookClassification[]> {
+    async lanImportCatalog(
+      sessionId: string,
+      operationId?: string | null,
+    ): Promise<CatalogBookClassification[]> {
       stats.catalogCount += 1;
       const err = takeCommandError('lanImportCatalog');
       if (err) throw err;
       const session = sessions.get(sessionId);
       if (!session) throw host.fail('lan_auth_expired', 'receiver session expired');
-      const peerBooks = resolvePeerBooks();
-      session.catalog = peerBooks;
-
-      const results: CatalogBookClassification[] = [];
-      for (const peer of peerBooks) {
-        // Catalog uses cheap stat-only classification (`F-19`: verifyHash = false).
-        const { state, localDoc } = await classifyBook(peer, false);
-        results.push({
-          bookId: peer.bookId,
-          title: peer.title,
-          format: peer.format,
-          rawFormat: peer.rawFormat,
-          extension: peer.extension,
-          sizeBytes: peer.sizeBytes,
-          fileAvailable: peer.fileAvailable,
-          hasPosition: session.permissions.positions ? peer.position !== null : null,
-          bookmarkCount: session.permissions.bookmarks ? peer.bookmarks.length : null,
-          state,
-          eligible: isEligible(state),
-          needsFileDownload: needsFileDownload(state),
-          localDocumentId: localDoc?.id ?? null,
-          localTitle: localDoc?.title ?? null,
-          localHiddenFromRecent: Boolean(localDoc?.hiddenFromRecentAt),
-        });
+      const op = registerOp(operationId, sessionId);
+      try {
+        if (options.onBeforeCatalog) {
+          await Promise.race([options.onBeforeCatalog(sessionId), op.state.cancelledPromise]);
+        }
+        if (op.state.cancelled || !sessions.has(sessionId)) {
+          throw host.fail('lan_cancelled', 'LAN operation cancelled');
+        }
+        const peerBooks = resolvePeerBooks();
+        const results: CatalogBookClassification[] = [];
+        for (const peer of peerBooks) {
+          // Catalog uses cheap stat-only classification (`F-19`: verifyHash = false).
+          const { state, localDoc } = await classifyBook(peer, false);
+          results.push({
+            bookId: peer.bookId,
+            title: peer.title,
+            format: peer.format,
+            rawFormat: peer.rawFormat,
+            extension: peer.extension,
+            sizeBytes: peer.sizeBytes,
+            fileAvailable: peer.fileAvailable,
+            hasPosition: session.permissions.positions ? peer.position !== null : null,
+            bookmarkCount: session.permissions.bookmarks ? peer.bookmarks.length : null,
+            state,
+            eligible: isEligible(state),
+            needsFileDownload: needsFileDownload(state),
+            localDocumentId: localDoc?.id ?? null,
+            localTitle: localDoc?.title ?? null,
+            localHiddenFromRecent: Boolean(localDoc?.hiddenFromRecentAt),
+          });
+        }
+        if (op.state.cancelled || !sessions.has(sessionId)) {
+          throw host.fail('lan_cancelled', 'LAN operation cancelled');
+        }
+        session.catalog = peerBooks;
+        session.initialCatalogLoaded = true;
+        return results;
+      } finally {
+        if (activeOps.get(op.key) === op.state) {
+          activeOps.delete(op.key);
+        }
       }
-      return results;
+    },
+
+    async lanImportCommitRecentAddress(sessionId: string, operationId: string): Promise<boolean> {
+      const err = takeCommandError('lanImportCommitRecentAddress');
+      if (err) throw err;
+      if (operationId.trim().length === 0) return false;
+      const session = sessions.get(sessionId);
+      if (!session || !session.initialCatalogLoaded || session.connectOperationId !== operationId) {
+        return false;
+      }
+      if (session.recentAddressCommitted) {
+        return true;
+      }
+      if (session.pendingRecentAddress === null) {
+        return false;
+      }
+      const pending = session.pendingRecentAddress;
+      session.pendingRecentAddress = null;
+      recordRecentAddress(pending.endpoint, pending.display);
+      session.recentAddressCommitted = true;
+      return true;
     },
 
     async lanImportPlan(
@@ -1483,10 +1694,20 @@ function createMemoryLanAdapterInner(
 
     async lanImportCancel(operationId: string): Promise<boolean> {
       stats.cancelCount += 1;
+      let cancelled = false;
       const op = activeOps.get(operationId);
-      if (!op) return false;
-      op.cancelled = true;
-      return true;
+      if (op) {
+        op.cancelled = true;
+        op.resolveCancel();
+        cancelled = true;
+      }
+      for (const session of sessions.values()) {
+        if (session.connectOperationId === operationId && session.pendingRecentAddress !== null) {
+          session.pendingRecentAddress = null;
+          cancelled = true;
+        }
+      }
+      return cancelled;
     },
 
     async lanImportDisconnect(sessionId: string): Promise<void> {
@@ -1494,6 +1715,7 @@ function createMemoryLanAdapterInner(
       for (const op of activeOps.values()) {
         if (op.sessionId === sessionId) {
           op.cancelled = true;
+          op.resolveCancel();
         }
       }
       sessions.delete(sessionId);
@@ -1522,14 +1744,39 @@ function createMemoryLanAdapterInner(
         persistentErrors[command] = error;
       }
     },
-    simulateSharePaired(peerIp = '192.168.1.99') {
+    simulateSharePaired(peerIp = '192.168.1.99', deviceId?: string) {
+      trustedPairingCounter += 1;
+      const pairingId = `mem-pair-${trustedPairingCounter}`;
+      const effectiveDeviceId =
+        deviceId ?? `recv-${trustedPairingCounter.toString(16).padStart(6, '0')}`;
+      const nowMs = currentTrustedNowMs();
+      pruneExpiredTrustedReceivers(nowMs);
+      trustedReceivers.set(pairingId, {
+        pairingId,
+        deviceLabel: opaqueDeviceLabel(effectiveDeviceId),
+        allowCodeFreeReconnect: false,
+        retentionDays: DEFAULT_RETENTION_DAYS,
+        pairedAtMs: nowMs,
+        expiresAtMs: nowMs + DEFAULT_RETENTION_DAYS * MS_PER_DAY,
+        lastConnectedAtMs: nowMs,
+        lastPeerIp: peerIp,
+      });
       shareSnapshot = {
         ...shareSnapshot,
-        status: { state: 'paired', peerIp },
+        status: { state: 'paired', peerIp, pairingId },
         pairingCode: null,
         codeExpiresAtMs: null,
       };
       return { ...shareSnapshot };
+    },
+    setPeerTrustedReconnectAllowed(allowed: boolean, sourceId?: string) {
+      peerTrustedAllowedBySourceId.set(sourceId ?? currentPeerSourceId, allowed);
+    },
+    setPeerSourceId(sourceId: string) {
+      currentPeerSourceId = sourceId;
+    },
+    advanceTrustedClockMs(deltaMs: number) {
+      trustedClockOffsetMs += deltaMs;
     },
     simulateShareCodeLocked() {
       shareSnapshot = {

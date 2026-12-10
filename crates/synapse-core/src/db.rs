@@ -18,12 +18,15 @@ use crate::domain::{
     CursorSnapshot, DeleteManagedCopyResult, DeletedCard, DeletedEdge, Document, DocumentFormat,
     DocumentSourceState, DocumentSourceStatus, DuplicatePdfLayoutChoice,
     DuplicatePdfLayoutConflict, DuplicatePdfLayoutResolution, ExportBookmark, ExportCatalogBook,
-    ExportPosition, ImportBookmarkEntry, ImportDocumentResult, ImportLimits, MindMapEdge,
-    MindMapNode, NodeLayoutPatch, NoteCard, NotebookGraph, PageTransition, PdfDisplayMode,
-    PdfLayout, PdfZoomMode, ReadingPreferences, ReanchorAnnotationInput, RelinkDocumentResult,
-    ReplaceCursorResult, RestoredAnnotation, RestoredCard, RestoredEdge, ScrollPageTransition,
-    SkippedBookmark, StudyNotebook, Viewport, WorkspacePaneLayout, WorkspaceSession,
-    sanitize_import_title, sanitize_single_line, truncate_chars,
+    ExportPosition, ImportBookmarkEntry, ImportDocumentResult, ImportLimits,
+    LanRecentSourceAddress, LanSavedSourcePairing, LanTrustedReceiver, LanTrustedReceiverRecord,
+    MAX_LAN_SAVED_SOURCE_PAIRINGS, MAX_LAN_TRUSTED_RECEIVERS, MAX_RECENT_LAN_SOURCE_ADDRESSES,
+    MindMapEdge, MindMapNode, NodeLayoutPatch, NoteCard, NotebookGraph, PageTransition,
+    PdfDisplayMode, PdfLayout, PdfZoomMode, ReadingPreferences, ReanchorAnnotationInput,
+    RelinkDocumentResult, ReplaceCursorResult, RestoredAnnotation, RestoredCard, RestoredEdge,
+    ScrollPageTransition, SkippedBookmark, StudyNotebook, Viewport, WorkspacePaneLayout,
+    WorkspaceSession, opaque_device_label, sanitize_import_title, sanitize_single_line,
+    truncate_chars, validate_lan_pairing_retention_days,
 };
 use crate::fs_reader::{
     FileVersionCheck, HashedFile, UTF8_LABEL, hash_file, hash_file_with_fingerprint,
@@ -58,6 +61,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0020_edge_undo_snapshots.sql"),
     include_str!("../migrations/0021_anchor_source_file_hash.sql"),
     include_str!("../migrations/0022_managed_deletion_commits.sql"),
+    include_str!("../migrations/0023_lan_sync_reconnect.sql"),
 ];
 
 const CARD_TITLE_MAX_CHARS: usize = 80;
@@ -2913,6 +2917,427 @@ impl Database {
         self.get_workspace_session()
     }
 
+    // ---- LAN Sync Reconnect State (#243, #244) ---------------------------
+
+    /// Returns this installation's opaque random LAN device identifier,
+    /// generating and persisting one on first use (never an OS hostname).
+    pub fn get_or_create_lan_device_id(&mut self) -> CoreResult<String> {
+        let tx = self.conn.transaction()?;
+        if let Some(existing) = tx
+            .query_row(
+                "SELECT device_id FROM lan_device_identity WHERE id = 1",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            tx.commit()?;
+            return Ok(existing);
+        }
+        let device_id = new_id();
+        tx.execute(
+            "INSERT INTO lan_device_identity (id, device_id) VALUES (1, ?1)",
+            [&device_id],
+        )?;
+        tx.commit()?;
+        Ok(device_id)
+    }
+
+    /// Lists recently connected LAN source addresses in most-recently-used order (#243).
+    pub fn list_lan_recent_source_addresses(&self) -> CoreResult<Vec<LanRecentSourceAddress>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT endpoint, address, last_connected_at
+             FROM lan_recent_source_addresses
+             ORDER BY last_used_seq DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map([MAX_RECENT_LAN_SOURCE_ADDRESSES as i64], |row| {
+                Ok(LanRecentSourceAddress {
+                    endpoint: row.get(0)?,
+                    address: row.get(1)?,
+                    last_connected_at: row.get(2)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Records a successfully connected LAN source address, deduplicating by
+    /// canonical `endpoint` (`ip:port`), moving it to the top, and enforcing
+    /// [`MAX_RECENT_LAN_SOURCE_ADDRESSES`] (#243).
+    pub fn record_lan_recent_source_address(
+        &mut self,
+        endpoint: &str,
+        address: &str,
+    ) -> CoreResult<Vec<LanRecentSourceAddress>> {
+        validate_lan_token_field(endpoint, "endpoint", 64)?;
+        validate_lan_token_field(address, "address", 64)?;
+
+        let tx = self.conn.transaction()?;
+        let next_seq: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(last_used_seq), 0) + 1 FROM lan_recent_source_addresses",
+            [],
+            |row| row.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO lan_recent_source_addresses
+                 (endpoint, address, last_used_seq, last_connected_at)
+             VALUES (?1, ?2, ?3, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+             ON CONFLICT (endpoint) DO UPDATE SET
+                 address = excluded.address,
+                 last_used_seq = excluded.last_used_seq,
+                 last_connected_at = excluded.last_connected_at",
+            params![endpoint, address, next_seq],
+        )?;
+        tx.execute(
+            "DELETE FROM lan_recent_source_addresses
+             WHERE endpoint NOT IN (
+                 SELECT endpoint
+                 FROM lan_recent_source_addresses
+                 ORDER BY last_used_seq DESC
+                 LIMIT ?1
+             )",
+            [MAX_RECENT_LAN_SOURCE_ADDRESSES as i64],
+        )?;
+        tx.commit()?;
+        self.list_lan_recent_source_addresses()
+    }
+
+    /// Deletes source-side trusted receiver records whose retention period has
+    /// expired (`expires_at_ms <= now_ms`) (#244).
+    pub fn prune_expired_lan_trusted_receivers(&self, now_ms: i64) -> CoreResult<usize> {
+        let deleted = self.conn.execute(
+            "DELETE FROM lan_trusted_receivers WHERE expires_at_ms <= ?1",
+            [now_ms],
+        )?;
+        Ok(deleted)
+    }
+
+    /// Lists non-expired source-side paired receivers ordered by most recent
+    /// connection, pruning expired records first (#244). Never exposes secrets.
+    pub fn list_lan_trusted_receivers(&self, now_ms: i64) -> CoreResult<Vec<LanTrustedReceiver>> {
+        self.prune_expired_lan_trusted_receivers(now_ms)?;
+        let mut stmt = self.conn.prepare(
+            "SELECT pairing_id, receiver_device_id, allow_code_free_reconnect,
+                    retention_days, paired_at_ms, expires_at_ms, last_connected_at_ms,
+                    last_peer_ip
+             FROM lan_trusted_receivers
+             WHERE expires_at_ms > ?1
+             ORDER BY last_connected_at_ms DESC, paired_at_ms DESC",
+        )?;
+        let rows = stmt
+            .query_map([now_ms], map_lan_trusted_receiver)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Stores a new source-side pairing record created by a successful code-based
+    /// pairing (#244). Stores only the receiver's Ed25519 public key (zero
+    /// private keys on the source) and ALWAYS starts with code-free reconnect
+    /// disabled (`false`) so the sharing device must explicitly opt in.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_lan_trusted_receiver(
+        &mut self,
+        pairing_id: &str,
+        receiver_device_id: &str,
+        public_key_b64: &str,
+        retention_days: u32,
+        peer_ip: &str,
+        now_ms: i64,
+    ) -> CoreResult<LanTrustedReceiver> {
+        validate_lan_token_field(pairing_id, "pairingId", 128)?;
+        validate_lan_token_field(receiver_device_id, "receiverDeviceId", 128)?;
+        validate_lan_token_field(public_key_b64, "publicKey", 128)?;
+        validate_lan_token_field(peer_ip, "peerIp", 64)?;
+        validate_lan_pairing_retention_days(retention_days)?;
+
+        let expires_at_ms = retention_expiry_ms(now_ms, retention_days);
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM lan_trusted_receivers WHERE expires_at_ms <= ?1",
+            [now_ms],
+        )?;
+        tx.execute(
+            "DELETE FROM lan_trusted_receivers WHERE receiver_device_id = ?1",
+            [receiver_device_id],
+        )?;
+        tx.execute(
+            "INSERT INTO lan_trusted_receivers
+                 (pairing_id, receiver_device_id, public_key_b64, allow_code_free_reconnect,
+                  retention_days, paired_at_ms, expires_at_ms, last_connected_at_ms,
+                  last_peer_ip)
+             VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                pairing_id,
+                receiver_device_id,
+                public_key_b64,
+                retention_days,
+                now_ms,
+                expires_at_ms,
+                now_ms,
+                peer_ip,
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM lan_trusted_receivers
+             WHERE pairing_id NOT IN (
+                 SELECT pairing_id
+                 FROM lan_trusted_receivers
+                 ORDER BY last_connected_at_ms DESC, paired_at_ms DESC
+                 LIMIT ?1
+             )",
+            [MAX_LAN_TRUSTED_RECEIVERS as i64],
+        )?;
+        let saved = tx.query_row(
+            "SELECT pairing_id, receiver_device_id, allow_code_free_reconnect,
+                    retention_days, paired_at_ms, expires_at_ms, last_connected_at_ms,
+                    last_peer_ip
+             FROM lan_trusted_receivers
+             WHERE pairing_id = ?1",
+            [pairing_id],
+            map_lan_trusted_receiver,
+        )?;
+        tx.commit()?;
+        Ok(saved)
+    }
+
+    /// Looks up a non-expired source-side pairing record (including the
+    /// receiver's Ed25519 public key) for reconnect signature verification (#244).
+    pub fn get_lan_trusted_receiver_for_reconnect(
+        &self,
+        pairing_id: &str,
+        receiver_device_id: &str,
+        now_ms: i64,
+    ) -> CoreResult<Option<LanTrustedReceiverRecord>> {
+        self.prune_expired_lan_trusted_receivers(now_ms)?;
+        let record = self
+            .conn
+            .query_row(
+                "SELECT pairing_id, receiver_device_id, allow_code_free_reconnect,
+                        retention_days, paired_at_ms, expires_at_ms, last_connected_at_ms,
+                        last_peer_ip, public_key_b64
+                 FROM lan_trusted_receivers
+                 WHERE pairing_id = ?1
+                   AND receiver_device_id = ?2
+                   AND expires_at_ms > ?3",
+                params![pairing_id, receiver_device_id, now_ms],
+                |row| {
+                    let info = map_lan_trusted_receiver(row)?;
+                    Ok(LanTrustedReceiverRecord {
+                        info,
+                        receiver_device_id: row.get(1)?,
+                        public_key_b64: row.get(8)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(record)
+    }
+
+    /// Records the timestamp and latest informational IP of a successful
+    /// reconnect without extending the configured `expires_at_ms` (#244).
+    pub fn touch_lan_trusted_receiver_connected(
+        &self,
+        pairing_id: &str,
+        peer_ip: &str,
+        now_ms: i64,
+    ) -> CoreResult<()> {
+        validate_lan_token_field(peer_ip, "peerIp", 64)?;
+        self.conn.execute(
+            "UPDATE lan_trusted_receivers
+             SET last_connected_at_ms = ?2, last_peer_ip = ?3
+             WHERE pairing_id = ?1",
+            params![pairing_id, now_ms, peer_ip],
+        )?;
+        Ok(())
+    }
+
+    /// Partially updates a source-side paired receiver's opt-in code-free
+    /// reconnect flag and/or retention period (#244). Each field is applied
+    /// independently so changing retention can never overwrite the stored
+    /// opt-in toggle and toggling reconnect never shifts `expires_at_ms`.
+    pub fn update_lan_trusted_receiver(
+        &mut self,
+        pairing_id: &str,
+        allow_code_free_reconnect: Option<bool>,
+        retention_days: Option<u32>,
+        now_ms: i64,
+    ) -> CoreResult<LanTrustedReceiver> {
+        if allow_code_free_reconnect.is_none() && retention_days.is_none() {
+            return Err(CoreError::InvalidLanPairing(
+                "at least one of allowCodeFreeReconnect or retentionDays must be provided"
+                    .to_owned(),
+            ));
+        }
+        if let Some(days) = retention_days {
+            validate_lan_pairing_retention_days(days)?;
+        }
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM lan_trusted_receivers WHERE expires_at_ms <= ?1",
+            [now_ms],
+        )?;
+        let existing: Option<(i64, u32, i64)> = tx
+            .query_row(
+                "SELECT allow_code_free_reconnect, retention_days, expires_at_ms
+                 FROM lan_trusted_receivers
+                 WHERE pairing_id = ?1 AND expires_at_ms > ?2",
+                params![pairing_id, now_ms],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((current_allow_int, current_retention_days, current_expires_at_ms)) = existing
+        else {
+            return Err(not_found("paired device", pairing_id));
+        };
+        let next_allow = allow_code_free_reconnect.unwrap_or(current_allow_int != 0);
+        let (next_retention_days, next_expires_at_ms) = match retention_days {
+            Some(days) if days != current_retention_days => {
+                (days, retention_expiry_ms(now_ms, days))
+            }
+            Some(days) => (days, current_expires_at_ms),
+            None => (current_retention_days, current_expires_at_ms),
+        };
+        tx.execute(
+            "UPDATE lan_trusted_receivers
+             SET allow_code_free_reconnect = ?2,
+                 retention_days = ?3,
+                 expires_at_ms = ?4
+             WHERE pairing_id = ?1",
+            params![
+                pairing_id,
+                i32::from(next_allow),
+                next_retention_days,
+                next_expires_at_ms,
+            ],
+        )?;
+        let updated = tx.query_row(
+            "SELECT pairing_id, receiver_device_id, allow_code_free_reconnect,
+                    retention_days, paired_at_ms, expires_at_ms, last_connected_at_ms,
+                    last_peer_ip
+             FROM lan_trusted_receivers
+             WHERE pairing_id = ?1",
+            [pairing_id],
+            map_lan_trusted_receiver,
+        )?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Permanently removes a source-side pairing record so the receiver must
+    /// enter a 6-digit code on its next connection (#244).
+    pub fn forget_lan_trusted_receiver(&self, pairing_id: &str) -> CoreResult<bool> {
+        let changed = self.conn.execute(
+            "DELETE FROM lan_trusted_receivers WHERE pairing_id = ?1",
+            [pairing_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Saves or replaces a receiver-side source pairing credential keyed by
+    /// opaque `source_id` (never by IP address, #244). The Ed25519 private key
+    /// stays strictly on the receiving device.
+    pub fn upsert_lan_saved_source_pairing(
+        &mut self,
+        source_id: &str,
+        pairing_id: &str,
+        receiver_device_id: &str,
+        private_key_b64: &str,
+        now_ms: i64,
+    ) -> CoreResult<()> {
+        validate_lan_token_field(source_id, "sourceId", 128)?;
+        validate_lan_token_field(pairing_id, "pairingId", 128)?;
+        validate_lan_token_field(receiver_device_id, "receiverDeviceId", 128)?;
+        validate_lan_token_field(private_key_b64, "privateKey", 128)?;
+
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO lan_saved_source_pairings
+                 (source_id, pairing_id, receiver_device_id, private_key_b64, paired_at_ms, last_connected_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (source_id) DO UPDATE SET
+                 pairing_id = excluded.pairing_id,
+                 receiver_device_id = excluded.receiver_device_id,
+                 private_key_b64 = excluded.private_key_b64,
+                 paired_at_ms = excluded.paired_at_ms,
+                 last_connected_at_ms = excluded.last_connected_at_ms",
+            params![
+                source_id,
+                pairing_id,
+                receiver_device_id,
+                private_key_b64,
+                now_ms,
+                now_ms,
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM lan_saved_source_pairings
+             WHERE source_id NOT IN (
+                 SELECT source_id
+                 FROM lan_saved_source_pairings
+                 ORDER BY last_connected_at_ms DESC, paired_at_ms DESC
+                 LIMIT ?1
+             )",
+            [MAX_LAN_SAVED_SOURCE_PAIRINGS as i64],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Looks up a receiver-side saved pairing credential by opaque `source_id` (#244).
+    pub fn get_lan_saved_source_pairing(
+        &self,
+        source_id: &str,
+    ) -> CoreResult<Option<LanSavedSourcePairing>> {
+        let record = self
+            .conn
+            .query_row(
+                "SELECT source_id, pairing_id, receiver_device_id, private_key_b64,
+                        paired_at_ms, last_connected_at_ms
+                 FROM lan_saved_source_pairings
+                 WHERE source_id = ?1",
+                [source_id],
+                |row| {
+                    Ok(LanSavedSourcePairing {
+                        source_id: row.get(0)?,
+                        pairing_id: row.get(1)?,
+                        receiver_device_id: row.get(2)?,
+                        private_key_b64: row.get(3)?,
+                        paired_at_ms: row.get(4)?,
+                        last_connected_at_ms: row.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(record)
+    }
+
+    /// Updates `last_connected_at_ms` for a saved receiver-side source pairing.
+    pub fn touch_lan_saved_source_pairing_connected(
+        &self,
+        source_id: &str,
+        now_ms: i64,
+    ) -> CoreResult<()> {
+        self.conn.execute(
+            "UPDATE lan_saved_source_pairings
+             SET last_connected_at_ms = ?2
+             WHERE source_id = ?1",
+            params![source_id, now_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Returns whether this receiver has at least one saved source pairing (#244).
+    pub fn has_lan_saved_source_pairings(&self) -> CoreResult<bool> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM lan_saved_source_pairings",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
     fn document_exists(&self, document_id: &str) -> CoreResult<bool> {
         let found: Option<String> = self
             .conn
@@ -4294,6 +4719,41 @@ fn map_bookmark(row: &Row<'_>) -> rusqlite::Result<Bookmark> {
         label: row.get(3)?,
         source_file_hash: row.get(4)?,
         created_at: row.get(5)?,
+    })
+}
+
+const MS_PER_DAY: i64 = 86_400_000;
+
+fn retention_expiry_ms(now_ms: i64, retention_days: u32) -> i64 {
+    now_ms.saturating_add(i64::from(retention_days).saturating_mul(MS_PER_DAY))
+}
+
+fn validate_lan_token_field(value: &str, field_name: &str, max_len: usize) -> CoreResult<()> {
+    if value.is_empty()
+        || value.len() > max_len
+        || value
+            .bytes()
+            .any(|b| !b.is_ascii_graphic() || b.is_ascii_control())
+    {
+        return Err(CoreError::InvalidLanPairing(format!(
+            "invalid {field_name}"
+        )));
+    }
+    Ok(())
+}
+
+fn map_lan_trusted_receiver(row: &Row<'_>) -> rusqlite::Result<LanTrustedReceiver> {
+    let receiver_device_id: String = row.get(1)?;
+    let allow_int: i64 = row.get(2)?;
+    Ok(LanTrustedReceiver {
+        pairing_id: row.get(0)?,
+        device_label: opaque_device_label(&receiver_device_id),
+        allow_code_free_reconnect: allow_int != 0,
+        retention_days: row.get(3)?,
+        paired_at_ms: row.get(4)?,
+        expires_at_ms: row.get(5)?,
+        last_connected_at_ms: row.get(6)?,
+        last_peer_ip: row.get(7)?,
     })
 }
 
@@ -11458,6 +11918,206 @@ mod tests {
         assert_eq!(
             PathBuf::from(&healed.file_path),
             std::fs::canonicalize(&legacy_epub_target).unwrap()
+        );
+    }
+
+    #[test]
+    fn lan_recent_source_addresses_deduplicate_order_bound_and_persist() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("lan_recent.sqlite3");
+
+        {
+            let mut db = Database::open(&db_path).unwrap();
+            assert!(db.list_lan_recent_source_addresses().unwrap().is_empty());
+
+            // Record bare IPv4 (no port) and custom-port endpoint.
+            db.record_lan_recent_source_address("192.168.1.42:49319", "192.168.1.42")
+                .unwrap();
+            db.record_lan_recent_source_address("192.168.1.42:49320", "192.168.1.42:49320")
+                .unwrap();
+
+            let list = db.list_lan_recent_source_addresses().unwrap();
+            assert_eq!(list.len(), 2);
+            assert_eq!(list[0].address, "192.168.1.42:49320");
+            assert_eq!(list[1].address, "192.168.1.42");
+
+            // Reconnecting to the same endpoint with explicit default port deduplicates
+            // and moves it to the top while preserving the provided port form.
+            let updated = db
+                .record_lan_recent_source_address("192.168.1.42:49319", "192.168.1.42:49319")
+                .unwrap();
+            assert_eq!(updated.len(), 2);
+            assert_eq!(updated[0].endpoint, "192.168.1.42:49319");
+            assert_eq!(updated[0].address, "192.168.1.42:49319");
+            assert_eq!(updated[1].endpoint, "192.168.1.42:49320");
+
+            // Exceeding MAX_RECENT_LAN_SOURCE_ADDRESSES evicts the oldest entries.
+            for idx in 1..=12u8 {
+                let endpoint = format!("10.0.0.{idx}:49319");
+                let display = format!("10.0.0.{idx}");
+                db.record_lan_recent_source_address(&endpoint, &display)
+                    .unwrap();
+            }
+            let bounded = db.list_lan_recent_source_addresses().unwrap();
+            assert_eq!(bounded.len(), MAX_RECENT_LAN_SOURCE_ADDRESSES);
+            assert_eq!(bounded[0].address, "10.0.0.12");
+            assert_eq!(bounded.last().unwrap().address, "10.0.0.3");
+
+            // Reject invalid empty or whitespace-containing fields.
+            assert!(
+                db.record_lan_recent_source_address("", "192.168.1.1")
+                    .is_err()
+            );
+            assert!(
+                db.record_lan_recent_source_address("192.168.1.1:49319", "192.168.1.1 bad")
+                    .is_err()
+            );
+        }
+
+        // Reopen database to verify persistence across app restarts.
+        let reopened = Database::open(&db_path).unwrap();
+        let persisted = reopened.list_lan_recent_source_addresses().unwrap();
+        assert_eq!(persisted.len(), MAX_RECENT_LAN_SOURCE_ADDRESSES);
+        assert_eq!(persisted[0].address, "10.0.0.12");
+    }
+
+    #[test]
+    fn lan_trusted_receivers_enforce_opt_in_retention_expiry_forget_and_persistence() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("lan_trusted.sqlite3");
+        let t0 = 1_700_000_000_000i64;
+
+        let device_id_first = {
+            let mut db = Database::open(&db_path).unwrap();
+            let dev_id = db.get_or_create_lan_device_id().unwrap();
+            assert_eq!(dev_id, db.get_or_create_lan_device_id().unwrap());
+
+            // Code-based pairing creates a record with code-free reconnect disabled by default.
+            let created = db
+                .upsert_lan_trusted_receiver(
+                    "pair-1",
+                    "recv-abcdef1234",
+                    "public-key-value",
+                    7,
+                    "192.168.1.88",
+                    t0,
+                )
+                .unwrap();
+            assert!(!created.allow_code_free_reconnect);
+            assert_eq!(created.retention_days, 7);
+            assert_eq!(created.device_label, "Device RECVAB");
+            assert_eq!(created.expires_at_ms, t0 + 7 * MS_PER_DAY);
+
+            let full = db
+                .get_lan_trusted_receiver_for_reconnect("pair-1", "recv-abcdef1234", t0 + 1000)
+                .unwrap()
+                .expect("record exists");
+            assert_eq!(full.public_key_b64, "public-key-value");
+
+            // Empty patch is rejected.
+            assert!(matches!(
+                db.update_lan_trusted_receiver("pair-1", None, None, t0 + 1000),
+                Err(CoreError::InvalidLanPairing(_))
+            ));
+
+            // Partial patch: changing retention alone keeps allow_code_free_reconnect = false.
+            let resized = db
+                .update_lan_trusted_receiver("pair-1", None, Some(14), t0 + 30_000)
+                .unwrap();
+            assert!(!resized.allow_code_free_reconnect);
+            assert_eq!(resized.retention_days, 14);
+            assert_eq!(resized.expires_at_ms, t0 + 30_000 + 14 * MS_PER_DAY);
+
+            // Partial patch: toggling allow_code_free_reconnect alone preserves retention and expiry.
+            let enabled = db
+                .update_lan_trusted_receiver("pair-1", Some(true), None, t0 + 60_000)
+                .unwrap();
+            assert!(enabled.allow_code_free_reconnect);
+            assert_eq!(enabled.retention_days, 14);
+            assert_eq!(enabled.expires_at_ms, resized.expires_at_ms);
+
+            // Changing retention period updates expiry from now_ms while preserving allow flag.
+            let extended = db
+                .update_lan_trusted_receiver("pair-1", None, Some(30), t0 + 120_000)
+                .unwrap();
+            assert!(extended.allow_code_free_reconnect);
+            assert_eq!(extended.retention_days, 30);
+            assert_eq!(extended.expires_at_ms, t0 + 120_000 + 30 * MS_PER_DAY);
+
+            // Invalid retention period is rejected.
+            assert!(matches!(
+                db.update_lan_trusted_receiver("pair-1", Some(true), Some(0), t0),
+                Err(CoreError::InvalidLanPairing(_))
+            ));
+            assert!(matches!(
+                db.update_lan_trusted_receiver("pair-1", Some(true), Some(366), t0),
+                Err(CoreError::InvalidLanPairing(_))
+            ));
+
+            // Touching last_connected updates IP/timestamp without extending expiry.
+            db.touch_lan_trusted_receiver_connected("pair-1", "192.168.1.99", t0 + 500_000)
+                .unwrap();
+            let listed = db.list_lan_trusted_receivers(t0 + 500_000).unwrap();
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].last_peer_ip, "192.168.1.99");
+            assert_eq!(listed[0].expires_at_ms, extended.expires_at_ms);
+
+            // Saved source pairings persist and redact private key in Debug.
+            assert!(!db.has_lan_saved_source_pairings().unwrap());
+            db.upsert_lan_saved_source_pairing(
+                "source-1",
+                "pair-src-1",
+                &dev_id,
+                "receiver-private-key-xyz",
+                t0,
+            )
+            .unwrap();
+            assert!(db.has_lan_saved_source_pairings().unwrap());
+            let saved = db
+                .get_lan_saved_source_pairing("source-1")
+                .unwrap()
+                .expect("saved pairing");
+            assert!(!format!("{saved:?}").contains("receiver-private-key-xyz"));
+            dev_id
+        };
+
+        // Reopen database and check persistence, expiry pruning, and forgetting.
+        let mut db = Database::open(&db_path).unwrap();
+        assert_eq!(db.get_or_create_lan_device_id().unwrap(), device_id_first);
+        assert!(db.has_lan_saved_source_pairings().unwrap());
+        let persisted = db.list_lan_trusted_receivers(t0 + 600_000).unwrap();
+        assert_eq!(persisted.len(), 1);
+        assert!(persisted[0].allow_code_free_reconnect);
+
+        // Once expired, record is pruned and no longer returned.
+        let after_expiry = t0 + 120_000 + 30 * MS_PER_DAY;
+        assert!(
+            db.get_lan_trusted_receiver_for_reconnect("pair-1", "recv-abcdef1234", after_expiry)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            db.list_lan_trusted_receivers(after_expiry)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Re-pair and forget explicitly.
+        db.upsert_lan_trusted_receiver(
+            "pair-2",
+            "recv-abcdef1234",
+            "secret-2",
+            7,
+            "192.168.1.88",
+            after_expiry,
+        )
+        .unwrap();
+        assert!(db.forget_lan_trusted_receiver("pair-2").unwrap());
+        assert!(!db.forget_lan_trusted_receiver("pair-2").unwrap());
+        assert!(
+            db.list_lan_trusted_receivers(after_expiry)
+                .unwrap()
+                .is_empty()
         );
     }
 }
