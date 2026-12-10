@@ -2034,7 +2034,7 @@ describe('LanImportDialog', () => {
     );
   });
 
-  it('commits recent source address history only after initial catalog load completes without cancellation (#243)', async () => {
+  it('commits recent source address history only after catalog reaches the UI without cancellation, decouples write errors, and flushes immediate close (#243)', async () => {
     let catalogGate: (() => Promise<void>) | null = null;
     const backend = createMemoryBackend({
       lanPeer: {
@@ -2071,18 +2071,20 @@ describe('LanImportDialog', () => {
     );
     const cancelSpy = vi.spyOn(backend, 'lanImportCancel');
     const catalogSpy = vi.spyOn(backend, 'lanImportCatalog');
+    const commitSpy = vi.spyOn(backend, 'lanImportCommitRecentAddress');
 
     const beforePairPromise = store.getState().connectLanImport('192.168.1.71', '123456');
     await waitFor(() => expect(connectSpy).toHaveBeenCalledTimes(1));
     await store.getState().cancelLanImportOperation();
     rejectPendingConnect({ code: 'lan_cancelled', message: 'cancelled' });
     expect(await beforePairPromise).toBeNull();
+    expect(commitSpy).not.toHaveBeenCalled();
     expect((await backend.lanImportListRecentAddresses()).map((r) => r.address)).toEqual(
       expectedUnchanged,
     );
 
-    // 2. Pair succeeds, catalog hangs (still connecting), then cancel with same operationId ->
-    // connectLanImport returns null and new address is NOT written to history.
+    // 2. Pair succeeds, cancel DURING catalog processing -> connectLanImport returns null and
+    //    new address is NOT written to history.
     connectSpy.mockRestore();
     const connectSpy2 = vi.spyOn(backend, 'lanImportConnect');
     let releaseCatalogGate!: () => void;
@@ -2110,27 +2112,98 @@ describe('LanImportDialog', () => {
     releaseCatalogGate();
     expect(await duringCatalogPromise).toBeNull();
     expect(store.getState().lanImport.phase).toBe('idle');
+    expect(commitSpy).not.toHaveBeenCalled();
     expect((await backend.lanImportListRecentAddresses()).map((r) => r.address)).toEqual(
       expectedUnchanged,
     );
 
-    // 3. Pair succeeds, first catalog load fails -> new address is NOT written to history.
+    // 3. Backend finishes catalog processing normally, but delivery of the catalog response to
+    //    the UI is delayed; user closes/cancels while UI is still `connecting` -> connectLanImport
+    //    returns null and new address is NOT written to history.
     catalogGate = null;
+    const origCatalog = backend.lanImportCatalog.bind(backend);
+    let releaseDelayedCatalogReply!: () => void;
+    let signalBackendCatalogDone!: () => void;
+    const backendCatalogDone = new Promise<void>((resolve) => {
+      signalBackendCatalogDone = resolve;
+    });
+    catalogSpy.mockImplementationOnce(async (sessionId, opId) => {
+      const result = await origCatalog(sessionId, opId);
+      signalBackendCatalogDone();
+      await new Promise<void>((resolve) => {
+        releaseDelayedCatalogReply = resolve;
+      });
+      return result;
+    });
+
+    const delayedReplyConnect = store.getState().connectLanImport('192.168.1.75:49325', '123456');
+    await backendCatalogDone;
+    // Backend already finished catalog classification, yet UI is still `connecting` and
+    // history MUST NOT contain the new address yet.
+    expect(store.getState().lanImport.phase).toBe('connecting');
+    expect((await backend.lanImportListRecentAddresses()).map((r) => r.address)).toEqual(
+      expectedUnchanged,
+    );
+    const disconnectWhileDelayed = store.getState().disconnectLanImport();
+    releaseDelayedCatalogReply();
+    await disconnectWhileDelayed;
+    expect(await delayedReplyConnect).toBeNull();
+    expect(commitSpy).not.toHaveBeenCalled();
+    expect((await backend.lanImportListRecentAddresses()).map((r) => r.address)).toEqual(
+      expectedUnchanged,
+    );
+
+    // 4. First catalog load fails -> new address is NOT written to history.
     catalogSpy.mockRejectedValueOnce({
       code: 'lan_source_stopped',
       message: 'source stopped sharing',
     });
     expect(await store.getState().connectLanImport('192.168.1.73', '123456')).toBeNull();
+    expect(commitSpy).not.toHaveBeenCalled();
     expect((await backend.lanImportListRecentAddresses()).map((r) => r.address)).toEqual(
       expectedUnchanged,
     );
 
-    // 4. Pair + first catalog succeeds, then disconnect cleanly -> new address committed at top
-    // while preserving the existing entries' order.
-    const session = await store.getState().connectLanImport('192.168.1.74', '123456');
-    expect(session).not.toBeNull();
+    // 5. History commit failure is decoupled from catalog load: session stays open in `catalog`
+    //    and is NOT disconnected.
+    commitSpy.mockRejectedValueOnce({ code: 'internal', message: 'transient sqlite busy' });
+    const sessionWithCommitFailure = await store
+      .getState()
+      .connectLanImport('192.168.1.76', '123456');
+    expect(sessionWithCommitFailure).not.toBeNull();
     expect(store.getState().lanImport.phase).toBe('catalog');
+    expect(store.getState().lanImport.error).toBeNull();
+    expect((await backend.lanImportListRecentAddresses()).map((r) => r.address)).toEqual(
+      expectedUnchanged,
+    );
     await store.getState().disconnectLanImport();
+
+    // 6. Catalog succeeds and user IMMEDIATELY closes while the recent-address commit is still
+    //    in flight -> disconnect flushes commit before tearing down the session, so the new
+    //    address IS persisted at index 0 preserving existing entries' order.
+    const origCommit = backend.lanImportCommitRecentAddress.bind(backend);
+    let releaseCommit!: () => void;
+    let signalCommitStarted!: () => void;
+    const commitStarted = new Promise<void>((resolve) => {
+      signalCommitStarted = resolve;
+    });
+    commitSpy.mockImplementationOnce(async (sessionId, opId) => {
+      signalCommitStarted();
+      await new Promise<void>((resolve) => {
+        releaseCommit = resolve;
+      });
+      return origCommit(sessionId, opId);
+    });
+
+    const immediateCloseConnect = store.getState().connectLanImport('192.168.1.74', '123456');
+    await commitStarted;
+    // UI already transitioned to `catalog` before commit settles.
+    expect(store.getState().lanImport.phase).toBe('catalog');
+    // User immediately closes the dialog while commit is still in flight.
+    const immediateDisconnect = store.getState().disconnectLanImport();
+    releaseCommit();
+    await immediateDisconnect;
+    expect(await immediateCloseConnect).not.toBeNull();
     expect((await backend.lanImportListRecentAddresses()).map((r) => r.address)).toEqual([
       '192.168.1.74',
       ...expectedUnchanged,

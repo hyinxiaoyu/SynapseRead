@@ -526,9 +526,15 @@ impl ShareRuntime {
 
 struct ReceiverSession {
     client: PairedClient,
-    /// Deferred `(endpoint, display_address)` committed to recent history only
-    /// once the initial `lan_import_catalog` succeeds on an active session (`#243`).
+    /// Shared `operation_id` from `lan_import_connect`, used to validate and
+    /// idempotently commit `pending_recent_address` once the frontend has
+    /// received the initial catalog and transitioned into the catalog view (`#243`).
+    connect_operation_id: Option<String>,
+    initial_catalog_loaded: bool,
+    /// Deferred `(endpoint, display_address)` committed via
+    /// `lan_import_commit_recent_address` only after the UI confirms catalog entry (`#243`).
     pending_recent_address: Option<(String, String)>,
+    recent_address_committed: bool,
     catalog_books: Vec<RemoteCatalogBook>,
     plans: HashMap<String, ImportPlan>,
     executing_plans: HashSet<String>,
@@ -688,15 +694,22 @@ impl LanState {
     }
 
     pub fn cancel_operation(&self, operation_id: &str) -> bool {
-        let Ok(receiver) = self.receiver.lock() else {
+        let Ok(mut receiver) = self.receiver.lock() else {
             return false;
         };
+        let mut cancelled_any = false;
         if let Some(op) = receiver.operations.get(operation_id) {
             op.cancel.cancel();
-            true
-        } else {
-            false
+            cancelled_any = true;
         }
+        for session in receiver.sessions.values_mut() {
+            if session.connect_operation_id.as_deref() == Some(operation_id)
+                && session.pending_recent_address.take().is_some()
+            {
+                cancelled_any = true;
+            }
+        }
+        cancelled_any
     }
 
     /// Synchronously stops any active sharing listener/session, invalidates any
@@ -1413,10 +1426,11 @@ pub async fn lan_import_connect(
                 .await
                 .map_err(|err| IpcError::internal(err.to_string()))??;
 
-            // Generate a receiver-local Ed25519 keypair when the source advertises
-            // `sourceId` + `reconnectChallenge`; only the public key and a
-            // session-bound Proof-of-Possession signature cross the wire (#244).
-            let key_material = match (
+            // Generate a receiver-local Ed25519 keypair and bind its public key
+            // through RFC 9382 SPAKE2 when the source advertises `sourceId` +
+            // `reconnectChallenge`. Legacy peers without those fields use
+            // ephemeral-only pairing and persist no key (#244).
+            match (
                 hello.source_id.as_deref(),
                 hello.reconnect_challenge.as_deref(),
             ) {
@@ -1425,27 +1439,26 @@ pub async fn lan_import_connect(
                     let public_key_b64 = signing_key.public_key_b64();
                     let key_proof =
                         signing_key.sign_pair_proof(source_id, &client_device_id, challenge);
-                    Some((signing_key, public_key_b64, key_proof))
+                    let registration = ClientPairingRegistration {
+                        client_device_id: &client_device_id,
+                        client_public_key: &public_key_b64,
+                        key_proof: &key_proof,
+                    };
+                    let (paired, issued) = client
+                        .pair_authenticated(&code, source_id, challenge, registration, &cancel)
+                        .await?;
+                    (
+                        paired,
+                        Some((issued, client_device_id, signing_key.to_private_key_b64())),
+                        None,
+                        false,
+                    )
                 }
-                _ => None,
-            };
-            let registration = key_material.as_ref().map(|(_, public_key_b64, key_proof)| {
-                ClientPairingRegistration {
-                    client_device_id: &client_device_id,
-                    client_public_key: public_key_b64,
-                    key_proof,
+                _ => {
+                    let paired = client.pair(&code, &cancel).await?;
+                    (paired, None, None, false)
                 }
-            });
-            let (paired, issued) = client
-                .pair_with_device(&code, registration, &cancel)
-                .await?;
-            let saved_write = match (issued, key_material) {
-                (Some(issued), Some((signing_key, _, _))) => {
-                    Some((issued, client_device_id, signing_key.to_private_key_b64()))
-                }
-                _ => None,
-            };
-            (paired, saved_write, None, false)
+            }
         } else {
             let (Some(source_id), Some(challenge)) =
                 (hello.source_id.clone(), hello.reconnect_challenge.clone())
@@ -1502,7 +1515,10 @@ pub async fn lan_import_connect(
                 session_id.clone(),
                 ReceiverSession {
                     client: paired.clone(),
+                    connect_operation_id: Some(guard.key.clone()),
+                    initial_catalog_loaded: false,
                     pending_recent_address: Some((endpoint, display_address)),
+                    recent_address_committed: false,
                     catalog_books: Vec::new(),
                     plans: HashMap::new(),
                     executing_plans: HashSet::new(),
@@ -1553,9 +1569,12 @@ pub async fn lan_import_connect(
 }
 
 /// Fetches the remote source catalog and classifies every book against the
-/// local library using DB hash lookups + `stat` only (`F-19`). Commits any
-/// pending recent source address only once this catalog load succeeds and the
-/// session/operation remain active (`#243`).
+/// local library using DB hash lookups + `stat` only (`F-19`).
+///
+/// Recent source address history is intentionally NOT written here; the
+/// frontend explicitly commits it via [`lan_import_commit_recent_address`]
+/// once the catalog response has been received and the UI has entered the
+/// `catalog` phase without cancellation (`#243`).
 #[tauri::command]
 pub async fn lan_import_catalog(
     session_id: String,
@@ -1588,7 +1607,7 @@ pub async fn lan_import_catalog(
     )
     .await?;
 
-    let pending_recent = {
+    {
         let mut receiver = state.lan.lock_receiver()?;
         if receiver.closing || cancel.is_cancelled() || !receiver.is_operation_active(&guard) {
             return Err(LanError::Cancelled.into());
@@ -1598,48 +1617,86 @@ pub async fn lan_import_catalog(
             .get_mut(&session_id)
             .ok_or(LanError::AuthExpired)?;
         session.catalog_books = catalog.books;
-        session.pending_recent_address.clone()
-    };
-
-    if let Some((endpoint, display_address)) = pending_recent {
-        let db_arc = state.database_arc();
-        let lan_arc = Arc::clone(&state.lan);
-        let session_id_for_commit = session_id.clone();
-        let op_key = guard.key.clone();
-        let op_reg_id = guard.registration_id;
-        let cancel_for_commit = cancel.clone();
-        let committed = tauri::async_runtime::spawn_blocking(move || -> IpcResult<bool> {
-            let mut db = db_arc
-                .lock()
-                .map_err(|_| IpcError::internal("database lock poisoned"))?;
-            let still_active = {
-                let mut receiver = lan_arc.lock_receiver()?;
-                let active_op = receiver
-                    .operations
-                    .get(&op_key)
-                    .is_some_and(|op| op.registration_id == op_reg_id);
-                if receiver.closing || cancel_for_commit.is_cancelled() || !active_op {
-                    false
-                } else if let Some(session) = receiver.sessions.get_mut(&session_id_for_commit) {
-                    session.pending_recent_address.take().is_some()
-                } else {
-                    false
-                }
-            };
-            if !still_active {
-                return Ok(false);
-            }
-            let _ = db.record_lan_recent_source_address(&endpoint, &display_address)?;
-            Ok(true)
-        })
-        .await
-        .map_err(|err| IpcError::internal(err.to_string()))??;
-        if !committed {
-            return Err(LanError::Cancelled.into());
-        }
+        session.initial_catalog_loaded = true;
     }
 
     Ok(classified)
+}
+
+/// Idempotently commits the pending recent source address for `session_id`
+/// once the frontend has received the initial catalog and switched to the
+/// `catalog` view without cancellation (`#243`).
+///
+/// Validates both `session_id` and the original `operation_id` from
+/// `lan_import_connect`. Decoupled from `lan_import_catalog` so a transient
+/// history write failure never disconnects an established session.
+#[tauri::command]
+pub async fn lan_import_commit_recent_address(
+    session_id: String,
+    operation_id: String,
+    state: State<'_, AppState>,
+) -> IpcResult<bool> {
+    if operation_id.trim().is_empty() {
+        return Ok(false);
+    }
+
+    let pending = {
+        let mut receiver = state.lan.lock_receiver()?;
+        if receiver.closing {
+            return Ok(false);
+        }
+        let Some(session) = receiver.sessions.get_mut(&session_id) else {
+            return Ok(false);
+        };
+        if !session.initial_catalog_loaded
+            || session.connect_operation_id.as_deref() != Some(operation_id.as_str())
+        {
+            return Ok(false);
+        }
+        if session.recent_address_committed {
+            return Ok(true);
+        }
+        let Some(pending) = session.pending_recent_address.take() else {
+            return Ok(false);
+        };
+        pending
+    };
+
+    let db_arc = state.database_arc();
+    let (endpoint, display_address) = pending;
+    let endpoint_for_write = endpoint.clone();
+    let display_for_write = display_address.clone();
+    let write_result = tauri::async_runtime::spawn_blocking(move || -> IpcResult<()> {
+        let mut db = db_arc
+            .lock()
+            .map_err(|_| IpcError::internal("database lock poisoned"))?;
+        let _ = db.record_lan_recent_source_address(&endpoint_for_write, &display_for_write)?;
+        Ok(())
+    })
+    .await
+    .map_err(|err| IpcError::internal(err.to_string()))?;
+
+    match write_result {
+        Ok(()) => {
+            if let Ok(mut receiver) = state.lan.lock_receiver()
+                && let Some(session) = receiver.sessions.get_mut(&session_id)
+            {
+                session.recent_address_committed = true;
+            }
+            Ok(true)
+        }
+        Err(err) => {
+            if let Ok(mut receiver) = state.lan.lock_receiver()
+                && !receiver.closing
+                && let Some(session) = receiver.sessions.get_mut(&session_id)
+                && session.connect_operation_id.as_deref() == Some(operation_id.as_str())
+                && !session.recent_address_committed
+            {
+                session.pending_recent_address = Some((endpoint, display_address));
+            }
+            Err(err)
+        }
+    }
 }
 
 /// Runs Phase 1 (`plan_import`) for the selected catalog book IDs, streaming

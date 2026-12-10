@@ -86,6 +86,7 @@ macro_rules! build_invoke_handler {
             commands::lan::lan_import_has_saved_pairings,
             commands::lan::lan_import_connect,
             commands::lan::lan_import_catalog,
+            commands::lan::lan_import_commit_recent_address,
             commands::lan::lan_import_plan,
             commands::lan::lan_import_execute,
             commands::lan::lan_import_cancel,

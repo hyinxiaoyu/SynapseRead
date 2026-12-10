@@ -18,6 +18,7 @@ pub mod orchestrator;
 pub mod pairing;
 pub mod session;
 pub mod source;
+pub mod spake2;
 pub mod wire;
 
 pub use address::{
@@ -64,11 +65,15 @@ pub use pairing::{
 };
 pub use session::{
     AuthorizedContext, BearerToken, DEFAULT_MAX_FAILED_ATTEMPTS, DEFAULT_PER_IP_MAX_ATTEMPTS,
-    DEFAULT_PER_IP_WINDOW, PairOutcome, PairingCode, SessionConfig, SessionManager, SessionStatus,
-    SharePermissions, SnapshotBook, TransferGuard,
+    DEFAULT_PER_IP_WINDOW, PairOutcome, PairingCode, PakeStartOutcome, SessionConfig,
+    SessionManager, SessionStatus, SharePermissions, SnapshotBook, TransferGuard,
 };
 pub use source::SqliteSourceApiHandler;
+pub use spake2::{
+    Spake2ClientConfirmation, Spake2ClientState, Spake2PasswordScalar, Spake2ServerPending,
+};
 pub use wire::{
     BookmarksResponse, CatalogBook, CatalogResponse, HelloResponse, IssuedPairingWire, PairRequest,
-    PairResponse, PositionResponse, ReconnectRequest, WireBookmark,
+    PairResponse, PairStartRequest, PairStartResponse, PositionResponse, ReconnectRequest,
+    WireBookmark,
 };

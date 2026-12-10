@@ -26,7 +26,8 @@ use crate::error::{LanError, LanResult};
 use crate::http::{ErrorResponseBody, PROTOCOL_HEADER, PROTOCOL_VERSION, is_valid_sha256_hex};
 use crate::pairing::{ClientPairingRegistration, IssuedPairing, is_valid_opaque_id};
 use crate::session::SharePermissions;
-use crate::wire::{IssuedPairingWire, ReconnectRequest};
+use crate::spake2::Spake2ClientState;
+use crate::wire::{IssuedPairingWire, PairStartRequest, PairStartResponse, ReconnectRequest};
 
 /// Default TCP connect timeout for LAN receiver requests (ADR 0008: 5 s).
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -270,13 +271,18 @@ pub enum ParsedBookmark {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PairRequestWire<'a> {
-    code: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attempt_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     client_device_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     client_public_key: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     key_proof: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    confirm_a: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -685,29 +691,18 @@ impl LanClient {
         Ok(info)
     }
 
-    /// Pairs with the source via `POST /v1/pair` using the 6-digit pairing code,
-    /// returning a [`PairedClient`] that holds the opaque bearer token (`T-03`)
-    /// and reuses the existing HTTP/1.1 keep-alive connection pool.
+    /// Pairs with the source via legacy ephemeral-only `POST /v1/pair` using
+    /// the 6-digit pairing code (for older peers without `sourceId` /
+    /// `reconnectChallenge`). Registers no persistent device key.
     pub async fn pair(&self, code: &str, cancel: &CancelToken) -> LanResult<PairedClient> {
-        let (paired, _) = self.pair_with_device(code, None, cancel).await?;
-        Ok(paired)
-    }
-
-    /// Pairs with the source via `POST /v1/pair` using the 6-digit code and an
-    /// optional public-key [`ClientPairingRegistration`], returning both the
-    /// [`PairedClient`] and any non-secret [`IssuedPairing`] metadata (`#244`).
-    pub async fn pair_with_device(
-        &self,
-        code: &str,
-        registration: Option<ClientPairingRegistration<'_>>,
-        cancel: &CancelToken,
-    ) -> LanResult<(PairedClient, Option<IssuedPairing>)> {
         let mut cancel = cancel.clone();
         let payload = serde_json::to_vec(&PairRequestWire {
-            code,
-            client_device_id: registration.map(|r| r.client_device_id),
-            client_public_key: registration.map(|r| r.client_public_key),
-            key_proof: registration.map(|r| r.key_proof),
+            code: Some(code),
+            attempt_id: None,
+            client_device_id: None,
+            client_public_key: None,
+            key_proof: None,
+            confirm_a: None,
         })
         .map_err(|err| {
             LanError::ProtocolIncompatible(format!("failed to encode pair request: {err}"))
@@ -745,29 +740,159 @@ impl LanClient {
             LanError::ProtocolIncompatible(format!("invalid /v1/pair JSON payload: {err}"))
         })?;
         let token = ReceiverToken::from_wire(wire.token)?;
-        let issued_pairing = match wire.pairing {
-            Some(p) if is_valid_opaque_id(&p.source_id) && is_valid_opaque_id(&p.pairing_id) => {
-                Some(IssuedPairing {
-                    source_id: p.source_id,
-                    pairing_id: p.pairing_id,
-                })
-            }
-            Some(_) => {
-                return Err(LanError::ProtocolIncompatible(
-                    "source returned malformed pairing record".into(),
-                ));
-            }
-            None => None,
+
+        Ok(PairedClient {
+            pool: Arc::clone(&self.pool),
+            token,
+            idle_timeout_seconds: wire.idle_timeout_seconds,
+            permissions: wire.permissions,
+        })
+    }
+
+    /// Pairs with the source using RFC 9382 SPAKE2 (`POST /v1/pair/start` ->
+    /// `POST /v1/pair`) to cryptographically bind the receiver's Ed25519 public
+    /// key to the 6-digit pairing code with mutual key confirmation (`#244`).
+    ///
+    /// Never transmits the 6-digit code or any private key in plaintext. If
+    /// `serverConfirm` is missing or fails constant-time verification, the
+    /// session is aborted and no pairing metadata is returned.
+    pub async fn pair_authenticated(
+        &self,
+        code: &str,
+        source_id: &str,
+        challenge: &str,
+        registration: ClientPairingRegistration<'_>,
+        cancel: &CancelToken,
+    ) -> LanResult<(PairedClient, IssuedPairing)> {
+        let mut cancel = cancel.clone();
+        let (spake_state, client_share) =
+            Spake2ClientState::start(source_id, registration.client_device_id, code)?;
+
+        // Round 1: POST /v1/pair/start
+        let start_payload = serde_json::to_vec(&PairStartRequest {
+            client_device_id: registration.client_device_id.to_owned(),
+            client_share,
+        })
+        .map_err(|err| {
+            LanError::ProtocolIncompatible(format!("failed to encode pair/start request: {err}"))
+        })?;
+
+        let (start_resp, start_sender) = self
+            .pool
+            .send(
+                Method::POST,
+                "/v1/pair/start",
+                Bytes::from(start_payload),
+                None,
+                &mut cancel,
+                false,
+            )
+            .await?;
+
+        let start_status = start_resp.status();
+        let max_bytes = self.pool.config.max_control_response_bytes;
+        let (start_headers, start_body) = read_bounded_body(
+            start_resp,
+            max_bytes,
+            self.pool.config.inactivity_timeout,
+            &mut cancel,
+            false,
+        )
+        .await?;
+        self.pool.checkin(start_sender, &start_headers);
+
+        if start_status != StatusCode::OK {
+            return Err(map_http_error(start_status, &start_body, false, true));
+        }
+
+        let start_wire: PairStartResponse = serde_json::from_slice(&start_body).map_err(|err| {
+            LanError::ProtocolIncompatible(format!("invalid /v1/pair/start JSON payload: {err}"))
+        })?;
+        if !is_valid_opaque_id(&start_wire.attempt_id) {
+            return Err(LanError::ProtocolIncompatible(
+                "source returned malformed PAKE attemptId".into(),
+            ));
+        }
+
+        // Round 2: derive SPAKE2 confirmation tags bound to public key + keyProof, then POST /v1/pair.
+        let confirmation = spake_state.finish(
+            &start_wire.server_share,
+            challenge,
+            registration.client_public_key,
+            registration.key_proof,
+        )?;
+        let payload = serde_json::to_vec(&PairRequestWire {
+            code: None,
+            attempt_id: Some(&start_wire.attempt_id),
+            client_device_id: Some(registration.client_device_id),
+            client_public_key: Some(registration.client_public_key),
+            key_proof: Some(registration.key_proof),
+            confirm_a: Some(confirmation.confirm_a()),
+        })
+        .map_err(|err| {
+            LanError::ProtocolIncompatible(format!("failed to encode pair request: {err}"))
+        })?;
+
+        let (resp, sender) = self
+            .pool
+            .send(
+                Method::POST,
+                "/v1/pair",
+                Bytes::from(payload),
+                None,
+                &mut cancel,
+                false,
+            )
+            .await?;
+
+        let status = resp.status();
+        let (headers, body) = read_bounded_body(
+            resp,
+            max_bytes,
+            self.pool.config.inactivity_timeout,
+            &mut cancel,
+            false,
+        )
+        .await?;
+        self.pool.checkin(sender, &headers);
+
+        if status != StatusCode::OK {
+            return Err(map_http_error(status, &body, false, true));
+        }
+
+        let wire: PairResponseWire = serde_json::from_slice(&body).map_err(|err| {
+            LanError::ProtocolIncompatible(format!("invalid /v1/pair JSON payload: {err}"))
+        })?;
+        let token = ReceiverToken::from_wire(wire.token)?;
+        let paired = PairedClient {
+            pool: Arc::clone(&self.pool),
+            token,
+            idle_timeout_seconds: wire.idle_timeout_seconds,
+            permissions: wire.permissions,
         };
 
+        let Some(p) = wire.pairing else {
+            let _ = paired.session_end(&CancelToken::never()).await;
+            return Err(LanError::AuthInvalid);
+        };
+        if p.source_id != source_id
+            || !is_valid_opaque_id(&p.pairing_id)
+            || !p
+                .server_confirm
+                .as_deref()
+                .is_some_and(|tag| confirmation.verify_server_confirm(tag))
+        {
+            let _ = paired.session_end(&CancelToken::never()).await;
+            return Err(LanError::AuthInvalid);
+        }
+
         Ok((
-            PairedClient {
-                pool: Arc::clone(&self.pool),
-                token,
-                idle_timeout_seconds: wire.idle_timeout_seconds,
-                permissions: wire.permissions,
+            paired,
+            IssuedPairing {
+                source_id: p.source_id,
+                pairing_id: p.pairing_id,
+                server_confirm: p.server_confirm,
             },
-            issued_pairing,
         ))
     }
 

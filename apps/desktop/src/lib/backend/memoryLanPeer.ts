@@ -75,6 +75,7 @@ export interface MemoryLanPeerOptions {
       | 'lanShareStart'
       | 'lanImportConnect'
       | 'lanImportCatalog'
+      | 'lanImportCommitRecentAddress'
       | 'lanImportPlan'
       | 'lanImportExecute',
       IpcError
@@ -109,6 +110,7 @@ export type MemoryLanCommandName =
   | 'lanShareStart'
   | 'lanImportConnect'
   | 'lanImportCatalog'
+  | 'lanImportCommitRecentAddress'
   | 'lanImportPlan'
   | 'lanImportExecute';
 
@@ -339,7 +341,10 @@ interface InternalPlan {
 
 interface InternalReceiverSession {
   address: string;
+  connectOperationId: string;
+  initialCatalogLoaded: boolean;
   pendingRecentAddress: { endpoint: string; display: string } | null;
+  recentAddressCommitted: boolean;
   permissions: SharePermissions;
   catalog: ResolvedPeerBook[];
   plans: Map<string, InternalPlan>;
@@ -810,7 +815,10 @@ function createMemoryLanAdapterInner(
         const sessionId = crypto.randomUUID();
         sessions.set(sessionId, {
           address: parsed.endpoint,
+          connectOperationId: op.key,
+          initialCatalogLoaded: false,
           pendingRecentAddress: { endpoint: parsed.endpoint, display: parsed.display },
+          recentAddressCommitted: false,
           permissions: { ...peerPermissions },
           catalog: [],
           plans: new Map(),
@@ -872,17 +880,34 @@ function createMemoryLanAdapterInner(
           throw host.fail('lan_cancelled', 'LAN operation cancelled');
         }
         session.catalog = peerBooks;
-        if (session.pendingRecentAddress !== null) {
-          const pending = session.pendingRecentAddress;
-          session.pendingRecentAddress = null;
-          recordRecentAddress(pending.endpoint, pending.display);
-        }
+        session.initialCatalogLoaded = true;
         return results;
       } finally {
         if (activeOps.get(op.key) === op.state) {
           activeOps.delete(op.key);
         }
       }
+    },
+
+    async lanImportCommitRecentAddress(sessionId: string, operationId: string): Promise<boolean> {
+      const err = takeCommandError('lanImportCommitRecentAddress');
+      if (err) throw err;
+      if (operationId.trim().length === 0) return false;
+      const session = sessions.get(sessionId);
+      if (!session || !session.initialCatalogLoaded || session.connectOperationId !== operationId) {
+        return false;
+      }
+      if (session.recentAddressCommitted) {
+        return true;
+      }
+      if (session.pendingRecentAddress === null) {
+        return false;
+      }
+      const pending = session.pendingRecentAddress;
+      session.pendingRecentAddress = null;
+      recordRecentAddress(pending.endpoint, pending.display);
+      session.recentAddressCommitted = true;
+      return true;
     },
 
     async lanImportPlan(
@@ -1669,11 +1694,20 @@ function createMemoryLanAdapterInner(
 
     async lanImportCancel(operationId: string): Promise<boolean> {
       stats.cancelCount += 1;
+      let cancelled = false;
       const op = activeOps.get(operationId);
-      if (!op) return false;
-      op.cancelled = true;
-      op.resolveCancel();
-      return true;
+      if (op) {
+        op.cancelled = true;
+        op.resolveCancel();
+        cancelled = true;
+      }
+      for (const session of sessions.values()) {
+        if (session.connectOperationId === operationId && session.pendingRecentAddress !== null) {
+          session.pendingRecentAddress = null;
+          cancelled = true;
+        }
+      }
+      return cancelled;
     },
 
     async lanImportDisconnect(sessionId: string): Promise<void> {

@@ -842,9 +842,9 @@ function LanShareDialogBody({ onClose }: { onClose: () => void }) {
                         className="text-[11px] text-muted-foreground"
                       >
                         Applies only while you are actively sharing; never starts sharing
-                        automatically. Only enable for devices paired on a trusted network: initial
-                        pairing runs over unencrypted HTTP where an active network attacker could
-                        substitute a device key (private keys stay on the receiving device).
+                        automatically. Device keys are bound with your 6-digit pairing code and
+                        private keys stay on the receiving device, while book transfers use
+                        unencrypted HTTP—use only on networks you trust.
                       </p>
                     </div>
                   )}
@@ -913,10 +913,10 @@ function LanShareDialogBody({ onClose }: { onClose: () => void }) {
                 data-testid="lan-share-trusted-reconnect-risk-note"
                 className="text-[11px] text-muted-foreground"
               >
-                Code-free reconnect is opt-in and only applies while you are actively sharing. Only
-                enable for devices paired on a trusted network: initial pairing runs over
-                unencrypted HTTP where an active network attacker could substitute a device key
-                (private keys stay on the receiving device).
+                Code-free reconnect is opt-in and only applies while you are actively sharing.
+                Device keys are bound with your 6-digit pairing code and private keys stay on the
+                receiving device, while book transfers use unencrypted HTTP—use only on networks you
+                trust.
               </p>
             </div>
             <ul className="space-y-2">

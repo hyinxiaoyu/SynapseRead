@@ -192,12 +192,28 @@ impl fmt::Debug for ClientPairingRegistration<'_> {
     }
 }
 
-/// Non-secret pairing metadata returned on successful code-based pairing
-/// (`POST /v1/pair`). Contains zero private keys or secrets.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Non-secret pairing metadata returned on successful PAKE-authenticated
+/// pairing (`POST /v1/pair`). Contains zero private keys or reusable secrets.
+#[derive(Clone, PartialEq, Eq)]
 pub struct IssuedPairing {
     pub source_id: String,
     pub pairing_id: String,
+    /// RFC 9382 SPAKE2 server confirmation tag (`confirmB`) proving the source
+    /// also possesses the 6-digit pairing code and bound the same public key.
+    pub server_confirm: Option<String>,
+}
+
+impl fmt::Debug for IssuedPairing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IssuedPairing")
+            .field("source_id", &self.source_id)
+            .field("pairing_id", &self.pairing_id)
+            .field(
+                "server_confirm",
+                &self.server_confirm.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 /// Verified trusted-reconnect identity returned by [`TrustedPairingStore`].
@@ -405,6 +421,7 @@ impl TrustedPairingStore for SqliteTrustedPairingStore {
         Ok(IssuedPairing {
             source_id,
             pairing_id,
+            server_confirm: None,
         })
     }
 

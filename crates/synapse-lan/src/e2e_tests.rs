@@ -5261,56 +5261,174 @@ async fn trusted_device_reconnect_opt_in_restart_expiry_disable_forget_and_impos
     let private_key1_b64 = signing_key1.to_private_key_b64();
     let pair_proof1 = signing_key1.sign_pair_proof(&source_id, &receiver_device_id, &challenge1);
 
-    // Tampered Proof-of-Possession signature is rejected and does NOT register any device.
+    async fn raw_post(addr: SocketAddrV4, path: &str, body: String) -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("raw tcp connect");
+        let http_req = format!(
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nX-SynapseRead-Protocol: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream
+            .write_all(http_req.as_bytes())
+            .await
+            .expect("write raw request");
+        let mut raw_resp = Vec::new();
+        stream
+            .read_to_end(&mut raw_resp)
+            .await
+            .expect("read raw response");
+        String::from_utf8(raw_resp).expect("utf-8 HTTP response")
+    }
+
+    // 1. Unauthenticated downgrade attempt (plaintext `code` + `clientPublicKey` without SPAKE2)
+    //    MUST be rejected and persist zero trusted devices.
+    let downgrade_body = serde_json::to_string(&crate::wire::PairRequest {
+        code: Some(code1.clone()),
+        attempt_id: None,
+        client_device_id: Some(receiver_device_id.clone()),
+        client_public_key: Some(public_key1.clone()),
+        key_proof: Some(pair_proof1.clone()),
+        confirm_a: None,
+    })
+    .expect("serialize downgrade body");
+    let downgrade_resp = raw_post(addr1, "/v1/pair", downgrade_body).await;
+    assert!(
+        downgrade_resp.starts_with("HTTP/1.1 400 Bad Request"),
+        "unauthenticated code + publicKey must be rejected: {downgrade_resp}"
+    );
+    assert!(
+        source_db
+            .lock()
+            .expect("lock source db")
+            .list_lan_trusted_receivers(t0)
+            .expect("list")
+            .is_empty()
+    );
+
+    // 2. Active MITM public-key substitution during SPAKE2 MUST fail binding verification
+    //    and register ZERO trusted devices.
     let rogue_key = crate::pairing::DeviceSigningKey::generate().expect("rogue key");
-    let bad_pop = rogue_key.sign_pair_proof(&source_id, &receiver_device_id, &challenge1);
+    let rogue_pubkey = rogue_key.public_key_b64();
+    let rogue_pop = rogue_key.sign_pair_proof(&source_id, &receiver_device_id, &challenge1);
+    {
+        let (mitm_client_state, mitm_client_share) =
+            crate::spake2::Spake2ClientState::start(&source_id, &receiver_device_id, &code1)
+                .expect("start spake2");
+        let start_body = serde_json::to_string(&crate::wire::PairStartRequest {
+            client_device_id: receiver_device_id.clone(),
+            client_share: mitm_client_share,
+        })
+        .expect("serialize start");
+        let start_http = raw_post(addr1, "/v1/pair/start", start_body).await;
+        assert!(start_http.starts_with("HTTP/1.1 200 OK"));
+        let (_, start_json) = start_http.split_once("\r\n\r\n").expect("split start");
+        let start_resp: crate::wire::PairStartResponse =
+            serde_json::from_str(start_json).expect("parse start");
+        // Legitimate client computes confirmA bound to `public_key1` + `pair_proof1`.
+        let legit_conf = mitm_client_state
+            .finish(
+                &start_resp.server_share,
+                &challenge1,
+                &public_key1,
+                &pair_proof1,
+            )
+            .expect("finish spake2");
+        // MITM substitutes `rogue_pubkey` + `rogue_pop` while forwarding `confirmA`.
+        let tampered_pair_body = serde_json::to_string(&crate::wire::PairRequest {
+            code: None,
+            attempt_id: Some(start_resp.attempt_id),
+            client_device_id: Some(receiver_device_id.clone()),
+            client_public_key: Some(rogue_pubkey.clone()),
+            key_proof: Some(rogue_pop.clone()),
+            confirm_a: Some(legit_conf.confirm_a().to_owned()),
+        })
+        .expect("serialize tampered pair");
+        let tampered_http = raw_post(addr1, "/v1/pair", tampered_pair_body).await;
+        assert!(
+            tampered_http.starts_with("HTTP/1.1 401 Unauthorized"),
+            "MITM public-key substitution must fail PAKE binding: {tampered_http}"
+        );
+        assert!(
+            source_db
+                .lock()
+                .expect("lock source db")
+                .list_lan_trusted_receivers(t0)
+                .expect("list")
+                .is_empty()
+        );
+    }
+
+    // 3. Mismatched Ed25519 Proof-of-Possession signature even inside valid SPAKE2 is rejected.
     let err = client1
-        .pair_with_device(
+        .pair_authenticated(
             &code1,
-            Some(crate::pairing::ClientPairingRegistration {
+            &source_id,
+            &challenge1,
+            crate::pairing::ClientPairingRegistration {
                 client_device_id: &receiver_device_id,
                 client_public_key: &public_key1,
-                key_proof: &bad_pop,
-            }),
+                key_proof: &rogue_pop,
+            },
             &CancelToken::never(),
         )
         .await
         .expect_err("mismatched PoP signature must fail");
     assert_eq!(err.code(), "lan_auth_invalid");
 
-    // Execute raw plaintext HTTP `POST /v1/pair` directly over TCP to inspect EVERY byte
-    // crossing the wire during initial code-based pairing (`[P1]` regression).
+    // 4. Execute genuine RFC 9382 SPAKE2 pairing over raw TCP to inspect EVERY wire byte
+    //    (`POST /v1/pair/start` + `POST /v1/pair`, `[P1]` regression).
+    let (spake_state1, client_share1) =
+        crate::spake2::Spake2ClientState::start(&source_id, &receiver_device_id, &code1)
+            .expect("start spake2");
+    let raw_start_req_body = serde_json::to_string(&crate::wire::PairStartRequest {
+        client_device_id: receiver_device_id.clone(),
+        client_share: client_share1,
+    })
+    .expect("serialize pair/start request");
+    assert!(
+        !raw_start_req_body.contains(&code1) && !raw_start_req_body.contains(&private_key1_b64),
+        "plaintext /v1/pair/start must contain neither 6-digit code nor private key"
+    );
+    let raw_start_http_response = raw_post(addr1, "/v1/pair/start", raw_start_req_body).await;
+    assert!(
+        raw_start_http_response.starts_with("HTTP/1.1 200 OK"),
+        "expected 200 OK on /v1/pair/start, got: {raw_start_http_response}"
+    );
+    let (_, raw_start_resp_body) = raw_start_http_response
+        .split_once("\r\n\r\n")
+        .expect("HTTP headers/body separator");
+    assert!(
+        !raw_start_resp_body.contains("serverConfirm") && !raw_start_resp_body.contains(&code1),
+        "Round 1 /v1/pair/start response must emit zero key confirmation MAC"
+    );
+    let start_wire: crate::wire::PairStartResponse =
+        serde_json::from_str(raw_start_resp_body).expect("parse PairStartResponse");
+
+    let confirmation1 = spake_state1
+        .finish(
+            &start_wire.server_share,
+            &challenge1,
+            &public_key1,
+            &pair_proof1,
+        )
+        .expect("finish spake2");
+    let captured_confirm_a = confirmation1.confirm_a().to_owned();
     let raw_pair_req_body = serde_json::to_string(&crate::wire::PairRequest {
-        code: code1.clone(),
+        code: None,
+        attempt_id: Some(start_wire.attempt_id),
         client_device_id: Some(receiver_device_id.clone()),
         client_public_key: Some(public_key1.clone()),
         key_proof: Some(pair_proof1.clone()),
+        confirm_a: Some(captured_confirm_a.clone()),
     })
     .expect("serialize pair request");
     assert!(
-        !raw_pair_req_body.contains(&private_key1_b64),
-        "plaintext /v1/pair request must never contain the receiver private key"
+        !raw_pair_req_body.contains(&code1) && !raw_pair_req_body.contains(&private_key1_b64),
+        "PAKE /v1/pair request must never contain plaintext 6-digit code or receiver private key"
     );
-    let raw_pair_http_response = {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        let mut stream = tokio::net::TcpStream::connect(addr1)
-            .await
-            .expect("raw tcp connect");
-        let http_req = format!(
-            "POST /v1/pair HTTP/1.1\r\nHost: {addr1}\r\nX-SynapseRead-Protocol: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{raw_pair_req_body}",
-            raw_pair_req_body.len()
-        );
-        stream
-            .write_all(http_req.as_bytes())
-            .await
-            .expect("write raw pair request");
-        let mut raw_resp = Vec::new();
-        stream
-            .read_to_end(&mut raw_resp)
-            .await
-            .expect("read raw pair response");
-        String::from_utf8(raw_resp).expect("utf-8 HTTP response")
-    };
+    let raw_pair_http_response = raw_post(addr1, "/v1/pair", raw_pair_req_body).await;
     let (_, raw_pair_resp_body) = raw_pair_http_response
         .split_once("\r\n\r\n")
         .expect("HTTP headers/body separator");
@@ -5329,9 +5447,18 @@ async fn trusted_device_reconnect_opt_in_restart_expiry_disable_forget_and_impos
         .pairing
         .expect("source issues non-secret pairing metadata");
     assert_eq!(issued_wire.source_id, source_id);
+    let captured_server_confirm = issued_wire
+        .server_confirm
+        .clone()
+        .expect("source emits SPAKE2 serverConfirm");
+    assert!(
+        confirmation1.verify_server_confirm(&captured_server_confirm),
+        "client must verify mutual SPAKE2 serverConfirm"
+    );
     let issued = crate::pairing::IssuedPairing {
         source_id: issued_wire.source_id,
         pairing_id: issued_wire.pairing_id,
+        server_confirm: issued_wire.server_confirm,
     };
 
     // Save private key locally on receiver DB (never sent over HTTP).
@@ -5395,12 +5522,15 @@ async fn trusted_device_reconnect_opt_in_restart_expiry_disable_forget_and_impos
         assert_eq!(updated.retention_days, 14);
     }
 
-    // Passive eavesdropper who captured 100% of plaintext session 1 traffic (`pair_proof1`,
-    // `public_key1`, `code1`, `captured_session_token`) CANNOT authenticate in session 2!
+    // Passive eavesdropper who captured 100% of session 1 wire traffic (`pair_proof1`,
+    // `public_key1`, `code1`, `captured_confirm_a`, `captured_server_confirm`,
+    // `captured_session_token`) CANNOT authenticate in session 2!
     for captured_material in [
         pair_proof1.as_str(),
         public_key1.as_str(),
         code1.as_str(),
+        captured_confirm_a.as_str(),
+        captured_server_confirm.as_str(),
         captured_session_token.as_str(),
     ] {
         let err = client2
@@ -5606,18 +5736,19 @@ async fn trusted_device_reconnect_opt_in_restart_expiry_disable_forget_and_impos
     let pub5 = signing_key5.public_key_b64();
     let pop5 = signing_key5.sign_pair_proof(&source_id, &receiver_device_id, &challenge5);
     let (paired5, issued5) = client5
-        .pair_with_device(
+        .pair_authenticated(
             &code5,
-            Some(crate::pairing::ClientPairingRegistration {
+            &source_id,
+            &challenge5,
+            crate::pairing::ClientPairingRegistration {
                 client_device_id: &receiver_device_id,
                 client_public_key: &pub5,
                 key_proof: &pop5,
-            }),
+            },
             &CancelToken::never(),
         )
         .await
-        .expect("re-pair with code");
-    let issued5 = issued5.expect("new pairing issued");
+        .expect("re-pair with SPAKE2");
     {
         let mut db = reopened_source_db.lock().expect("lock source db");
         db.update_lan_trusted_receiver(&issued5.pairing_id, Some(true), Some(7), wall_clock.get())

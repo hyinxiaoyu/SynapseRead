@@ -16,6 +16,7 @@ test-loopback = []
 [dependencies]
 base64.workspace = true
 bytes = "1"
+curve25519-dalek = "5"
 ed25519-dalek = "3"
 getrandom = "0.4"
 http-body-util = "0.1"
@@ -29,6 +30,7 @@ socket2 = "0.6"
 synapse-core = { path = "../synapse-core" }
 thiserror.workspace = true
 tokio = { version = "1", features = ["net", "time", "rt", "sync", "io-util", "macros"] }
+zeroize = "1"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

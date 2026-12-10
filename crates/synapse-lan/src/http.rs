@@ -21,7 +21,10 @@ use crate::error::{LanError, LanResult};
 use crate::listener::ConnectionHandler;
 use crate::pairing::ClientPairingRegistration;
 use crate::session::{AuthorizedContext, SessionManager};
-use crate::wire::{HelloResponse, IssuedPairingWire, PairRequest, PairResponse, ReconnectRequest};
+use crate::wire::{
+    HelloResponse, IssuedPairingWire, PairRequest, PairResponse, PairStartRequest,
+    PairStartResponse, ReconnectRequest,
+};
 
 /// Wire protocol version served under `/v1` (ADR 0008).
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -315,6 +318,7 @@ async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
 #[derive(Debug, PartialEq, Eq)]
 enum Route {
     Hello,
+    PairStart,
     Pair,
     Reconnect,
     SessionEnd,
@@ -327,6 +331,7 @@ enum Route {
 fn match_route(path: &str) -> Option<Route> {
     match path {
         "/v1/hello" => Some(Route::Hello),
+        "/v1/pair/start" => Some(Route::PairStart),
         "/v1/pair" => Some(Route::Pair),
         "/v1/reconnect" => Some(Route::Reconnect),
         "/v1/session/end" => Some(Route::SessionEnd),
@@ -395,7 +400,7 @@ where
         | Route::BookFile(_)
         | Route::BookPosition(_)
         | Route::BookBookmarks(_) => Method::GET,
-        Route::Pair | Route::Reconnect | Route::SessionEnd => Method::POST,
+        Route::PairStart | Route::Pair | Route::Reconnect | Route::SessionEnd => Method::POST,
     };
 
     if req.method() != expected_method {
@@ -430,6 +435,32 @@ where
                 },
             )
         }
+        Route::PairStart => {
+            let body = match read_bounded_body(req, max_post_body_bytes, body_read_timeout).await {
+                Ok(bytes) => bytes,
+                Err(err) => return lan_error_response(&err),
+            };
+            let parsed: PairStartRequest = match serde_json::from_slice(&body) {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        "lan_auth_invalid",
+                        "invalid pairing start request body",
+                    );
+                }
+            };
+            match session.start_pake_pair(peer_ip, &parsed.client_device_id, &parsed.client_share) {
+                Ok(outcome) => json_response(
+                    StatusCode::OK,
+                    &PairStartResponse {
+                        attempt_id: outcome.attempt_id,
+                        server_share: outcome.server_share,
+                    },
+                ),
+                Err(err) => lan_error_response(&err),
+            }
+        }
         Route::Pair => {
             let body = match read_bounded_body(req, max_post_body_bytes, body_read_timeout).await {
                 Ok(bytes) => bytes,
@@ -445,28 +476,43 @@ where
                     );
                 }
             };
-            let registration = match (
+            let outcome = match (
+                parsed.code.as_deref(),
+                parsed.attempt_id.as_deref(),
                 parsed.client_device_id.as_deref(),
                 parsed.client_public_key.as_deref(),
                 parsed.key_proof.as_deref(),
+                parsed.confirm_a.as_deref(),
             ) {
-                (Some(client_device_id), Some(client_public_key), Some(key_proof)) => {
-                    Some(ClientPairingRegistration {
+                // Mode 1: PAKE-authenticated public-key registration (no plaintext code).
+                (
+                    None,
+                    Some(attempt_id),
+                    Some(client_device_id),
+                    Some(client_public_key),
+                    Some(key_proof),
+                    Some(confirm_a),
+                ) => session.complete_pake_pair(
+                    peer_ip,
+                    attempt_id,
+                    ClientPairingRegistration {
                         client_device_id,
                         client_public_key,
                         key_proof,
-                    })
-                }
-                (None, None, None) => None,
+                    },
+                    confirm_a,
+                ),
+                // Mode 2: Legacy ephemeral-only code pairing (cannot register persistent keys).
+                (Some(code), None, None, None, None, None) => session.pair(peer_ip, code),
                 _ => {
                     return error_response(
                         StatusCode::BAD_REQUEST,
                         "lan_auth_invalid",
-                        "incomplete device pairing registration fields",
+                        "invalid or unauthenticated device pairing registration fields",
                     );
                 }
             };
-            match session.pair_with_device(peer_ip, &parsed.code, registration) {
+            match outcome {
                 Ok(outcome) => json_response(
                     StatusCode::OK,
                     &PairResponse {
@@ -476,6 +522,7 @@ where
                         pairing: outcome.pairing.map(|p| IssuedPairingWire {
                             source_id: p.source_id,
                             pairing_id: p.pairing_id,
+                            server_confirm: p.server_confirm,
                         }),
                     },
                 ),
@@ -1453,10 +1500,12 @@ mod tests {
     #[test]
     fn t03_pair_http_dtos_redact_credentials_in_debug() {
         let req = PairRequest {
-            code: "842913".into(),
+            code: Some("842913".into()),
+            attempt_id: None,
             client_device_id: None,
             client_public_key: None,
             key_proof: None,
+            confirm_a: None,
         };
         let req_dbg = format!("{req:?}");
         assert!(

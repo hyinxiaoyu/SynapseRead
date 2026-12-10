@@ -241,6 +241,7 @@ export interface StudyBackend extends DocumentContentReader {
     sessionId: string,
     operationId?: string | null,
   ): Promise<CatalogBookClassification[]>;
+  lanImportCommitRecentAddress(sessionId: string, operationId: string): Promise<boolean>;
   lanImportPlan(
     input: LanImportPlanInput,
     onProgress: (progress: PlanProgress) => void,

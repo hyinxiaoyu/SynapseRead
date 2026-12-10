@@ -1896,6 +1896,7 @@ export function createStudySyncStore(backend: StudyBackend) {
     const cancelledLanImportOps = new Set<string>();
     let activeImportSessionId: string | null = null;
     let activeDisconnectPromise: Promise<void> | null = null;
+    let pendingRecentAddressCommit: Promise<boolean> | null = null;
     const textWindowSessionDocumentIds = new Map<string, string>();
 
     const isSourceChangedError = (error: unknown): boolean =>
@@ -5148,9 +5149,25 @@ export function createStudySyncStore(backend: StudyBackend) {
               error: null,
             },
           });
-          // Refresh history only once initial catalog load succeeds and the
-          // connection is still active (#243).
-          void get().loadLanImportHistory();
+          // Explicitly confirm recent source address commit ONLY after the UI
+          // has received the catalog and entered the `catalog` phase. Errors are
+          // non-fatal and decoupled so history writes never disconnect a live session (#243).
+          const commitPromise = backend
+            .lanImportCommitRecentAddress(session.sessionId, operationId)
+            .then((committed) => {
+              if (committed) {
+                void get().loadLanImportHistory();
+              }
+              return committed;
+            })
+            .catch(() => false);
+          pendingRecentAddressCommit = commitPromise;
+          void commitPromise.finally(() => {
+            if (pendingRecentAddressCommit === commitPromise) {
+              pendingRecentAddressCommit = null;
+            }
+          });
+          await commitPromise;
           return session;
         } catch (error) {
           if (lanImportEpoch !== epoch) {
@@ -5447,6 +5464,12 @@ export function createStudySyncStore(backend: StudyBackend) {
 
         activeDisconnectPromise = (async () => {
           try {
+            if (pendingRecentAddressCommit) {
+              // If the UI already entered `catalog` and immediately closed,
+              // flush the in-flight recent-address commit before tearing down
+              // the session so the confirmed address is not lost (#243).
+              await pendingRecentAddressCommit.catch(() => false);
+            }
             if (operationId) {
               await backend.lanImportCancel(operationId).catch(() => false);
             }

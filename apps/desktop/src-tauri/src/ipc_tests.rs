@@ -3273,6 +3273,29 @@ fn lan_recent_addresses_and_trusted_receivers_ipc_contract_and_secret_isolation(
         .unwrap_err();
     assert_eq!(catalog_err["code"], "lan_auth_expired");
 
+    // `lan_import_commit_recent_address` accepts `{ sessionId, operationId }` and returns `false`
+    // for unknown sessions or blank operation IDs without mutating history.
+    assert_eq!(
+        h.ok(
+            "lan_import_commit_recent_address",
+            json!({
+                "sessionId": "missing-session",
+                "operationId": "shared-connect-op"
+            }),
+        ),
+        false
+    );
+    assert_eq!(
+        h.ok(
+            "lan_import_commit_recent_address",
+            json!({
+                "sessionId": "missing-session",
+                "operationId": "   "
+            }),
+        ),
+        false
+    );
+
     // Forgetting deletes the pairing record.
     assert_eq!(
         h.ok(

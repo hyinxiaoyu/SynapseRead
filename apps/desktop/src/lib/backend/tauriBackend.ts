@@ -431,6 +431,8 @@ export function createTauriBackend(): StudyBackend {
         isCatalogBookClassification,
         'lan_import_catalog',
       ),
+    lanImportCommitRecentAddress: (sessionId, operationId) =>
+      invoke<boolean>('lan_import_commit_recent_address', { sessionId, operationId }),
     async lanImportPlan(input, onProgress) {
       const channel = new Channel<unknown>();
       channel.onmessage = (progress) => {

@@ -3223,6 +3223,7 @@ version = "1.0.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
+ "curve25519-dalek",
  "ed25519-dalek",
  "getrandom 0.4.3",
  "http-body-util",
@@ -3236,6 +3237,7 @@ dependencies = [
  "synapse-core",
  "thiserror 2.0.21",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
