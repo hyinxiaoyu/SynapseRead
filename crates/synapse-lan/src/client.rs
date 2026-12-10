@@ -24,7 +24,9 @@ use tokio::sync::watch;
 use crate::address::{AddressPolicy, parse_lan_address};
 use crate::error::{LanError, LanResult};
 use crate::http::{ErrorResponseBody, PROTOCOL_HEADER, PROTOCOL_VERSION, is_valid_sha256_hex};
-use crate::pairing::{ClientPairingRegistration, IssuedPairing, is_valid_opaque_id};
+use crate::pairing::{
+    ClientPairingRegistration, DeviceSigningKey, IssuedPairing, is_valid_opaque_id,
+};
 use crate::session::SharePermissions;
 use crate::spake2::Spake2ClientState;
 use crate::wire::{IssuedPairingWire, PairStartRequest, PairStartResponse, ReconnectRequest};
@@ -894,6 +896,45 @@ impl LanClient {
                 server_confirm: p.server_confirm,
             },
         ))
+    }
+
+    /// Pairs using RFC 9382 SPAKE2 after requiring `hello` to advertise both
+    /// `sourceId` and `reconnectChallenge`.
+    ///
+    /// Never falls back to plaintext `POST /v1/pair` when either capability
+    /// field is missing or malformed, preventing unauthenticated `/v1/hello`
+    /// downgrade attacks from exposing the 6-digit code in plaintext (`#244`).
+    pub async fn pair_authenticated_from_hello(
+        &self,
+        hello: &HelloInfo,
+        code: &str,
+        client_device_id: &str,
+        signing_key: &DeviceSigningKey,
+        cancel: &CancelToken,
+    ) -> LanResult<(PairedClient, IssuedPairing)> {
+        let (Some(source_id), Some(challenge)) = (
+            hello
+                .source_id
+                .as_deref()
+                .filter(|id| is_valid_opaque_id(id)),
+            hello
+                .reconnect_challenge
+                .as_deref()
+                .filter(|c| !c.trim().is_empty()),
+        ) else {
+            return Err(LanError::ProtocolIncompatible(
+                "source device does not support SPAKE2-authenticated pairing; update SynapseRead on the source device".into(),
+            ));
+        };
+        let public_key_b64 = signing_key.public_key_b64();
+        let key_proof = signing_key.sign_pair_proof(source_id, client_device_id, challenge);
+        let registration = ClientPairingRegistration {
+            client_device_id,
+            client_public_key: &public_key_b64,
+            key_proof: &key_proof,
+        };
+        self.pair_authenticated(code, source_id, challenge, registration, cancel)
+            .await
     }
 
     /// Reconnects without a pairing code via `POST /v1/reconnect` using an

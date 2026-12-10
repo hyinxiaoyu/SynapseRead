@@ -502,7 +502,8 @@ where
                     },
                     confirm_a,
                 ),
-                // Mode 2: Legacy ephemeral-only code pairing (cannot register persistent keys).
+                // Mode 2: Standalone ephemeral compatibility session (no TrustedPairingStore).
+                // PAKE-enabled sessions strictly reject plaintext code pairing inside `SessionManager::pair`.
                 (Some(code), None, None, None, None, None) => session.pair(peer_ip, code),
                 _ => {
                     return error_response(

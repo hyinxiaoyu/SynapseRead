@@ -17,15 +17,15 @@ use synapse_core::domain::{Document, ImportLimits, LanRecentSourceAddress, LanTr
 use synapse_lan::{
     AddressPolicy, BookCommitEvent, BookImportDecision, BookImportResult, BookSyncState,
     BookmarkExecutionSummary, BoundListener, CancelHandle, CancelToken, CatalogBookClassification,
-    ClientPairingRegistration, ComponentOutcome, DeviceSigningKey, HttpServerConfig,
-    ImportErrorInfo, ImportExecutionReport, ImportPlan, ImportPlanSummary, ImportProgress,
-    InterfaceProvider, LanClient, LanError, LanHttpHandler, LanInterface, LanListener,
-    LanListenerHandle, LanResult, ListenerConfig, ListenerEvent, ListenerStopReason,
-    OrchestratorConfig, PairedClient, PeerPolicy, PeerRejectReason, PlanProgress,
-    RemoteCatalogBook, SessionConfig, SessionManager, SessionStatus, SharePermissions,
-    SnapshotBook, SqliteSourceApiHandler, SqliteTrustedPairingStore, SystemInterfaceProvider,
-    SystemWallClock, TokioMonotonicClock, WallClock, bind_auto, classify_catalog, execute_import,
-    format_lan_address_preserving_port, list_candidate_interfaces,
+    ComponentOutcome, DeviceSigningKey, HttpServerConfig, ImportErrorInfo, ImportExecutionReport,
+    ImportPlan, ImportPlanSummary, ImportProgress, InterfaceProvider, LanClient, LanError,
+    LanHttpHandler, LanInterface, LanListener, LanListenerHandle, LanResult, ListenerConfig,
+    ListenerEvent, ListenerStopReason, OrchestratorConfig, PairedClient, PeerPolicy,
+    PeerRejectReason, PlanProgress, RemoteCatalogBook, SessionConfig, SessionManager,
+    SessionStatus, SharePermissions, SnapshotBook, SqliteSourceApiHandler,
+    SqliteTrustedPairingStore, SystemInterfaceProvider, SystemWallClock, TokioMonotonicClock,
+    WallClock, bind_auto, classify_catalog, execute_import, format_lan_address_preserving_port,
+    list_candidate_interfaces,
 };
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, Runtime, State};
@@ -1426,39 +1426,25 @@ pub async fn lan_import_connect(
                 .await
                 .map_err(|err| IpcError::internal(err.to_string()))??;
 
-            // Generate a receiver-local Ed25519 keypair and bind its public key
-            // through RFC 9382 SPAKE2 when the source advertises `sourceId` +
-            // `reconnectChallenge`. Legacy peers without those fields use
-            // ephemeral-only pairing and persist no key (#244).
-            match (
-                hello.source_id.as_deref(),
-                hello.reconnect_challenge.as_deref(),
-            ) {
-                (Some(source_id), Some(challenge)) => {
-                    let signing_key = DeviceSigningKey::generate()?;
-                    let public_key_b64 = signing_key.public_key_b64();
-                    let key_proof =
-                        signing_key.sign_pair_proof(source_id, &client_device_id, challenge);
-                    let registration = ClientPairingRegistration {
-                        client_device_id: &client_device_id,
-                        client_public_key: &public_key_b64,
-                        key_proof: &key_proof,
-                    };
-                    let (paired, issued) = client
-                        .pair_authenticated(&code, source_id, challenge, registration, &cancel)
-                        .await?;
-                    (
-                        paired,
-                        Some((issued, client_device_id, signing_key.to_private_key_b64())),
-                        None,
-                        false,
-                    )
-                }
-                _ => {
-                    let paired = client.pair(&code, &cancel).await?;
-                    (paired, None, None, false)
-                }
-            }
+            // Always require RFC 9382 SPAKE2-authenticated pairing; never fall
+            // back to plaintext `POST /v1/pair` when `/v1/hello` omits
+            // `sourceId` or `reconnectChallenge` (#244).
+            let signing_key = DeviceSigningKey::generate()?;
+            let (paired, issued) = client
+                .pair_authenticated_from_hello(
+                    &hello,
+                    &code,
+                    &client_device_id,
+                    &signing_key,
+                    &cancel,
+                )
+                .await?;
+            (
+                paired,
+                Some((issued, client_device_id, signing_key.to_private_key_b64())),
+                None,
+                false,
+            )
         } else {
             let (Some(source_id), Some(challenge)) =
                 (hello.source_id.clone(), hello.reconnect_challenge.clone())

@@ -5794,3 +5794,272 @@ async fn trusted_device_reconnect_opt_in_restart_expiry_disable_forget_and_impos
     handle6.stop();
     handle6.wait_stopped().await;
 }
+
+#[tokio::test]
+async fn receiver_never_downgrades_to_plaintext_code_when_hello_lacks_pake_capabilities_244() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    // Unauthenticated `/v1/hello` responses missing either `sourceId`,
+    // `reconnectChallenge`, or both must cause the receiver to fail with
+    // `lan_protocol_incompatible` without EVER transmitting a plaintext code.
+    let cases = [
+        (
+            "missing_source_id",
+            r#"{"protocol":1,"minProtocol":1,"app":"synapseread","reconnectChallenge":"nonce-only"}"#,
+        ),
+        (
+            "missing_reconnect_challenge",
+            r#"{"protocol":1,"minProtocol":1,"app":"synapseread","sourceId":"src-only-1"}"#,
+        ),
+        (
+            "missing_both_capabilities",
+            r#"{"protocol":1,"minProtocol":1,"app":"synapseread"}"#,
+        ),
+    ];
+
+    let secret_code = "482910";
+    let signing_key = crate::pairing::DeviceSigningKey::generate().expect("generate key");
+
+    for (label, hello_body) in cases {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock hello server");
+        let addr = match listener.local_addr().expect("local addr") {
+            std::net::SocketAddr::V4(v4) => v4,
+            std::net::SocketAddr::V6(_) => panic!("expected ipv4"),
+        };
+
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let received_code = Arc::new(AtomicBool::new(false));
+        let count_for_task = Arc::clone(&request_count);
+        let code_for_task = Arc::clone(&received_code);
+        let body_owned = hello_body.to_owned();
+
+        let server_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                count_for_task.fetch_add(1, Ordering::SeqCst);
+                let text = String::from_utf8_lossy(&buf[..n]);
+                if text.contains(secret_code) {
+                    code_for_task.store(true, Ordering::SeqCst);
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body_owned}",
+                    body_owned.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client =
+            LanClient::from_addr_for_tests(addr, LanClientConfig::default()).expect("client");
+        let hello = client
+            .hello(&CancelToken::never())
+            .await
+            .expect("hello succeeds");
+        let err = client
+            .pair_authenticated_from_hello(
+                &hello,
+                secret_code,
+                "recv-downgrade-test",
+                &signing_key,
+                &CancelToken::never(),
+            )
+            .await
+            .expect_err("missing PAKE capability must refuse plaintext downgrade");
+
+        assert_eq!(
+            err.code(),
+            "lan_protocol_incompatible",
+            "case {label} must return lan_protocol_incompatible"
+        );
+        assert_eq!(
+            request_count.load(Ordering::SeqCst),
+            1,
+            "case {label} must send ONLY GET /v1/hello and zero follow-up pairing requests"
+        );
+        assert!(
+            !received_code.load(Ordering::SeqCst),
+            "case {label} must never transmit the 6-digit code in plaintext"
+        );
+
+        server_task.abort();
+    }
+}
+
+#[tokio::test]
+async fn pake_session_rejects_plaintext_code_and_compat_session_cannot_register_persistent_key_244()
+{
+    let temp = TempDir::new("pake-isolation");
+    let source_db_path = temp.path().join("source-isolation.db");
+    let book_path = temp.path().join("book.txt");
+    std::fs::write(&book_path, b"Isolation book content.\n").expect("write book");
+
+    let snapshot_books = {
+        let db = Database::open(&source_db_path).expect("open source db");
+        let doc = db.register_document(&book_path).expect("register");
+        vec![SnapshotBook {
+            document_id: doc.id,
+            snapshot_file_hash: doc.file_hash,
+        }]
+    };
+    let t0 = 1_770_000_000_000i64;
+    let wall_clock = Arc::new(ManualWallClock::new(t0));
+    let source_db = Arc::new(Mutex::new(
+        Database::open(&source_db_path).expect("open source db"),
+    ));
+
+    // Part A: PAKE-enabled session (with TrustedPairingStore) MUST reject plaintext
+    // `{"code": "..."}` pairing on `POST /v1/pair` so the same code cannot be downgraded.
+    let (pake_addr, pake_code, _pake_session, mut pake_handle) = start_trusted_share_server(
+        Arc::clone(&source_db),
+        Arc::clone(&wall_clock),
+        snapshot_books.clone(),
+    )
+    .await;
+    let pake_client =
+        LanClient::from_addr_for_tests(pake_addr, LanClientConfig::default()).expect("pake client");
+    let err = pake_client
+        .pair(&pake_code, &CancelToken::never())
+        .await
+        .expect_err("PAKE-enabled session must reject plaintext code pairing");
+    assert_eq!(err.code(), "lan_auth_invalid");
+
+    // Genuine SPAKE2 pairing on the same session still succeeds cleanly afterward.
+    let hello = pake_client
+        .hello(&CancelToken::never())
+        .await
+        .expect("hello");
+    let signing_key = crate::pairing::DeviceSigningKey::generate().expect("key");
+    let (paired_pake, _issued) = pake_client
+        .pair_authenticated_from_hello(
+            &hello,
+            &pake_code,
+            "recv-isolation-1",
+            &signing_key,
+            &CancelToken::never(),
+        )
+        .await
+        .expect("SPAKE2 pairing succeeds");
+    paired_pake
+        .session_end(&CancelToken::never())
+        .await
+        .expect("end pake session");
+    pake_handle.wait_stopped().await;
+
+    let count_before_compat = source_db
+        .lock()
+        .expect("lock db")
+        .list_lan_trusted_receivers(t0)
+        .expect("list")
+        .len();
+    assert_eq!(count_before_compat, 1);
+
+    // Part B: Standalone ephemeral compatibility session (no TrustedPairingStore, independent
+    // code) advertises no PAKE capability fields, rejects SPAKE2/reconnect, allows ephemeral
+    // code pairing only (`pairing: None`), and NEVER writes to `lan_trusted_receivers`.
+    let clock = Arc::new(TokioMonotonicClock);
+    let (compat_session, compat_code) = SessionManager::new(
+        SessionConfig::default(),
+        clock.clone(),
+        SharePermissions {
+            positions: true,
+            bookmarks: true,
+        },
+        snapshot_books,
+    )
+    .expect("create compat session");
+    let compat_session = Arc::new(compat_session);
+    let api = Arc::new(SqliteSourceApiHandler::new(Arc::clone(&source_db)));
+    let bound = bind_auto_for_tests(
+        Ipv4Addr::LOCALHOST,
+        0..=0,
+        AddressPolicy::loopback_for_tests(),
+    )
+    .expect("bind compat");
+    let compat_addr = bound.local_addr;
+    let handler = Arc::new(LanHttpHandler::new(
+        compat_addr,
+        Arc::clone(&compat_session),
+        api,
+        HttpServerConfig::default(),
+    ));
+    let mut compat_handle = LanListener::start(
+        bound,
+        PeerPolicy::loopback_for_tests(),
+        Arc::new(LoopbackInterfaceProvider),
+        clock,
+        ListenerConfig::default(),
+        handler,
+    );
+    compat_session.attach_listener(compat_handle.control());
+
+    let compat_client =
+        LanClient::from_addr_for_tests(compat_addr, LanClientConfig::default()).expect("client");
+    let compat_hello = compat_client
+        .hello(&CancelToken::never())
+        .await
+        .expect("compat hello");
+    assert!(compat_hello.source_id.is_none());
+    assert!(compat_hello.reconnect_challenge.is_none());
+
+    // Modern SPAKE2 receiver refuses to downgrade against the ephemeral compat session.
+    let compat_downgrade_err = compat_client
+        .pair_authenticated_from_hello(
+            &compat_hello,
+            compat_code.expose(),
+            "recv-isolation-2",
+            &signing_key,
+            &CancelToken::never(),
+        )
+        .await
+        .expect_err("modern receiver refuses compat session without SPAKE2");
+    assert_eq!(compat_downgrade_err.code(), "lan_protocol_incompatible");
+
+    // Direct SPAKE2 / reconnect attempts against compat session are rejected.
+    let dummy_key = crate::pairing::DeviceSigningKey::generate().expect("dummy key");
+    let dummy_pub = dummy_key.public_key_b64();
+    let dummy_pop = dummy_key.sign_pair_proof("src-fake", "recv-isolation-2", "fake-challenge");
+    let pake_on_compat_err = compat_client
+        .pair_authenticated(
+            compat_code.expose(),
+            "src-fake",
+            "fake-challenge",
+            crate::pairing::ClientPairingRegistration {
+                client_device_id: "recv-isolation-2",
+                client_public_key: &dummy_pub,
+                key_proof: &dummy_pop,
+            },
+            &CancelToken::never(),
+        )
+        .await
+        .expect_err("compat session must reject SPAKE2 key registration");
+    assert_eq!(pake_on_compat_err.code(), "lan_auth_invalid");
+
+    // Ephemeral-only code pairing succeeds with zero persistent rows added.
+    let paired_compat = compat_client
+        .pair(compat_code.expose(), &CancelToken::never())
+        .await
+        .expect("ephemeral compat pairing succeeds");
+    paired_compat
+        .session_end(&CancelToken::never())
+        .await
+        .expect("end compat session");
+    compat_handle.wait_stopped().await;
+
+    let count_after_compat = source_db
+        .lock()
+        .expect("lock db")
+        .list_lan_trusted_receivers(t0)
+        .expect("list")
+        .len();
+    assert_eq!(
+        count_after_compat, count_before_compat,
+        "ephemeral compatibility session must never write persistent pairing records"
+    );
+}

@@ -458,9 +458,16 @@ impl SessionManager {
     }
 
     /// Attempts legacy ephemeral-only pairing using a 6-digit code
-    /// (`POST /v1/pair` without PAKE). Never registers a persistent trusted
-    /// device public key.
+    /// (`POST /v1/pair` without PAKE).
+    ///
+    /// Strictly restricted to standalone ephemeral compatibility sessions
+    /// created without a [`TrustedPairingStore`]. Sessions that support
+    /// SPAKE2 persistent device registration reject plaintext code pairing so
+    /// the same pairing code can never be downgraded to plaintext (`#244`).
     pub fn pair(&self, peer_ip: Ipv4Addr, candidate_code: &str) -> LanResult<PairOutcome> {
+        if self.pairing_store.is_some() {
+            return Err(LanError::AuthInvalid);
+        }
         let now = self.clock.now();
         let mut inner = self.lock_inner();
         self.expire_if_needed(&mut inner, now);

@@ -52,10 +52,11 @@ const SPAKE2_N_BYTES: [u8; POINT_BYTES] = [
 ];
 
 /// Password scalar `w` derived from `(source_id, 6-digit pairing code)`.
-/// Zeroized on drop with redacting `Debug` implementation (`S-13`).
+/// Stores `w_be_bytes` in fixed-length 32-byte big-endian form per RFC 9382
+/// Section 3.3. Zeroized on drop with redacting `Debug` implementation (`S-13`).
 pub struct Spake2PasswordScalar {
     scalar: Scalar,
-    w_bytes: [u8; 32],
+    w_be_bytes: [u8; 32],
 }
 
 impl Spake2PasswordScalar {
@@ -74,15 +75,18 @@ impl Spake2PasswordScalar {
         let mut wide: [u8; 64] = hasher.finalize().into();
         let scalar = Scalar::from_bytes_mod_order_wide(&wide);
         wide.zeroize();
-        let w_bytes = scalar.to_bytes();
-        Ok(Self { scalar, w_bytes })
+        // RFC 9382 Section 3.3 encodes `w` as a fixed-length big-endian integer
+        // of ceil(log2(p)/8) = 32 bytes; `Scalar::to_bytes()` is little-endian.
+        let mut w_be_bytes = scalar.to_bytes();
+        w_be_bytes.reverse();
+        Ok(Self { scalar, w_be_bytes })
     }
 }
 
 impl Drop for Spake2PasswordScalar {
     fn drop(&mut self) {
         self.scalar.zeroize();
-        self.w_bytes.zeroize();
+        self.w_be_bytes.zeroize();
     }
 }
 
@@ -143,11 +147,20 @@ impl Spake2ClientState {
     /// Executes SPAKE2 Round 1 (Party A / receiver): computes `pA = x*G + w*M`
     /// and returns `(state, base64url(pA))`.
     pub fn start(source_id: &str, client_device_id: &str, code: &str) -> LanResult<(Self, String)> {
+        let ephemeral_x = generate_nonzero_scalar()?;
+        Self::start_with_scalar(source_id, client_device_id, code, ephemeral_x)
+    }
+
+    fn start_with_scalar(
+        source_id: &str,
+        client_device_id: &str,
+        code: &str,
+        ephemeral_x: Scalar,
+    ) -> LanResult<(Self, String)> {
         if !is_valid_opaque_id(source_id) || !is_valid_opaque_id(client_device_id) {
             return Err(LanError::AuthInvalid);
         }
         let password = Spake2PasswordScalar::derive(source_id, code)?;
-        let ephemeral_x = generate_nonzero_scalar()?;
         let m_point = spake2_m_point()?;
         let p_a_point = ED25519_BASEPOINT_POINT * ephemeral_x + m_point * password.scalar;
         let p_a_bytes = p_a_point.compress().to_bytes();
@@ -189,7 +202,7 @@ impl Spake2ClientState {
             &self.p_a_bytes,
             &p_b_bytes,
             &k_bytes,
-            &self.password.w_bytes,
+            &self.password.w_be_bytes,
         );
         k_bytes.zeroize();
 
@@ -248,13 +261,36 @@ impl Spake2ServerPending {
         password: &Spake2PasswordScalar,
         client_share_b64: &str,
     ) -> LanResult<(Self, String)> {
+        let ephemeral_y = generate_nonzero_scalar()?;
+        Self::start_with_scalar(
+            source_id,
+            client_device_id,
+            password,
+            client_share_b64,
+            ephemeral_y,
+        )
+    }
+
+    fn start_with_scalar(
+        source_id: &str,
+        client_device_id: &str,
+        password: &Spake2PasswordScalar,
+        client_share_b64: &str,
+        mut ephemeral_y: Scalar,
+    ) -> LanResult<(Self, String)> {
         if !is_valid_opaque_id(source_id) || !is_valid_opaque_id(client_device_id) {
+            ephemeral_y.zeroize();
             return Err(LanError::AuthInvalid);
         }
-        let (p_a_point, p_a_bytes) = decode_spake2_point(client_share_b64)?;
+        let (p_a_point, p_a_bytes) = match decode_spake2_point(client_share_b64) {
+            Ok(decoded) => decoded,
+            Err(err) => {
+                ephemeral_y.zeroize();
+                return Err(err);
+            }
+        };
         let m_point = spake2_m_point()?;
         let n_point = spake2_n_point()?;
-        let mut ephemeral_y = generate_nonzero_scalar()?;
 
         let p_b_point = ED25519_BASEPOINT_POINT * ephemeral_y + n_point * password.scalar;
         let p_b_bytes = p_b_point.compress().to_bytes();
@@ -272,7 +308,7 @@ impl Spake2ServerPending {
             &p_a_bytes,
             &p_b_bytes,
             &k_bytes,
-            &password.w_bytes,
+            &password.w_be_bytes,
         );
         k_bytes.zeroize();
 
@@ -402,14 +438,15 @@ fn derive_ka(tt: &[u8]) -> [u8; 16] {
     ka
 }
 
-/// RFC 9382 Section 4: `KcA || KcB = HKDF-SHA256(salt=nil, IKM=Ka, info="ConfirmationKeys" || AAD, L=64)`
+/// RFC 9382 Section 4: `KcA || KcB = HKDF-SHA256(salt=nil, IKM=Ka, info="ConfirmationKeys" || AAD, L=32)`
+/// split into two 16-byte confirmation keys (`|KcA| = |KcB| = HashLen / 2 = 16`),
 /// with `AAD` binding `(challenge, client_public_key, key_proof)` to the PAKE exchange.
 fn derive_confirmation_keys(
     ka: &[u8; 16],
     challenge: &str,
     client_public_key: &str,
     key_proof: &str,
-) -> ([u8; 32], [u8; 32]) {
+) -> ([u8; 16], [u8; 16]) {
     let mut info = Vec::with_capacity(
         CONFIRMATION_KEYS_LABEL.len()
             + PAIR_AAD_DOMAIN_SEPARATOR.len()
@@ -429,10 +466,15 @@ fn derive_confirmation_keys(
         info.extend_from_slice(field);
     }
     let mut prk = hkdf_sha256_extract(&[], ka);
-    let keys = hkdf_sha256_expand_64(&prk, &info);
+    let mut okm = hkdf_sha256_expand_32(&prk, &info);
+    let mut kc_a = [0u8; 16];
+    let mut kc_b = [0u8; 16];
+    kc_a.copy_from_slice(&okm[..16]);
+    kc_b.copy_from_slice(&okm[16..32]);
+    okm.zeroize();
     prk.zeroize();
     info.zeroize();
-    keys
+    (kc_a, kc_b)
 }
 
 /// RFC 2104 HMAC-SHA256.
@@ -480,21 +522,26 @@ fn hkdf_sha256_extract(salt: &[u8], ikm: &[u8]) -> [u8; 32] {
     hmac_sha256(effective_salt, ikm)
 }
 
-/// RFC 5869 HKDF-Expand with SHA-256 producing 64 bytes (`T(1) || T(2)`).
-fn hkdf_sha256_expand_64(prk: &[u8; 32], info: &[u8]) -> ([u8; 32], [u8; 32]) {
+/// RFC 5869 HKDF-Expand with SHA-256 producing 32 bytes (`T(1)`).
+fn hkdf_sha256_expand_32(prk: &[u8; 32], info: &[u8]) -> [u8; 32] {
     let mut t1_input = Vec::with_capacity(info.len() + 1);
     t1_input.extend_from_slice(info);
     t1_input.push(1);
     let t1 = hmac_sha256(prk, &t1_input);
     t1_input.zeroize();
+    t1
+}
 
+/// RFC 5869 HKDF-Expand with SHA-256 producing 64 bytes (`T(1) || T(2)`).
+#[cfg(test)]
+fn hkdf_sha256_expand_64(prk: &[u8; 32], info: &[u8]) -> ([u8; 32], [u8; 32]) {
+    let t1 = hkdf_sha256_expand_32(prk, info);
     let mut t2_input = Vec::with_capacity(32 + info.len() + 1);
     t2_input.extend_from_slice(&t1);
     t2_input.extend_from_slice(info);
     t2_input.push(2);
     let t2 = hmac_sha256(prk, &t2_input);
     t2_input.zeroize();
-
     (t1, t2)
 }
 
@@ -572,6 +619,86 @@ mod tests {
             hex_encode(&okm42),
             "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
         );
+    }
+
+    #[test]
+    fn rfc9382_edwards25519_independent_known_answer_vector() {
+        // Independently generated with pure integer edwards25519 + Python hashlib/hmac
+        // per RFC 9382 Section 3.3 (big-endian fixed-length 32-byte `w`) and Section 4
+        // (`HKDF-SHA256` L=32 split into 16-byte `KcA` and 16-byte `KcB`).
+        let source_id = "src-kat-0001";
+        let client_id = "recv-kat-0002";
+        let code = "482910";
+        let challenge = "kat-session-challenge-0003";
+        let client_pubkey = "kat-ed25519-public-key-b64";
+        let key_proof = "kat-ed25519-key-proof-b64";
+
+        let pw = Spake2PasswordScalar::derive(source_id, code).unwrap();
+        assert_eq!(
+            hex_encode(&pw.w_be_bytes),
+            "022b8a9796fb04b19fd9f357be196b97b1f1433dbe2abb03e38de2b78abe9913"
+        );
+
+        let x_bytes: [u8; 32] = std::array::from_fn(|i| (i + 1) as u8);
+        let y_bytes: [u8; 32] = std::array::from_fn(|i| (i + 33) as u8);
+        let x = Scalar::from_bytes_mod_order(x_bytes);
+        let y = Scalar::from_bytes_mod_order(y_bytes);
+
+        let (client_state, client_share) =
+            Spake2ClientState::start_with_scalar(source_id, client_id, code, x).unwrap();
+        assert_eq!(
+            hex_encode(&URL_SAFE_NO_PAD.decode(&client_share).unwrap()),
+            "8a612eb88aa0b55eeeca28bbafbcf17391e7e52340a90993dddc1f18c8e52ed5"
+        );
+
+        let (server_pending, server_share) =
+            Spake2ServerPending::start_with_scalar(source_id, client_id, &pw, &client_share, y)
+                .unwrap();
+        assert_eq!(
+            hex_encode(&URL_SAFE_NO_PAD.decode(&server_share).unwrap()),
+            "dc8e33a0e2ee7e34c8d0f09663db8ac01bb7783f3ab19d8c46d4f1d07b5b0ca2"
+        );
+
+        // Verify transcript hash (`SHA-256(TT)`), `Ka`, and confirmation keys (`KcA`, `KcB`).
+        let tt_digest: [u8; 32] = Sha256::digest(&server_pending.tt).into();
+        assert_eq!(
+            hex_encode(&tt_digest),
+            "0c6224ef2fe11ac2e59879fec42b4d1e355c8f0ed7594c8a4dfaf427a3dcd7d5"
+        );
+        assert_eq!(
+            hex_encode(&server_pending.ka),
+            "355c8f0ed7594c8a4dfaf427a3dcd7d5"
+        );
+        let (kc_a, kc_b) =
+            derive_confirmation_keys(&server_pending.ka, challenge, client_pubkey, key_proof);
+        assert_eq!(hex_encode(&kc_a), "f1a6ddb1c7cda454c1da981bbf41d57d");
+        assert_eq!(hex_encode(&kc_b), "15e608acc02041a0f7f5a952e2af32c6");
+
+        // Verify bidirectional confirmation tags (`confirmA` and `confirmB`).
+        let client_conf = client_state
+            .finish(&server_share, challenge, client_pubkey, key_proof)
+            .unwrap();
+        assert_eq!(
+            client_conf.confirm_a(),
+            "2eIori2Jbt-Vf2mSxTOG0NZ-IUsMUni2SRdWbBYEfAg"
+        );
+        assert_eq!(
+            hex_encode(&URL_SAFE_NO_PAD.decode(client_conf.confirm_a()).unwrap()),
+            "d9e228ae2d896edf957f6992c53386d0d67e214b0c5278b64917566c16047c08"
+        );
+
+        let server_confirm = server_pending
+            .verify_client_and_confirm(challenge, client_pubkey, key_proof, client_conf.confirm_a())
+            .expect("KAT confirmA must verify");
+        assert_eq!(
+            server_confirm,
+            "i_NH8PWgtEDFvaJxjKEEnPf3ChmBVL0iJWVBGs1ydOU"
+        );
+        assert_eq!(
+            hex_encode(&URL_SAFE_NO_PAD.decode(&server_confirm).unwrap()),
+            "8bf347f0f5a0b440c5bda2718ca1049cf7f70a198154bd222565411acd7274e5"
+        );
+        assert!(client_conf.verify_server_confirm(&server_confirm));
     }
 
     #[test]
