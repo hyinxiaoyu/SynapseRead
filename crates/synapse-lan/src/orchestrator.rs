@@ -2386,9 +2386,34 @@ where
     let mut target_doc_was_hidden =
         !restored_to_recent && target_doc.hidden_from_recent_at.is_some();
 
-    // ---- Step 2: Position (`Database::replace_cursor_if_for_hash`) --------
+    // ---- Step 2: Position (`Database::replace_cursor_if_for_target`) ------
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum MetadataTargetAbort {
+        Relinked,
+        MissingFile,
+        DocumentDeleted,
+    }
+    impl MetadataTargetAbort {
+        fn block_reason(self) -> String {
+            match self {
+                Self::Relinked => {
+                    "local document was relinked to a different file; return to the catalog to refresh"
+                        .into()
+                }
+                Self::MissingFile => {
+                    "local file is missing on disk; return to the catalog to restore the file"
+                        .into()
+                }
+                Self::DocumentDeleted => {
+                    "local book was removed; return to the catalog to re-import it".into()
+                }
+            }
+        }
+    }
+
     let mut position_replaced = false;
-    let mut target_relinked = false;
+    let mut target_abort: Option<MetadataTargetAbort> = None;
+    let mut final_document_id = Some(target_doc.id.clone());
     let position_outcome = if !decision.import_position {
         ComponentOutcome::Skipped { reason: None }
     } else if let Some(next_cursor) = planned.remote_cursor.clone() {
@@ -2453,7 +2478,7 @@ where
                 }
             }
             Ok(Err(LanError::Core(CoreError::LanHashMismatch(_)))) => {
-                target_relinked = true;
+                target_abort = Some(MetadataTargetAbort::Relinked);
                 planned.summary.state = BookSyncState::LocalFileChanged;
                 planned.summary.eligible = false;
                 ComponentOutcome::Failed {
@@ -2461,6 +2486,30 @@ where
                         "lan_local_file_changed",
                         "local document was relinked to a different file before position update",
                     ),
+                }
+            }
+            Ok(Err(LanError::Core(CoreError::NotFound {
+                entity: "document_file",
+                ..
+            }))) => {
+                target_abort = Some(MetadataTargetAbort::MissingFile);
+                planned.summary.state = BookSyncState::MissingFile;
+                planned.summary.needs_file_download = true;
+                ComponentOutcome::Blocked {
+                    reason: MetadataTargetAbort::MissingFile.block_reason(),
+                }
+            }
+            Ok(Err(LanError::Core(CoreError::NotFound {
+                entity: "document", ..
+            }))) => {
+                target_abort = Some(MetadataTargetAbort::DocumentDeleted);
+                planned.summary.state = BookSyncState::New;
+                planned.summary.local_document_id = None;
+                planned.summary.needs_file_download = true;
+                planned.summary.local_hidden_from_recent = false;
+                final_document_id = None;
+                ComponentOutcome::Blocked {
+                    reason: MetadataTargetAbort::DocumentDeleted.block_reason(),
                 }
             }
             Ok(Err(err)) | Err(err) => ComponentOutcome::Failed {
@@ -2478,15 +2527,15 @@ where
         }
     };
 
-    // ---- Step 3: Bookmarks (`Database::import_bookmarks_for_hash`) --------
+    // ---- Step 3: Bookmarks (`Database::import_bookmarks_for_target`) ------
     let mut inserted_bookmarks = Vec::new();
     let mut bookmark_counts = BookmarkExecutionSummary::default();
 
     let bookmarks_outcome = if !decision.import_bookmarks {
         ComponentOutcome::Skipped { reason: None }
-    } else if target_relinked {
+    } else if let Some(abort) = target_abort {
         ComponentOutcome::Blocked {
-            reason: "local document was relinked to a different file".into(),
+            reason: abort.block_reason(),
         }
     } else {
         match select_planned_bookmarks(planned, decision.selected_bookmark_indices.as_deref()) {
@@ -2542,7 +2591,7 @@ where
                         ComponentOutcome::Applied
                     }
                     Ok(Err(LanError::Core(CoreError::LanHashMismatch(_)))) => {
-                        target_relinked = true;
+                        target_abort = Some(MetadataTargetAbort::Relinked);
                         planned.summary.state = BookSyncState::LocalFileChanged;
                         planned.summary.eligible = false;
                         ComponentOutcome::Failed {
@@ -2550,6 +2599,30 @@ where
                                 "lan_local_file_changed",
                                 "local document was relinked to a different file before bookmark import",
                             ),
+                        }
+                    }
+                    Ok(Err(LanError::Core(CoreError::NotFound {
+                        entity: "document_file",
+                        ..
+                    }))) => {
+                        target_abort = Some(MetadataTargetAbort::MissingFile);
+                        planned.summary.state = BookSyncState::MissingFile;
+                        planned.summary.needs_file_download = true;
+                        ComponentOutcome::Blocked {
+                            reason: MetadataTargetAbort::MissingFile.block_reason(),
+                        }
+                    }
+                    Ok(Err(LanError::Core(CoreError::NotFound {
+                        entity: "document", ..
+                    }))) => {
+                        target_abort = Some(MetadataTargetAbort::DocumentDeleted);
+                        planned.summary.state = BookSyncState::New;
+                        planned.summary.local_document_id = None;
+                        planned.summary.needs_file_download = true;
+                        planned.summary.local_hidden_from_recent = false;
+                        final_document_id = None;
+                        ComponentOutcome::Blocked {
+                            reason: MetadataTargetAbort::DocumentDeleted.block_reason(),
                         }
                     }
                     Ok(Err(err)) | Err(err) => ComponentOutcome::Failed {
@@ -2561,14 +2634,11 @@ where
     };
 
     // ---- Step 3.5: Explicit restore to Recent for hidden AlreadyPresent (#225)
-    let mut final_document_id = Some(target_doc.id.clone());
     let restore_to_recent_outcome = if !decision.restore_to_recent {
         None
-    } else if target_relinked {
+    } else if let Some(abort) = target_abort {
         Some(ComponentOutcome::Blocked {
-            reason:
-                "local document was relinked to a different file; return to the catalog to refresh"
-                    .into(),
+            reason: abort.block_reason(),
         })
     } else if restored_to_recent {
         Some(ComponentOutcome::Applied)

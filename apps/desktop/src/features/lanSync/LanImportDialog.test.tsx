@@ -1774,4 +1774,121 @@ describe('LanImportDialog', () => {
       expect.objectContaining({ bookId: bookBHash, restoreToRecent: true }),
     ]);
   });
+
+  it('blocks combined Use source position + Restore to Recent when annotated copy is deleted before write (#225)', async () => {
+    const payload = new TextEncoder().encode('Line one\nLine two annotated book\n');
+    const remoteAnchor = {
+      format: 'txt' as const,
+      startByteOffset: 0,
+      endByteOffset: 8,
+      lineIndex: 0,
+    };
+    const localAnchor = {
+      format: 'txt' as const,
+      startByteOffset: 0,
+      endByteOffset: 4,
+      lineIndex: 0,
+    };
+    const baseBackend = createMemoryBackend({
+      library: {},
+      lanPeer: {
+        books: [
+          {
+            title: 'Annotated Hidden Book',
+            format: 'txt',
+            extension: 'txt',
+            bytes: payload,
+            position: { anchor: remoteAnchor, progress: 0.75 },
+          },
+        ],
+      },
+    });
+
+    // Seed the managed book locally (file only, local progress 0.25), annotate it, and hide it.
+    const seedStore = bindTestStore(baseBackend, []);
+    await seedStore.getState().initialize();
+    await seedStore.getState().connectLanImport('192.168.1.42', '123456');
+    const bookHash = seedStore.getState().lanImport.catalog[0]!.bookId;
+    const initialPlan = await seedStore.getState().planLanImport([bookHash]);
+    await seedStore
+      .getState()
+      .executeLanImport(
+        initialPlan!.defaultDecisions.map((d) => ({ ...d, importPosition: false })),
+      );
+    await seedStore.getState().disconnectLanImport();
+
+    const doc = seedStore.getState().documents.find((d) => d.fileHash === bookHash)!;
+    const notebookId = seedStore.getState().notebook!.id;
+    await baseBackend.updateDocumentCursor(doc.id, localAnchor, 0.25);
+    await baseBackend.createExcerpt({
+      documentId: doc.id,
+      notebookId,
+      anchor: localAnchor,
+      excerptText: 'Line',
+      excerptImagePng: null,
+      color: '#fde047',
+      parentNodeId: null,
+      posX: 0,
+      posY: 0,
+    });
+    await seedStore.getState().hideRecentDocument(doc.id);
+
+    // Delete the annotated managed copy right before lanImportExecute commits metadata writes.
+    const backend = {
+      ...baseBackend,
+      lanImportExecute: async (
+        input: Parameters<typeof baseBackend.lanImportExecute>[0],
+        onProgress: Parameters<typeof baseBackend.lanImportExecute>[1],
+      ) => {
+        await baseBackend.deleteManagedDocumentCopy(doc.id);
+        return baseBackend.lanImportExecute(input, onProgress);
+      },
+    };
+
+    const store = bindTestStore(backend, []);
+    await store.getState().initialize();
+
+    render(<LanImportDialog open onClose={() => undefined} />);
+
+    fireEvent.change(screen.getByTestId('lan-import-address-input'), {
+      target: { value: '192.168.1.42' },
+    });
+    fireEvent.change(screen.getByTestId('lan-import-code-input'), {
+      target: { value: '123456' },
+    });
+    fireEvent.click(screen.getByTestId('lan-import-connect-submit'));
+
+    fireEvent.click(await screen.findByTestId(`lan-import-catalog-checkbox-${bookHash}`));
+    fireEvent.click(screen.getByTestId('lan-import-review'));
+
+    // Enable Use source position alongside Restore to Recent (which is pre-checked).
+    const posCheckbox = (await screen.findByTestId(
+      `lan-import-position-checkbox-${bookHash}`,
+    )) as HTMLInputElement;
+    if (!posCheckbox.checked) {
+      fireEvent.click(posCheckbox);
+    }
+    const restoreCheckbox = screen.getByTestId(
+      `lan-import-restore-recent-checkbox-${bookHash}`,
+    ) as HTMLInputElement;
+    expect(restoreCheckbox.checked).toBe(true);
+
+    fireEvent.click(screen.getByTestId('lan-import-start-execute'));
+
+    expect(await screen.findByTestId('lan-import-results-banner')).toHaveTextContent(
+      '0 succeeded, 1 not completed.',
+    );
+    expect(screen.getByTestId(`lan-import-restore-outcome-badge-${bookHash}`)).toHaveTextContent(
+      'Recent: Blocked',
+    );
+    expect(screen.queryByTestId(`lan-import-continue-${bookHash}`)).not.toBeInTheDocument();
+    const row = screen.getByTestId('lan-import-result-row');
+    expect(row).toHaveAttribute('data-book-status', 'attention');
+    expect(row).toHaveTextContent('local file is missing on disk');
+
+    // Local document remains hidden and retains its original 0.25 reading progress.
+    const latestDoc = (await baseBackend.listDocuments()).find((d) => d.id === doc.id)!;
+    expect(latestDoc.hiddenFromRecentAt).toBeTruthy();
+    expect(latestDoc.lastProgress).toBe(0.25);
+  });
 });

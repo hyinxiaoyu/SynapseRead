@@ -4762,3 +4762,356 @@ async fn e2e_restore_only_races_and_retryable_failure_225() {
         None
     );
 }
+
+#[tokio::test]
+async fn e2e_metadata_writes_block_and_keep_hidden_when_copy_deleted_before_write_225() {
+    use synapse_core::domain::{AnnotationStyle, CreateAnnotationInput};
+
+    let source = PeerNode::new("source-metadata-races-225");
+    let receiver = PeerNode::new("receiver-metadata-races-225");
+
+    let remote_anchor = AnchorLocation::Txt {
+        start_byte_offset: 0,
+        end_byte_offset: 8,
+        line_index: 0,
+    };
+    let remote_bm_anchor = AnchorLocation::Txt {
+        start_byte_offset: 10,
+        end_byte_offset: 18,
+        line_index: 1,
+    };
+    let local_anchor = AnchorLocation::Txt {
+        start_byte_offset: 0,
+        end_byte_offset: 4,
+        line_index: 0,
+    };
+
+    let write_and_seed = |name: &str, bytes: &[u8]| -> Document {
+        let p = source.files_dir.join(name);
+        std::fs::write(&p, bytes).expect("write source");
+        let doc = source.register(&p);
+        let mut guard = source.db.lock().expect("lock");
+        guard
+            .update_document_cursor(&doc.id, &remote_anchor, Some(0.8))
+            .expect("set remote cursor");
+        guard
+            .create_bookmark(&CreateBookmarkInput {
+                document_id: doc.id.clone(),
+                anchor: remote_bm_anchor.clone(),
+                label: Some("Remote chapter".to_owned()),
+                expected_file_hash: None,
+            })
+            .expect("set remote bookmark");
+        doc
+    };
+
+    let src_pos_only = write_and_seed("pos-only.txt", b"Line one\nLine two pos only\n");
+    let src_bm_only = write_and_seed("bm-only.txt", b"Line one\nLine two bm only\n");
+    let src_pos_restore = write_and_seed("pos-restore.txt", b"Line one\nLine two pos restore\n");
+    let src_bm_restore = write_and_seed("bm-restore.txt", b"Line one\nLine two bm restore\n");
+    let src_all = write_and_seed("all-three.txt", b"Line one\nLine two all three\n");
+
+    let all_src = [
+        &src_pos_only,
+        &src_bm_only,
+        &src_pos_restore,
+        &src_bm_restore,
+        &src_all,
+    ];
+    let server = RunningSource::start(
+        Arc::clone(&source.db),
+        SharePermissions {
+            positions: true,
+            bookmarks: true,
+        },
+        all_src
+            .iter()
+            .map(|doc| SnapshotBook {
+                document_id: doc.id.clone(),
+                snapshot_file_hash: doc.file_hash.clone(),
+            })
+            .collect(),
+        None,
+    );
+    let client =
+        LanClient::from_addr_for_tests(server.addr, LanClientConfig::default()).expect("client");
+    let paired = client
+        .pair(&server.code, &CancelToken::never())
+        .await
+        .expect("pair");
+    let catalog = paired
+        .catalog(&CancelToken::never())
+        .await
+        .expect("catalog");
+    let book_ids: Vec<String> = all_src.iter().map(|d| d.file_hash.clone()).collect();
+
+    // Initial import of files only (keeping local progress at 0.2 and 0 bookmarks), then
+    // annotate and hide every book on the receiver so deleting each local copy preserves the row.
+    let mut initial_plan = plan_import(
+        &paired,
+        &receiver.db,
+        &catalog.books,
+        &OrchestratorConfig::default(),
+        &CancelToken::never(),
+        |_| {},
+    )
+    .await
+    .expect("initial plan");
+    let initial_decisions: Vec<BookImportDecision> = book_ids
+        .iter()
+        .map(|book_id| BookImportDecision {
+            book_id: book_id.clone(),
+            import_file: true,
+            restore_to_recent: false,
+            import_position: false,
+            import_bookmarks: false,
+            selected_bookmark_indices: None,
+            override_position_conflict: false,
+        })
+        .collect();
+    execute_import(
+        &paired,
+        &receiver.db,
+        &receiver.library,
+        &mut initial_plan,
+        &initial_decisions,
+        &OrchestratorConfig::default(),
+        &CancelToken::never(),
+        |_| {},
+        |_| {},
+    )
+    .await;
+
+    let mut rx_ids_by_hash = std::collections::HashMap::new();
+    {
+        let mut rx = receiver.db.lock().expect("lock");
+        let nb = rx.create_notebook("Notes").expect("nb");
+        for hash in &book_ids {
+            let doc = rx
+                .list_documents()
+                .expect("list")
+                .into_iter()
+                .find(|d| d.file_hash == *hash)
+                .expect("imported doc");
+            rx.update_document_cursor(&doc.id, &local_anchor, Some(0.2))
+                .expect("set local cursor");
+            rx.create_annotation(&CreateAnnotationInput {
+                document_id: doc.id.clone(),
+                notebook_id: nb.id.clone(),
+                anchor: local_anchor.clone(),
+                excerpt_text: Some("keep".to_owned()),
+                excerpt_image_png: None,
+                note: None,
+                color: "#fde047".to_owned(),
+                style: AnnotationStyle::Highlight,
+                location_label: None,
+                expected_file_hash: None,
+            })
+            .expect("annotate");
+            rx.hide_document_from_recent(&doc.id).expect("hide");
+            rx_ids_by_hash.insert(hash.clone(), doc.id);
+        }
+    }
+
+    // Re-plan while all 5 hidden annotated books are still healthy on disk.
+    let mut plan = plan_import(
+        &paired,
+        &receiver.db,
+        &catalog.books,
+        &OrchestratorConfig::default(),
+        &CancelToken::never(),
+        |_| {},
+    )
+    .await
+    .expect("second plan");
+    for book in &plan.summary().books {
+        assert_eq!(book.state, BookSyncState::AlreadyPresent);
+        assert!(book.local_hidden_from_recent);
+    }
+
+    let decisions = vec![
+        BookImportDecision {
+            book_id: src_pos_only.file_hash.clone(),
+            import_file: false,
+            restore_to_recent: false,
+            import_position: true,
+            import_bookmarks: false,
+            selected_bookmark_indices: None,
+            override_position_conflict: false,
+        },
+        BookImportDecision {
+            book_id: src_bm_only.file_hash.clone(),
+            import_file: false,
+            restore_to_recent: false,
+            import_position: false,
+            import_bookmarks: true,
+            selected_bookmark_indices: None,
+            override_position_conflict: false,
+        },
+        BookImportDecision {
+            book_id: src_pos_restore.file_hash.clone(),
+            import_file: false,
+            restore_to_recent: true,
+            import_position: true,
+            import_bookmarks: false,
+            selected_bookmark_indices: None,
+            override_position_conflict: false,
+        },
+        BookImportDecision {
+            book_id: src_bm_restore.file_hash.clone(),
+            import_file: false,
+            restore_to_recent: true,
+            import_position: false,
+            import_bookmarks: true,
+            selected_bookmark_indices: None,
+            override_position_conflict: false,
+        },
+        BookImportDecision {
+            book_id: src_all.file_hash.clone(),
+            import_file: false,
+            restore_to_recent: true,
+            import_position: true,
+            import_bookmarks: true,
+            selected_bookmark_indices: None,
+            override_position_conflict: false,
+        },
+    ];
+
+    // Delete each annotated book's local copy AFTER file verification and BEFORE metadata writes.
+    let rx_db_for_hook = Arc::clone(&receiver.db);
+    let hooks = ExecuteTestHooks {
+        before_metadata_writes: Some(Arc::new(move |_hash, doc_id| {
+            let mut rx = rx_db_for_hook.lock().expect("lock");
+            let deleted = rx
+                .delete_managed_document_copy(doc_id)
+                .expect("delete annotated copy before metadata writes");
+            assert!(deleted.file_deleted);
+            assert!(!deleted.document_deleted);
+        })),
+        ..ExecuteTestHooks::default()
+    };
+
+    let bytes_before = server.file_bytes_sent.load(Ordering::SeqCst);
+    let report = execute_import_with_test_hooks(
+        &paired,
+        &receiver.db,
+        &receiver.library,
+        &mut plan,
+        &decisions,
+        &OrchestratorConfig::default(),
+        &CancelToken::never(),
+        &DefaultStageFactory,
+        &hooks,
+        |_| {},
+        |_| {},
+    )
+    .await;
+
+    assert_eq!(
+        server.file_bytes_sent.load(Ordering::SeqCst),
+        bytes_before,
+        "blocked metadata writes must transfer 0 file bytes"
+    );
+
+    let res_for = |hash: &str| {
+        report
+            .books
+            .iter()
+            .find(|b| b.book_id == hash)
+            .expect("book result")
+    };
+
+    // Every single combination must report MissingFile, keep the book hidden,
+    // leave progress/bookmarks untouched, and mark selected components Blocked.
+    let expected_cases = [
+        (&src_pos_only.file_hash, true, false, false),
+        (&src_bm_only.file_hash, false, true, false),
+        (&src_pos_restore.file_hash, true, false, true),
+        (&src_bm_restore.file_hash, false, true, true),
+        (&src_all.file_hash, true, true, true),
+    ];
+
+    for (hash, want_pos, want_bm, want_restore) in expected_cases {
+        let res = res_for(hash);
+        assert_eq!(
+            res.state,
+            BookSyncState::MissingFile,
+            "book {hash} must report MissingFile"
+        );
+        assert!(
+            !res.restored_to_recent,
+            "book {hash} must NOT be marked restored_to_recent"
+        );
+        if want_pos {
+            assert!(
+                matches!(res.position, ComponentOutcome::Blocked { .. }),
+                "book {hash} position must be Blocked, got {:?}",
+                res.position
+            );
+        } else {
+            assert!(matches!(res.position, ComponentOutcome::Skipped { .. }));
+        }
+        if want_bm {
+            assert!(
+                matches!(res.bookmarks, ComponentOutcome::Blocked { .. }),
+                "book {hash} bookmarks must be Blocked, got {:?}",
+                res.bookmarks
+            );
+        } else {
+            assert!(matches!(res.bookmarks, ComponentOutcome::Skipped { .. }));
+        }
+        if want_restore {
+            assert!(
+                matches!(
+                    res.restore_to_recent,
+                    Some(ComponentOutcome::Blocked { .. })
+                ),
+                "book {hash} restore_to_recent must be Blocked, got {:?}",
+                res.restore_to_recent
+            );
+        } else {
+            assert_eq!(res.restore_to_recent, None);
+        }
+
+        // Database row stayed hidden, cursor stayed at 0.2, and zero bookmarks were written.
+        let doc_id = &rx_ids_by_hash[hash];
+        let rx = receiver.db.lock().expect("lock");
+        let doc = rx.get_document(doc_id).expect("annotated doc preserved");
+        assert!(
+            doc.hidden_from_recent_at.is_some(),
+            "book {hash} must remain hidden from Recent when local file is missing"
+        );
+        assert_eq!(
+            doc.last_progress,
+            Some(0.2),
+            "book {hash} progress must not be overwritten when local file is missing"
+        );
+        assert_eq!(doc.last_cursor_anchor, Some(local_anchor.clone()));
+        let bms: Vec<_> = rx
+            .list_bookmarks()
+            .expect("list bookmarks")
+            .into_iter()
+            .filter(|b| b.document_id == *doc_id)
+            .collect();
+        assert!(
+            bms.is_empty(),
+            "book {hash} must not import bookmarks when local file is missing"
+        );
+    }
+
+    // Re-planning guides the user to restore the missing files via LAN sync.
+    let refreshed_plan = plan_import(
+        &paired,
+        &receiver.db,
+        &catalog.books,
+        &OrchestratorConfig::default(),
+        &CancelToken::never(),
+        |_| {},
+    )
+    .await
+    .expect("refreshed plan");
+    for book in &refreshed_plan.summary().books {
+        assert_eq!(book.state, BookSyncState::MissingFile);
+        assert!(book.needs_file_download);
+    }
+}

@@ -56,6 +56,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0019_card_origin.sql"),
     include_str!("../migrations/0020_edge_undo_snapshots.sql"),
     include_str!("../migrations/0021_anchor_source_file_hash.sql"),
+    include_str!("../migrations/0022_managed_deletion_commits.sql"),
 ];
 
 const CARD_TITLE_MAX_CHARS: usize = 80;
@@ -193,7 +194,22 @@ impl Database {
             .query_map([], |row| row.get::<_, String>(0))?
             .map(|res| res.map(PathBuf::from))
             .collect::<Result<_, _>>()?;
-        let _ = library.reconcile(&referenced_paths)?;
+        let mut commit_stmt = self
+            .conn
+            .prepare("SELECT token FROM managed_deletion_commits")?;
+        let committed_tokens: HashSet<String> = commit_stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<_, _>>()?;
+        let (_report, retained_tokens) =
+            library.reconcile_with_commits(&referenced_paths, &committed_tokens)?;
+        for token in committed_tokens {
+            if !retained_tokens.contains(&token) {
+                let _ = self.conn.execute(
+                    "DELETE FROM managed_deletion_commits WHERE token = ?1",
+                    [token],
+                );
+            }
+        }
         Ok(())
     }
 
@@ -323,28 +339,14 @@ impl Database {
     ) -> CoreResult<(Document, bool)> {
         let _publish_lease = self.acquire_publish_shared_lock()?;
         let tx = self.conn.transaction()?;
-        let (file_hash, file_path, hidden_at): (String, String, Option<String>) = tx
-            .query_row(
-                "SELECT file_hash, file_path, hidden_from_recent_at FROM documents WHERE id = ?1",
-                [document_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?
-            .ok_or_else(|| not_found("document", document_id))?;
-        if file_hash != expected_file_hash {
-            return Err(CoreError::LanHashMismatch(
-                "target document file hash changed before restoring visibility".into(),
-            ));
-        }
-        if file_path != expected_file_path {
-            return Err(CoreError::LanHashMismatch(
-                "target document file path changed before restoring visibility".into(),
-            ));
-        }
-        if !is_existing_regular_file(Path::new(&file_path)) {
-            return Err(not_found("document_file", document_id));
-        }
-        let was_hidden = hidden_at.is_some();
+        let verified = verify_lan_target_in_tx(
+            &tx,
+            document_id,
+            expected_file_hash,
+            expected_file_path,
+            "restoring visibility",
+        )?;
+        let was_hidden = verified.hidden_from_recent_at.is_some();
         if was_hidden {
             tx.execute(
                 "UPDATE documents SET hidden_from_recent_at = NULL WHERE id = ?1",
@@ -377,9 +379,10 @@ impl Database {
         &mut self,
         document_id: &str,
     ) -> CoreResult<DeleteManagedCopyResult> {
-        self.delete_managed_document_copy_with_hook(document_id, || Ok(()))
+        self.delete_managed_document_copy_with_hooks(document_id, || Ok(()), || {})
     }
 
+    #[cfg(test)]
     fn delete_managed_document_copy_with_hook<F>(
         &mut self,
         document_id: &str,
@@ -387,6 +390,19 @@ impl Database {
     ) -> CoreResult<DeleteManagedCopyResult>
     where
         F: FnOnce() -> CoreResult<()>,
+    {
+        self.delete_managed_document_copy_with_hooks(document_id, before_commit, || {})
+    }
+
+    fn delete_managed_document_copy_with_hooks<F, G>(
+        &mut self,
+        document_id: &str,
+        before_commit: F,
+        after_commit_before_purge: G,
+    ) -> CoreResult<DeleteManagedCopyResult>
+    where
+        F: FnOnce() -> CoreResult<()>,
+        G: FnOnce(),
     {
         let Some(library) = self.library.clone() else {
             return Err(CoreError::InvalidGraph(
@@ -451,16 +467,30 @@ impl Database {
             (false, Some(updated))
         };
 
-        // Move the managed file to same-volume `sync-staging/` BEFORE committing
-        // SQLite: if moving fails (e.g. read-only `library/`), `tx` drops and
-        // rolls back untouched; if `before_commit` or `tx.commit()` fails,
-        // `staged_deletion` moves the file back to `library/`.
+        // Persist an intent manifest and move the managed file to same-volume
+        // `sync-staging/` BEFORE committing SQLite, then record the deletion
+        // token inside `tx` so startup reconciliation can distinguish committed
+        // deletions (purge) from uncommitted crashes (restore back to `library/`).
         let staged_deletion = if other_row_references_path {
             None
         } else {
             library.stage_managed_file_for_deletion(&target_path, &exclusive_lease)?
         };
         let file_deleted = staged_deletion.is_some();
+        let staged_token = staged_deletion.as_ref().map(|s| s.token().to_owned());
+
+        if let Some(ref token) = staged_token
+            && let Err(err) = tx.execute(
+                "INSERT INTO managed_deletion_commits (token) VALUES (?1)",
+                [token],
+            )
+        {
+            drop(tx);
+            if let Some(staged) = staged_deletion {
+                let _ = staged.rollback();
+            }
+            return Err(err.into());
+        }
 
         if let Err(err) = before_commit() {
             drop(tx);
@@ -477,8 +507,16 @@ impl Database {
             return Err(err.into());
         }
 
-        if let Some(staged) = staged_deletion {
-            staged.commit_and_purge();
+        after_commit_before_purge();
+
+        if let Some(staged) = staged_deletion
+            && staged.commit_and_purge()
+            && let Some(ref token) = staged_token
+        {
+            let _ = self.conn.execute(
+                "DELETE FROM managed_deletion_commits WHERE token = ?1",
+                [token],
+            );
         }
 
         Ok(DeleteManagedCopyResult {
@@ -648,39 +686,58 @@ impl Database {
         expected: &CursorSnapshot,
         next: &CursorSnapshot,
     ) -> CoreResult<ReplaceCursorResult> {
+        let _publish_lease = if expected_file_path.is_some() {
+            self.acquire_publish_shared_lock()?
+        } else {
+            None
+        };
         let tx = self.conn.transaction()?;
-        let (file_hash, file_path, current): (String, String, CursorSnapshot) = tx
-            .query_row(
-                "SELECT file_hash, file_path, last_cursor_anchor, last_progress FROM documents WHERE id = ?1",
-                [document_id],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        CursorSnapshot {
-                            anchor: optional_json_column(row, 2)?,
-                            progress: row.get(3)?,
-                        },
-                    ))
-                },
-            )
-            .optional()?
-            .ok_or_else(|| not_found("document", document_id))?;
+        let current = if let (Some(required_hash), Some(required_path)) =
+            (expected_file_hash, expected_file_path)
+        {
+            verify_lan_target_in_tx(
+                &tx,
+                document_id,
+                required_hash,
+                required_path,
+                "cursor update",
+            )?
+            .cursor
+        } else {
+            let (file_hash, file_path, current): (String, String, CursorSnapshot) = tx
+                .query_row(
+                    "SELECT file_hash, file_path, last_cursor_anchor, last_progress FROM documents WHERE id = ?1",
+                    [document_id],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            CursorSnapshot {
+                                anchor: optional_json_column(row, 2)?,
+                                progress: row.get(3)?,
+                            },
+                        ))
+                    },
+                )
+                .optional()?
+                .ok_or_else(|| not_found("document", document_id))?;
 
-        if let Some(required_hash) = expected_file_hash
-            && file_hash != required_hash
-        {
-            return Err(CoreError::LanHashMismatch(
-                "target document file hash changed before cursor update".into(),
-            ));
-        }
-        if let Some(required_path) = expected_file_path
-            && file_path != required_path
-        {
-            return Err(CoreError::LanHashMismatch(
-                "target document file path changed before cursor update".into(),
-            ));
-        }
+            if let Some(required_hash) = expected_file_hash
+                && file_hash != required_hash
+            {
+                return Err(CoreError::LanHashMismatch(
+                    "target document file hash changed before cursor update".into(),
+                ));
+            }
+            if let Some(required_path) = expected_file_path
+                && file_path != required_path
+            {
+                return Err(CoreError::LanHashMismatch(
+                    "target document file path changed before cursor update".into(),
+                ));
+            }
+            current
+        };
 
         if !current.matches(expected) {
             return Ok(ReplaceCursorResult::Conflict { current });
@@ -2439,30 +2496,49 @@ impl Database {
         entries: &[ImportBookmarkEntry],
         limits: &ImportLimits,
     ) -> CoreResult<BookmarkImportReport> {
+        let _publish_lease = if expected_file_path.is_some() {
+            self.acquire_publish_shared_lock()?
+        } else {
+            None
+        };
         let tx = self.conn.transaction()?;
-        let (doc_format, file_hash, file_path): (String, String, String) = tx
-            .query_row(
-                "SELECT format, file_hash, file_path FROM documents WHERE id = ?1",
-                [document_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?
-            .ok_or_else(|| not_found("document", document_id))?;
+        let (doc_format, file_hash) = if let (Some(required_hash), Some(required_path)) =
+            (expected_file_hash, expected_file_path)
+        {
+            let verified = verify_lan_target_in_tx(
+                &tx,
+                document_id,
+                required_hash,
+                required_path,
+                "bookmark import",
+            )?;
+            (verified.format, verified.file_hash)
+        } else {
+            let (doc_format, file_hash, file_path): (String, String, String) = tx
+                .query_row(
+                    "SELECT format, file_hash, file_path FROM documents WHERE id = ?1",
+                    [document_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?
+                .ok_or_else(|| not_found("document", document_id))?;
 
-        if let Some(required_hash) = expected_file_hash
-            && file_hash != required_hash
-        {
-            return Err(CoreError::LanHashMismatch(
-                "target document file hash changed before bookmark import".into(),
-            ));
-        }
-        if let Some(required_path) = expected_file_path
-            && file_path != required_path
-        {
-            return Err(CoreError::LanHashMismatch(
-                "target document file path changed before bookmark import".into(),
-            ));
-        }
+            if let Some(required_hash) = expected_file_hash
+                && file_hash != required_hash
+            {
+                return Err(CoreError::LanHashMismatch(
+                    "target document file hash changed before bookmark import".into(),
+                ));
+            }
+            if let Some(required_path) = expected_file_path
+                && file_path != required_path
+            {
+                return Err(CoreError::LanHashMismatch(
+                    "target document file path changed before bookmark import".into(),
+                ));
+            }
+            (doc_format, file_hash)
+        };
 
         let count_i64: i64 = tx.query_row(
             "SELECT COUNT(*) FROM bookmarks WHERE document_id = ?1 AND deleted_at IS NULL",
@@ -3218,6 +3294,76 @@ fn upsert_document_with_hash(
 
 fn is_existing_regular_file(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
+}
+
+struct VerifiedLanTarget {
+    format: String,
+    file_hash: String,
+    hidden_from_recent_at: Option<String>,
+    cursor: CursorSnapshot,
+}
+
+/// Shared publish-locked target check used by LAN import writes that can unhide
+/// a document (`restore_document_to_recent_for_target`,
+/// `replace_cursor_if_for_target`, and `import_bookmarks_for_target`): ensures
+/// the row still exists, its `file_hash` and `file_path` still match, and the
+/// on-disk file is still present before mutating SQLite (#225).
+fn verify_lan_target_in_tx(
+    tx: &Transaction<'_>,
+    document_id: &str,
+    expected_file_hash: &str,
+    expected_file_path: &str,
+    action: &str,
+) -> CoreResult<VerifiedLanTarget> {
+    let (format, file_hash, file_path, hidden_from_recent_at, cursor): (
+        String,
+        String,
+        String,
+        Option<String>,
+        CursorSnapshot,
+    ) = tx
+        .query_row(
+            "SELECT format, file_hash, file_path, hidden_from_recent_at,
+                    last_cursor_anchor, last_progress
+             FROM documents
+             WHERE id = ?1",
+            [document_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    CursorSnapshot {
+                        anchor: optional_json_column(row, 4)?,
+                        progress: row.get(5)?,
+                    },
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| not_found("document", document_id))?;
+
+    if file_hash != expected_file_hash {
+        return Err(CoreError::LanHashMismatch(format!(
+            "target document file hash changed before {action}"
+        )));
+    }
+    if file_path != expected_file_path {
+        return Err(CoreError::LanHashMismatch(format!(
+            "target document file path changed before {action}"
+        )));
+    }
+    if !is_existing_regular_file(Path::new(&file_path)) {
+        return Err(not_found("document_file", document_id));
+    }
+
+    Ok(VerifiedLanTarget {
+        format,
+        file_hash,
+        hidden_from_recent_at,
+        cursor,
+    })
 }
 
 fn ensure_existing_regular_file(path: &Path) -> CoreResult<()> {
@@ -8251,6 +8397,253 @@ mod tests {
         // Second book's Undo history also remains intact.
         let restored2 = db.restore_annotation(&ann2.id).unwrap();
         assert_eq!(restored2.annotation.id, ann2.id);
+    }
+
+    #[test]
+    fn delete_managed_document_copy_crash_recovery_before_and_after_commit_225() {
+        const ENV_DB: &str = "SYNAPSE_TEST_CRASH_DB";
+        const ENV_DOC: &str = "SYNAPSE_TEST_CRASH_DOC";
+        const ENV_STAGE: &str = "SYNAPSE_TEST_CRASH_STAGE";
+        const CRASH_EXIT_CODE: i32 = 99;
+
+        // Child subprocess entrypoint: runs `delete_managed_document_copy_with_hooks`
+        // and exits abruptly without unwinding or Drop at the requested stage.
+        if let (Ok(db_path), Ok(doc_id), Ok(stage)) = (
+            std::env::var(ENV_DB),
+            std::env::var(ENV_DOC),
+            std::env::var(ENV_STAGE),
+        ) {
+            let mut db = Database::open(Path::new(&db_path)).unwrap();
+            let _ = match stage.as_str() {
+                "before_commit" => db.delete_managed_document_copy_with_hooks(
+                    &doc_id,
+                    || std::process::exit(CRASH_EXIT_CODE),
+                    || {},
+                ),
+                "after_commit" => db.delete_managed_document_copy_with_hooks(
+                    &doc_id,
+                    || Ok(()),
+                    || std::process::exit(CRASH_EXIT_CODE),
+                ),
+                other => panic!("unexpected crash stage: {other}"),
+            };
+            panic!("child process should have exited before returning");
+        }
+
+        let spawn_crash_child = |db_path: &Path, doc_id: &str, stage: &str| {
+            let exe = std::env::current_exe().unwrap();
+            let status = std::process::Command::new(exe)
+                .arg("--exact")
+                .arg("db::tests::delete_managed_document_copy_crash_recovery_before_and_after_commit_225")
+                .env(ENV_DB, db_path)
+                .env(ENV_DOC, doc_id)
+                .env(ENV_STAGE, stage)
+                .status()
+                .unwrap();
+            assert_eq!(
+                status.code(),
+                Some(CRASH_EXIT_CODE),
+                "expected child crash exit {CRASH_EXIT_CODE} at stage {stage}"
+            );
+        };
+
+        let seed_managed_book =
+            |db_path: &Path, bytes: &[u8], title: &str, annotated: bool, hidden: bool| {
+                let mut db = Database::open(db_path).unwrap();
+                let lib = db.managed_library().unwrap().clone();
+                let tmp = db_path.parent().unwrap().join(format!("{title}.tmp.txt"));
+                std::fs::write(&tmp, bytes).unwrap();
+                let hash = hash_file(&tmp).unwrap();
+                let _ = std::fs::remove_file(&tmp);
+                let managed = lib.target_path(DocumentFormat::Txt, &hash, "txt").unwrap();
+                std::fs::create_dir_all(managed.parent().unwrap()).unwrap();
+                std::fs::write(&managed, bytes).unwrap();
+                let ImportDocumentResult::Created(doc) = db
+                    .import_document(&managed, &hash, title, DocumentFormat::Txt)
+                    .unwrap()
+                else {
+                    panic!("expected Created");
+                };
+                db.update_document_cursor(&doc.id, &txt_anchor(), Some(0.55))
+                    .unwrap();
+                db.create_bookmark(&CreateBookmarkInput {
+                    document_id: doc.id.clone(),
+                    anchor: txt_anchor(),
+                    label: Some("Saved place".to_owned()),
+                    expected_file_hash: None,
+                })
+                .unwrap();
+                if annotated {
+                    let nb = db.create_notebook("Notes").unwrap();
+                    db.create_excerpt(&CreateExcerptInput {
+                        document_id: doc.id.clone(),
+                        notebook_id: nb.id,
+                        anchor: txt_anchor(),
+                        excerpt_text: Some("important".to_owned()),
+                        excerpt_image_png: Some(PNG_BASE64.to_owned()),
+                        color: "#fde047".to_owned(),
+                        parent_node_id: None,
+                        pos_x: 0.0,
+                        pos_y: 0.0,
+                        location_label: None,
+                        expected_file_hash: None,
+                    })
+                    .unwrap();
+                }
+                if hidden {
+                    db.hide_document_from_recent(&doc.id).unwrap();
+                }
+                (doc.id, managed, lib)
+            };
+
+        let count_staging = |lib: &ManagedLibrary| -> usize {
+            if !lib.staging_dir().exists() {
+                return 0;
+            }
+            std::fs::read_dir(lib.staging_dir())
+                .unwrap()
+                .filter_map(Result::ok)
+                .count()
+        };
+
+        // 1. Unannotated book: crash AFTER staging, BEFORE SQLite commit.
+        //    Verify failed restore (read-only library/) preserves staging files for retry,
+        //    then next startup restores the original file cleanly.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("crash-unann-before.sqlite3");
+            let bytes = b"unannotated copy crashed before commit";
+            let (doc_id, managed, lib) =
+                seed_managed_book(&db_path, bytes, "UnannBefore", false, false);
+
+            spawn_crash_child(&db_path, &doc_id, "before_commit");
+            assert!(
+                !managed.exists(),
+                "child moved managed file into sync-staging before exiting"
+            );
+            assert_eq!(
+                count_staging(&lib),
+                2,
+                "both .trash payload and .intent.json manifest must exist after pre-commit crash"
+            );
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let lib_dir = lib.library_dir();
+                let orig_mode = std::fs::metadata(&lib_dir).unwrap().permissions().mode();
+                std::fs::set_permissions(&lib_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+                // First restart with read-only library/ must NOT delete the staged copy!
+                let db_readonly = Database::open(&db_path).unwrap();
+                assert!(db_readonly.get_document(&doc_id).is_ok());
+                assert!(!managed.exists());
+                assert_eq!(
+                    count_staging(&lib),
+                    2,
+                    "failed startup restore must preserve staged file and intent manifest for retry"
+                );
+                drop(db_readonly);
+
+                std::fs::set_permissions(&lib_dir, std::fs::Permissions::from_mode(orig_mode))
+                    .unwrap();
+            }
+
+            // Next restart restores the original file back into library/ with exact bytes.
+            let db_recovered = Database::open(&db_path).unwrap();
+            assert!(
+                managed.is_file(),
+                "uncommitted staged deletion must restore original managed file on startup"
+            );
+            assert_eq!(std::fs::read(&managed).unwrap(), bytes);
+            assert_eq!(count_staging(&lib), 0);
+            let doc = db_recovered.get_document(&doc_id).unwrap();
+            assert_eq!(doc.last_progress, Some(0.55));
+            assert_eq!(db_recovered.list_bookmarks().unwrap().len(), 1);
+        }
+
+        // 2. Annotated book (already hidden): crash AFTER staging, BEFORE SQLite commit ->
+        //    startup must restore the managed file even though the document row stays in both states.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("crash-ann-before.sqlite3");
+            let bytes = b"annotated hidden copy crashed before commit";
+            let (doc_id, managed, lib) =
+                seed_managed_book(&db_path, bytes, "AnnBefore", true, true);
+
+            spawn_crash_child(&db_path, &doc_id, "before_commit");
+            assert!(!managed.exists());
+            assert_eq!(count_staging(&lib), 2);
+
+            let db_recovered = Database::open(&db_path).unwrap();
+            assert!(
+                managed.is_file(),
+                "uncommitted deletion of annotated hidden book must restore its file on startup"
+            );
+            assert_eq!(std::fs::read(&managed).unwrap(), bytes);
+            assert_eq!(count_staging(&lib), 0);
+            assert!(
+                db_recovered
+                    .get_document(&doc_id)
+                    .unwrap()
+                    .hidden_from_recent_at
+                    .is_some()
+            );
+        }
+
+        // 3. Unannotated book: crash AFTER SQLite commit, BEFORE purge ->
+        //    startup sees commit token, purges staging files, and keeps book + file deleted.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("crash-unann-after.sqlite3");
+            let bytes = b"unannotated copy crashed after commit";
+            let (doc_id, managed, lib) =
+                seed_managed_book(&db_path, bytes, "UnannAfter", false, false);
+
+            spawn_crash_child(&db_path, &doc_id, "after_commit");
+            assert!(!managed.exists());
+            assert_eq!(
+                count_staging(&lib),
+                2,
+                "staged files still present right after commit before purge"
+            );
+
+            let db_recovered = Database::open(&db_path).unwrap();
+            assert!(
+                !managed.exists(),
+                "committed deletion must NOT restore file on startup"
+            );
+            assert_eq!(count_staging(&lib), 0);
+            assert!(db_recovered.get_document(&doc_id).is_err());
+            assert!(db_recovered.list_bookmarks().unwrap().is_empty());
+        }
+
+        // 4. Annotated book (already hidden): crash AFTER SQLite commit, BEFORE purge ->
+        //    startup sees commit token, purges staging files, does NOT restore file,
+        //    and preserves document row + annotations + cards.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("crash-ann-after.sqlite3");
+            let bytes = b"annotated hidden copy crashed after commit";
+            let (doc_id, managed, lib) = seed_managed_book(&db_path, bytes, "AnnAfter", true, true);
+
+            spawn_crash_child(&db_path, &doc_id, "after_commit");
+            assert!(!managed.exists());
+            assert_eq!(count_staging(&lib), 2);
+
+            let db_recovered = Database::open(&db_path).unwrap();
+            assert!(
+                !managed.exists(),
+                "committed deletion of annotated book must NOT restore file on startup"
+            );
+            assert_eq!(count_staging(&lib), 0);
+            let doc = db_recovered.get_document(&doc_id).unwrap();
+            assert!(doc.hidden_from_recent_at.is_some());
+            let notebooks = db_recovered.list_notebooks().unwrap();
+            let graph = db_recovered.load_notebook_graph(&notebooks[0].id).unwrap();
+            assert_eq!(graph.annotations.len(), 1);
+            assert_eq!(graph.cards.len(), 1);
+        }
     }
 
     #[test]

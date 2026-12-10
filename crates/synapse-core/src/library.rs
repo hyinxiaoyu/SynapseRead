@@ -7,10 +7,12 @@
 //! the webview asset scope (ADR 0001).
 
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -21,6 +23,9 @@ use crate::{CoreError, CoreResult};
 const SYNC_STAGING_DIR: &str = "sync-staging";
 const LIBRARY_DIR: &str = "library";
 const PUBLISH_LOCK_FILE: &str = ".library-publish.lock";
+const DELETE_INTENT_PREFIX: &str = "delete-";
+const DELETE_INTENT_SUFFIX: &str = ".intent.json";
+const DELETE_TRASH_SUFFIX: &str = ".trash";
 
 const PDF_MAGIC: &[u8] = b"%PDF-";
 const ZIP_LOCAL_HEADER_SIG: &[u8] = b"PK\x03\x04";
@@ -34,11 +39,29 @@ const MAX_ZIP_TAIL_BYTES: u64 = 22 + 65_535;
 const MAX_CENTRAL_DIR_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MIMETYPE_BYTES: usize = 256;
 
-/// Summary of files cleaned up by [`ManagedLibrary::reconcile`].
+/// Summary of files reconciled by [`ManagedLibrary::reconcile`] and
+/// [`ManagedLibrary::reconcile_with_commits`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ReconcileReport {
     pub removed_staging_entries: usize,
     pub removed_library_files: usize,
+    pub restored_staged_deletions: usize,
+    pub purged_committed_deletions: usize,
+    pub preserved_staging_entries: usize,
+}
+
+/// Durable intent journal persisted inside `<app-data>/sync-staging/` BEFORE
+/// moving a managed-library file out of `<app-data>/library/` (#225).
+///
+/// Storing validated single-segment file names (never arbitrary paths) ensures
+/// startup recovery can only operate strictly within `<app-data>/sync-staging/`
+/// and `<app-data>/library/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StagedDeletionIntent {
+    token: String,
+    staged_file_name: String,
+    original_file_name: String,
 }
 
 /// Platform file identity captured when creating a staged `.part` file so
@@ -214,9 +237,11 @@ impl ManagedLibrary {
     /// on the same volume while holding an exclusive [`PublishExclusiveLease`],
     /// verifying non-symlink canonical containment inside `<app-data>/library/`.
     ///
-    /// Callers commit SQLite first, then call [`StagedDeletion::commit_and_purge`]
-    /// on success or [`StagedDeletion::rollback`] (also run on `Drop`) on error so
-    /// SQLite and disk never diverge (#225). Returns `Ok(None)` if already missing.
+    /// Persists an atomic `delete-<token>.intent.json` manifest mapping the staged
+    /// file back to its original filename BEFORE moving the file so a hard crash
+    /// before SQLite commits can restore the file on startup, while a crash after
+    /// SQLite commits (recorded via `managed_deletion_commits`) purges it cleanly
+    /// (#225). Returns `Ok(None)` if the file is already missing.
     pub fn stage_managed_file_for_deletion(
         &self,
         path: &Path,
@@ -241,16 +266,51 @@ impl ManagedLibrary {
                 "file is outside the managed library directory".into(),
             ));
         }
+        let Some(original_file_name) = canonical_entry
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| is_safe_single_filename(name))
+            .map(ToOwned::to_owned)
+        else {
+            return Err(CoreError::InvalidGraph(
+                "managed library file name is invalid".into(),
+            ));
+        };
+
         let staging_dir = ensure_safe_managed_dir(&self.data_dir, SYNC_STAGING_DIR)?;
-        let staged_path = staging_dir.join(format!("delete-{}.trash", Uuid::new_v4()));
+        let token = Uuid::new_v4().to_string();
+        let staged_file_name = format!("{DELETE_INTENT_PREFIX}{token}{DELETE_TRASH_SUFFIX}");
+        let intent_file_name = format!("{DELETE_INTENT_PREFIX}{token}{DELETE_INTENT_SUFFIX}");
+        let staged_path = staging_dir.join(&staged_file_name);
+        let intent_path = staging_dir.join(&intent_file_name);
+        let intent = StagedDeletionIntent {
+            token: token.clone(),
+            staged_file_name,
+            original_file_name,
+        };
+
+        write_intent_atomically(&staging_dir, &intent_path, &intent)?;
+
         match fs::rename(&canonical_entry, &staged_path) {
-            Ok(()) => Ok(Some(StagedDeletion {
-                original_path: canonical_entry,
-                staged_path,
-                committed: false,
-            })),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(map_storage_io_error(err)),
+            Ok(()) => {
+                best_effort_sync_dir(&canonical_library_dir);
+                best_effort_sync_dir(&staging_dir);
+                Ok(Some(StagedDeletion {
+                    token,
+                    original_path: canonical_entry,
+                    staged_path,
+                    intent_path,
+                    committed: false,
+                }))
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let _ = fs::remove_file(&intent_path);
+                Ok(None)
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&intent_path);
+                Err(map_storage_io_error(err))
+            }
         }
     }
 
@@ -355,13 +415,214 @@ impl ManagedLibrary {
     /// (R3-01) so a second concurrent SynapseRead process never deletes an
     /// active transfer's `.part` or freshly published library file.
     pub fn reconcile(&self, referenced_paths: &[PathBuf]) -> CoreResult<ReconcileReport> {
+        let (report, _) = self.reconcile_with_commits(referenced_paths, &HashSet::new())?;
+        Ok(report)
+    }
+
+    /// Reconciles `sync-staging/` and `library/` using the set of deletion tokens
+    /// committed in SQLite (`managed_deletion_commits`) (#225):
+    /// - Committed staged deletions are purged safely (both `.trash` and `.intent.json`).
+    /// - Uncommitted staged deletions are restored back to `<app-data>/library/<name>`.
+    ///   If restoring fails (e.g. read-only `library/`), BOTH `.trash` and
+    ///   `.intent.json` are preserved for retry on a future launch rather than
+    ///   destroying the user's sole local copy.
+    /// - Returns `(report, retained_committed_tokens)` where any committed token
+    ///   whose staging files could not yet be removed is retained in SQLite until
+    ///   a later startup purge succeeds.
+    pub fn reconcile_with_commits(
+        &self,
+        referenced_paths: &[PathBuf],
+        committed_tokens: &HashSet<String>,
+    ) -> CoreResult<(ReconcileReport, HashSet<String>)> {
         let mut report = ReconcileReport::default();
+        let mut retained_committed_tokens = HashSet::new();
 
         if let Some(canonical_staging_dir) = self.resolve_safe_managed_dir(SYNC_STAGING_DIR)? {
+            let mut preserved_names: HashSet<OsString> = HashSet::new();
+
+            // Pass 1: Process staged-deletion intent manifests before sweeping
+            // ordinary staging debris so uncommitted copies are restored back
+            // into `library/` (or preserved on restore failure) and committed
+            // copies are purged cleanly.
+            let intent_entries: Vec<(OsString, PathBuf)> = fs::read_dir(&canonical_staging_dir)?
+                .filter_map(|res| res.ok())
+                .filter_map(|entry| {
+                    let name = entry.file_name();
+                    let name_str = name.to_str()?;
+                    if name_str.starts_with(DELETE_INTENT_PREFIX)
+                        && name_str.ends_with(DELETE_INTENT_SUFFIX)
+                    {
+                        Some((name, entry.path()))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+
+            for (intent_name, intent_path) in intent_entries {
+                let Ok(meta) = fs::symlink_metadata(&intent_path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    continue;
+                }
+
+                let parsed_intent = fs::read(&intent_path)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<StagedDeletionIntent>(&bytes).ok())
+                    .filter(|intent| {
+                        is_safe_single_filename(&intent.staged_file_name)
+                            && is_safe_single_filename(&intent.original_file_name)
+                            && intent.staged_file_name
+                                == format!(
+                                    "{DELETE_INTENT_PREFIX}{}{DELETE_TRASH_SUFFIX}",
+                                    intent.token
+                                )
+                    });
+
+                let Some(intent) = parsed_intent else {
+                    // Preserve a corrupt intent manifest if its paired `.trash`
+                    // file still exists so we never silently discard a local copy.
+                    if let Some(intent_str) = intent_name.to_str()
+                        && let Some(token_part) = intent_str
+                            .strip_prefix(DELETE_INTENT_PREFIX)
+                            .and_then(|s| s.strip_suffix(DELETE_INTENT_SUFFIX))
+                    {
+                        let paired_trash_name =
+                            format!("{DELETE_INTENT_PREFIX}{token_part}{DELETE_TRASH_SUFFIX}");
+                        let paired_trash_path = canonical_staging_dir.join(&paired_trash_name);
+                        if fs::symlink_metadata(&paired_trash_path)
+                            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+                        {
+                            preserved_names.insert(intent_name);
+                            preserved_names.insert(OsString::from(paired_trash_name));
+                            report.preserved_staging_entries += 1;
+                        }
+                    }
+                    continue;
+                };
+
+                let staged_name = OsString::from(&intent.staged_file_name);
+                let staged_path = canonical_staging_dir.join(&intent.staged_file_name);
+
+                if committed_tokens.contains(&intent.token) {
+                    // Deletion transaction committed: purge staged payload, then manifest.
+                    let staged_removed = match fs::symlink_metadata(&staged_path) {
+                        Ok(staged_meta) => {
+                            if staged_meta.file_type().is_symlink() || staged_meta.is_file() {
+                                remove_file_ignoring_not_found(&staged_path).is_ok()
+                            } else {
+                                false
+                            }
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => true,
+                        Err(_) => false,
+                    };
+                    if staged_removed {
+                        if remove_file_ignoring_not_found(&intent_path).is_ok() {
+                            report.purged_committed_deletions += 1;
+                        } else {
+                            preserved_names.insert(intent_name);
+                            retained_committed_tokens.insert(intent.token);
+                            report.preserved_staging_entries += 1;
+                        }
+                    } else {
+                        preserved_names.insert(staged_name);
+                        preserved_names.insert(intent_name);
+                        retained_committed_tokens.insert(intent.token);
+                        report.preserved_staging_entries += 1;
+                    }
+                    continue;
+                }
+
+                // Deletion transaction did NOT commit: restore the staged file
+                // back to `<app-data>/library/<originalFileName>` if present.
+                match fs::symlink_metadata(&staged_path) {
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        // Crashed before moving the file (or already restored).
+                        if remove_file_ignoring_not_found(&intent_path).is_ok() {
+                            report.removed_staging_entries += 1;
+                        } else {
+                            preserved_names.insert(intent_name);
+                            report.preserved_staging_entries += 1;
+                        }
+                    }
+                    Ok(staged_meta)
+                        if !staged_meta.file_type().is_symlink() && staged_meta.is_file() =>
+                    {
+                        let Ok(canonical_library_dir) =
+                            ensure_safe_managed_dir(&self.data_dir, LIBRARY_DIR)
+                        else {
+                            preserved_names.insert(staged_name);
+                            preserved_names.insert(intent_name);
+                            report.preserved_staging_entries += 1;
+                            continue;
+                        };
+                        let target_path = canonical_library_dir.join(&intent.original_file_name);
+                        match fs::symlink_metadata(&target_path) {
+                            Ok(_) => {
+                                // Original file is already in place; safe to remove staged copy.
+                                if remove_file_ignoring_not_found(&staged_path).is_ok() {
+                                    if remove_file_ignoring_not_found(&intent_path).is_ok() {
+                                        report.removed_staging_entries += 1;
+                                    } else {
+                                        preserved_names.insert(intent_name);
+                                        report.preserved_staging_entries += 1;
+                                    }
+                                } else {
+                                    preserved_names.insert(staged_name);
+                                    preserved_names.insert(intent_name);
+                                    report.preserved_staging_entries += 1;
+                                }
+                            }
+                            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                                if fs::rename(&staged_path, &target_path).is_ok() {
+                                    best_effort_sync_dir(&canonical_library_dir);
+                                    best_effort_sync_dir(&canonical_staging_dir);
+                                    if remove_file_ignoring_not_found(&intent_path).is_err() {
+                                        preserved_names.insert(intent_name);
+                                        report.preserved_staging_entries += 1;
+                                    }
+                                    report.restored_staged_deletions += 1;
+                                } else {
+                                    // Restore failed (e.g. `library/` temporarily read-only):
+                                    // preserve BOTH staged payload and intent manifest for retry.
+                                    preserved_names.insert(staged_name);
+                                    preserved_names.insert(intent_name);
+                                    report.preserved_staging_entries += 1;
+                                }
+                            }
+                            Err(_) => {
+                                preserved_names.insert(staged_name);
+                                preserved_names.insert(intent_name);
+                                report.preserved_staging_entries += 1;
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        // Unexpected symlink or directory at staged path; let sweep clean safely.
+                    }
+                    Err(_) => {
+                        preserved_names.insert(staged_name);
+                        preserved_names.insert(intent_name);
+                        report.preserved_staging_entries += 1;
+                    }
+                }
+            }
+
+            // Pass 2: Sweep any remaining ordinary staging leftovers (`.part`,
+            // `.intent.tmp`, etc.), skipping preserved staged deletions.
             for entry in fs::read_dir(&canonical_staging_dir)? {
                 let entry = entry?;
+                if preserved_names.contains(&entry.file_name()) {
+                    continue;
+                }
                 let path = entry.path();
-                let meta = fs::symlink_metadata(&path)?;
+                let meta = match fs::symlink_metadata(&path) {
+                    Ok(meta) => meta,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                    Err(err) => return Err(err.into()),
+                };
                 if meta.file_type().is_symlink() {
                     fs::remove_file(&path)?;
                 } else if meta.file_type().is_dir() {
@@ -378,7 +639,7 @@ impl ManagedLibrary {
         }
 
         let Some(canonical_library_dir) = self.resolve_safe_managed_dir(LIBRARY_DIR)? else {
-            return Ok(report);
+            return Ok((report, retained_committed_tokens));
         };
 
         let referenced_canonical: HashSet<PathBuf> = referenced_paths
@@ -414,7 +675,7 @@ impl ManagedLibrary {
             }
         }
 
-        Ok(report)
+        Ok((report, retained_committed_tokens))
     }
 }
 
@@ -463,39 +724,114 @@ impl Drop for PublishExclusiveLease {
 /// A managed-library file moved into `<app-data>/sync-staging/` pending a
 /// SQLite transaction commit (#225).
 ///
-/// Dropping without calling [`Self::commit_and_purge`] automatically moves the
-/// file back to its original path in `<app-data>/library/`. If the process
-/// crashes after SQLite commits but before purge finishes, sole-connection
-/// startup [`ManagedLibrary::reconcile`] cleans up `sync-staging/`.
+/// Paired with an atomic `delete-<token>.intent.json` manifest persisted BEFORE
+/// the move. Dropping without calling [`Self::commit_and_purge`] automatically
+/// moves the file back to `<app-data>/library/` and removes the manifest only
+/// when the restore succeeds. If the process crashes before SQLite commits,
+/// sole-connection startup [`ManagedLibrary::reconcile_with_commits`] restores
+/// the file; if it crashes after SQLite commits (`managed_deletion_commits`),
+/// startup reconciliation purges both staging files.
 #[derive(Debug)]
 pub struct StagedDeletion {
+    token: String,
     original_path: PathBuf,
     staged_path: PathBuf,
+    intent_path: PathBuf,
     committed: bool,
 }
 
 impl StagedDeletion {
-    /// Restores the staged file back to its original managed-library path.
-    pub fn rollback(mut self) -> io::Result<()> {
-        self.committed = true;
-        fs::rename(&self.staged_path, &self.original_path)
+    /// Returns the unique deletion token recorded in `managed_deletion_commits`
+    /// inside the SQLite transaction.
+    pub fn token(&self) -> &str {
+        &self.token
     }
 
-    /// Marks the SQLite deletion durable and removes the staged file.
-    /// Any final unlink error is tolerated because startup `reconcile` purges
-    /// `sync-staging/` safely.
-    pub fn commit_and_purge(mut self) {
+    /// Restores the staged file back to its original managed-library path.
+    /// Keeps both `.trash` and `.intent.json` if renaming back fails so startup
+    /// reconciliation can retry restoring the copy.
+    pub fn rollback(mut self) -> io::Result<()> {
         self.committed = true;
-        let _ = fs::remove_file(&self.staged_path);
+        match fs::rename(&self.staged_path, &self.original_path) {
+            Ok(()) => {
+                let _ = remove_file_ignoring_not_found(&self.intent_path);
+                Ok(())
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound && self.original_path.exists() => {
+                let _ = remove_file_ignoring_not_found(&self.intent_path);
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Marks the SQLite deletion durable and removes both the staged payload
+    /// and its intent manifest. Returns `true` when both files are gone; any
+    /// remaining cleanup is retried by startup `reconcile_with_commits`.
+    pub fn commit_and_purge(mut self) -> bool {
+        self.committed = true;
+        if remove_file_ignoring_not_found(&self.staged_path).is_ok() {
+            remove_file_ignoring_not_found(&self.intent_path).is_ok()
+        } else {
+            false
+        }
     }
 }
 
 impl Drop for StagedDeletion {
     fn drop(&mut self) {
-        if !self.committed {
-            let _ = fs::rename(&self.staged_path, &self.original_path);
+        if !self.committed && fs::rename(&self.staged_path, &self.original_path).is_ok() {
+            let _ = remove_file_ignoring_not_found(&self.intent_path);
         }
     }
+}
+
+fn is_safe_single_filename(name: &str) -> bool {
+    if name.is_empty() || name.contains('/') || name.contains('\\') {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+}
+
+fn remove_file_ignoring_not_found(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn best_effort_sync_dir(dir: &Path) {
+    if let Ok(handle) = File::open(dir) {
+        let _ = handle.sync_all();
+    }
+}
+
+fn write_intent_atomically(
+    staging_dir: &Path,
+    intent_path: &Path,
+    intent: &StagedDeletionIntent,
+) -> CoreResult<()> {
+    let encoded = serde_json::to_vec(intent)?;
+    let tmp_path = staging_dir.join(format!("{DELETE_INTENT_PREFIX}{}.intent.tmp", intent.token));
+    let write_res = (|| -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(&encoded)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, intent_path)?;
+        best_effort_sync_dir(staging_dir);
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(map_storage_io_error(err));
+    }
+    Ok(())
 }
 
 /// RAII lease over a published (or reused) managed library file.
