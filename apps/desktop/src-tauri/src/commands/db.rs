@@ -9,10 +9,11 @@ use synapse_core::fs_reader::hash_file;
 use synapse_core::domain::{
     AnchorLocation, Annotation, AnnotationPatch, Bookmark, CardPatch, CreateAnnotationInput,
     CreateBookmarkInput, CreateCardForAnnotationInput, CreateCardInput, CreateExcerptInput,
-    CreatedCard, CreatedExcerpt, DeletedCard, DeletedEdge, Document, DocumentSourceStatus,
-    DuplicatePdfLayoutResolution, MarkdownExportResult, MindMapEdge, NodeLayoutPatch, NoteCard,
-    NotebookGraph, PdfLayout, ReadingPreferences, ReanchorAnnotationInput, RelinkDocumentResult,
-    RestoredAnnotation, RestoredCard, RestoredEdge, StudyNotebook, Viewport, WorkspaceSession,
+    CreatedCard, CreatedExcerpt, DeleteManagedCopyResult, DeletedCard, DeletedEdge, Document,
+    DocumentSourceStatus, DuplicatePdfLayoutResolution, MarkdownExportResult, MindMapEdge,
+    NodeLayoutPatch, NoteCard, NotebookGraph, PdfLayout, ReadingPreferences,
+    ReanchorAnnotationInput, RelinkDocumentResult, RestoredAnnotation, RestoredCard, RestoredEdge,
+    StudyNotebook, Viewport, WorkspaceSession,
 };
 use synapse_core::export::sanitize_export_filename;
 use tauri::{AppHandle, Manager, Runtime, State};
@@ -283,6 +284,30 @@ pub fn hide_document_from_recent(
     state: State<'_, AppState>,
 ) -> IpcResult<Document> {
     Ok(state.database()?.hide_document_from_recent(&document_id)?)
+}
+
+#[tauri::command]
+pub fn restore_document_to_recent(
+    document_id: String,
+    state: State<'_, AppState>,
+) -> IpcResult<Document> {
+    Ok(state.database()?.restore_document_to_recent(&document_id)?)
+}
+
+#[tauri::command]
+pub async fn delete_managed_document_copy(
+    document_id: String,
+    state: State<'_, AppState>,
+) -> IpcResult<DeleteManagedCopyResult> {
+    let db_arc = state.database_arc();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut db = db_arc
+            .lock()
+            .map_err(|_| IpcError::internal("database lock poisoned"))?;
+        Ok(db.delete_managed_document_copy(&document_id)?)
+    })
+    .await
+    .map_err(|error| IpcError::internal(error.to_string()))?
 }
 
 #[tauri::command]

@@ -7,7 +7,8 @@ import { useFocusPageOnActivate } from '@/features/reader/focusPage';
 import { ReaderNotice, ReaderPopoverLayer } from '@/features/reader/ReaderNotice';
 import type * as BackendModule from '@/lib/backend';
 import type { StudyBackend } from '@/lib/backend';
-import { useStudySyncStore } from '@/stores/useStudySyncStore';
+import { createMemoryBackend } from '@/lib/backend/memoryBackend';
+import { createStudySyncStore, useStudySyncStore } from '@/stores/useStudySyncStore';
 import type { AnchorLocation, DocumentViewerProps } from '@/types/domain';
 
 import { describeResumeLocation, ReaderPane } from './ReaderPane';
@@ -2529,6 +2530,110 @@ describe('ReaderPane tab commands', () => {
     fireEvent.pointerDown(openButton);
     expect(screen.queryByTestId('recent-documents-menu')).not.toBeInTheDocument();
     expect(openButton).toHaveFocus();
+  });
+
+  it('surfaces hidden managed-library books for offline recovery and safe disk-space deletion (#225)', async () => {
+    const syncedBytes = new TextEncoder().encode('Synced book content');
+    const annotatedBytes = new TextEncoder().encode('Annotated synced content');
+    const backend = createMemoryBackend({
+      library: {
+        '/library/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.txt':
+          syncedBytes,
+        '/library/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.txt':
+          annotatedBytes,
+      },
+    });
+    const customStore = createStudySyncStore(backend);
+    const unsub = customStore.subscribe((next) => {
+      useStudySyncStore.setState(next);
+    });
+    useStudySyncStore.setState(customStore.getState(), true);
+    const store = () => customStore.getState();
+
+    try {
+      await store().initialize();
+
+      // Open both managed-library books and close their tabs so empty state renders.
+      await store().openDocument();
+      const firstId = store().activeDocumentId!;
+      await store().openDocument();
+      const secondId = store().activeDocumentId!;
+      expect(store().documents.find((d) => d.id === firstId)?.isManagedCopy).toBe(true);
+      expect(store().documents.find((d) => d.id === secondId)?.isManagedCopy).toBe(true);
+
+      // Add a highlight/excerpt to the second managed book.
+      const notebookId = store().notebook!.id;
+      await backend.createExcerpt({
+        documentId: secondId,
+        notebookId,
+        anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 9, lineIndex: 0 },
+        excerptText: 'Annotated',
+        excerptImagePng: null,
+        color: '#fde047',
+        parentNodeId: null,
+        posX: 0,
+        posY: 0,
+      });
+      const refreshedGraph = await backend.loadNotebookGraph(notebookId);
+      customStore.setState({
+        annotations: refreshedGraph.annotations,
+        cards: refreshedGraph.cards,
+      });
+
+      store().closeDocument(firstId);
+      store().closeDocument(secondId);
+
+      render(<ReaderPane />);
+
+      // Hide both managed books from Recent: the Hidden synced books section stays reachable even with 0 visible recent docs.
+      const removeButtons = screen.getAllByTestId('recent-document-remove');
+      fireEvent.click(removeButtons[0]!);
+      await waitFor(() => expect(screen.getAllByTestId('recent-document-item')).toHaveLength(1));
+      fireEvent.click(screen.getByTestId('recent-document-remove'));
+
+      await waitFor(() =>
+        expect(screen.getByTestId('hidden-synced-documents-section')).toBeInTheDocument(),
+      );
+      expect(screen.getByTestId('hidden-synced-documents-toggle')).toHaveTextContent(
+        'Hidden synced books (2)',
+      );
+      expect(screen.getAllByTestId('hidden-synced-document-item')).toHaveLength(2);
+
+      // Restore the first book directly to Recent without opening a tab.
+      const restoreBtn = screen
+        .getAllByTestId('hidden-synced-document-restore')
+        .find((el) => el.getAttribute('data-document-id') === firstId)!;
+      fireEvent.click(restoreBtn);
+      await waitFor(() =>
+        expect(store().documents.find((d) => d.id === firstId)?.hiddenFromRecentAt).toBeNull(),
+      );
+      expect(store().openDocumentIds).toEqual([]);
+
+      // Delete the unannotated managed copy via confirmation dialog: removes document completely.
+      const deleteFirstBtn = screen
+        .getAllByTestId('recent-document-delete-copy')
+        .find((el) => el.getAttribute('data-document-id') === firstId)!;
+      fireEvent.click(deleteFirstBtn);
+      expect(screen.getByTestId('delete-managed-copy-dialog')).toBeInTheDocument();
+      fireEvent.click(screen.getByTestId('delete-managed-copy-confirm'));
+      await waitFor(() => expect(store().documents.some((d) => d.id === firstId)).toBe(false));
+
+      // Delete the annotated managed copy: confirmation notes highlights are preserved, row stays intact while file becomes missing.
+      const deleteSecondBtn = screen
+        .getAllByTestId('hidden-synced-document-delete')
+        .find((el) => el.getAttribute('data-document-id') === secondId)!;
+      fireEvent.click(deleteSecondBtn);
+      const dialog = screen.getByTestId('delete-managed-copy-dialog');
+      expect(dialog).toHaveTextContent('1 highlight or note and MindMap cards will be kept');
+      fireEvent.click(screen.getByTestId('delete-managed-copy-confirm'));
+
+      await waitFor(() => expect(store().documentSourceStatuses[secondId]?.state).toBe('missing'));
+      expect(store().documents.some((d) => d.id === secondId)).toBe(true);
+      expect(store().annotations).toHaveLength(1);
+      expect(store().cards).toHaveLength(1);
+    } finally {
+      unsub();
+    }
   });
 });
 

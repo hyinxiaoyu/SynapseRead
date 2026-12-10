@@ -11,6 +11,7 @@ import {
   toggleBookBookmarks,
   toggleBookFile,
   toggleBookPosition,
+  toggleBookRestoreToRecent,
   toggleSingleBookmark,
 } from '@/features/lanSync/importDecisions';
 import type {
@@ -409,5 +410,69 @@ describe('importDecisions', () => {
     );
     expect(finalMerged.books[0]?.position).toEqual({ status: 'applied' });
     expect(finalMerged.books[0]?.bookmarks).toEqual({ status: 'applied' });
+  });
+
+  it('treats restoring a hidden AlreadyPresent book to Recent as actionable even with matching metadata (#225)', () => {
+    const hiddenPresent = makeBook({
+      bookId: 'b-hidden',
+      title: 'Hidden Synced Book',
+      state: 'alreadyPresent',
+      needsFileDownload: false,
+      localDocumentId: 'doc-hidden',
+      localTitle: 'Hidden Synced Book',
+      localHiddenFromRecent: true,
+      position: {
+        remoteAvailable: true,
+        remoteProgress: 0.4,
+        localHasPosition: true,
+        localProgress: 0.4,
+        differs: false,
+        defaultAdopt: false,
+      },
+      bookmarks: {
+        newCount: 0,
+        existingCount: 1,
+        skippedCount: 0,
+        entries: [{ index: 0, label: 'Ch 1', createdAt: null, status: { status: 'existing' } }],
+        defaultImport: false,
+      },
+    });
+    const plan: LanImportPlanResult = {
+      planId: 'plan-hidden',
+      summary: { books: [hiddenPresent] },
+      defaultDecisions: [
+        {
+          bookId: 'b-hidden',
+          importFile: false,
+          restoreToRecent: true,
+          importPosition: false,
+          importBookmarks: false,
+        },
+      ],
+    };
+
+    let map = createInitialDecisions(plan);
+    expect(map['b-hidden']).toMatchObject({
+      importFile: false,
+      restoreToRecent: true,
+      importPosition: false,
+      importBookmarks: false,
+    });
+    expect(formatImportActionSummary(plan, map)).toBe('Restore 1 book to Recent');
+    expect(buildImportDecisions(plan, map)).toEqual([
+      {
+        bookId: 'b-hidden',
+        importFile: false,
+        restoreToRecent: true,
+        importPosition: false,
+        importBookmarks: false,
+        overridePositionConflict: false,
+      },
+    ]);
+
+    // Unchecking restoreToRecent returns to no-op.
+    map = { ...map, 'b-hidden': toggleBookRestoreToRecent(hiddenPresent, map['b-hidden']!, false) };
+    expect(formatImportActionSummary(plan, map)).toBe('No changes selected');
+    expect(buildImportDecisions(plan, map)).toEqual([]);
   });
 });

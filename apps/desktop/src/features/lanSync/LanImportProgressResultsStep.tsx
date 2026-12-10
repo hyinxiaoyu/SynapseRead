@@ -356,6 +356,14 @@ export function LanImportResultsStep({
                 <div className="min-w-0 flex-1 space-y-1">
                   <h3 className="truncate text-sm font-semibold text-foreground">{title}</h3>
                   <div className="flex flex-wrap items-center gap-1.5">
+                    {result.restoredToRecent && (
+                      <span
+                        data-testid={`lan-import-restored-badge-${result.bookId}`}
+                        className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-900 dark:text-emerald-100"
+                      >
+                        Recent: Restored
+                      </span>
+                    )}
                     {fileBadge && (
                       <span
                         className={cn(

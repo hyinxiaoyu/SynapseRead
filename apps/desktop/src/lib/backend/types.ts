@@ -14,6 +14,7 @@ import type {
   CreateExcerptInput,
   DeletedCard,
   DeletedEdge,
+  DeleteManagedCopyResult,
   DocumentContentReader,
   DocumentSourceStatus,
   DroppedDocumentError,
@@ -106,9 +107,20 @@ export interface StudyBackend extends DocumentContentReader {
   touchDocumentOpened(documentId: string): Promise<StudyDocument>;
   /**
    * Hides a document from Recent / Continue reading without altering its notes,
-   * highlights, cards, bookmarks, or reading cursor. Reopening the file restores it.
+   * highlights, cards, bookmarks, or reading cursor. Reopening or restoring it clears the flag.
    */
   hideDocumentFromRecent(documentId: string): Promise<StudyDocument>;
+  /**
+   * Restores a hidden document to Recent / Continue reading without altering
+   * `lastOpenedAt` or any study records (#225).
+   */
+  restoreDocumentToRecent(documentId: string): Promise<StudyDocument>;
+  /**
+   * Reclaims disk space for a managed-library copy (`<app-data>/library/...`).
+   * Rejects external files; keeps the document row and study records intact when
+   * live annotations exist, removing only the managed file on disk (#225).
+   */
+  deleteManagedDocumentCopy(documentId: string): Promise<DeleteManagedCopyResult>;
   /**
    * Stores or clears a metadata display title for `documentId` only when its
    * stored `fileHash` still matches `expectedFileHash`; returns `null` when replaced.

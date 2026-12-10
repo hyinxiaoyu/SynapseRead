@@ -78,6 +78,23 @@ export interface StudyDocument {
    * leaving the filename stem in `title` available.
    */
   displayTitle?: string | null;
+  /**
+   * True when `filePath` lives inside SynapseRead's managed library
+   * (`<app-data>/library/`), such as a LAN-synced book (#225).
+   */
+  isManagedCopy?: boolean;
+}
+
+export interface DeleteManagedCopyResult {
+  documentId: string;
+  /** `true` when the document row was removed (zero live annotations). */
+  documentDeleted: boolean;
+  /** `true` when the managed file on disk was removed. */
+  fileDeleted: boolean;
+  /** Number of live annotations preserved on the kept document row (`0` when `documentDeleted`). */
+  preservedAnnotations: number;
+  /** Updated document record when `documentDeleted` is `false`. */
+  document?: StudyDocument | null;
 }
 
 export type DocumentSourceState = 'ok' | 'missing' | 'changed';
@@ -1059,6 +1076,7 @@ export interface CatalogBookClassification {
   needsFileDownload: boolean;
   localDocumentId: string | null;
   localTitle: string | null;
+  localHiddenFromRecent?: boolean;
 }
 
 export interface LanImportConnectInput {
@@ -1133,6 +1151,7 @@ export interface BookPlanSummary {
   needsFileDownload: boolean;
   localDocumentId: string | null;
   localTitle: string | null;
+  localHiddenFromRecent?: boolean;
   position: PositionPlanSummary;
   bookmarks: BookmarkPlanSummary;
   planError?: ImportErrorInfo;
@@ -1145,6 +1164,7 @@ export interface ImportPlanSummary {
 export interface BookImportDecision {
   bookId: string;
   importFile: boolean;
+  restoreToRecent?: boolean;
   importPosition: boolean;
   importBookmarks: boolean;
   selectedBookmarkIndices?: number[];
@@ -1190,6 +1210,7 @@ export interface LanBookImportResult {
   position: LanComponentOutcome;
   bookmarks: LanComponentOutcome;
   bookmarkCounts: BookmarkExecutionSummary;
+  restoredToRecent?: boolean;
 }
 
 export type LanImportProgress =
@@ -1377,6 +1398,12 @@ export function isCatalogBookClassification(value: unknown): value is CatalogBoo
   ) {
     return false;
   }
+  if (
+    value.localHiddenFromRecent !== undefined &&
+    typeof value.localHiddenFromRecent !== 'boolean'
+  ) {
+    return false;
+  }
   return (
     typeof value.bookId === 'string' &&
     typeof value.title === 'string' &&
@@ -1467,6 +1494,12 @@ export function isBookPlanSummary(value: unknown): value is BookPlanSummary {
   if (value.planError !== undefined && !isImportErrorInfo(value.planError)) {
     return false;
   }
+  if (
+    value.localHiddenFromRecent !== undefined &&
+    typeof value.localHiddenFromRecent !== 'boolean'
+  ) {
+    return false;
+  }
   return (
     typeof value.bookId === 'string' &&
     typeof value.title === 'string' &&
@@ -1490,6 +1523,9 @@ export function isBookImportDecision(value: unknown): value is BookImportDecisio
     (!Array.isArray(value.selectedBookmarkIndices) ||
       !value.selectedBookmarkIndices.every(isFiniteNumber))
   ) {
+    return false;
+  }
+  if (value.restoreToRecent !== undefined && typeof value.restoreToRecent !== 'boolean') {
     return false;
   }
   if (
@@ -1541,6 +1577,9 @@ export function isLanComponentOutcome(value: unknown): value is LanComponentOutc
 
 export function isLanBookImportResult(value: unknown): value is LanBookImportResult {
   if (!isRecord(value)) return false;
+  if (value.restoredToRecent !== undefined && typeof value.restoredToRecent !== 'boolean') {
+    return false;
+  }
   return (
     typeof value.bookId === 'string' &&
     isNullableString(value.documentId) &&

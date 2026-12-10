@@ -1441,6 +1441,82 @@ fn hide_document_from_recent_persists_across_relaunch_and_reopening_clears_it() 
 }
 
 #[test]
+fn restore_document_to_recent_and_delete_managed_copy_over_ipc_225() {
+    let h = Harness::new();
+
+    // External document reports isManagedCopy: false and refuses managed copy deletion.
+    let ext = h.register("external-book.txt", "external user file");
+    assert_eq!(ext["isManagedCopy"], false);
+    let err = h
+        .call(
+            "delete_managed_document_copy",
+            json!({ "documentId": ext["id"] }),
+        )
+        .unwrap_err();
+    assert_eq!(err["code"], "invalid_graph");
+
+    // Seed a managed-library book directly via core import_document.
+    let (managed_id, managed_path) = {
+        let state = h.app.state::<AppState>();
+        let mut db = state.database().unwrap();
+        let lib = db.managed_library().unwrap().clone();
+        let payload = b"managed book bytes";
+        let tmp = h.dir.path().join("seed-src.txt");
+        std::fs::write(&tmp, payload).unwrap();
+        let hash = synapse_core::fs_reader::hash_file(&tmp).unwrap();
+        let dest = lib
+            .target_path(synapse_core::domain::DocumentFormat::Txt, &hash, "txt")
+            .unwrap();
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, payload).unwrap();
+        let res = db
+            .import_document(
+                &dest,
+                &hash,
+                "Synced Novel",
+                synapse_core::domain::DocumentFormat::Txt,
+            )
+            .unwrap();
+        (res.document().id.clone(), dest)
+    };
+
+    let listed = h.ok("list_documents", json!({}));
+    let managed = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == managed_id)
+        .unwrap();
+    assert_eq!(managed["isManagedCopy"], true);
+
+    // Hide and restore via restore_document_to_recent (without changing lastOpenedAt).
+    let hidden = h.ok(
+        "hide_document_from_recent",
+        json!({ "documentId": managed_id }),
+    );
+    assert!(hidden["hiddenFromRecentAt"].is_string());
+    let restored = h.ok(
+        "restore_document_to_recent",
+        json!({ "documentId": managed_id }),
+    );
+    assert_eq!(restored["hiddenFromRecentAt"], Value::Null);
+    assert_eq!(restored["lastOpenedAt"], Value::Null);
+    assert_eq!(restored["isManagedCopy"], true);
+
+    // Deleting an unannotated managed copy removes both the DB row and managed file.
+    let deleted = h.ok(
+        "delete_managed_document_copy",
+        json!({ "documentId": managed_id }),
+    );
+    assert_eq!(deleted["documentId"], managed_id);
+    assert_eq!(deleted["documentDeleted"], true);
+    assert_eq!(deleted["fileDeleted"], true);
+    assert_eq!(deleted["preservedAnnotations"], 0);
+    assert_eq!(deleted["document"], Value::Null);
+    assert!(!managed_path.exists());
+}
+
+#[test]
 fn set_document_display_title_sanitizes_persists_and_clears_over_ipc() {
     let h = Harness::new();
     let doc = h.register("pg1342.txt", "pride and prejudice");
@@ -3090,6 +3166,7 @@ fn lan_per_book_commit_grants_book1_before_book2_and_keeps_part_out_of_scope() {
             file_result: Some(import1),
             position_replaced: false,
             inserted_bookmarks: Vec::new(),
+            restored_to_recent: false,
         },
     );
 

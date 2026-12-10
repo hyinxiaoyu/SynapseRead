@@ -344,14 +344,24 @@ export function LanImportCatalogStep({
                 <div className="min-w-0 flex-1 space-y-1">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="truncate font-medium text-foreground">{book.title}</span>
-                    <span
-                      className={cn(
-                        'inline-flex shrink-0 items-center rounded-full px-2 py-0.5 text-[11px] font-medium',
-                        badge.className,
+                    <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                      {book.localHiddenFromRecent && (
+                        <span
+                          data-testid={`lan-import-catalog-hidden-${book.bookId}`}
+                          className="inline-flex shrink-0 items-center rounded-full bg-amber-500/20 px-2 py-0.5 text-[11px] font-medium text-amber-950 dark:text-amber-100"
+                        >
+                          Hidden from Recent
+                        </span>
                       )}
-                    >
-                      {badge.label}
-                    </span>
+                      <span
+                        className={cn(
+                          'inline-flex shrink-0 items-center rounded-full px-2 py-0.5 text-[11px] font-medium',
+                          badge.className,
+                        )}
+                      >
+                        {badge.label}
+                      </span>
+                    </div>
                   </div>
                   <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-muted-foreground">
                     <span>{formatLabel}</span>

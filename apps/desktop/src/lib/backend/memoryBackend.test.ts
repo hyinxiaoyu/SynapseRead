@@ -1397,6 +1397,70 @@ describe('memory backend card delete and restore', () => {
     });
   });
 
+  it('restores hidden documents to Recent and safely deletes managed copies (#225)', async () => {
+    const extBytes = new TextEncoder().encode('external file');
+    const plainManagedBytes = new TextEncoder().encode('plain managed file');
+    const annotatedManagedBytes = new TextEncoder().encode('annotated managed file');
+    const backend = createMemoryBackend({
+      library: {
+        '/books/external.txt': extBytes,
+        '/library/plain.txt': plainManagedBytes,
+        '/library/annotated.txt': annotatedManagedBytes,
+      },
+    });
+
+    const externalDoc = (await backend.pickDocument())!;
+    const plainManaged = (await backend.pickDocument())!;
+    const annotatedManaged = (await backend.pickDocument())!;
+    expect(externalDoc.isManagedCopy).toBe(false);
+    expect(plainManaged.isManagedCopy).toBe(true);
+    expect(annotatedManaged.isManagedCopy).toBe(true);
+
+    // External files cannot be deleted via deleteManagedDocumentCopy.
+    await expect(backend.deleteManagedDocumentCopy(externalDoc.id)).rejects.toMatchObject({
+      code: 'invalid_graph',
+    });
+
+    // Hide and restore without touching lastOpenedAt.
+    const openedBefore = plainManaged.lastOpenedAt;
+    await backend.hideDocumentFromRecent(plainManaged.id);
+    const restored = await backend.restoreDocumentToRecent(plainManaged.id);
+    expect(restored.hiddenFromRecentAt).toBeNull();
+    expect(restored.lastOpenedAt).toBe(openedBefore);
+
+    // Deleting an unannotated managed copy removes the row and file.
+    const deletedPlain = await backend.deleteManagedDocumentCopy(plainManaged.id);
+    expect(deletedPlain).toMatchObject({
+      documentId: plainManaged.id,
+      documentDeleted: true,
+      fileDeleted: true,
+      preservedAnnotations: 0,
+      document: null,
+    });
+    expect((await backend.listDocuments()).some((d) => d.id === plainManaged.id)).toBe(false);
+
+    // Deleting an annotated managed copy preserves row + annotations and removes only the file.
+    const notebook = await backend.createNotebook('Notes');
+    await backend.createExcerpt({
+      documentId: annotatedManaged.id,
+      notebookId: notebook.id,
+      anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 9, lineIndex: 0 },
+      excerptText: 'annotated',
+      excerptImagePng: null,
+      color: '#fde047',
+      parentNodeId: null,
+      posX: 0,
+      posY: 0,
+    });
+    const deletedAnn = await backend.deleteManagedDocumentCopy(annotatedManaged.id);
+    expect(deletedAnn.documentDeleted).toBe(false);
+    expect(deletedAnn.fileDeleted).toBe(true);
+    expect(deletedAnn.preservedAnnotations).toBe(1);
+    expect(deletedAnn.document?.hiddenFromRecentAt).toBeTruthy();
+    expect((await backend.verifyDocumentSource(annotatedManaged.id)).state).toBe('missing');
+    expect((await backend.loadNotebookGraph(notebook.id)).annotations).toHaveLength(1);
+  });
+
   it('sets, sanitizes, persists, and clears displayTitle only on content relink', async () => {
     const original = new TextEncoder().encode('original edition');
     const revised = new TextEncoder().encode('revised edition');

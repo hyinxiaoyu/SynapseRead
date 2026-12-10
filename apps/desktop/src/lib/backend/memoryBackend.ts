@@ -47,6 +47,7 @@ import {
   defaultBookmarkLabel,
   type DeletedCard,
   type DeletedEdge,
+  type DeleteManagedCopyResult,
   type DocumentFormat,
   type DroppedDocumentError,
   type IpcError,
@@ -588,6 +589,7 @@ export function createMemoryBackendWithPreview({
       lastProgress: null,
       hiddenFromRecentAt: null,
       displayTitle: null,
+      isManagedCopy: path.startsWith('/library/'),
     };
     documents.set(document.id, document);
     return document;
@@ -671,7 +673,11 @@ export function createMemoryBackendWithPreview({
 
     onFileDrop: () => () => undefined,
 
-    listDocuments: async () => [...documents.values()],
+    listDocuments: async () =>
+      [...documents.values()].map((doc) => ({
+        ...doc,
+        isManagedCopy: doc.isManagedCopy ?? doc.filePath.startsWith('/library/'),
+      })),
 
     async updateDocumentCursor(documentId, anchor, progress) {
       const document = require(documents, documentId, 'document');
@@ -711,9 +717,98 @@ export function createMemoryBackendWithPreview({
       const updated: StudyDocument = {
         ...existing,
         hiddenFromRecentAt: monotonicNow(),
+        isManagedCopy: existing.isManagedCopy ?? existing.filePath.startsWith('/library/'),
       };
       documents.set(documentId, updated);
       return updated;
+    },
+
+    async restoreDocumentToRecent(documentId) {
+      const existing = require(documents, documentId, 'document');
+      const updated: StudyDocument = {
+        ...existing,
+        hiddenFromRecentAt: null,
+        isManagedCopy: existing.isManagedCopy ?? existing.filePath.startsWith('/library/'),
+      };
+      documents.set(documentId, updated);
+      return updated;
+    },
+
+    async deleteManagedDocumentCopy(documentId): Promise<DeleteManagedCopyResult> {
+      const existing = require(documents, documentId, 'document');
+      const isManaged = existing.isManagedCopy ?? existing.filePath.startsWith('/library/');
+      if (!isManaged) {
+        throw fail(
+          'invalid_graph',
+          'only synced copies stored in the managed library can be deleted',
+        );
+      }
+      const liveAnnotations = [...annotations.values()].filter(
+        (ann) => ann.documentId === documentId,
+      ).length;
+      const otherRowUsesPath = [...documents.values()].some(
+        (doc) => doc.id !== documentId && doc.filePath === existing.filePath,
+      );
+      const scrubSession = () => {
+        const nextOpen = workspaceSession.openDocumentIds.filter((id) => id !== documentId);
+        const nextActive =
+          workspaceSession.activeDocumentId &&
+          workspaceSession.activeDocumentId !== documentId &&
+          nextOpen.includes(workspaceSession.activeDocumentId)
+            ? workspaceSession.activeDocumentId
+            : (nextOpen.at(-1) ?? null);
+        workspaceSession = {
+          ...workspaceSession,
+          openDocumentIds: nextOpen,
+          activeDocumentId: nextActive,
+        };
+      };
+      const removeManagedFile = (): boolean => {
+        if (otherRowUsesPath) return false;
+        if (!(existing.filePath in files)) return false;
+        delete files[existing.filePath];
+        return true;
+      };
+
+      if (liveAnnotations === 0) {
+        for (const [annId, entry] of deletedAnnotations) {
+          if (entry.annotation.documentId === documentId) {
+            deletedAnnotations.delete(annId);
+          }
+        }
+        for (const [bmId, bm] of bookmarks) {
+          if (bm.documentId === documentId) {
+            bookmarks.delete(bmId);
+          }
+        }
+        pdfLayouts.delete(documentId);
+        documents.delete(documentId);
+        scrubSession();
+        const fileDeleted = removeManagedFile();
+        return {
+          documentId,
+          documentDeleted: true,
+          fileDeleted,
+          preservedAnnotations: 0,
+          document: null,
+        };
+      }
+
+      const updated: StudyDocument = {
+        ...existing,
+        hiddenFromRecentAt: existing.hiddenFromRecentAt ?? monotonicNow(),
+        isManagedCopy: true,
+      };
+      documents.set(documentId, updated);
+      scrubSession();
+      const fileDeleted = removeManagedFile();
+      return {
+        documentId,
+        documentDeleted: false,
+        fileDeleted,
+        preservedAnnotations: liveAnnotations,
+        document: updated,
+      };
     },
 
     async setDocumentDisplayTitle(documentId, displayTitle, expectedFileHash) {

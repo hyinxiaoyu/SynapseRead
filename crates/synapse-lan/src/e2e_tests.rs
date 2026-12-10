@@ -658,6 +658,7 @@ async fn e2e_missing_file_restore_preserves_md_extension_and_study_data() {
     let decisions = vec![BookImportDecision {
         book_id: src_doc.file_hash.clone(),
         import_file: true,
+        restore_to_recent: false,
         import_position: false,
         import_bookmarks: true,
         selected_bookmark_indices: None,
@@ -884,6 +885,7 @@ async fn e2e_local_file_changed_is_ineligible_at_stat_plan_and_execute() {
         BookImportDecision {
             book_id: sa.file_hash.clone(),
             import_file: true,
+            restore_to_recent: false,
             import_position: true,
             import_bookmarks: true,
             selected_bookmark_indices: None,
@@ -892,6 +894,7 @@ async fn e2e_local_file_changed_is_ineligible_at_stat_plan_and_execute() {
         BookImportDecision {
             book_id: sc.file_hash.clone(),
             import_file: false,
+            restore_to_recent: false,
             import_position: false,
             import_bookmarks: true,
             selected_bookmark_indices: None,
@@ -1024,6 +1027,7 @@ async fn e2e_bookmark_and_position_only_idempotent_and_preserves_receiver_bookma
     let bm_only = vec![BookImportDecision {
         book_id: src_doc.file_hash.clone(),
         import_file: false,
+        restore_to_recent: false,
         import_position: false,
         import_bookmarks: true,
         selected_bookmark_indices: None,
@@ -1092,6 +1096,7 @@ async fn e2e_bookmark_and_position_only_idempotent_and_preserves_receiver_bookma
     let pos_only = vec![BookImportDecision {
         book_id: src_doc.file_hash.clone(),
         import_file: false,
+        restore_to_recent: false,
         import_position: true,
         import_bookmarks: false,
         selected_bookmark_indices: None,
@@ -1200,6 +1205,7 @@ async fn e2e_position_conflict_and_explicit_override_reconfirmation() {
     let decision = vec![BookImportDecision {
         book_id: src_doc.file_hash.clone(),
         import_file: false,
+        restore_to_recent: false,
         import_position: true,
         import_bookmarks: false,
         selected_bookmark_indices: None,
@@ -1243,6 +1249,7 @@ async fn e2e_position_conflict_and_explicit_override_reconfirmation() {
     let override_decision = vec![BookImportDecision {
         book_id: src_doc.file_hash.clone(),
         import_file: false,
+        restore_to_recent: false,
         import_position: true,
         import_bookmarks: false,
         selected_bookmark_indices: None,
@@ -1322,6 +1329,7 @@ async fn e2e_mid_transfer_cancel_keeps_committed_book_and_cleans_part() {
         BookImportDecision {
             book_id: d1.file_hash.clone(),
             import_file: true,
+            restore_to_recent: false,
             import_position: false,
             import_bookmarks: false,
             selected_bookmark_indices: None,
@@ -1330,6 +1338,7 @@ async fn e2e_mid_transfer_cancel_keeps_committed_book_and_cleans_part() {
         BookImportDecision {
             book_id: d2.file_hash.clone(),
             import_file: true,
+            restore_to_recent: false,
             import_position: false,
             import_bookmarks: false,
             selected_bookmark_indices: None,
@@ -1493,6 +1502,7 @@ async fn e2e_corrupted_hash_length_and_magic_rejected_and_block_dependents() {
         let decision = vec![BookImportDecision {
             book_id: expected_hash,
             import_file: true,
+            restore_to_recent: false,
             import_position: true,
             import_bookmarks: true,
             selected_bookmark_indices: None,
@@ -1751,6 +1761,7 @@ async fn e2e_injected_enospc_maps_to_lan_disk_full_and_cleans_part() {
     let decision = vec![BookImportDecision {
         book_id: doc.file_hash.clone(),
         import_file: true,
+        restore_to_recent: false,
         import_position: true,
         import_bookmarks: true,
         selected_bookmark_indices: None,
@@ -1851,6 +1862,7 @@ async fn e2e_source_changed_or_relinked_mid_session_returns_lan_source_changed()
         BookImportDecision {
             book_id: d1.file_hash.clone(),
             import_file: true,
+            restore_to_recent: false,
             import_position: false,
             import_bookmarks: false,
             selected_bookmark_indices: None,
@@ -1859,6 +1871,7 @@ async fn e2e_source_changed_or_relinked_mid_session_returns_lan_source_changed()
         BookImportDecision {
             book_id: d2.file_hash.clone(),
             import_file: true,
+            restore_to_recent: false,
             import_position: false,
             import_bookmarks: false,
             selected_bookmark_indices: None,
@@ -1867,6 +1880,7 @@ async fn e2e_source_changed_or_relinked_mid_session_returns_lan_source_changed()
         BookImportDecision {
             book_id: d3.file_hash.clone(),
             import_file: true,
+            restore_to_recent: false,
             import_position: false,
             import_bookmarks: false,
             selected_bookmark_indices: None,
@@ -1945,6 +1959,7 @@ async fn e2e_revoked_session_mid_run_aborts_remaining_books_cleanly() {
         BookImportDecision {
             book_id: d1.file_hash.clone(),
             import_file: true,
+            restore_to_recent: false,
             import_position: false,
             import_bookmarks: false,
             selected_bookmark_indices: None,
@@ -1953,6 +1968,7 @@ async fn e2e_revoked_session_mid_run_aborts_remaining_books_cleanly() {
         BookImportDecision {
             book_id: d2.file_hash.clone(),
             import_file: true,
+            restore_to_recent: false,
             import_position: false,
             import_bookmarks: false,
             selected_bookmark_indices: None,
@@ -1961,6 +1977,7 @@ async fn e2e_revoked_session_mid_run_aborts_remaining_books_cleanly() {
         BookImportDecision {
             book_id: d3.file_hash.clone(),
             import_file: true,
+            restore_to_recent: false,
             import_position: false,
             import_bookmarks: false,
             selected_bookmark_indices: None,
@@ -2479,6 +2496,7 @@ async fn e2e_commit_callback_fires_before_book_completed_progress_event() {
         BookImportDecision {
             book_id: d1.file_hash.clone(),
             import_file: true,
+            restore_to_recent: false,
             import_position: false,
             import_bookmarks: false,
             selected_bookmark_indices: None,
@@ -2487,6 +2505,7 @@ async fn e2e_commit_callback_fires_before_book_completed_progress_event() {
         BookImportDecision {
             book_id: d2.file_hash.clone(),
             import_file: true,
+            restore_to_recent: false,
             import_position: false,
             import_bookmarks: false,
             selected_bookmark_indices: None,
@@ -2632,6 +2651,7 @@ async fn e2e_relink_after_preview_and_mid_execute_blocks_position_and_bookmarks(
     let decision = vec![BookImportDecision {
         book_id: src_doc.file_hash.clone(),
         import_file: false,
+        restore_to_recent: false,
         import_position: true,
         import_bookmarks: true,
         selected_bookmark_indices: None,
@@ -2804,6 +2824,7 @@ async fn e2e_first_run_override_flag_does_not_skip_conflict_and_recheck_catches_
     let override_decision = vec![BookImportDecision {
         book_id: src_doc.file_hash.clone(),
         import_file: false,
+        restore_to_recent: false,
         import_position: true,
         import_bookmarks: false,
         selected_bookmark_indices: None,
@@ -2985,6 +3006,7 @@ async fn e2e_per_bookmark_deselection_repeat_and_repreview_with_zero_file_bytes(
     let select_only_first = vec![BookImportDecision {
         book_id: src_doc.file_hash.clone(),
         import_file: false,
+        restore_to_recent: false,
         import_position: false,
         import_bookmarks: true,
         selected_bookmark_indices: Some(vec![idx0]),
@@ -3047,6 +3069,7 @@ async fn e2e_per_bookmark_deselection_repeat_and_repreview_with_zero_file_bytes(
     let invalid_selection = vec![BookImportDecision {
         book_id: src_doc.file_hash.clone(),
         import_file: false,
+        restore_to_recent: false,
         import_position: false,
         import_bookmarks: true,
         selected_bookmark_indices: Some(vec![999]),
@@ -3091,6 +3114,7 @@ async fn e2e_per_bookmark_deselection_repeat_and_repreview_with_zero_file_bytes(
     let select_both = vec![BookImportDecision {
         book_id: src_doc.file_hash.clone(),
         import_file: false,
+        restore_to_recent: false,
         import_position: false,
         import_bookmarks: true,
         selected_bookmark_indices: Some(vec![idx0, idx1]),
@@ -3379,6 +3403,7 @@ async fn e2e_post_publish_already_present_modified_on_disk_blocks_metadata_and_p
     let decisions = vec![BookImportDecision {
         book_id: src_doc.file_hash.clone(),
         import_file: true,
+        restore_to_recent: false,
         import_position: true,
         import_bookmarks: true,
         selected_bookmark_indices: None,
@@ -4217,4 +4242,229 @@ async fn e2e_cancel_while_waiting_for_db_lock_after_republish_cleans_both_copies
         "BOTH .txt and republished .md copies must be cleaned up when cancelled after republish"
     );
     assert_eq!(count_staging_entries(&receiver.library), 0);
+}
+
+#[tokio::test]
+async fn e2e_hidden_managed_book_restores_via_lan_reimport_225() {
+    let source = PeerNode::new("source-hidden-225");
+    let receiver = PeerNode::new("receiver-hidden-225");
+
+    let file = source.files_dir.join("synced-novel.txt");
+    std::fs::write(&file, b"Chapter 1\nHello managed library\n").expect("write file");
+    let src_doc = source.register(&file);
+    let anchor = AnchorLocation::Txt {
+        start_byte_offset: 0,
+        end_byte_offset: 9,
+        line_index: 0,
+    };
+    {
+        let mut db = source.db.lock().expect("lock");
+        db.update_document_cursor(&src_doc.id, &anchor, Some(0.35))
+            .expect("cursor");
+        db.create_bookmark(&CreateBookmarkInput {
+            document_id: src_doc.id.clone(),
+            anchor: anchor.clone(),
+            label: Some("Opening".to_owned()),
+            expected_file_hash: None,
+        })
+        .expect("bookmark");
+    }
+
+    let server = RunningSource::start(
+        Arc::clone(&source.db),
+        SharePermissions {
+            positions: true,
+            bookmarks: true,
+        },
+        vec![SnapshotBook {
+            document_id: src_doc.id.clone(),
+            snapshot_file_hash: src_doc.file_hash.clone(),
+        }],
+        None,
+    );
+    let client =
+        LanClient::from_addr_for_tests(server.addr, LanClientConfig::default()).expect("client");
+    let paired = client
+        .pair(&server.code, &CancelToken::never())
+        .await
+        .expect("pair");
+
+    // 1. Initial LAN import creates a managed-library copy with matching position and bookmark.
+    let catalog = paired
+        .catalog(&CancelToken::never())
+        .await
+        .expect("catalog");
+    let mut initial_plan = plan_import(
+        &paired,
+        &receiver.db,
+        &catalog.books,
+        &OrchestratorConfig::default(),
+        &CancelToken::never(),
+        |_| {},
+    )
+    .await
+    .expect("initial plan");
+    let initial_decisions = initial_plan.default_decisions();
+    let initial_report = execute_import(
+        &paired,
+        &receiver.db,
+        &receiver.library,
+        &mut initial_plan,
+        &initial_decisions,
+        &OrchestratorConfig::default(),
+        &CancelToken::never(),
+        |_| {},
+        |_| {},
+    )
+    .await;
+    let receiver_doc_id = initial_report.books[0]
+        .document_id
+        .clone()
+        .expect("receiver document id");
+
+    // 2. Reader removes the synced book from Recent.
+    {
+        let db = receiver.db.lock().expect("lock");
+        let hidden = db
+            .hide_document_from_recent(&receiver_doc_id)
+            .expect("hide");
+        assert!(hidden.is_managed_copy);
+        assert!(hidden.hidden_from_recent_at.is_some());
+    }
+
+    // 3. Re-classifying reports AlreadyPresent + local_hidden_from_recent = true.
+    let classified = classify_catalog(&receiver.db, &catalog.books, &ImportLimits::default())
+        .await
+        .expect("classify");
+    assert_eq!(classified.len(), 1);
+    assert_eq!(classified[0].state, BookSyncState::AlreadyPresent);
+    assert!(classified[0].eligible);
+    assert!(classified[0].local_hidden_from_recent);
+
+    // 4. Planning sees position & bookmarks already match, yet default_decisions sets restore_to_recent.
+    let mut restore_plan = plan_import(
+        &paired,
+        &receiver.db,
+        &catalog.books,
+        &OrchestratorConfig::default(),
+        &CancelToken::never(),
+        |_| {},
+    )
+    .await
+    .expect("restore plan");
+    let summary = restore_plan
+        .book_summary(&src_doc.file_hash)
+        .expect("summary");
+    assert_eq!(summary.state, BookSyncState::AlreadyPresent);
+    assert!(summary.local_hidden_from_recent);
+    assert!(!summary.position.differs);
+    assert_eq!(summary.bookmarks.new_count, 0);
+
+    let restore_decisions = restore_plan.default_decisions();
+    assert_eq!(restore_decisions.len(), 1);
+    assert!(!restore_decisions[0].import_file);
+    assert!(restore_decisions[0].restore_to_recent);
+    assert!(!restore_decisions[0].import_position);
+    assert!(!restore_decisions[0].import_bookmarks);
+
+    // 5. Executing restore_decisions transfers 0 file bytes, clears hidden_from_recent_at, and commits.
+    let bytes_before_restore = server.file_bytes_sent.load(Ordering::SeqCst);
+    let mut commit_events = Vec::new();
+    let restore_report = execute_import(
+        &paired,
+        &receiver.db,
+        &receiver.library,
+        &mut restore_plan,
+        &restore_decisions,
+        &OrchestratorConfig::default(),
+        &CancelToken::never(),
+        |event| commit_events.push(event),
+        |_| {},
+    )
+    .await;
+    assert_eq!(
+        server.file_bytes_sent.load(Ordering::SeqCst),
+        bytes_before_restore,
+        "restoring a hidden AlreadyPresent book must transfer 0 file bytes"
+    );
+    assert_eq!(restore_report.books.len(), 1);
+    assert!(restore_report.books[0].restored_to_recent);
+    assert!(matches!(
+        restore_report.books[0].file,
+        ComponentOutcome::Skipped { .. }
+    ));
+    assert_eq!(commit_events.len(), 1);
+    assert!(commit_events[0].restored_to_recent);
+    assert_eq!(commit_events[0].document.hidden_from_recent_at, None);
+    {
+        let db = receiver.db.lock().expect("lock");
+        let restored_doc = db.get_document(&receiver_doc_id).expect("restored doc");
+        assert_eq!(restored_doc.hidden_from_recent_at, None);
+    }
+
+    // 6. Deleting an annotated managed copy frees disk space, preserves highlights, and re-sync repairs + unhides.
+    {
+        let mut db = receiver.db.lock().expect("lock");
+        let nb = db.create_notebook("Sync Notes").expect("notebook");
+        db.create_excerpt(&synapse_core::domain::CreateExcerptInput {
+            document_id: receiver_doc_id.clone(),
+            notebook_id: nb.id,
+            anchor: anchor.clone(),
+            excerpt_text: Some("Chapter 1".to_owned()),
+            excerpt_image_png: None,
+            color: "#fde047".to_owned(),
+            parent_node_id: None,
+            pos_x: 0.0,
+            pos_y: 0.0,
+            location_label: None,
+            expected_file_hash: None,
+        })
+        .expect("excerpt");
+        let deleted = db
+            .delete_managed_document_copy(&receiver_doc_id)
+            .expect("delete managed copy");
+        assert!(!deleted.document_deleted);
+        assert!(deleted.file_deleted);
+        assert_eq!(deleted.preserved_annotations, 1);
+    }
+    assert_eq!(count_library_entries(&receiver.library), 0);
+
+    let after_delete = classify_catalog(&receiver.db, &catalog.books, &ImportLimits::default())
+        .await
+        .expect("classify after delete");
+    assert_eq!(after_delete[0].state, BookSyncState::MissingFile);
+    assert!(after_delete[0].local_hidden_from_recent);
+
+    let mut repair_plan = plan_import(
+        &paired,
+        &receiver.db,
+        &catalog.books,
+        &OrchestratorConfig::default(),
+        &CancelToken::never(),
+        |_| {},
+    )
+    .await
+    .expect("repair plan");
+    let repair_decisions = repair_plan.default_decisions();
+    assert!(repair_decisions[0].import_file);
+    let repair_report = execute_import(
+        &paired,
+        &receiver.db,
+        &receiver.library,
+        &mut repair_plan,
+        &repair_decisions,
+        &OrchestratorConfig::default(),
+        &CancelToken::never(),
+        |_| {},
+        |_| {},
+    )
+    .await;
+    assert_eq!(repair_report.books[0].file, ComponentOutcome::Applied);
+    assert!(repair_report.books[0].restored_to_recent);
+    assert_eq!(count_library_entries(&receiver.library), 1);
+    {
+        let db = receiver.db.lock().expect("lock");
+        let repaired_doc = db.get_document(&receiver_doc_id).expect("repaired doc");
+        assert_eq!(repaired_doc.hidden_from_recent_at, None);
+    }
 }

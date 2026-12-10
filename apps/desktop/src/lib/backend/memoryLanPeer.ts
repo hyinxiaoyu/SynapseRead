@@ -693,6 +693,7 @@ function createMemoryLanAdapterInner(
           needsFileDownload: needsFileDownload(state),
           localDocumentId: localDoc?.id ?? null,
           localTitle: localDoc?.title ?? null,
+          localHiddenFromRecent: Boolean(localDoc?.hiddenFromRecentAt),
         });
       }
       return results;
@@ -824,6 +825,7 @@ function createMemoryLanAdapterInner(
             needsFileDownload: needsDownload,
             localDocumentId: localDoc?.id ?? null,
             localTitle: localDoc?.title ?? null,
+            localHiddenFromRecent: Boolean(localDoc?.hiddenFromRecentAt),
             position: {
               remoteAvailable: remotePos !== null,
               remoteProgress: remotePos?.progress ?? null,
@@ -865,6 +867,9 @@ function createMemoryLanAdapterInner(
           .map((b) => ({
             bookId: b.summary.bookId,
             importFile: b.summary.needsFileDownload,
+            ...(b.summary.localHiddenFromRecent && !b.summary.needsFileDownload
+              ? { restoreToRecent: true }
+              : {}),
             importPosition: b.summary.position.defaultAdopt,
             importBookmarks: b.summary.bookmarks.defaultImport,
             overridePositionConflict: false,
@@ -964,6 +969,8 @@ function createMemoryLanAdapterInner(
           let targetDoc: StudyDocument | null = planned.summary.localDocumentId
             ? (host.documents.get(planned.summary.localDocumentId) ?? null)
             : null;
+          let restoredToRecent = false;
+          let targetDocWasHidden = Boolean(targetDoc?.hiddenFromRecentAt);
           const fileRequiredButSkipped = planned.summary.needsFileDownload && !decision.importFile;
 
           if (decision.importFile && planned.summary.needsFileDownload) {
@@ -1167,12 +1174,19 @@ function createMemoryLanAdapterInner(
                 host.files[destPath] = planned.peer.bytes;
 
                 if (targetDoc) {
+                  const wasHidden = Boolean(targetDoc.hiddenFromRecentAt);
                   const repaired: StudyDocument = {
                     ...targetDoc,
                     filePath: destPath,
+                    hiddenFromRecentAt: null,
+                    isManagedCopy: destPath.startsWith('/library/'),
                   };
                   host.documents.set(repaired.id, repaired);
                   targetDoc = repaired;
+                  if (wasHidden) {
+                    restoredToRecent = true;
+                    targetDocWasHidden = false;
+                  }
                 } else {
                   const created: StudyDocument = {
                     id: crypto.randomUUID(),
@@ -1187,6 +1201,7 @@ function createMemoryLanAdapterInner(
                     lastOpenedAt: null,
                     hiddenFromRecentAt: null,
                     displayTitle: null,
+                    isManagedCopy: true,
                   };
                   host.documents.set(created.id, created);
                   targetDoc = created;
@@ -1232,9 +1247,14 @@ function createMemoryLanAdapterInner(
                 ...targetDoc,
                 lastCursorAnchor: planned.plannedPosition.anchor,
                 lastProgress: planned.plannedPosition.progress,
+                hiddenFromRecentAt: null,
               };
               host.documents.set(updated.id, updated);
               targetDoc = updated;
+              if (targetDocWasHidden) {
+                restoredToRecent = true;
+                targetDocWasHidden = false;
+              }
               planned.expectedCursor = {
                 anchor: updated.lastCursorAnchor,
                 progress: updated.lastProgress ?? null,
@@ -1284,7 +1304,38 @@ function createMemoryLanAdapterInner(
               host.bookmarks.set(created.id, created);
               inserted += 1;
             }
+            if ((inserted > 0 || existing > 0) && targetDocWasHidden) {
+              const unhidden: StudyDocument = {
+                ...targetDoc,
+                hiddenFromRecentAt: null,
+              };
+              host.documents.set(unhidden.id, unhidden);
+              targetDoc = unhidden;
+              restoredToRecent = true;
+              targetDocWasHidden = false;
+            }
             bookmarksOutcome = inserted > 0 ? { status: 'applied' } : { status: 'skipped' };
+          }
+
+          if (
+            !fileRequiredButSkipped &&
+            decision.restoreToRecent &&
+            targetDoc &&
+            targetDocWasHidden &&
+            fileOutcome.status !== 'failed'
+          ) {
+            const unhidden: StudyDocument = {
+              ...targetDoc,
+              hiddenFromRecentAt: null,
+            };
+            host.documents.set(unhidden.id, unhidden);
+            targetDoc = unhidden;
+            restoredToRecent = true;
+            targetDocWasHidden = false;
+          }
+
+          if (restoredToRecent) {
+            planned.summary.localHiddenFromRecent = false;
           }
 
           const result: LanBookImportResult = {
@@ -1295,6 +1346,7 @@ function createMemoryLanAdapterInner(
             position: positionOutcome,
             bookmarks: bookmarksOutcome,
             bookmarkCounts: { inserted, existing, skipped },
+            ...(restoredToRecent ? { restoredToRecent: true } : {}),
           };
           results.push(result);
           onProgress({

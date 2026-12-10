@@ -135,6 +135,115 @@ impl ManagedLibrary {
         Ok(PublishSharedLease(Some(file)))
     }
 
+    /// Attempts to acquire a non-blocking exclusive cross-process lock on
+    /// `<app-data>/.library-publish.lock`. Returns `Ok(None)` when another
+    /// operation currently holds a shared or exclusive lease so callers never
+    /// deadlock against `Mutex<Database>`.
+    pub fn try_acquire_publish_exclusive_lock(&self) -> CoreResult<Option<PublishExclusiveLease>> {
+        let file = open_publish_lock_file(&self.data_dir)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(PublishExclusiveLease(Some(file)))),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(err)) => Err(map_storage_io_error(err)),
+        }
+    }
+
+    /// Returns `true` when `path` addresses a regular file (or missing entry)
+    /// directly inside `<app-data>/library/`, without traversing symlinks out
+    /// of `<app-data>`.
+    pub fn contains_path(&self, path: &Path) -> bool {
+        let Some(file_name) = path.file_name() else {
+            return false;
+        };
+        if !matches!(
+            Path::new(file_name).components().next(),
+            Some(std::path::Component::Normal(_))
+        ) {
+            return false;
+        }
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+
+        let raw_library_dir = self.library_dir();
+        match fs::symlink_metadata(&raw_library_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return false;
+                }
+                let Ok(canonical_data_dir) = fs::canonicalize(&self.data_dir) else {
+                    return false;
+                };
+                let Ok(canonical_library_dir) = fs::canonicalize(&raw_library_dir) else {
+                    return false;
+                };
+                if canonical_library_dir != canonical_data_dir.join(LIBRARY_DIR) {
+                    return false;
+                }
+                match fs::symlink_metadata(path) {
+                    Ok(entry_meta) => {
+                        if entry_meta.file_type().is_symlink() || !entry_meta.is_file() {
+                            return false;
+                        }
+                        fs::canonicalize(path)
+                            .ok()
+                            .and_then(|canon| canon.parent().map(|p| p == canonical_library_dir))
+                            == Some(true)
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        parent == raw_library_dir
+                            || fs::canonicalize(parent).ok().as_deref()
+                                == Some(canonical_library_dir.as_path())
+                    }
+                    Err(_) => false,
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if parent == raw_library_dir {
+                    return true;
+                }
+                fs::canonicalize(&self.data_dir)
+                    .ok()
+                    .is_some_and(|canon| parent == canon.join(LIBRARY_DIR))
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Safely deletes a regular managed-library file while holding an exclusive
+    /// [`PublishExclusiveLease`], verifying non-symlink canonical containment
+    /// inside `<app-data>/library/`. Returns `Ok(false)` if already missing.
+    pub fn remove_managed_file(
+        &self,
+        path: &Path,
+        _lease: &PublishExclusiveLease,
+    ) -> CoreResult<bool> {
+        let Some(canonical_library_dir) = self.resolve_safe_managed_dir(LIBRARY_DIR)? else {
+            return Ok(false);
+        };
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(map_storage_io_error(err)),
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(CoreError::InvalidGraph(
+                "managed library entry must be a regular file".into(),
+            ));
+        }
+        let canonical_entry = fs::canonicalize(path).map_err(map_storage_io_error)?;
+        if canonical_entry.parent() != Some(canonical_library_dir.as_path()) {
+            return Err(CoreError::InvalidGraph(
+                "file is outside the managed library directory".into(),
+            ));
+        }
+        match fs::remove_file(&canonical_entry) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(map_storage_io_error(err)),
+        }
+    }
+
     /// Computes the validated content-addressed target path
     /// `<app-data>/library/<sha256>.<ext>`.
     pub fn target_path(
@@ -322,6 +431,18 @@ pub struct StagedFile {
 pub struct PublishSharedLease(Option<File>);
 
 impl Drop for PublishSharedLease {
+    fn drop(&mut self) {
+        if let Some(lock) = self.0.take() {
+            let _ = lock.unlock();
+        }
+    }
+}
+
+/// Exclusive cross-process coordination guard on `<app-data>/.library-publish.lock`.
+#[derive(Debug)]
+pub struct PublishExclusiveLease(Option<File>);
+
+impl Drop for PublishExclusiveLease {
     fn drop(&mut self) {
         if let Some(lock) = self.0.take() {
             let _ = lock.unlock();

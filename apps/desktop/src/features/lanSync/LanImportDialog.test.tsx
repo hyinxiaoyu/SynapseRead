@@ -1552,4 +1552,87 @@ describe('LanImportDialog', () => {
     expect(lateStore.getState().lanImport.phase).toBe('idle');
     expect(connectSpy).toHaveBeenCalledTimes(1);
   });
+
+  it('allows recovering a hidden AlreadyPresent synced book via LAN re-import even when position and bookmarks match (#225)', async () => {
+    const payload = new TextEncoder().encode('Chapter 1\nSynced novel text\n');
+    const anchor = {
+      format: 'txt' as const,
+      startByteOffset: 0,
+      endByteOffset: 9,
+      lineIndex: 0,
+    };
+    const backend = createMemoryBackend({
+      library: {},
+      lanPeer: {
+        books: [
+          {
+            title: 'Hidden Synced Novel',
+            format: 'txt',
+            extension: 'txt',
+            bytes: payload,
+            position: { anchor, progress: 0.4 },
+            bookmarks: [{ anchor, label: 'Opening', createdAt: '2026-11-20T00:00:00Z' }],
+          },
+        ],
+      },
+    });
+
+    // Seed the managed book locally via initial LAN import (matching position + bookmark), then hide it from Recent.
+    const store = bindTestStore(backend, []);
+    await store.getState().initialize();
+    await store.getState().connectLanImport('192.168.1.42', '123456');
+    const bookHash = store.getState().lanImport.catalog[0]!.bookId;
+    const initialPlan = await store.getState().planLanImport([bookHash]);
+    expect(initialPlan).not.toBeNull();
+    await store.getState().executeLanImport(initialPlan!.defaultDecisions);
+    await store.getState().disconnectLanImport();
+
+    const importedDoc = store.getState().documents.find((d) => d.fileHash === bookHash)!;
+    expect(importedDoc.isManagedCopy).toBe(true);
+    await store.getState().hideRecentDocument(importedDoc.id);
+    expect(
+      store.getState().documents.find((d) => d.id === importedDoc.id)?.hiddenFromRecentAt,
+    ).toBeTruthy();
+
+    render(<LanImportDialog open onClose={() => undefined} />);
+
+    // Connect and verify catalog shows "Hidden from Recent" alongside "On this device".
+    fireEvent.change(screen.getByTestId('lan-import-address-input'), {
+      target: { value: '192.168.1.42' },
+    });
+    fireEvent.change(screen.getByTestId('lan-import-code-input'), {
+      target: { value: '123456' },
+    });
+    fireEvent.click(screen.getByTestId('lan-import-connect-submit'));
+
+    expect(await screen.findByTestId(`lan-import-catalog-hidden-${bookHash}`)).toHaveTextContent(
+      'Hidden from Recent',
+    );
+
+    // Select the book and proceed to Preview.
+    fireEvent.click(screen.getByTestId(`lan-import-catalog-checkbox-${bookHash}`));
+    fireEvent.click(screen.getByTestId('lan-import-review'));
+
+    // Preview enables Import via the Restore to Recent checkbox (0 file transfer).
+    const restoreCheckbox = (await screen.findByTestId(
+      `lan-import-restore-recent-checkbox-${bookHash}`,
+    )) as HTMLInputElement;
+    expect(restoreCheckbox.checked).toBe(true);
+    expect(screen.getByTestId('lan-import-action-summary')).toHaveTextContent(
+      'Restore 1 book to Recent',
+    );
+    expect(screen.getByTestId('lan-import-start-execute')).toBeEnabled();
+
+    fireEvent.click(screen.getByTestId('lan-import-start-execute'));
+
+    // Results screen shows Recent: Restored badge + Continue reading button, and store unhides it.
+    expect(await screen.findByTestId(`lan-import-restored-badge-${bookHash}`)).toHaveTextContent(
+      'Recent: Restored',
+    );
+    expect(screen.getByTestId(`lan-import-continue-${bookHash}`)).toBeInTheDocument();
+    await waitFor(() => {
+      const restored = store.getState().documents.find((d) => d.id === importedDoc.id);
+      expect(restored?.hiddenFromRecentAt).toBeNull();
+    });
+  });
 });

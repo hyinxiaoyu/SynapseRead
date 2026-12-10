@@ -14,12 +14,12 @@ use crate::domain::{
     AnchorLocation, Annotation, AnnotationPatch, AnnotationStyle, Bookmark, BookmarkImportReport,
     BookmarkSkipReason, CardOrigin, CardPatch, CreateAnnotationInput, CreateBookmarkInput,
     CreateCardForAnnotationInput, CreateCardInput, CreateExcerptInput, CreatedCard, CreatedExcerpt,
-    CursorSnapshot, DeletedCard, DeletedEdge, Document, DocumentFormat, DocumentSourceState,
-    DocumentSourceStatus, DuplicatePdfLayoutChoice, DuplicatePdfLayoutConflict,
-    DuplicatePdfLayoutResolution, ExportBookmark, ExportCatalogBook, ExportPosition,
-    ImportBookmarkEntry, ImportDocumentResult, ImportLimits, MindMapEdge, MindMapNode,
-    NodeLayoutPatch, NoteCard, NotebookGraph, PageTransition, PdfDisplayMode, PdfLayout,
-    PdfZoomMode, ReadingPreferences, ReanchorAnnotationInput, RelinkDocumentResult,
+    CursorSnapshot, DeleteManagedCopyResult, DeletedCard, DeletedEdge, Document, DocumentFormat,
+    DocumentSourceState, DocumentSourceStatus, DuplicatePdfLayoutChoice,
+    DuplicatePdfLayoutConflict, DuplicatePdfLayoutResolution, ExportBookmark, ExportCatalogBook,
+    ExportPosition, ImportBookmarkEntry, ImportDocumentResult, ImportLimits, MindMapEdge,
+    MindMapNode, NodeLayoutPatch, NoteCard, NotebookGraph, PageTransition, PdfDisplayMode,
+    PdfLayout, PdfZoomMode, ReadingPreferences, ReanchorAnnotationInput, RelinkDocumentResult,
     ReplaceCursorResult, RestoredAnnotation, RestoredCard, RestoredEdge, ScrollPageTransition,
     SkippedBookmark, StudyNotebook, Viewport, WorkspacePaneLayout, WorkspaceSession,
     sanitize_import_title, sanitize_single_line, truncate_chars,
@@ -212,6 +212,38 @@ impl Database {
             .transpose()
     }
 
+    fn decorate_document(&self, mut document: Document) -> Document {
+        document.is_managed_copy = self
+            .library
+            .as_ref()
+            .is_some_and(|library| library.contains_path(Path::new(&document.file_path)));
+        document
+    }
+
+    fn decorate_relink_outcome(&self, outcome: RelinkCommitOutcome) -> RelinkCommitOutcome {
+        match outcome {
+            RelinkCommitOutcome::Completed(mut result) => {
+                result.document = self.decorate_document(result.document);
+                RelinkCommitOutcome::Completed(result)
+            }
+            other => other,
+        }
+    }
+
+    fn decorate_import_result(&self, result: ImportDocumentResult) -> ImportDocumentResult {
+        match result {
+            ImportDocumentResult::Created(doc) => {
+                ImportDocumentResult::Created(self.decorate_document(doc))
+            }
+            ImportDocumentResult::Repaired(doc) => {
+                ImportDocumentResult::Repaired(self.decorate_document(doc))
+            }
+            ImportDocumentResult::AlreadyPresent(doc) => {
+                ImportDocumentResult::AlreadyPresent(self.decorate_document(doc))
+            }
+        }
+    }
+
     /// Registers the file at `path`, or returns the existing record when this
     /// content is already known. A known file found at a new path has its
     /// stored path updated, keeping its annotations attached.
@@ -220,6 +252,7 @@ impl Database {
         let _publish_lease = self.acquire_publish_shared_lock()?;
         ensure_existing_regular_file(path)?;
         upsert_document_with_hash(&self.conn, path, &file_hash)
+            .map(|doc| self.decorate_document(doc))
     }
 
     /// Commits a document registration inside a transaction using a `file_hash`
@@ -235,7 +268,7 @@ impl Database {
         let tx = self.conn.transaction()?;
         let document = upsert_document_with_hash(&tx, path, file_hash)?;
         tx.commit()?;
-        Ok(document)
+        Ok(self.decorate_document(document))
     }
 
     pub fn touch_document_opened(&self, document_id: &str) -> CoreResult<Document> {
@@ -247,12 +280,12 @@ impl Database {
             [document_id],
         )?;
         expect_changed(changed, "document", document_id)?;
-        get_document_in_conn(&self.conn, document_id)
+        Ok(self.decorate_document(get_document_in_conn(&self.conn, document_id)?))
     }
 
     /// Hides a document from the Recent / Continue reading lists without
     /// modifying its annotations, cards, bookmarks, or reading cursor.
-    /// Opening or relinking the document clears the flag again.
+    /// Opening, relinking, or restoring the document clears the flag again.
     pub fn hide_document_from_recent(&self, document_id: &str) -> CoreResult<Document> {
         let changed = self.conn.execute(
             "UPDATE documents
@@ -261,7 +294,182 @@ impl Database {
             [document_id],
         )?;
         expect_changed(changed, "document", document_id)?;
-        get_document_in_conn(&self.conn, document_id)
+        Ok(self.decorate_document(get_document_in_conn(&self.conn, document_id)?))
+    }
+
+    /// Restores a previously hidden document to the Recent / Continue reading
+    /// lists without modifying `last_opened_at` or any study records (#225).
+    pub fn restore_document_to_recent(&self, document_id: &str) -> CoreResult<Document> {
+        let changed = self.conn.execute(
+            "UPDATE documents
+             SET hidden_from_recent_at = NULL
+             WHERE id = ?1",
+            [document_id],
+        )?;
+        expect_changed(changed, "document", document_id)?;
+        Ok(self.decorate_document(get_document_in_conn(&self.conn, document_id)?))
+    }
+
+    /// Like [`Self::restore_document_to_recent`], additionally verifying inside
+    /// a transaction that `file_hash` and `file_path` still match the expected
+    /// target (used by LAN import when restoring a hidden `AlreadyPresent` book).
+    pub fn restore_document_to_recent_for_target(
+        &mut self,
+        document_id: &str,
+        expected_file_hash: &str,
+        expected_file_path: &str,
+    ) -> CoreResult<Document> {
+        let tx = self.conn.transaction()?;
+        let (file_hash, file_path): (String, String) = tx
+            .query_row(
+                "SELECT file_hash, file_path FROM documents WHERE id = ?1",
+                [document_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| not_found("document", document_id))?;
+        if file_hash != expected_file_hash {
+            return Err(CoreError::LanHashMismatch(
+                "target document file hash changed before restoring visibility".into(),
+            ));
+        }
+        if file_path != expected_file_path {
+            return Err(CoreError::LanHashMismatch(
+                "target document file path changed before restoring visibility".into(),
+            ));
+        }
+        tx.execute(
+            "UPDATE documents SET hidden_from_recent_at = NULL WHERE id = ?1",
+            [document_id],
+        )?;
+        let updated = get_document_in_conn(&tx, document_id)?;
+        tx.commit()?;
+        Ok(self.decorate_document(updated))
+    }
+
+    /// Reclaims disk space for a managed-library copy (`<app-data>/library/...`)
+    /// without destroying highlights, notes, or MindMap cards (#225).
+    ///
+    /// - Rejects external user-owned files outside the managed library.
+    /// - When the document has zero live annotations, deletes the `documents`
+    ///   row (cascading bookmarks and PDF layout), purges any soft-deleted
+    ///   annotations for that document, and removes the managed file on disk.
+    /// - When live annotations exist, keeps the `documents` row and all study
+    ///   records intact, hides the document from Recent, and removes only the
+    ///   managed file on disk so space is freed while highlights/cards remain
+    ///   preserved and the file can be restored later via LAN sync or relink.
+    pub fn delete_managed_document_copy(
+        &mut self,
+        document_id: &str,
+    ) -> CoreResult<DeleteManagedCopyResult> {
+        let Some(library) = self.library.clone() else {
+            return Err(CoreError::InvalidGraph(
+                "managed library is unavailable for this database".into(),
+            ));
+        };
+        let initial = get_document_in_conn(&self.conn, document_id)?;
+        if !library.contains_path(Path::new(&initial.file_path)) {
+            return Err(CoreError::InvalidGraph(
+                "only synced copies stored in the managed library can be deleted".into(),
+            ));
+        }
+
+        // Non-blocking exclusive lock avoids deadlocking against an active LAN
+        // import that holds a shared lease while waiting on `Mutex<Database>`.
+        let Some(exclusive_lease) = library.try_acquire_publish_exclusive_lock()? else {
+            return Err(CoreError::InvalidGraph(
+                "cannot delete local copy while another file transfer is in progress — try again in a moment"
+                    .into(),
+            ));
+        };
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current = get_document_in_conn(&tx, document_id)?;
+        if !library.contains_path(Path::new(&current.file_path)) {
+            return Err(CoreError::InvalidGraph(
+                "only synced copies stored in the managed library can be deleted".into(),
+            ));
+        }
+
+        let live_annotations_i64: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM annotations WHERE document_id = ?1 AND deleted_at IS NULL",
+            [document_id],
+            |row| row.get(0),
+        )?;
+        let live_annotations = u64::try_from(live_annotations_i64).unwrap_or(0);
+
+        let target_path = PathBuf::from(&current.file_path);
+        let other_row_references_path =
+            has_other_document_referencing_path(&tx, document_id, &target_path)?;
+
+        if live_annotations == 0 {
+            let capture_paths = {
+                let mut statement = tx.prepare(
+                    "SELECT excerpt_image_path FROM annotations
+                     WHERE document_id = ?1
+                       AND deleted_at IS NOT NULL
+                       AND excerpt_image_path IS NOT NULL",
+                )?;
+                statement
+                    .query_map([document_id], |row| row.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            tx.execute(
+                "DELETE FROM annotations WHERE document_id = ?1 AND deleted_at IS NOT NULL",
+                [document_id],
+            )?;
+            tx.execute("DELETE FROM documents WHERE id = ?1", [document_id])?;
+            scrub_document_from_workspace_session(&tx, document_id)?;
+            tx.commit()?;
+
+            if let Some(store) = &self.captures {
+                for path in &capture_paths {
+                    store.remove(path);
+                }
+            }
+            let file_deleted = if other_row_references_path {
+                false
+            } else {
+                library.remove_managed_file(&target_path, &exclusive_lease)?
+            };
+
+            Ok(DeleteManagedCopyResult {
+                document_id: current.id,
+                document_deleted: true,
+                file_deleted,
+                preserved_annotations: 0,
+                document: None,
+            })
+        } else {
+            tx.execute(
+                "UPDATE documents
+                 SET hidden_from_recent_at = COALESCE(
+                     hidden_from_recent_at,
+                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                 )
+                 WHERE id = ?1",
+                [document_id],
+            )?;
+            scrub_document_from_workspace_session(&tx, document_id)?;
+            let updated = get_document_in_conn(&tx, document_id)?;
+            tx.commit()?;
+
+            let file_deleted = if other_row_references_path {
+                false
+            } else {
+                library.remove_managed_file(&target_path, &exclusive_lease)?
+            };
+
+            Ok(DeleteManagedCopyResult {
+                document_id: current.id,
+                document_deleted: false,
+                file_deleted,
+                preserved_annotations: live_annotations,
+                document: Some(self.decorate_document(updated)),
+            })
+        }
     }
 
     /// Stores or clears a sanitized single-line metadata display title only for
@@ -287,7 +495,10 @@ impl Database {
             }
             return Err(not_found("document", document_id));
         }
-        Ok(Some(get_document_in_conn(&self.conn, document_id)?))
+        Ok(Some(self.decorate_document(get_document_in_conn(
+            &self.conn,
+            document_id,
+        )?)))
     }
 
     /// Resolves any already-registered symlink `documents.file_path` rows to
@@ -320,6 +531,7 @@ impl Database {
             .prepare(&format!("{DOCUMENT_SELECT} ORDER BY created_at, id"))?;
         Ok(statement
             .query_map([], map_document)?
+            .map(|res| res.map(|doc| self.decorate_document(doc)))
             .collect::<Result<_, _>>()?)
     }
 
@@ -474,7 +686,11 @@ impl Database {
             .map(serde_json::to_string)
             .transpose()?;
         let changed = tx.execute(
-            "UPDATE documents SET last_cursor_anchor = ?2, last_progress = ?3 WHERE id = ?1",
+            "UPDATE documents
+             SET last_cursor_anchor = ?2,
+                 last_progress = ?3,
+                 hidden_from_recent_at = NULL
+             WHERE id = ?1",
             params![document_id, anchor_json, next.progress],
         )?;
         expect_changed(changed, "document", document_id)?;
@@ -483,7 +699,7 @@ impl Database {
     }
 
     pub fn get_document(&self, document_id: &str) -> CoreResult<Document> {
-        get_document_in_conn(&self.conn, document_id)
+        Ok(self.decorate_document(get_document_in_conn(&self.conn, document_id)?))
     }
 
     /// Checks whether a registered document's file is present and matches its
@@ -588,8 +804,10 @@ impl Database {
         )?;
         if result.layout_conflict.is_none() {
             tx.commit()?;
+        } else {
+            drop(tx);
         }
-        Ok(RelinkCommitOutcome::Completed(Box::new(result)))
+        Ok(self.decorate_relink_outcome(RelinkCommitOutcome::Completed(Box::new(result))))
     }
 
     /// Confirms an in-place modification to a document's already-registered
@@ -690,8 +908,10 @@ impl Database {
         )?;
         if result.layout_conflict.is_none() {
             tx.commit()?;
+        } else {
+            drop(tx);
         }
-        Ok(RelinkCommitOutcome::Completed(Box::new(result)))
+        Ok(self.decorate_relink_outcome(RelinkCommitOutcome::Completed(Box::new(result))))
     }
 
     // ---- LAN Sync Import / Export ----------------------------------------
@@ -727,7 +947,7 @@ impl Database {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let result = import_document_in_conn(&tx, path, file_hash, &sanitized_title, format)?;
         tx.commit()?;
-        Ok(result)
+        Ok(self.decorate_import_result(result))
     }
 
     /// Reads privacy-filtered catalog metadata for a LAN sync session snapshot.
@@ -2348,6 +2568,15 @@ impl Database {
             }
         }
 
+        if inserted > 0 || existing > 0 {
+            tx.execute(
+                "UPDATE documents
+                 SET hidden_from_recent_at = NULL
+                 WHERE id = ?1 AND hidden_from_recent_at IS NOT NULL",
+                [document_id],
+            )?;
+        }
+
         tx.commit()?;
         Ok(BookmarkImportReport {
             inserted,
@@ -3056,11 +3285,19 @@ fn import_document_in_conn(
             }
             let file_path = path.to_string_lossy();
             conn.execute(
-                "UPDATE documents SET file_path = ?2 WHERE id = ?1",
+                "UPDATE documents SET file_path = ?2, hidden_from_recent_at = NULL WHERE id = ?1",
                 params![existing.id, file_path],
             )?;
             let repaired = get_document_in_conn(conn, &existing.id)?;
             return Ok(ImportDocumentResult::Repaired(repaired));
+        }
+        if existing.hidden_from_recent_at.is_some() {
+            conn.execute(
+                "UPDATE documents SET hidden_from_recent_at = NULL WHERE id = ?1",
+                [&existing.id],
+            )?;
+            let unhidden = get_document_in_conn(conn, &existing.id)?;
+            return Ok(ImportDocumentResult::AlreadyPresent(unhidden));
         }
         return Ok(ImportDocumentResult::AlreadyPresent(existing));
     }
@@ -3661,7 +3898,73 @@ fn map_document(row: &Row<'_>) -> rusqlite::Result<Document> {
         last_progress: row.get(9)?,
         hidden_from_recent_at: row.get(10)?,
         display_title: row.get(11)?,
+        is_managed_copy: false,
     })
+}
+
+fn has_other_document_referencing_path(
+    tx: &Transaction<'_>,
+    exclude_document_id: &str,
+    target_path: &Path,
+) -> CoreResult<bool> {
+    let target_canonical = std::fs::canonicalize(target_path).ok();
+    let mut statement = tx.prepare("SELECT id, file_path FROM documents WHERE id != ?1")?;
+    let rows = statement
+        .query_map([exclude_document_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (_id, other_raw) in rows {
+        let other = Path::new(&other_raw);
+        if other == target_path {
+            return Ok(true);
+        }
+        if let (Some(target_canon), Ok(other_canon)) =
+            (target_canonical.as_ref(), std::fs::canonicalize(other))
+            && target_canon == &other_canon
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn scrub_document_from_workspace_session(
+    tx: &Transaction<'_>,
+    document_id: &str,
+) -> CoreResult<()> {
+    let row: Option<(Vec<String>, Option<String>)> = tx
+        .query_row(
+            "SELECT open_document_ids, active_document_id FROM workspace_session WHERE id = 1",
+            [],
+            |row| Ok((json_column(row, 0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((open_ids, active_id)) = row else {
+        return Ok(());
+    };
+    let had_open = open_ids.iter().any(|id| id == document_id);
+    let had_active = active_id.as_deref() == Some(document_id);
+    if !had_open && !had_active {
+        return Ok(());
+    }
+    let next_open: Vec<String> = open_ids
+        .into_iter()
+        .filter(|id| id != document_id)
+        .collect();
+    let next_active = active_id
+        .filter(|id| id != document_id && next_open.contains(id))
+        .or_else(|| next_open.last().cloned());
+    let next_open_json = serde_json::to_string(&next_open)?;
+    tx.execute(
+        "UPDATE workspace_session
+         SET open_document_ids = ?1,
+             active_document_id = ?2,
+             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+         WHERE id = 1",
+        params![next_open_json, next_active],
+    )?;
+    Ok(())
 }
 
 const NOTEBOOK_SELECT: &str = "SELECT id, title, viewport_json, created_at FROM study_notebooks";
@@ -7387,6 +7690,317 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn lan_import_paths_and_restore_clear_hidden_from_recent_225() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("lan-unhide.sqlite3")).unwrap();
+        let lib = db.managed_library().unwrap().clone();
+
+        let content = b"managed book content for issue 225";
+        let external_source = dir.path().join("src.txt");
+        std::fs::write(&external_source, content).unwrap();
+        let file_hash = hash_file(&external_source).unwrap();
+        let managed_path = lib
+            .target_path(DocumentFormat::Txt, &file_hash, "txt")
+            .unwrap();
+        std::fs::create_dir_all(managed_path.parent().unwrap()).unwrap();
+        std::fs::write(&managed_path, content).unwrap();
+
+        let ImportDocumentResult::Created(doc) = db
+            .import_document(
+                &managed_path,
+                &file_hash,
+                "Synced Book",
+                DocumentFormat::Txt,
+            )
+            .unwrap()
+        else {
+            panic!("expected Created");
+        };
+        assert!(doc.is_managed_copy);
+        assert_eq!(doc.hidden_from_recent_at, None);
+
+        // External documents are never marked as managed copies.
+        let other_ext = dir.path().join("external.txt");
+        std::fs::write(&other_ext, "external book").unwrap();
+        let ext_doc = db.register_document(&other_ext).unwrap();
+        assert!(!ext_doc.is_managed_copy);
+
+        // 1. restore_document_to_recent clears hidden_from_recent_at without setting last_opened_at.
+        let hidden = db.hide_document_from_recent(&doc.id).unwrap();
+        assert!(hidden.hidden_from_recent_at.is_some());
+        let restored = db.restore_document_to_recent(&doc.id).unwrap();
+        assert_eq!(restored.hidden_from_recent_at, None);
+        assert_eq!(restored.last_opened_at, None);
+        assert!(restored.is_managed_copy);
+
+        // 2. restore_document_to_recent_for_target verifies hash and path before unhiding.
+        db.hide_document_from_recent(&doc.id).unwrap();
+        assert!(matches!(
+            db.restore_document_to_recent_for_target(&doc.id, "wrong-hash", &doc.file_path),
+            Err(CoreError::LanHashMismatch(_))
+        ));
+        assert!(
+            db.get_document(&doc.id)
+                .unwrap()
+                .hidden_from_recent_at
+                .is_some()
+        );
+        let restored_target = db
+            .restore_document_to_recent_for_target(&doc.id, &file_hash, &doc.file_path)
+            .unwrap();
+        assert_eq!(restored_target.hidden_from_recent_at, None);
+
+        // 3. import_document (AlreadyPresent) clears hidden_from_recent_at on a hidden book.
+        db.hide_document_from_recent(&doc.id).unwrap();
+        let ImportDocumentResult::AlreadyPresent(reimported) = db
+            .import_document(
+                &managed_path,
+                &file_hash,
+                "Synced Book",
+                DocumentFormat::Txt,
+            )
+            .unwrap()
+        else {
+            panic!("expected AlreadyPresent");
+        };
+        assert_eq!(reimported.hidden_from_recent_at, None);
+        assert!(reimported.is_managed_copy);
+
+        // 4. import_document (Repaired) clears hidden_from_recent_at when restoring a missing file.
+        db.hide_document_from_recent(&doc.id).unwrap();
+        std::fs::remove_file(&managed_path).unwrap();
+        std::fs::write(&managed_path, content).unwrap();
+        // Temporarily remove managed_path, import from replacement path so Repaired runs.
+        std::fs::remove_file(&managed_path).unwrap();
+        let replacement = lib.library_dir().join(format!("{file_hash}.txt"));
+        // Verify Repaired path when file was missing before write:
+        let missing_before = db.hide_document_from_recent(&doc.id).unwrap();
+        assert!(missing_before.hidden_from_recent_at.is_some());
+        let alt_path = dir.path().join("repaired.txt");
+        std::fs::write(&alt_path, content).unwrap();
+        let ImportDocumentResult::Repaired(repaired) = db
+            .import_document(&alt_path, &file_hash, "Synced Book", DocumentFormat::Txt)
+            .unwrap()
+        else {
+            panic!("expected Repaired");
+        };
+        assert_eq!(repaired.hidden_from_recent_at, None);
+        // Move back to managed_path for the remaining checks.
+        std::fs::remove_file(&alt_path).unwrap();
+        std::fs::write(&replacement, content).unwrap();
+        let ImportDocumentResult::Repaired(back_managed) = db
+            .import_document(&replacement, &file_hash, "Synced Book", DocumentFormat::Txt)
+            .unwrap()
+        else {
+            panic!("expected Repaired back to managed library");
+        };
+        assert!(back_managed.is_managed_copy);
+
+        // 5. replace_cursor_if clears hidden_from_recent_at.
+        db.hide_document_from_recent(&doc.id).unwrap();
+        let expected_cursor = CursorSnapshot::default();
+        let next_cursor = CursorSnapshot {
+            anchor: Some(txt_anchor()),
+            progress: Some(0.5),
+        };
+        let cas = db
+            .replace_cursor_if(&doc.id, &expected_cursor, &next_cursor)
+            .unwrap();
+        assert_eq!(cas, ReplaceCursorResult::Replaced);
+        assert_eq!(
+            db.get_document(&doc.id).unwrap().hidden_from_recent_at,
+            None
+        );
+
+        // 6. import_bookmarks clears hidden_from_recent_at.
+        db.hide_document_from_recent(&doc.id).unwrap();
+        let bm_report = db
+            .import_bookmarks(
+                &doc.id,
+                &[ImportBookmarkEntry {
+                    anchor: txt_anchor(),
+                    label: Some("Synced mark".to_owned()),
+                    created_at: None,
+                }],
+                &ImportLimits::default(),
+            )
+            .unwrap();
+        assert_eq!(bm_report.inserted, 1);
+        assert_eq!(
+            db.get_document(&doc.id).unwrap().hidden_from_recent_at,
+            None
+        );
+    }
+
+    #[test]
+    fn delete_managed_document_copy_reclaims_space_and_preserves_annotations_225() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("managed-delete.sqlite3")).unwrap();
+        let lib = db.managed_library().unwrap().clone();
+        let notebook = db.create_notebook("Notes").unwrap();
+
+        // 1. External files are refused and never deleted.
+        let external_path = dir.path().join("user-owned.txt");
+        std::fs::write(&external_path, "do not delete me").unwrap();
+        let external_doc = db.register_document(&external_path).unwrap();
+        assert!(!external_doc.is_managed_copy);
+        assert!(matches!(
+            db.delete_managed_document_copy(&external_doc.id),
+            Err(CoreError::InvalidGraph(_))
+        ));
+        assert!(external_path.exists());
+        assert!(db.get_document(&external_doc.id).is_ok());
+
+        // 2. Managed book with zero live annotations (and one soft-deleted annotation + bookmark):
+        //    deletes row, cascades bookmark, scrubs session, and removes disk file.
+        let plain_bytes = b"plain synced book";
+        let plain_tmp = dir.path().join("plain-src.txt");
+        std::fs::write(&plain_tmp, plain_bytes).unwrap();
+        let plain_hash = hash_file(&plain_tmp).unwrap();
+        let plain_managed = lib
+            .target_path(DocumentFormat::Txt, &plain_hash, "txt")
+            .unwrap();
+        std::fs::create_dir_all(plain_managed.parent().unwrap()).unwrap();
+        std::fs::write(&plain_managed, plain_bytes).unwrap();
+        let ImportDocumentResult::Created(plain_doc) = db
+            .import_document(
+                &plain_managed,
+                &plain_hash,
+                "Plain Synced",
+                DocumentFormat::Txt,
+            )
+            .unwrap()
+        else {
+            panic!("expected Created");
+        };
+        db.create_bookmark(&CreateBookmarkInput {
+            document_id: plain_doc.id.clone(),
+            anchor: txt_anchor(),
+            label: Some("Mark".to_owned()),
+            expected_file_hash: None,
+        })
+        .unwrap();
+        let temp_ann = db
+            .create_annotation(&CreateAnnotationInput {
+                document_id: plain_doc.id.clone(),
+                notebook_id: notebook.id.clone(),
+                anchor: txt_anchor(),
+                excerpt_text: Some("plain".to_owned()),
+                excerpt_image_png: None,
+                note: None,
+                color: "#fde047".to_owned(),
+                style: AnnotationStyle::Highlight,
+                location_label: None,
+                expected_file_hash: None,
+            })
+            .unwrap();
+        db.delete_annotation(&temp_ann.id).unwrap();
+        db.save_workspace_session(&WorkspaceSession {
+            open_document_ids: vec![external_doc.id.clone(), plain_doc.id.clone()],
+            active_document_id: Some(plain_doc.id.clone()),
+            immersive: false,
+            pane_layout: WorkspacePaneLayout::default(),
+        })
+        .unwrap();
+
+        // While a shared publish lease is held, deletion returns a busy error without mutating DB or disk.
+        {
+            let _shared_lease = lib.acquire_publish_shared_lock().unwrap();
+            assert!(matches!(
+                db.delete_managed_document_copy(&plain_doc.id),
+                Err(CoreError::InvalidGraph(_))
+            ));
+            assert!(plain_managed.exists());
+            assert!(db.get_document(&plain_doc.id).is_ok());
+        }
+
+        let deleted_plain = db.delete_managed_document_copy(&plain_doc.id).unwrap();
+        assert!(deleted_plain.document_deleted);
+        assert!(deleted_plain.file_deleted);
+        assert_eq!(deleted_plain.preserved_annotations, 0);
+        assert_eq!(deleted_plain.document, None);
+        assert!(!plain_managed.exists());
+        assert!(matches!(
+            db.get_document(&plain_doc.id),
+            Err(CoreError::NotFound { .. })
+        ));
+        assert!(db.list_bookmarks().unwrap().is_empty());
+        let session = db.get_workspace_session().unwrap();
+        assert_eq!(session.open_document_ids, vec![external_doc.id.clone()]);
+        assert_eq!(session.active_document_id, Some(external_doc.id));
+
+        // 3. Managed book WITH live highlights/cards: keeps row & study records, hides from Recent,
+        //    and removes only the managed file on disk so space is freed safely.
+        let annotated_bytes = b"annotated synced book";
+        let ann_tmp = dir.path().join("ann-src.txt");
+        std::fs::write(&ann_tmp, annotated_bytes).unwrap();
+        let ann_hash = hash_file(&ann_tmp).unwrap();
+        let ann_managed = lib
+            .target_path(DocumentFormat::Txt, &ann_hash, "txt")
+            .unwrap();
+        std::fs::write(&ann_managed, annotated_bytes).unwrap();
+        let ImportDocumentResult::Created(ann_doc) = db
+            .import_document(
+                &ann_managed,
+                &ann_hash,
+                "Annotated Synced",
+                DocumentFormat::Txt,
+            )
+            .unwrap()
+        else {
+            panic!("expected Created");
+        };
+        let excerpt = db
+            .create_excerpt(&CreateExcerptInput {
+                document_id: ann_doc.id.clone(),
+                notebook_id: notebook.id.clone(),
+                anchor: txt_anchor(),
+                excerpt_text: Some("annotated".to_owned()),
+                excerpt_image_png: None,
+                color: "#fde047".to_owned(),
+                parent_node_id: None,
+                pos_x: 0.0,
+                pos_y: 0.0,
+                location_label: None,
+                expected_file_hash: None,
+            })
+            .unwrap();
+
+        let deleted_ann = db.delete_managed_document_copy(&ann_doc.id).unwrap();
+        assert!(!deleted_ann.document_deleted);
+        assert!(deleted_ann.file_deleted);
+        assert_eq!(deleted_ann.preserved_annotations, 1);
+        let kept_doc = deleted_ann.document.expect("kept document returned");
+        assert_eq!(kept_doc.id, ann_doc.id);
+        assert!(kept_doc.is_managed_copy);
+        assert!(kept_doc.hidden_from_recent_at.is_some());
+        assert!(!ann_managed.exists());
+
+        // Highlights and MindMap cards stay intact.
+        let graph = db.load_notebook_graph(&notebook.id).unwrap();
+        assert_eq!(graph.annotations.len(), 1);
+        assert_eq!(graph.annotations[0].id, excerpt.annotation.id);
+        assert_eq!(graph.cards.len(), 1);
+        assert_eq!(graph.cards[0].id, excerpt.card.id);
+
+        // Re-importing the managed file repairs the missing file and restores Recent visibility.
+        std::fs::write(&ann_managed, annotated_bytes).unwrap();
+        let ImportDocumentResult::AlreadyPresent(restored) = db
+            .import_document(
+                &ann_managed,
+                &ann_hash,
+                "Annotated Synced",
+                DocumentFormat::Txt,
+            )
+            .unwrap()
+        else {
+            panic!("expected AlreadyPresent when file restored in place");
+        };
+        assert_eq!(restored.id, ann_doc.id);
+        assert_eq!(restored.hidden_from_recent_at, None);
     }
 
     #[test]
