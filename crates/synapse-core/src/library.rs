@@ -437,13 +437,15 @@ impl ManagedLibrary {
         let mut report = ReconcileReport::default();
         let mut retained_committed_tokens = HashSet::new();
 
+        let mut preserved_library_names: HashSet<OsString> = HashSet::new();
+
         if let Some(canonical_staging_dir) = self.resolve_safe_managed_dir(SYNC_STAGING_DIR)? {
             let mut preserved_names: HashSet<OsString> = HashSet::new();
 
             // Pass 1: Process staged-deletion intent manifests before sweeping
             // ordinary staging debris so uncommitted copies are restored back
-            // into `library/` (or preserved on restore failure) and committed
-            // copies are purged cleanly.
+            // into `library/` (or preserved on restore failure / target conflict)
+            // and committed copies are purged cleanly.
             let intent_entries: Vec<(OsString, PathBuf)> = fs::read_dir(&canonical_staging_dir)?
                 .filter_map(|res| res.ok())
                 .filter_map(|entry| {
@@ -559,42 +561,42 @@ impl ManagedLibrary {
                             continue;
                         };
                         let target_path = canonical_library_dir.join(&intent.original_file_name);
-                        match fs::symlink_metadata(&target_path) {
-                            Ok(_) => {
-                                // Original file is already in place; safe to remove staged copy.
-                                if remove_file_ignoring_not_found(&staged_path).is_ok() {
-                                    if remove_file_ignoring_not_found(&intent_path).is_ok() {
-                                        report.removed_staging_entries += 1;
-                                    } else {
-                                        preserved_names.insert(intent_name);
-                                        report.preserved_staging_entries += 1;
-                                    }
+                        match restore_staged_file_without_overwrite(
+                            &staged_path,
+                            &target_path,
+                            &intent_path,
+                        ) {
+                            RestoreStagedOutcome::Restored { intent_removed } => {
+                                best_effort_sync_dir(&canonical_library_dir);
+                                best_effort_sync_dir(&canonical_staging_dir);
+                                if !intent_removed {
+                                    preserved_names.insert(intent_name);
+                                    report.preserved_staging_entries += 1;
+                                }
+                                report.restored_staged_deletions += 1;
+                            }
+                            RestoreStagedOutcome::AlreadyIdenticalCleaned { intent_removed } => {
+                                best_effort_sync_dir(&canonical_staging_dir);
+                                if intent_removed {
+                                    report.removed_staging_entries += 1;
                                 } else {
-                                    preserved_names.insert(staged_name);
                                     preserved_names.insert(intent_name);
                                     report.preserved_staging_entries += 1;
                                 }
                             }
-                            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                                if fs::rename(&staged_path, &target_path).is_ok() {
-                                    best_effort_sync_dir(&canonical_library_dir);
-                                    best_effort_sync_dir(&canonical_staging_dir);
-                                    if remove_file_ignoring_not_found(&intent_path).is_err() {
-                                        preserved_names.insert(intent_name);
-                                        report.preserved_staging_entries += 1;
-                                    }
-                                    report.restored_staged_deletions += 1;
-                                } else {
-                                    // Restore failed (e.g. `library/` temporarily read-only):
-                                    // preserve BOTH staged payload and intent manifest for retry.
-                                    preserved_names.insert(staged_name);
-                                    preserved_names.insert(intent_name);
-                                    report.preserved_staging_entries += 1;
-                                }
-                            }
-                            Err(_) => {
+                            RestoreStagedOutcome::PreservedForRetry {
+                                preserve_target, ..
+                            } => {
+                                // Restore failed or target path is occupied by a conflicting
+                                // entry (directory, symlink, different-content file, or
+                                // unreadable file): preserve target, staged copy, and intent
+                                // manifest so recovery can succeed once the conflict clears.
                                 preserved_names.insert(staged_name);
                                 preserved_names.insert(intent_name);
+                                if preserve_target {
+                                    preserved_library_names
+                                        .insert(OsString::from(&intent.original_file_name));
+                                }
                                 report.preserved_staging_entries += 1;
                             }
                         }
@@ -649,6 +651,9 @@ impl ManagedLibrary {
 
         for entry in fs::read_dir(&canonical_library_dir)? {
             let entry = entry?;
+            if preserved_library_names.contains(&entry.file_name()) {
+                continue;
+            }
             let path = entry.path();
             let file_type = entry.file_type()?;
             if file_type.is_symlink() {
@@ -747,21 +752,22 @@ impl StagedDeletion {
         &self.token
     }
 
-    /// Restores the staged file back to its original managed-library path.
-    /// Keeps both `.trash` and `.intent.json` if renaming back fails so startup
-    /// reconciliation can retry restoring the copy.
+    /// Restores the staged file back to its original managed-library path
+    /// without overwriting a conflicting entry (directory, symlink, different
+    /// regular file, or unreadable entry). Only cleans up the staged file when
+    /// the restore succeeds or the target is already a regular non-symlink file
+    /// with byte-for-byte identical contents; otherwise keeps target, `.trash`,
+    /// and `.intent.json` untouched for later recovery.
     pub fn rollback(mut self) -> io::Result<()> {
         self.committed = true;
-        match fs::rename(&self.staged_path, &self.original_path) {
-            Ok(()) => {
-                let _ = remove_file_ignoring_not_found(&self.intent_path);
-                Ok(())
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound && self.original_path.exists() => {
-                let _ = remove_file_ignoring_not_found(&self.intent_path);
-                Ok(())
-            }
-            Err(err) => Err(err),
+        match restore_staged_file_without_overwrite(
+            &self.staged_path,
+            &self.original_path,
+            &self.intent_path,
+        ) {
+            RestoreStagedOutcome::Restored { .. }
+            | RestoreStagedOutcome::AlreadyIdenticalCleaned { .. } => Ok(()),
+            RestoreStagedOutcome::PreservedForRetry { error, .. } => Err(error),
         }
     }
 
@@ -780,10 +786,260 @@ impl StagedDeletion {
 
 impl Drop for StagedDeletion {
     fn drop(&mut self) {
-        if !self.committed && fs::rename(&self.staged_path, &self.original_path).is_ok() {
-            let _ = remove_file_ignoring_not_found(&self.intent_path);
+        if !self.committed {
+            let _ = restore_staged_file_without_overwrite(
+                &self.staged_path,
+                &self.original_path,
+                &self.intent_path,
+            );
         }
     }
+}
+
+enum RestoreStagedOutcome {
+    Restored {
+        intent_removed: bool,
+    },
+    AlreadyIdenticalCleaned {
+        intent_removed: bool,
+    },
+    PreservedForRetry {
+        error: io::Error,
+        preserve_target: bool,
+    },
+}
+
+/// Restores `staged_path` to `target_path` without clobbering any conflicting
+/// entry. If `target_path` already exists, cleans up `staged_path` and
+/// `intent_path` ONLY when `target_path` is a regular non-symlink file with
+/// byte-for-byte identical contents; on any conflict (directory, symlink,
+/// different content, or read/stat error), leaves `target_path`, `staged_path`,
+/// and `intent_path` untouched (#225).
+fn restore_staged_file_without_overwrite(
+    staged_path: &Path,
+    target_path: &Path,
+    intent_path: &Path,
+) -> RestoreStagedOutcome {
+    let staged_meta = match fs::symlink_metadata(staged_path) {
+        Ok(meta) => meta,
+        Err(error) => {
+            return RestoreStagedOutcome::PreservedForRetry {
+                error,
+                preserve_target: true,
+            };
+        }
+    };
+    if staged_meta.file_type().is_symlink() || !staged_meta.is_file() {
+        return RestoreStagedOutcome::PreservedForRetry {
+            error: io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "staged deletion payload is not a regular file",
+            ),
+            preserve_target: true,
+        };
+    }
+
+    let check_existing_target = || -> RestoreStagedOutcome {
+        let target_meta = match fs::symlink_metadata(target_path) {
+            Ok(meta) => meta,
+            Err(error) => {
+                return RestoreStagedOutcome::PreservedForRetry {
+                    error,
+                    preserve_target: true,
+                };
+            }
+        };
+        if target_meta.file_type().is_symlink() || !target_meta.is_file() {
+            return RestoreStagedOutcome::PreservedForRetry {
+                error: io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "original managed library path is occupied by a non-regular entry",
+                ),
+                preserve_target: true,
+            };
+        }
+        match files_have_identical_contents(staged_path, target_path) {
+            Ok(true) => match remove_file_ignoring_not_found(staged_path) {
+                Ok(()) => {
+                    let intent_removed = remove_file_ignoring_not_found(intent_path).is_ok();
+                    RestoreStagedOutcome::AlreadyIdenticalCleaned { intent_removed }
+                }
+                Err(error) => RestoreStagedOutcome::PreservedForRetry {
+                    error,
+                    preserve_target: false,
+                },
+            },
+            Ok(false) => RestoreStagedOutcome::PreservedForRetry {
+                error: io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "original managed library path is occupied by a file with different contents",
+                ),
+                preserve_target: true,
+            },
+            Err(error) => RestoreStagedOutcome::PreservedForRetry {
+                error,
+                preserve_target: true,
+            },
+        }
+    };
+
+    match fs::symlink_metadata(target_path) {
+        Ok(_) => check_existing_target(),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            // Prefer `hard_link` + `remove_file` so restoring NEVER overwrites
+            // a conflicting entry that appears concurrently at `target_path`.
+            match fs::hard_link(staged_path, target_path) {
+                Ok(()) => {
+                    if let Some(parent) = target_path.parent() {
+                        best_effort_sync_dir(parent);
+                    }
+                    match remove_file_ignoring_not_found(staged_path) {
+                        Ok(()) => {
+                            let intent_removed =
+                                remove_file_ignoring_not_found(intent_path).is_ok();
+                            if let Some(parent) = staged_path.parent() {
+                                best_effort_sync_dir(parent);
+                            }
+                            RestoreStagedOutcome::Restored { intent_removed }
+                        }
+                        Err(error) => RestoreStagedOutcome::PreservedForRetry {
+                            error,
+                            preserve_target: false,
+                        },
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => check_existing_target(),
+                Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+                    // Fallback for filesystems without hard-link support:
+                    // re-verify the destination is still absent before renaming.
+                    match fs::symlink_metadata(target_path) {
+                        Ok(_) => check_existing_target(),
+                        Err(check_err) if check_err.kind() == io::ErrorKind::NotFound => {
+                            match fs::rename(staged_path, target_path) {
+                                Ok(()) => {
+                                    if let Some(parent) = target_path.parent() {
+                                        best_effort_sync_dir(parent);
+                                    }
+                                    let intent_removed =
+                                        remove_file_ignoring_not_found(intent_path).is_ok();
+                                    if let Some(parent) = staged_path.parent() {
+                                        best_effort_sync_dir(parent);
+                                    }
+                                    RestoreStagedOutcome::Restored { intent_removed }
+                                }
+                                Err(error) => RestoreStagedOutcome::PreservedForRetry {
+                                    error,
+                                    preserve_target: true,
+                                },
+                            }
+                        }
+                        Err(error) => RestoreStagedOutcome::PreservedForRetry {
+                            error,
+                            preserve_target: true,
+                        },
+                    }
+                }
+                Err(error) => RestoreStagedOutcome::PreservedForRetry {
+                    error,
+                    preserve_target: true,
+                },
+            }
+        }
+        Err(error) => RestoreStagedOutcome::PreservedForRetry {
+            error,
+            preserve_target: true,
+        },
+    }
+}
+
+fn open_regular_file_nofollow(path: &Path) -> io::Result<(File, fs::Metadata)> {
+    let pre_meta = fs::symlink_metadata(path)?;
+    if pre_meta.file_type().is_symlink() || !pre_meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path must be a regular non-symlink file",
+        ));
+    }
+    #[cfg(unix)]
+    let expected_identity = FileIdentity::from_metadata(&pre_meta);
+
+    let file = File::open(path)?;
+    let open_meta = file.metadata()?;
+    if !open_meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "opened path is not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    if !expected_identity.matches(&open_meta) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "file identity changed while opening",
+        ));
+    }
+    let post_meta = fs::symlink_metadata(path)?;
+    if post_meta.file_type().is_symlink() || !post_meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path changed to a symlink or non-regular entry",
+        ));
+    }
+    #[cfg(unix)]
+    if !expected_identity.matches(&post_meta) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "file identity changed after opening",
+        ));
+    }
+    Ok((file, open_meta))
+}
+
+fn read_full_or_eof(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(filled)
+}
+
+fn files_have_identical_contents(staged_path: &Path, target_path: &Path) -> io::Result<bool> {
+    let (mut staged_file, staged_meta) = open_regular_file_nofollow(staged_path)?;
+    let (mut target_file, target_meta) = open_regular_file_nofollow(target_path)?;
+    if staged_meta.len() != target_meta.len() {
+        return Ok(false);
+    }
+
+    #[cfg(unix)]
+    let target_identity = FileIdentity::from_metadata(&target_meta);
+
+    let mut staged_buf = [0u8; 64 * 1024];
+    let mut target_buf = [0u8; 64 * 1024];
+    loop {
+        let n_staged = read_full_or_eof(&mut staged_file, &mut staged_buf)?;
+        let n_target = read_full_or_eof(&mut target_file, &mut target_buf)?;
+        if n_staged != n_target || staged_buf[..n_staged] != target_buf[..n_target] {
+            return Ok(false);
+        }
+        if n_staged == 0 {
+            break;
+        }
+    }
+
+    let post_target_meta = fs::symlink_metadata(target_path)?;
+    if post_target_meta.file_type().is_symlink() || !post_target_meta.is_file() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    if !target_identity.matches(&post_target_meta) {
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 fn is_safe_single_filename(name: &str) -> bool {

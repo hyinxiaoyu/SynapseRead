@@ -8647,6 +8647,368 @@ mod tests {
     }
 
     #[test]
+    fn delete_managed_document_copy_startup_recovery_preserves_conflicts_and_recovers_after_clear_225()
+     {
+        let spawn_pre_commit_crash = |db_path: &Path, doc_id: &str| {
+            let exe = std::env::current_exe().unwrap();
+            let status = std::process::Command::new(exe)
+                .arg("--exact")
+                .arg("db::tests::delete_managed_document_copy_crash_recovery_before_and_after_commit_225")
+                .env("SYNAPSE_TEST_CRASH_DB", db_path)
+                .env("SYNAPSE_TEST_CRASH_DOC", doc_id)
+                .env("SYNAPSE_TEST_CRASH_STAGE", "before_commit")
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(99));
+        };
+
+        let seed_and_crash = |dir: &Path, name: &str, bytes: &[u8]| {
+            let db_path = dir.join(format!("{name}.sqlite3"));
+            let (doc_id, managed, lib) = {
+                let mut db = Database::open(&db_path).unwrap();
+                let lib = db.managed_library().unwrap().clone();
+                let tmp = dir.join(format!("{name}.seed.txt"));
+                std::fs::write(&tmp, bytes).unwrap();
+                let hash = hash_file(&tmp).unwrap();
+                let _ = std::fs::remove_file(&tmp);
+                let managed = lib.target_path(DocumentFormat::Txt, &hash, "txt").unwrap();
+                std::fs::create_dir_all(managed.parent().unwrap()).unwrap();
+                std::fs::write(&managed, bytes).unwrap();
+                let ImportDocumentResult::Created(doc) = db
+                    .import_document(&managed, &hash, name, DocumentFormat::Txt)
+                    .unwrap()
+                else {
+                    panic!("expected Created");
+                };
+                (doc.id, managed, lib)
+            };
+            spawn_pre_commit_crash(&db_path, &doc_id);
+            assert!(!managed.exists());
+            (db_path, doc_id, managed, lib)
+        };
+
+        let count_staging = |lib: &ManagedLibrary| -> usize {
+            if !lib.staging_dir().exists() {
+                return 0;
+            }
+            std::fs::read_dir(lib.staging_dir())
+                .unwrap()
+                .filter_map(Result::ok)
+                .count()
+        };
+
+        // Case A: Directory occupying original path -> preserve directory, staged copy, and intent;
+        // once directory is removed, next startup restores the original book cleanly.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let orig_bytes = b"original book protected against directory occupation";
+            let (db_path, doc_id, managed, lib) =
+                seed_and_crash(dir.path(), "DirConflict", orig_bytes);
+
+            std::fs::create_dir(&managed).unwrap();
+            let sentinel = managed.join("keep-me.txt");
+            std::fs::write(&sentinel, b"user data inside dir").unwrap();
+
+            let db_conflict = Database::open(&db_path).unwrap();
+            assert!(db_conflict.get_document(&doc_id).is_ok());
+            assert!(managed.is_dir());
+            assert_eq!(std::fs::read(&sentinel).unwrap(), b"user data inside dir");
+            assert_eq!(
+                count_staging(&lib),
+                2,
+                "directory conflict must preserve staged book and intent manifest"
+            );
+            drop(db_conflict);
+
+            std::fs::remove_dir_all(&managed).unwrap();
+            let db_recovered = Database::open(&db_path).unwrap();
+            assert!(db_recovered.get_document(&doc_id).is_ok());
+            assert!(managed.is_file());
+            assert_eq!(std::fs::read(&managed).unwrap(), orig_bytes);
+            assert_eq!(count_staging(&lib), 0);
+        }
+
+        // Case B: Regular file with different contents (same length) at original path ->
+        // preserve conflicting file, staged copy, and intent; recover after clearing conflict.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let orig_bytes = b"original book bytes AAA";
+            let other_bytes = b"original book bytes BBB";
+            let (db_path, doc_id, managed, lib) =
+                seed_and_crash(dir.path(), "DiffFileConflict", orig_bytes);
+
+            std::fs::write(&managed, other_bytes).unwrap();
+
+            let db_conflict = Database::open(&db_path).unwrap();
+            assert!(db_conflict.get_document(&doc_id).is_ok());
+            assert_eq!(std::fs::read(&managed).unwrap(), other_bytes);
+            assert_eq!(
+                count_staging(&lib),
+                2,
+                "different-content file conflict must preserve staged book and intent manifest"
+            );
+            drop(db_conflict);
+
+            std::fs::remove_file(&managed).unwrap();
+            let db_recovered = Database::open(&db_path).unwrap();
+            assert!(db_recovered.get_document(&doc_id).is_ok());
+            assert_eq!(std::fs::read(&managed).unwrap(), orig_bytes);
+            assert_eq!(count_staging(&lib), 0);
+        }
+
+        // Case C: Symlink (both pointing to identical bytes and dangling) at original path ->
+        // never follow, overwrite, or delete symlink; preserve staged copy and recover after clear.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let dir = tempfile::tempdir().unwrap();
+            let orig_bytes = b"original book protected against symlink conflict";
+            let (db_path, doc_id, managed, lib) =
+                seed_and_crash(dir.path(), "SymlinkConflict", orig_bytes);
+
+            // C1: Symlink pointing to an external file with identical bytes must STILL be treated as conflict.
+            let external = dir.path().join("external-identical.txt");
+            std::fs::write(&external, orig_bytes).unwrap();
+            symlink(&external, &managed).unwrap();
+
+            let db_symlink = Database::open(&db_path).unwrap();
+            assert!(db_symlink.get_document(&doc_id).is_ok());
+            assert!(
+                std::fs::symlink_metadata(&managed)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "conflicting symlink must stay untouched"
+            );
+            assert_eq!(count_staging(&lib), 2);
+            drop(db_symlink);
+
+            // C2: Dangling symlink at original path must ALSO be preserved (not swept as unreferenced).
+            std::fs::remove_file(&managed).unwrap();
+            symlink(dir.path().join("does-not-exist.txt"), &managed).unwrap();
+
+            let db_dangling = Database::open(&db_path).unwrap();
+            assert!(db_dangling.get_document(&doc_id).is_ok());
+            assert!(
+                std::fs::symlink_metadata(&managed)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "dangling symlink at conflict path must stay untouched"
+            );
+            assert_eq!(count_staging(&lib), 2);
+            drop(db_dangling);
+
+            std::fs::remove_file(&managed).unwrap();
+            let db_recovered = Database::open(&db_path).unwrap();
+            assert!(db_recovered.get_document(&doc_id).is_ok());
+            let meta = std::fs::symlink_metadata(&managed).unwrap();
+            assert!(!meta.file_type().is_symlink() && meta.is_file());
+            assert_eq!(std::fs::read(&managed).unwrap(), orig_bytes);
+            assert_eq!(count_staging(&lib), 0);
+        }
+
+        // Case D: Unreadable regular file at original path -> preserve target + staged copy + intent;
+        // recover once conflict is removed.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let orig_bytes = b"original book protected against unreadable file";
+            let (db_path, doc_id, managed, lib) =
+                seed_and_crash(dir.path(), "UnreadableConflict", orig_bytes);
+
+            std::fs::write(&managed, orig_bytes).unwrap();
+            std::fs::set_permissions(&managed, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+            // Skip assertion only if running as root (where chmod 000 is still readable).
+            let unreadable = std::fs::File::open(&managed).is_err();
+            if unreadable {
+                let db_unreadable = Database::open(&db_path).unwrap();
+                assert!(db_unreadable.get_document(&doc_id).is_ok());
+                assert_eq!(
+                    count_staging(&lib),
+                    2,
+                    "unreadable target file must preserve staged book and intent manifest"
+                );
+                drop(db_unreadable);
+            }
+
+            std::fs::set_permissions(&managed, std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::fs::remove_file(&managed).unwrap();
+            let db_recovered = Database::open(&db_path).unwrap();
+            assert!(db_recovered.get_document(&doc_id).is_ok());
+            assert_eq!(std::fs::read(&managed).unwrap(), orig_bytes);
+            assert_eq!(count_staging(&lib), 0);
+        }
+
+        // Case E: Byte-for-byte identical regular non-symlink file already at original path ->
+        // cleans up staged copy and intent manifest while keeping the identical file intact.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let orig_bytes = b"original book already restored identically";
+            let (db_path, doc_id, managed, lib) =
+                seed_and_crash(dir.path(), "IdenticalCopy", orig_bytes);
+
+            std::fs::write(&managed, orig_bytes).unwrap();
+
+            let db_clean = Database::open(&db_path).unwrap();
+            assert!(db_clean.get_document(&doc_id).is_ok());
+            assert_eq!(std::fs::read(&managed).unwrap(), orig_bytes);
+            assert_eq!(
+                count_staging(&lib),
+                0,
+                "identical regular file at original path allows cleaning staged copy and intent"
+            );
+        }
+    }
+
+    #[test]
+    fn delete_managed_document_copy_in_process_rollback_respects_target_conflicts_225() {
+        let count_staging = |lib: &ManagedLibrary| -> usize {
+            if !lib.staging_dir().exists() {
+                return 0;
+            }
+            std::fs::read_dir(lib.staging_dir())
+                .unwrap()
+                .filter_map(Result::ok)
+                .count()
+        };
+
+        let seed = |dir: &Path, name: &str, bytes: &[u8]| {
+            let db_path = dir.join(format!("{name}.sqlite3"));
+            let mut db = Database::open(&db_path).unwrap();
+            let lib = db.managed_library().unwrap().clone();
+            let tmp = dir.join(format!("{name}.seed.txt"));
+            std::fs::write(&tmp, bytes).unwrap();
+            let hash = hash_file(&tmp).unwrap();
+            let _ = std::fs::remove_file(&tmp);
+            let managed = lib.target_path(DocumentFormat::Txt, &hash, "txt").unwrap();
+            std::fs::create_dir_all(managed.parent().unwrap()).unwrap();
+            std::fs::write(&managed, bytes).unwrap();
+            let ImportDocumentResult::Created(doc) = db
+                .import_document(&managed, &hash, name, DocumentFormat::Txt)
+                .unwrap()
+            else {
+                panic!("expected Created");
+            };
+            (db_path, db, doc.id, managed, lib)
+        };
+
+        // 1. Different-content file placed at original path before in-process rollback ->
+        //    must NOT overwrite conflicting file; keeps staged copy + intent; next startup recovers.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let orig_bytes = b"in-process rollback original content";
+            let conflict_bytes = b"conflicting content must not be clobbered";
+            let (db_path, mut db, doc_id, managed, lib) =
+                seed(dir.path(), "RollbackDiffFile", orig_bytes);
+
+            let managed_clone = managed.clone();
+            let err = db
+                .delete_managed_document_copy_with_hook(&doc_id, move || {
+                    std::fs::write(&managed_clone, conflict_bytes).unwrap();
+                    Err(CoreError::Io(std::io::Error::other("injected db error")))
+                })
+                .unwrap_err();
+            assert_eq!(err.code(), "io");
+            assert_eq!(
+                std::fs::read(&managed).unwrap(),
+                conflict_bytes,
+                "in-process rollback must not clobber conflicting file at original path"
+            );
+            assert_eq!(count_staging(&lib), 2);
+            drop(db);
+
+            std::fs::remove_file(&managed).unwrap();
+            let db_recovered = Database::open(&db_path).unwrap();
+            assert!(db_recovered.get_document(&doc_id).is_ok());
+            assert_eq!(std::fs::read(&managed).unwrap(), orig_bytes);
+            assert_eq!(count_staging(&lib), 0);
+        }
+
+        // 2. Directory placed at original path before in-process rollback -> preserves dir + staging.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let orig_bytes = b"in-process rollback dir conflict";
+            let (db_path, mut db, doc_id, managed, lib) =
+                seed(dir.path(), "RollbackDir", orig_bytes);
+
+            let managed_clone = managed.clone();
+            let _ = db
+                .delete_managed_document_copy_with_hook(&doc_id, move || {
+                    std::fs::create_dir(&managed_clone).unwrap();
+                    Err(CoreError::Io(std::io::Error::other("injected db error")))
+                })
+                .unwrap_err();
+            assert!(managed.is_dir());
+            assert_eq!(count_staging(&lib), 2);
+            drop(db);
+
+            std::fs::remove_dir(&managed).unwrap();
+            let db_recovered = Database::open(&db_path).unwrap();
+            assert!(db_recovered.get_document(&doc_id).is_ok());
+            assert_eq!(std::fs::read(&managed).unwrap(), orig_bytes);
+            assert_eq!(count_staging(&lib), 0);
+        }
+
+        // 3. Symlink placed at original path before in-process rollback -> never clobbers/follows.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let dir = tempfile::tempdir().unwrap();
+            let orig_bytes = b"in-process rollback symlink conflict";
+            let (db_path, mut db, doc_id, managed, lib) =
+                seed(dir.path(), "RollbackSymlink", orig_bytes);
+
+            let ext = dir.path().join("ext.txt");
+            std::fs::write(&ext, orig_bytes).unwrap();
+            let managed_clone = managed.clone();
+            let ext_clone = ext.clone();
+            let _ = db
+                .delete_managed_document_copy_with_hook(&doc_id, move || {
+                    symlink(&ext_clone, &managed_clone).unwrap();
+                    Err(CoreError::Io(std::io::Error::other("injected db error")))
+                })
+                .unwrap_err();
+            assert!(
+                std::fs::symlink_metadata(&managed)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(count_staging(&lib), 2);
+            drop(db);
+
+            std::fs::remove_file(&managed).unwrap();
+            let db_recovered = Database::open(&db_path).unwrap();
+            assert!(db_recovered.get_document(&doc_id).is_ok());
+            assert_eq!(std::fs::read(&managed).unwrap(), orig_bytes);
+            assert_eq!(count_staging(&lib), 0);
+        }
+
+        // 4. Identical regular file placed at original path before in-process rollback ->
+        //    cleans staged copy + intent while leaving the identical file intact.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let orig_bytes = b"in-process rollback identical file";
+            let (_db_path, mut db, doc_id, managed, lib) =
+                seed(dir.path(), "RollbackIdentical", orig_bytes);
+
+            let managed_clone = managed.clone();
+            let _ = db
+                .delete_managed_document_copy_with_hook(&doc_id, move || {
+                    std::fs::write(&managed_clone, orig_bytes).unwrap();
+                    Err(CoreError::Io(std::io::Error::other("injected db error")))
+                })
+                .unwrap_err();
+            assert!(managed.is_file());
+            assert_eq!(std::fs::read(&managed).unwrap(), orig_bytes);
+            assert_eq!(count_staging(&lib), 0);
+        }
+    }
+
+    #[test]
     fn set_document_display_title_sanitizes_persists_and_clears_only_on_content_relink() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("display-titles.sqlite3");
