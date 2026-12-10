@@ -38,6 +38,8 @@ export interface LanSyncDialogProps {
   onClose: () => void;
   /** When false, Escape and backdrop clicks cannot dismiss the dialog (e.g. active transfer). */
   dismissible?: boolean;
+  /** Optional hook run before Escape dismisses the dialog; return `true` to consume Escape. */
+  onBeforeEscape?: () => boolean;
   dismissBlockedHint?: string;
   initialFocusRef?: RefObject<HTMLElement | null>;
   /** Fallback element to focus on close when the original trigger is no longer in the DOM. */
@@ -64,6 +66,7 @@ function LanSyncDialogContent({
   description,
   onClose,
   dismissible = true,
+  onBeforeEscape,
   dismissBlockedHint,
   initialFocusRef,
   restoreFocusFallback,
@@ -78,12 +81,14 @@ function LanSyncDialogContent({
   const dialogRef = useRef<HTMLDivElement>(null);
   const onCloseRef = useRef(onClose);
   const dismissibleRef = useRef(dismissible);
+  const onBeforeEscapeRef = useRef(onBeforeEscape);
   const initialFocusRefRef = useRef(initialFocusRef);
   const restoreFocusFallbackRef = useRef(restoreFocusFallback);
 
   useLayoutEffect(() => {
     onCloseRef.current = onClose;
     dismissibleRef.current = dismissible;
+    onBeforeEscapeRef.current = onBeforeEscape;
     initialFocusRefRef.current = initialFocusRef;
     restoreFocusFallbackRef.current = restoreFocusFallback;
   });
@@ -114,6 +119,9 @@ function LanSyncDialogContent({
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
+        if (onBeforeEscapeRef.current?.()) {
+          return;
+        }
         if (dismissibleRef.current) {
           onCloseRef.current();
         }

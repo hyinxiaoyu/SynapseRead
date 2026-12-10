@@ -24,7 +24,9 @@ use tokio::sync::watch;
 use crate::address::{AddressPolicy, parse_lan_address};
 use crate::error::{LanError, LanResult};
 use crate::http::{ErrorResponseBody, PROTOCOL_HEADER, PROTOCOL_VERSION, is_valid_sha256_hex};
+use crate::pairing::{IssuedPairing, PairingSecret, is_valid_opaque_id};
 use crate::session::SharePermissions;
+use crate::wire::{IssuedPairingWire, ReconnectRequest};
 
 /// Default TCP connect timeout for LAN receiver requests (ADR 0008: 5 s).
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -194,6 +196,10 @@ pub struct HelloInfo {
     pub protocol: u32,
     pub min_protocol: u32,
     pub app: String,
+    #[serde(default)]
+    pub source_id: Option<String>,
+    #[serde(default)]
+    pub reconnect_challenge: Option<String>,
 }
 
 /// A single book entry returned by `GET /v1/catalog` (ignores unknown fields,
@@ -265,6 +271,8 @@ pub enum ParsedBookmark {
 #[serde(rename_all = "camelCase")]
 struct PairRequestWire<'a> {
     code: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_device_id: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -273,6 +281,8 @@ struct PairResponseWire {
     token: String,
     idle_timeout_seconds: u64,
     permissions: SharePermissions,
+    #[serde(default)]
+    pairing: Option<IssuedPairingWire>,
 }
 
 impl fmt::Debug for PairResponseWire {
@@ -281,6 +291,7 @@ impl fmt::Debug for PairResponseWire {
             .field("token", &"[REDACTED]")
             .field("idle_timeout_seconds", &self.idle_timeout_seconds)
             .field("permissions", &self.permissions)
+            .field("pairing", &self.pairing)
             .finish()
     }
 }
@@ -674,8 +685,25 @@ impl LanClient {
     /// returning a [`PairedClient`] that holds the opaque bearer token (`T-03`)
     /// and reuses the existing HTTP/1.1 keep-alive connection pool.
     pub async fn pair(&self, code: &str, cancel: &CancelToken) -> LanResult<PairedClient> {
+        let (paired, _) = self.pair_with_device(code, None, cancel).await?;
+        Ok(paired)
+    }
+
+    /// Pairs with the source via `POST /v1/pair` using the 6-digit code and an
+    /// optional opaque `client_device_id`, returning both the [`PairedClient`]
+    /// and any persistent [`IssuedPairing`] issued by the source (`#244`).
+    pub async fn pair_with_device(
+        &self,
+        code: &str,
+        client_device_id: Option<&str>,
+        cancel: &CancelToken,
+    ) -> LanResult<(PairedClient, Option<IssuedPairing>)> {
         let mut cancel = cancel.clone();
-        let payload = serde_json::to_vec(&PairRequestWire { code }).map_err(|err| {
+        let payload = serde_json::to_vec(&PairRequestWire {
+            code,
+            client_device_id,
+        })
+        .map_err(|err| {
             LanError::ProtocolIncompatible(format!("failed to encode pair request: {err}"))
         })?;
 
@@ -709,6 +737,87 @@ impl LanClient {
 
         let wire: PairResponseWire = serde_json::from_slice(&body).map_err(|err| {
             LanError::ProtocolIncompatible(format!("invalid /v1/pair JSON payload: {err}"))
+        })?;
+        let token = ReceiverToken::from_wire(wire.token)?;
+        let issued_pairing = match wire.pairing {
+            Some(p) if is_valid_opaque_id(&p.source_id) && is_valid_opaque_id(&p.pairing_id) => {
+                let secret = PairingSecret::from_wire(p.secret)?;
+                Some(IssuedPairing {
+                    source_id: p.source_id,
+                    pairing_id: p.pairing_id,
+                    secret,
+                })
+            }
+            Some(_) => {
+                return Err(LanError::ProtocolIncompatible(
+                    "source returned malformed pairing record".into(),
+                ));
+            }
+            None => None,
+        };
+
+        Ok((
+            PairedClient {
+                pool: Arc::clone(&self.pool),
+                token,
+                idle_timeout_seconds: wire.idle_timeout_seconds,
+                permissions: wire.permissions,
+            },
+            issued_pairing,
+        ))
+    }
+
+    /// Reconnects without a pairing code via `POST /v1/reconnect` using an
+    /// HMAC-SHA256 proof bound to the source's session challenge (`#244`).
+    pub async fn reconnect(
+        &self,
+        pairing_id: &str,
+        client_device_id: &str,
+        challenge: &str,
+        proof: &str,
+        cancel: &CancelToken,
+    ) -> LanResult<PairedClient> {
+        let mut cancel = cancel.clone();
+        let payload = serde_json::to_vec(&ReconnectRequest {
+            pairing_id: pairing_id.to_owned(),
+            client_device_id: client_device_id.to_owned(),
+            challenge: challenge.to_owned(),
+            proof: proof.to_owned(),
+        })
+        .map_err(|err| {
+            LanError::ProtocolIncompatible(format!("failed to encode reconnect request: {err}"))
+        })?;
+
+        let (resp, sender) = self
+            .pool
+            .send(
+                Method::POST,
+                "/v1/reconnect",
+                Bytes::from(payload),
+                None,
+                &mut cancel,
+                false,
+            )
+            .await?;
+
+        let status = resp.status();
+        let max_bytes = self.pool.config.max_control_response_bytes;
+        let (headers, body) = read_bounded_body(
+            resp,
+            max_bytes,
+            self.pool.config.inactivity_timeout,
+            &mut cancel,
+            false,
+        )
+        .await?;
+        self.pool.checkin(sender, &headers);
+
+        if status != StatusCode::OK {
+            return Err(map_http_error(status, &body, false, true));
+        }
+
+        let wire: PairResponseWire = serde_json::from_slice(&body).map_err(|err| {
+            LanError::ProtocolIncompatible(format!("invalid /v1/reconnect JSON payload: {err}"))
         })?;
         let token = ReceiverToken::from_wire(wire.token)?;
 
@@ -1351,6 +1460,7 @@ fn map_http_error(
             }
             "lan_auth_invalid" => LanError::AuthInvalid,
             "lan_auth_expired" => LanError::AuthExpired,
+            "lan_code_required" => LanError::CodeRequired,
             "lan_attempts_exceeded" => LanError::AttemptsExceeded,
             "lan_session_busy" => LanError::SessionBusy,
             "lan_scope_denied" => {

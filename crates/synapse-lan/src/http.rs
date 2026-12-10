@@ -19,7 +19,8 @@ use tokio::sync::watch;
 
 use crate::error::{LanError, LanResult};
 use crate::listener::ConnectionHandler;
-use crate::session::{AuthorizedContext, SessionManager, SharePermissions};
+use crate::session::{AuthorizedContext, SessionManager};
+use crate::wire::{HelloResponse, IssuedPairingWire, PairRequest, PairResponse, ReconnectRequest};
 
 /// Wire protocol version served under `/v1` (ADR 0008).
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -71,46 +72,6 @@ impl Default for HttpServerConfig {
 pub struct ErrorResponseBody {
     pub code: String,
     pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct HelloResponse {
-    protocol: u32,
-    min_protocol: u32,
-    app: &'static str,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PairRequest {
-    code: String,
-}
-
-impl std::fmt::Debug for PairRequest {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PairRequest")
-            .field("code", &"[REDACTED]")
-            .finish()
-    }
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct PairResponse {
-    token: String,
-    idle_timeout_seconds: u64,
-    permissions: SharePermissions,
-}
-
-impl std::fmt::Debug for PairResponse {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PairResponse")
-            .field("token", &"[REDACTED]")
-            .field("idle_timeout_seconds", &self.idle_timeout_seconds)
-            .field("permissions", &self.permissions)
-            .finish()
-    }
 }
 
 /// Extension hook for authenticated `/v1` data endpoints (`/catalog`,
@@ -354,6 +315,7 @@ async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
 enum Route {
     Hello,
     Pair,
+    Reconnect,
     SessionEnd,
     Catalog,
     BookFile(String),
@@ -365,6 +327,7 @@ fn match_route(path: &str) -> Option<Route> {
     match path {
         "/v1/hello" => Some(Route::Hello),
         "/v1/pair" => Some(Route::Pair),
+        "/v1/reconnect" => Some(Route::Reconnect),
         "/v1/session/end" => Some(Route::SessionEnd),
         "/v1/catalog" => Some(Route::Catalog),
         _ => {
@@ -431,7 +394,7 @@ where
         | Route::BookFile(_)
         | Route::BookPosition(_)
         | Route::BookBookmarks(_) => Method::GET,
-        Route::Pair | Route::SessionEnd => Method::POST,
+        Route::Pair | Route::Reconnect | Route::SessionEnd => Method::POST,
     };
 
     if req.method() != expected_method {
@@ -453,14 +416,19 @@ where
     }
 
     match route {
-        Route::Hello => json_response(
-            StatusCode::OK,
-            &HelloResponse {
-                protocol: PROTOCOL_VERSION,
-                min_protocol: PROTOCOL_VERSION,
-                app: "synapseread",
-            },
-        ),
+        Route::Hello => {
+            let (source_id, reconnect_challenge) = session.hello_metadata();
+            json_response(
+                StatusCode::OK,
+                &HelloResponse {
+                    protocol: PROTOCOL_VERSION,
+                    min_protocol: PROTOCOL_VERSION,
+                    app: "synapseread".to_owned(),
+                    source_id,
+                    reconnect_challenge,
+                },
+            )
+        }
         Route::Pair => {
             let body = match read_bounded_body(req, max_post_body_bytes, body_read_timeout).await {
                 Ok(bytes) => bytes,
@@ -476,13 +444,56 @@ where
                     );
                 }
             };
-            match session.pair(peer_ip, &parsed.code) {
+            match session.pair_with_device(
+                peer_ip,
+                &parsed.code,
+                parsed.client_device_id.as_deref(),
+            ) {
                 Ok(outcome) => json_response(
                     StatusCode::OK,
                     &PairResponse {
                         token: outcome.token.expose().to_owned(),
                         idle_timeout_seconds: outcome.idle_timeout_seconds,
                         permissions: outcome.permissions,
+                        pairing: outcome.pairing.map(|p| IssuedPairingWire {
+                            source_id: p.source_id,
+                            pairing_id: p.pairing_id,
+                            secret: p.secret.expose().to_owned(),
+                        }),
+                    },
+                ),
+                Err(err) => lan_error_response(&err),
+            }
+        }
+        Route::Reconnect => {
+            let body = match read_bounded_body(req, max_post_body_bytes, body_read_timeout).await {
+                Ok(bytes) => bytes,
+                Err(err) => return lan_error_response(&err),
+            };
+            let parsed: ReconnectRequest = match serde_json::from_slice(&body) {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        "lan_auth_invalid",
+                        "invalid reconnect request body",
+                    );
+                }
+            };
+            match session.reconnect(
+                peer_ip,
+                &parsed.pairing_id,
+                &parsed.client_device_id,
+                &parsed.challenge,
+                &parsed.proof,
+            ) {
+                Ok(outcome) => json_response(
+                    StatusCode::OK,
+                    &PairResponse {
+                        token: outcome.token.expose().to_owned(),
+                        idle_timeout_seconds: outcome.idle_timeout_seconds,
+                        permissions: outcome.permissions,
+                        pairing: None,
                     },
                 ),
                 Err(err) => lan_error_response(&err),
@@ -768,7 +779,7 @@ pub fn error_response(
 /// error body without ever leaking secret tokens or pairing codes.
 pub fn lan_error_response(err: &LanError) -> LanResponse {
     let status = match err {
-        LanError::AuthInvalid => StatusCode::UNAUTHORIZED,
+        LanError::AuthInvalid | LanError::CodeRequired => StatusCode::UNAUTHORIZED,
         LanError::AuthExpired => StatusCode::GONE,
         LanError::AttemptsExceeded => StatusCode::TOO_MANY_REQUESTS,
         LanError::SessionBusy => StatusCode::CONFLICT,
@@ -814,6 +825,7 @@ pub fn finalize_response(mut resp: LanResponse) -> LanResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::SharePermissions;
     use std::sync::atomic::AtomicU64;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1425,6 +1437,7 @@ mod tests {
     fn t03_pair_http_dtos_redact_credentials_in_debug() {
         let req = PairRequest {
             code: "842913".into(),
+            client_device_id: None,
         };
         let req_dbg = format!("{req:?}");
         assert!(
@@ -1440,6 +1453,7 @@ mod tests {
                 positions: true,
                 bookmarks: false,
             },
+            pairing: None,
         };
         let resp_dbg = format!("{resp:?}");
         assert!(

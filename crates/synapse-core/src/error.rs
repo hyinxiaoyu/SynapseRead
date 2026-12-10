@@ -64,6 +64,9 @@ pub enum CoreError {
 
     #[error("requested text slice ({requested} bytes) exceeds maximum ({max} bytes)")]
     TextSliceLimitExceeded { requested: u64, max: u64 },
+
+    #[error("invalid LAN pairing configuration: {0}")]
+    InvalidLanPairing(String),
 }
 
 impl CoreError {
@@ -90,6 +93,7 @@ impl CoreError {
             Self::LanPayloadTooLarge(_) => "lan_payload_too_large",
             Self::SourceChanged(_) => "source_changed",
             Self::TextSliceLimitExceeded { .. } => "text_slice_limit_exceeded",
+            Self::InvalidLanPairing(_) => "lan_pairing_invalid",
         }
     }
 }

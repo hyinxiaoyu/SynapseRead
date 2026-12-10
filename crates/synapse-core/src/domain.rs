@@ -1343,6 +1343,119 @@ pub struct ExportBookmark {
     pub created_at: String,
 }
 
+/// Maximum number of recently used LAN source addresses retained locally (#243).
+pub const MAX_RECENT_LAN_SOURCE_ADDRESSES: usize = 10;
+/// Default retention period (in days) for a newly created trusted LAN pairing record (#244).
+pub const DEFAULT_LAN_PAIRING_RETENTION_DAYS: u32 = 7;
+/// Minimum allowed retention period (in days) for a trusted LAN pairing record (#244).
+pub const MIN_LAN_PAIRING_RETENTION_DAYS: u32 = 1;
+/// Maximum allowed retention period (in days) for a trusted LAN pairing record (#244).
+pub const MAX_LAN_PAIRING_RETENTION_DAYS: u32 = 365;
+/// Maximum number of trusted receiver pairing records retained on a source device (#244).
+pub const MAX_LAN_TRUSTED_RECEIVERS: usize = 50;
+/// Maximum number of saved source pairing records retained on a receiver device (#244).
+pub const MAX_LAN_SAVED_SOURCE_PAIRINGS: usize = 50;
+
+/// Recently used LAN source address stored locally on a receiver (#243).
+/// Intentionally stores no pairing codes or credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanRecentSourceAddress {
+    /// Canonical `ip:port` endpoint used for deduplication.
+    pub endpoint: String,
+    /// Display address preserving `:port` when provided by the user.
+    pub address: String,
+    pub last_connected_at: String,
+}
+
+/// IPC-safe view of a paired receiver retained on the sharing device (#244).
+/// Never carries pairing secrets or OS hostnames (`OD-9`, `S-13`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanTrustedReceiver {
+    pub pairing_id: String,
+    /// Short opaque label derived strictly from the receiver's random UUID.
+    pub device_label: String,
+    pub allow_code_free_reconnect: bool,
+    pub retention_days: u32,
+    pub paired_at_ms: i64,
+    pub expires_at_ms: i64,
+    pub last_connected_at_ms: i64,
+    /// Informational last-observed LAN IPv4 (never used as a trust anchor).
+    pub last_peer_ip: String,
+}
+
+/// Internal Rust-only trusted receiver record including the shared secret used
+/// for HMAC-SHA256 challenge-response verification. Never serialized across IPC.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LanTrustedReceiverRecord {
+    pub info: LanTrustedReceiver,
+    pub receiver_device_id: String,
+    pub secret_b64: String,
+}
+
+impl std::fmt::Debug for LanTrustedReceiverRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LanTrustedReceiverRecord")
+            .field("info", &self.info)
+            .field("receiver_device_id", &self.receiver_device_id)
+            .field("secret_b64", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Internal Rust-only saved source pairing credential held by a receiver (#244).
+/// Never serialized across IPC.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LanSavedSourcePairing {
+    pub source_id: String,
+    pub pairing_id: String,
+    pub receiver_device_id: String,
+    pub secret_b64: String,
+    pub paired_at_ms: i64,
+    pub last_connected_at_ms: i64,
+}
+
+impl std::fmt::Debug for LanSavedSourcePairing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LanSavedSourcePairing")
+            .field("source_id", &self.source_id)
+            .field("pairing_id", &self.pairing_id)
+            .field("receiver_device_id", &self.receiver_device_id)
+            .field("secret_b64", &"[REDACTED]")
+            .field("paired_at_ms", &self.paired_at_ms)
+            .field("last_connected_at_ms", &self.last_connected_at_ms)
+            .finish()
+    }
+}
+
+/// Derives a deterministic, privacy-preserving short label from an opaque random
+/// receiver device ID (never an OS hostname or computer name, per `OD-9`).
+pub fn opaque_device_label(device_id: &str) -> String {
+    let prefix: String = device_id
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .take(6)
+        .map(|ch| ch.to_ascii_uppercase())
+        .collect();
+    if prefix.is_empty() {
+        "Device".to_owned()
+    } else {
+        format!("Device {prefix}")
+    }
+}
+
+/// Validates a trusted pairing retention period in days.
+pub fn validate_lan_pairing_retention_days(retention_days: u32) -> CoreResult<()> {
+    if !(MIN_LAN_PAIRING_RETENTION_DAYS..=MAX_LAN_PAIRING_RETENTION_DAYS).contains(&retention_days)
+    {
+        return Err(CoreError::InvalidLanPairing(format!(
+            "retentionDays must be between {MIN_LAN_PAIRING_RETENTION_DAYS} and {MAX_LAN_PAIRING_RETENTION_DAYS}"
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -15,14 +15,15 @@ pub mod error;
 pub mod http;
 pub mod listener;
 pub mod orchestrator;
+pub mod pairing;
 pub mod session;
 pub mod source;
 pub mod wire;
 
 pub use address::{
     AddressPolicy, InterfaceProvider, Ipv4Subnet, LanInterface, PeerPolicy, PeerRejectReason,
-    RawInterface, SystemInterfaceProvider, is_lan_ipv4, list_candidate_interfaces,
-    parse_lan_address, select_candidate_interfaces,
+    RawInterface, SystemInterfaceProvider, format_lan_address_preserving_port, is_lan_ipv4,
+    list_candidate_interfaces, parse_lan_address, select_candidate_interfaces,
 };
 pub use bind::{BoundListener, DEFAULT_LAN_PORT, LAN_PORT_END, LAN_PORT_START, bind_auto};
 pub use client::{
@@ -56,6 +57,11 @@ pub use orchestrator::{
     PositionPlanSummary, StageFactory, classify_catalog, execute_import,
     execute_import_with_stage_factory, plan_import,
 };
+pub use pairing::{
+    IssuedPairing, PairingSecret, ReconnectChallenge, SqliteTrustedPairingStore, SystemWallClock,
+    TrustedPairingStore, VerifiedReconnect, WallClock, compute_reconnect_proof, hmac_sha256,
+    is_valid_opaque_id, verify_reconnect_proof,
+};
 pub use session::{
     AuthorizedContext, BearerToken, DEFAULT_MAX_FAILED_ATTEMPTS, DEFAULT_PER_IP_MAX_ATTEMPTS,
     DEFAULT_PER_IP_WINDOW, PairOutcome, PairingCode, SessionConfig, SessionManager, SessionStatus,
@@ -63,6 +69,6 @@ pub use session::{
 };
 pub use source::SqliteSourceApiHandler;
 pub use wire::{
-    BookmarksResponse, CatalogBook, CatalogResponse, HelloResponse, PairRequest, PairResponse,
-    PositionResponse, WireBookmark,
+    BookmarksResponse, CatalogBook, CatalogResponse, HelloResponse, IssuedPairingWire, PairRequest,
+    PairResponse, PositionResponse, ReconnectRequest, WireBookmark,
 };

@@ -1891,4 +1891,146 @@ describe('LanImportDialog', () => {
     expect(latestDoc.hiddenFromRecentAt).toBeTruthy();
     expect(latestDoc.lastProgress).toBe(0.25);
   });
+
+  it('remembers recent source addresses on success, preserves custom port, deduplicates MRU order, and lets user review/edit before connecting (#243)', async () => {
+    const backend = createMemoryBackend();
+    const store = bindTestStore(backend);
+    const onClose = vi.fn();
+
+    const { rerender } = render(<LanImportDialog open onClose={onClose} />);
+
+    // Failed connect (wrong code) must NOT add an address entry.
+    fireEvent.change(screen.getByTestId('lan-import-address-input'), {
+      target: { value: '192.168.1.90:49322' },
+    });
+    fireEvent.change(screen.getByTestId('lan-import-code-input'), {
+      target: { value: '000000' },
+    });
+    fireEvent.click(screen.getByTestId('lan-import-connect-submit'));
+    await screen.findByTestId('lan-import-connect-error');
+    expect(await backend.lanImportListRecentAddresses()).toEqual([]);
+
+    // Connect successfully to bare IPv4 (default port) -> recorded without port.
+    fireEvent.change(screen.getByTestId('lan-import-address-input'), {
+      target: { value: '192.168.1.42' },
+    });
+    fireEvent.change(screen.getByTestId('lan-import-code-input'), {
+      target: { value: '123456' },
+    });
+    fireEvent.click(screen.getByTestId('lan-import-connect-submit'));
+    await screen.findByTestId('lan-import-session-address');
+
+    // Disconnect and connect to a custom port -> recorded with port preserved at top.
+    await act(async () => {
+      await store.getState().disconnectLanImport();
+      await store.getState().connectLanImport('192.168.1.50:49321', '123456');
+      await store.getState().disconnectLanImport();
+    });
+
+    // Reopen dialog: suggestions list appears on focus in MRU order with custom port preserved.
+    rerender(<LanImportDialog open={false} onClose={onClose} />);
+    rerender(<LanImportDialog open onClose={onClose} />);
+
+    const suggestions = await screen.findByTestId('lan-import-address-suggestions');
+    const items = within(suggestions).getAllByRole('option');
+    expect(items.map((el) => el.textContent)).toEqual(['192.168.1.50:49321', '192.168.1.42']);
+
+    // Escape closes suggestions first without dismissing the dialog.
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByTestId('lan-import-address-suggestions')).not.toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Open suggestions via toggle and select the second entry -> fills input without auto-submitting.
+    fireEvent.mouseDown(screen.getByTestId('lan-import-address-suggestions-toggle'));
+    fireEvent.mouseDown(screen.getByTestId('lan-import-address-suggestion-1'));
+    const addressInput = screen.getByTestId('lan-import-address-input') as HTMLInputElement;
+    expect(addressInput.value).toBe('192.168.1.42');
+    expect(store.getState().lanImport.phase).toBe('idle');
+
+    // User can edit the selected suggestion before connecting (explicit default port deduplicates).
+    fireEvent.change(addressInput, { target: { value: '192.168.1.42:49319' } });
+    fireEvent.change(screen.getByTestId('lan-import-code-input'), {
+      target: { value: '123456' },
+    });
+    fireEvent.click(screen.getByTestId('lan-import-connect-submit'));
+    await screen.findByTestId('lan-import-session-address');
+
+    // Same endpoint moved to top without creating a duplicate, and stores zero credentials.
+    const recent = await backend.lanImportListRecentAddresses();
+    expect(recent.map((r) => r.address)).toEqual(['192.168.1.42:49319', '192.168.1.50:49321']);
+    expect(JSON.stringify(recent)).not.toContain('123456');
+  });
+
+  it('supports opt-in code-free reconnect for trusted devices and restores code prompt when disallowed or IP reassigned (#244)', async () => {
+    const { createMemoryBackendWithPreview } = await import('@/lib/backend/memoryBackend');
+    const { backend, lan } = createMemoryBackendWithPreview();
+    const store = bindTestStore(backend);
+
+    const { rerender } = render(<LanImportDialog open onClose={() => undefined} />);
+
+    // First-time device must enter a 6-digit code.
+    fireEvent.change(screen.getByTestId('lan-import-address-input'), {
+      target: { value: '192.168.1.42' },
+    });
+    fireEvent.click(screen.getByTestId('lan-import-connect-submit'));
+    expect(screen.getByTestId('lan-import-validation-error')).toHaveTextContent(
+      'Enter the 6-digit pairing code',
+    );
+
+    // Pair with valid 6-digit code.
+    fireEvent.change(screen.getByTestId('lan-import-code-input'), {
+      target: { value: '123456' },
+    });
+    fireEvent.click(screen.getByTestId('lan-import-connect-submit'));
+    await screen.findByTestId('lan-import-session-address');
+
+    // Disconnect and reopen: receiver has saved pairing, so blank code attempts trusted reconnect.
+    await act(async () => {
+      await store.getState().disconnectLanImport();
+    });
+    rerender(<LanImportDialog open={false} onClose={() => undefined} />);
+    rerender(<LanImportDialog open onClose={() => undefined} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('lan-import-code-input')).toHaveAttribute(
+        'placeholder',
+        'Optional if trusted',
+      );
+    });
+
+    // Source has NOT enabled code-free reconnect yet -> returns `lan_code_required` and focuses code input.
+    fireEvent.change(screen.getByTestId('lan-import-address-input'), {
+      target: { value: '192.168.1.42' },
+    });
+    fireEvent.click(screen.getByTestId('lan-import-connect-submit'));
+    const errCard = await screen.findByTestId('lan-import-connect-error');
+    expect(errCard).toHaveAttribute('data-error-code', 'lan_code_required');
+    expect(errCard).toHaveTextContent('Pairing code required');
+    await waitFor(() => {
+      expect(screen.getByTestId('lan-import-code-input')).toHaveFocus();
+    });
+
+    // Source opts in to code-free reconnect -> blank code connects directly to catalog!
+    lan.setPeerTrustedReconnectAllowed(true);
+    fireEvent.click(screen.getByTestId('lan-import-connect-submit'));
+    await screen.findByTestId('lan-import-session-address');
+    expect(store.getState().lanImport.session?.reconnectedWithoutCode).toBe(true);
+
+    // Disconnect; simulate a different device taking the same IP (different sourceId) -> restores code prompt!
+    await act(async () => {
+      await store.getState().disconnectLanImport();
+    });
+    lan.setPeerSourceId('different-device-on-same-ip');
+    rerender(<LanImportDialog open={false} onClose={() => undefined} />);
+    rerender(<LanImportDialog open onClose={() => undefined} />);
+
+    fireEvent.change(screen.getByTestId('lan-import-address-input'), {
+      target: { value: '192.168.1.42' },
+    });
+    fireEvent.click(screen.getByTestId('lan-import-connect-submit'));
+    expect(await screen.findByTestId('lan-import-connect-error')).toHaveAttribute(
+      'data-error-code',
+      'lan_code_required',
+    );
+  });
 });

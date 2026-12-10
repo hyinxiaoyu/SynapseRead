@@ -13,6 +13,7 @@ use tokio::time::Instant;
 
 use crate::error::{LanError, LanResult};
 use crate::listener::{DEFAULT_CODE_EXPIRY, DEFAULT_IDLE_TIMEOUT, ListenerControl, MonotonicClock};
+use crate::pairing::{IssuedPairing, ReconnectChallenge, TrustedPairingStore, is_valid_opaque_id};
 
 /// Default failed pairing attempts before the current code locks (`OD-5`).
 pub const DEFAULT_MAX_FAILED_ATTEMPTS: u32 = 5;
@@ -131,7 +132,7 @@ impl fmt::Debug for BearerToken {
 }
 
 /// Observable state of the source sharing session (`OD-5`, `R3-09`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
 pub enum SessionStatus {
     Off,
@@ -144,15 +145,18 @@ pub enum SessionStatus {
     CodeLocked,
     Paired {
         peer_ip: Ipv4Addr,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pairing_id: Option<String>,
     },
 }
 
-/// Result returned once upon successful `POST /v1/pair`.
+/// Result returned once upon successful `POST /v1/pair` or `POST /v1/reconnect`.
 #[derive(Debug, Clone)]
 pub struct PairOutcome {
     pub token: BearerToken,
     pub idle_timeout_seconds: u64,
     pub permissions: SharePermissions,
+    pub pairing: Option<IssuedPairing>,
 }
 
 /// Proof of an authorized request from the paired peer.
@@ -203,6 +207,7 @@ impl Drop for TransferGuard {
 
 struct PairedState {
     peer_ip: Ipv4Addr,
+    pairing_id: Option<String>,
     last_activity_at: Instant,
     active_transfer: bool,
     transfer_abort_tx: watch::Sender<bool>,
@@ -214,6 +219,7 @@ enum SessionPhase {
         code_digest: [u8; 32],
         code_expires_at: Instant,
         failed_attempts: u32,
+        reconnect_challenge: Option<ReconnectChallenge>,
     },
     CodeLocked {
         /// Retained solely so `regenerate_code()` never re-issues the locked
@@ -242,6 +248,7 @@ pub struct SessionManager {
     permissions: SharePermissions,
     snapshot_books: Vec<SnapshotBook>,
     snapshot_by_hash: HashMap<String, usize>,
+    pairing_store: Option<Arc<dyn TrustedPairingStore>>,
     inner: Mutex<SessionInner>,
 }
 
@@ -264,8 +271,41 @@ impl SessionManager {
         permissions: SharePermissions,
         snapshot_books: Vec<SnapshotBook>,
     ) -> LanResult<(Self, PairingCode)> {
+        Self::new_inner(config, clock, permissions, snapshot_books, None)
+    }
+
+    /// Creates a new sharing session with an attached [`TrustedPairingStore`]
+    /// enabling persistent opt-in code-free reconnect (`#244`).
+    pub fn new_with_pairing_store(
+        config: SessionConfig,
+        clock: Arc<dyn MonotonicClock>,
+        permissions: SharePermissions,
+        snapshot_books: Vec<SnapshotBook>,
+        pairing_store: Arc<dyn TrustedPairingStore>,
+    ) -> LanResult<(Self, PairingCode)> {
+        Self::new_inner(
+            config,
+            clock,
+            permissions,
+            snapshot_books,
+            Some(pairing_store),
+        )
+    }
+
+    fn new_inner(
+        config: SessionConfig,
+        clock: Arc<dyn MonotonicClock>,
+        permissions: SharePermissions,
+        snapshot_books: Vec<SnapshotBook>,
+        pairing_store: Option<Arc<dyn TrustedPairingStore>>,
+    ) -> LanResult<(Self, PairingCode)> {
         let code = PairingCode::generate()?;
         let code_digest = sha256_bytes(code.expose().as_bytes());
+        let reconnect_challenge = if pairing_store.is_some() {
+            Some(ReconnectChallenge::generate()?)
+        } else {
+            None
+        };
         let now = clock.now();
 
         let mut snapshot_by_hash = HashMap::with_capacity(snapshot_books.len());
@@ -281,11 +321,13 @@ impl SessionManager {
             permissions,
             snapshot_books,
             snapshot_by_hash,
+            pairing_store,
             inner: Mutex::new(SessionInner {
                 phase: SessionPhase::Listening {
                     code_digest,
                     code_expires_at: now + config.code_expiry,
                     failed_attempts: 0,
+                    reconnect_challenge,
                 },
                 per_ip_attempts: HashMap::new(),
                 listener_control: None,
@@ -293,6 +335,27 @@ impl SessionManager {
         };
 
         Ok((manager, code))
+    }
+
+    /// Returns `(source_id, reconnect_challenge)` advertised in `GET /v1/hello`
+    /// when a [`TrustedPairingStore`] is configured. `reconnect_challenge` is
+    /// included only while the session is actively `Listening`.
+    pub fn hello_metadata(&self) -> (Option<String>, Option<String>) {
+        let Some(store) = &self.pairing_store else {
+            return (None, None);
+        };
+        let source_id = store.source_id().ok();
+        let now = self.clock.now();
+        let mut inner = self.lock_inner();
+        self.expire_if_needed(&mut inner, now);
+        let challenge = match &inner.phase {
+            SessionPhase::Listening {
+                reconnect_challenge,
+                ..
+            } => reconnect_challenge.as_ref().map(|c| c.expose().to_owned()),
+            _ => None,
+        };
+        (source_id, challenge)
     }
 
     /// Attaches the running [`LanListener`] control handle so pairing,
@@ -344,6 +407,7 @@ impl SessionManager {
                 if let Some(paired) = tokens.values().next() {
                     SessionStatus::Paired {
                         peer_ip: paired.peer_ip,
+                        pairing_id: paired.pairing_id.clone(),
                     }
                 } else {
                     SessionStatus::Off
@@ -354,6 +418,18 @@ impl SessionManager {
 
     /// Attempts to pair a receiver using a 6-digit code (`POST /v1/pair`).
     pub fn pair(&self, peer_ip: Ipv4Addr, candidate_code: &str) -> LanResult<PairOutcome> {
+        self.pair_with_device(peer_ip, candidate_code, None)
+    }
+
+    /// Attempts to pair a receiver using a 6-digit code (`POST /v1/pair`),
+    /// optionally issuing a persistent device pairing record when
+    /// `client_device_id` is provided and a [`TrustedPairingStore`] is attached.
+    pub fn pair_with_device(
+        &self,
+        peer_ip: Ipv4Addr,
+        candidate_code: &str,
+        client_device_id: Option<&str>,
+    ) -> LanResult<PairOutcome> {
         let now = self.clock.now();
         let mut inner = self.lock_inner();
         self.expire_if_needed(&mut inner, now);
@@ -365,20 +441,7 @@ impl SessionManager {
             SessionPhase::Listening { .. } => {}
         }
 
-        // Enforce per-peer-IP sliding-window throttle before checking the code.
-        if self.config.per_ip_max_attempts > 0 && !self.config.per_ip_window.is_zero() {
-            let cutoff = now.checked_sub(self.config.per_ip_window);
-            let history = inner.per_ip_attempts.entry(peer_ip).or_default();
-            if let Some(cutoff) = cutoff {
-                while history.front().is_some_and(|&ts| ts <= cutoff) {
-                    history.pop_front();
-                }
-            }
-            if history.len() >= self.config.per_ip_max_attempts {
-                return Err(LanError::AttemptsExceeded);
-            }
-            history.push_back(now);
-        }
+        self.check_per_ip_throttle(&mut inner, peer_ip, now)?;
 
         let valid_format =
             candidate_code.len() == 6 && candidate_code.bytes().all(|b| b.is_ascii_digit());
@@ -390,6 +453,7 @@ impl SessionManager {
                     code_digest,
                     code_expires_at,
                     failed_attempts,
+                    ..
                 } => {
                     if valid_format && constant_time_eq_32(code_digest, &candidate_digest) {
                         (true, *code_digest, *code_expires_at, *failed_attempts)
@@ -415,6 +479,92 @@ impl SessionManager {
             return Err(LanError::AuthInvalid);
         }
 
+        let issued_pairing = match (&self.pairing_store, client_device_id) {
+            (Some(store), Some(device_id)) if is_valid_opaque_id(device_id) => {
+                Some(store.record_code_pairing(device_id, peer_ip)?)
+            }
+            _ => None,
+        };
+        let pairing_id = issued_pairing.as_ref().map(|p| p.pairing_id.clone());
+
+        self.enter_paired_phase(&mut inner, peer_ip, pairing_id, issued_pairing, now)
+    }
+
+    /// Attempts code-free reconnect for a previously paired receiver using an
+    /// HMAC-SHA256 proof bound to this session's fresh `reconnect_challenge`
+    /// (`POST /v1/reconnect`, `#244`).
+    pub fn reconnect(
+        &self,
+        peer_ip: Ipv4Addr,
+        pairing_id: &str,
+        client_device_id: &str,
+        challenge: &str,
+        proof: &str,
+    ) -> LanResult<PairOutcome> {
+        let now = self.clock.now();
+        let mut inner = self.lock_inner();
+        self.expire_if_needed(&mut inner, now);
+
+        match &inner.phase {
+            SessionPhase::Off => return Err(LanError::AuthExpired),
+            SessionPhase::CodeLocked { .. } => return Err(LanError::AttemptsExceeded),
+            SessionPhase::Paired { .. } => return Err(LanError::SessionBusy),
+            SessionPhase::Listening { .. } => {}
+        }
+
+        self.check_per_ip_throttle(&mut inner, peer_ip, now)?;
+
+        let Some(store) = &self.pairing_store else {
+            return Err(LanError::CodeRequired);
+        };
+
+        let challenge_matches = match &inner.phase {
+            SessionPhase::Listening {
+                reconnect_challenge: Some(expected),
+                ..
+            } => expected.constant_time_matches(challenge),
+            _ => false,
+        };
+        if !challenge_matches {
+            return Err(LanError::CodeRequired);
+        }
+
+        let verified =
+            store.verify_reconnect(pairing_id, client_device_id, challenge, proof, peer_ip)?;
+
+        self.enter_paired_phase(&mut inner, peer_ip, Some(verified.pairing_id), None, now)
+    }
+
+    fn check_per_ip_throttle(
+        &self,
+        inner: &mut SessionInner,
+        peer_ip: Ipv4Addr,
+        now: Instant,
+    ) -> LanResult<()> {
+        if self.config.per_ip_max_attempts > 0 && !self.config.per_ip_window.is_zero() {
+            let cutoff = now.checked_sub(self.config.per_ip_window);
+            let history = inner.per_ip_attempts.entry(peer_ip).or_default();
+            if let Some(cutoff) = cutoff {
+                while history.front().is_some_and(|&ts| ts <= cutoff) {
+                    history.pop_front();
+                }
+            }
+            if history.len() >= self.config.per_ip_max_attempts {
+                return Err(LanError::AttemptsExceeded);
+            }
+            history.push_back(now);
+        }
+        Ok(())
+    }
+
+    fn enter_paired_phase(
+        &self,
+        inner: &mut SessionInner,
+        peer_ip: Ipv4Addr,
+        pairing_id: Option<String>,
+        pairing: Option<IssuedPairing>,
+        now: Instant,
+    ) -> LanResult<PairOutcome> {
         let token = BearerToken::generate()?;
         let token_digest = token.sha256_digest();
         let (transfer_abort_tx, _) = watch::channel(false);
@@ -424,6 +574,7 @@ impl SessionManager {
             token_digest,
             PairedState {
                 peer_ip,
+                pairing_id,
                 last_activity_at: now,
                 active_transfer: false,
                 transfer_abort_tx,
@@ -441,6 +592,7 @@ impl SessionManager {
             token,
             idle_timeout_seconds: self.config.idle_timeout.as_secs(),
             permissions: self.permissions,
+            pairing,
         })
     }
 
@@ -472,10 +624,17 @@ impl SessionManager {
             }
         };
 
+        let reconnect_challenge = if self.pairing_store.is_some() {
+            Some(ReconnectChallenge::generate()?)
+        } else {
+            None
+        };
+
         inner.phase = SessionPhase::Listening {
             code_digest,
             code_expires_at: now + self.config.code_expiry,
             failed_attempts: 0,
+            reconnect_challenge,
         };
         inner.per_ip_attempts.clear();
 
@@ -790,7 +949,13 @@ mod tests {
         let outcome = session.pair(peer, code3.expose()).expect("pair succeeds");
         assert_eq!(outcome.idle_timeout_seconds, 600);
         assert_eq!(outcome.permissions, default_perms());
-        assert_eq!(session.status(), SessionStatus::Paired { peer_ip: peer });
+        assert_eq!(
+            session.status(),
+            SessionStatus::Paired {
+                peer_ip: peer,
+                pairing_id: None
+            }
+        );
 
         // Reusing the same code or pairing from a second IP returns SessionBusy.
         let err = session
@@ -851,7 +1016,13 @@ mod tests {
         let outcome = session
             .pair(ip_b, code.expose())
             .expect("ip_b not throttled");
-        assert_eq!(session.status(), SessionStatus::Paired { peer_ip: ip_b });
+        assert_eq!(
+            session.status(),
+            SessionStatus::Paired {
+                peer_ip: ip_b,
+                pairing_id: None
+            }
+        );
         assert!(session.authenticate(ip_b, outcome.token.expose()).is_ok());
     }
 
@@ -923,7 +1094,13 @@ mod tests {
 
         // Even advancing past 10 minutes during an active transfer keeps session alive.
         tokio::time::advance(Duration::from_secs(700)).await;
-        assert_eq!(session.status(), SessionStatus::Paired { peer_ip: peer_a });
+        assert_eq!(
+            session.status(),
+            SessionStatus::Paired {
+                peer_ip: peer_a,
+                pairing_id: None
+            }
+        );
 
         // Revoke aborts the in-flight transfer immediately.
         session.revoke();

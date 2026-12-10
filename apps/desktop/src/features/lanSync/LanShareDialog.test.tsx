@@ -318,4 +318,75 @@ describe('LanShareDialog', () => {
     expect(screen.getByTestId('lan-share-book-hidden-doc-hidden')).toHaveTextContent('Hidden');
     expect(screen.queryByTestId('lan-share-book-hidden-doc-visible')).not.toBeInTheDocument();
   });
+
+  it('keeps code-free reconnect opt-in, lets the source set retention or forget a paired receiver without starting the listener (#244)', async () => {
+    const { createMemoryBackendWithPreview } = await import('@/lib/backend/memoryBackend');
+    const { backend, lan } = createMemoryBackendWithPreview();
+    const dropped = await backend.dropFiles([
+      new File([new TextEncoder().encode('Trusted book body')], 'trusted.txt', {
+        type: 'text/plain',
+      }),
+    ]);
+    const store = bindTestStore(backend, dropped.documents);
+
+    render(<LanShareDialog open onClose={() => undefined} />);
+    await waitFor(() =>
+      expect(screen.getByTestId('lan-share-single-interface')).toBeInTheDocument(),
+    );
+
+    // Start sharing and simulate a receiver pairing via 6-digit code.
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('lan-share-start'));
+    });
+    await waitFor(() => expect(screen.getByTestId('lan-share-code')).toBeInTheDocument());
+
+    const pairedSnapshot = lan.simulateSharePaired('192.168.1.88', 'recv-9f4a2c');
+    const pairingId =
+      pairedSnapshot.status.state === 'paired' ? (pairedSnapshot.status.pairingId ?? '') : '';
+    expect(pairingId).not.toBe('');
+
+    act(() => {
+      store.setState((state) => ({
+        lanShare: { ...state.lanShare, snapshot: pairedSnapshot },
+      }));
+    });
+
+    // Opt-in toggle starts unchecked and defaults to 7 days retention.
+    const allowCheckbox = (await screen.findByTestId(
+      'lan-share-active-allow-reconnect',
+    )) as HTMLInputElement;
+    expect(allowCheckbox).not.toBeChecked();
+    const retentionSelect = screen.getByTestId(
+      'lan-share-active-retention-select',
+    ) as HTMLSelectElement;
+    expect(retentionSelect.value).toBe('7');
+
+    // Enable code-free reconnect and extend retention to 30 days.
+    fireEvent.click(allowCheckbox);
+    await waitFor(() => expect(allowCheckbox).toBeChecked());
+    fireEvent.change(retentionSelect, { target: { value: '30' } });
+    await waitFor(() => expect(retentionSelect.value).toBe('30'));
+
+    // Stop sharing: device remains listed in Paired devices while sharing is Off.
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('lan-share-stop'));
+    });
+    const trustedRow = await screen.findByTestId(`lan-share-trusted-row-${pairingId}`);
+    expect(trustedRow).toHaveTextContent('Device RECV9F');
+    expect(trustedRow).toHaveTextContent('192.168.1.88');
+
+    // Disabling code-free reconnect while idle updates the record and NEVER starts the listener.
+    const rowAllow = screen.getByTestId(`lan-share-trusted-allow-${pairingId}`) as HTMLInputElement;
+    expect(rowAllow).toBeChecked();
+    fireEvent.click(rowAllow);
+    await waitFor(() => expect(rowAllow).not.toBeChecked());
+    expect(store.getState().lanShare.snapshot.status.state).toBe('off');
+
+    // Forgetting deletes the pairing record immediately.
+    fireEvent.click(screen.getByTestId(`lan-share-trusted-forget-${pairingId}`));
+    await waitFor(() =>
+      expect(screen.queryByTestId(`lan-share-trusted-row-${pairingId}`)).not.toBeInTheDocument(),
+    );
+    expect(await backend.lanShareListTrustedReceivers()).toEqual([]);
+  });
 });

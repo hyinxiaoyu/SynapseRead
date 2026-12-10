@@ -41,9 +41,12 @@ import {
   type LanImportProgress,
   type LanImportSessionInfo,
   type LanInterface,
+  type LanRecentSourceAddress,
   type LanShareEventPayload,
   type LanShareSnapshot,
   type LanShareStartInput,
+  type LanTrustedReceiver,
+  type LanTrustedReceiverUpdateInput,
   type MarkdownExportResult,
   type MindMapEdge,
   type MindMapNode,
@@ -302,6 +305,12 @@ export interface StudySyncState {
   lanShare: LanShareSliceState;
   /** Session-scoped LAN import state (ADR 0008, #144). */
   lanImport: LanImportSliceState;
+  /** Remembered source-side paired receivers for opt-in code-free reconnect (#244). */
+  lanTrustedReceivers: LanTrustedReceiver[];
+  /** Recently connected LAN source addresses in MRU order (#243). */
+  lanRecentSourceAddresses: LanRecentSourceAddress[];
+  /** Whether this receiver has saved source pairing credentials eligible for code-free reconnect (#244). */
+  lanHasSavedPairings: boolean;
 
   initialize(): Promise<void>;
   dismissError(): void;
@@ -458,9 +467,15 @@ export interface StudySyncState {
   regenerateLanShareCode(): Promise<LanShareSnapshot | null>;
   stopLanShare(): Promise<LanShareSnapshot | null>;
   disconnectLanSharePeer(): Promise<LanShareSnapshot | null>;
+  loadLanTrustedReceivers(): Promise<LanTrustedReceiver[]>;
+  updateLanTrustedReceiver(
+    input: LanTrustedReceiverUpdateInput,
+  ): Promise<LanTrustedReceiver | null>;
+  forgetLanTrustedReceiver(pairingId: string): Promise<boolean>;
   clearLanShareError(): void;
 
-  connectLanImport(address: string, code: string): Promise<LanImportSessionInfo | null>;
+  loadLanImportHistory(): Promise<void>;
+  connectLanImport(address: string, code: string | null): Promise<LanImportSessionInfo | null>;
   refreshLanImportCatalog(): Promise<CatalogBookClassification[]>;
   planLanImport(bookIds: string[]): Promise<LanImportPlanResult | null>;
   executeLanImport(decisions: BookImportDecision[]): Promise<LanImportExecutionReport | null>;
@@ -2048,6 +2063,9 @@ export function createStudySyncStore(backend: StudyBackend) {
       jumpRequest: null,
       lanShare: { ...INITIAL_LAN_SHARE_SLICE, snapshot: { ...INITIAL_LAN_SHARE_SNAPSHOT } },
       lanImport: { ...INITIAL_LAN_IMPORT_SLICE },
+      lanTrustedReceivers: [],
+      lanRecentSourceAddresses: [],
+      lanHasSavedPairings: false,
 
       async initialize() {
         if (get().status === 'loading' || get().status === 'ready') return;
@@ -4951,10 +4969,78 @@ export function createStudySyncStore(backend: StudyBackend) {
         }
       },
 
+      async loadLanTrustedReceivers() {
+        try {
+          const trusted = await backend.lanShareListTrustedReceivers();
+          set({ lanTrustedReceivers: trusted });
+          return trusted;
+        } catch (error) {
+          set((state) => ({
+            lanShare: { ...state.lanShare, error: toIpcError(error) },
+          }));
+          return [];
+        }
+      },
+
+      async updateLanTrustedReceiver(input) {
+        try {
+          const updated = await backend.lanShareUpdateTrustedReceiver(input);
+          set((state) => ({
+            lanTrustedReceivers: state.lanTrustedReceivers.some(
+              (item) => item.pairingId === updated.pairingId,
+            )
+              ? state.lanTrustedReceivers.map((item) =>
+                  item.pairingId === updated.pairingId ? updated : item,
+                )
+              : [updated, ...state.lanTrustedReceivers],
+            lanShare: { ...state.lanShare, error: null },
+          }));
+          return updated;
+        } catch (error) {
+          set((state) => ({
+            lanShare: { ...state.lanShare, error: toIpcError(error) },
+          }));
+          return null;
+        }
+      },
+
+      async forgetLanTrustedReceiver(pairingId) {
+        try {
+          const removed = await backend.lanShareForgetTrustedReceiver(pairingId);
+          set((state) => ({
+            lanTrustedReceivers: state.lanTrustedReceivers.filter(
+              (item) => item.pairingId !== pairingId,
+            ),
+            lanShare: { ...state.lanShare, error: null },
+          }));
+          return removed;
+        } catch (error) {
+          set((state) => ({
+            lanShare: { ...state.lanShare, error: toIpcError(error) },
+          }));
+          return false;
+        }
+      },
+
       clearLanShareError() {
         set((state) => ({
           lanShare: { ...state.lanShare, error: null },
         }));
+      },
+
+      async loadLanImportHistory() {
+        try {
+          const [recentAddresses, hasSavedPairings] = await Promise.all([
+            backend.lanImportListRecentAddresses(),
+            backend.lanImportHasSavedPairings(),
+          ]);
+          set({
+            lanRecentSourceAddresses: recentAddresses,
+            lanHasSavedPairings: hasSavedPairings,
+          });
+        } catch {
+          // Non-fatal: manual entry and code-based pairing continue to work.
+        }
       },
 
       async connectLanImport(address, code) {
@@ -4986,6 +5072,7 @@ export function createStudySyncStore(backend: StudyBackend) {
             void backend.lanImportDisconnect(session.sessionId).catch(() => undefined);
             return null;
           }
+          void get().loadLanImportHistory();
           // Expose `sessionId` immediately so a Disconnect during slow catalog fetch
           // can tear down this session synchronously and cleanly.
           activeImportSessionId = session.sessionId;

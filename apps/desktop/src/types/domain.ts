@@ -951,6 +951,8 @@ export const LAN_ERROR_CODES = [
   'lan_source_stopped',
   'lan_auth_invalid',
   'lan_auth_expired',
+  'lan_code_required',
+  'lan_pairing_invalid',
   'lan_attempts_exceeded',
   'lan_session_busy',
   'lan_scope_denied',
@@ -997,7 +999,32 @@ export type LanShareStatus =
   | { state: 'off' }
   | { state: 'listening'; failedAttempts: number; maxFailedAttempts: number }
   | { state: 'codeLocked' }
-  | { state: 'paired'; peerIp: string };
+  | { state: 'paired'; peerIp: string; pairingId?: string | null };
+
+export const LAN_PAIRING_RETENTION_DAY_OPTIONS = [1, 7, 30, 90] as const;
+
+export interface LanRecentSourceAddress {
+  endpoint: string;
+  address: string;
+  lastConnectedAt: string;
+}
+
+export interface LanTrustedReceiver {
+  pairingId: string;
+  deviceLabel: string;
+  allowCodeFreeReconnect: boolean;
+  retentionDays: number;
+  pairedAtMs: number;
+  expiresAtMs: number;
+  lastConnectedAtMs: number;
+  lastPeerIp: string;
+}
+
+export interface LanTrustedReceiverUpdateInput {
+  pairingId: string;
+  allowCodeFreeReconnect: boolean;
+  retentionDays: number;
+}
 
 export interface LanShareSnapshot {
   status: LanShareStatus;
@@ -1081,7 +1108,7 @@ export interface CatalogBookClassification {
 
 export interface LanImportConnectInput {
   address: string;
-  code: string;
+  code: string | null;
   operationId?: string | null;
 }
 
@@ -1090,6 +1117,7 @@ export interface LanImportSessionInfo {
   address: string;
   idleTimeoutSeconds: number;
   permissions: SharePermissions;
+  reconnectedWithoutCode?: boolean;
 }
 
 export interface PlanProgress {
@@ -1325,7 +1353,11 @@ export function isLanShareSnapshot(value: unknown): value is LanShareSnapshot {
   ) {
     return false;
   }
-  if (state === 'paired' && typeof value.status.peerIp !== 'string') {
+  if (
+    state === 'paired' &&
+    (typeof value.status.peerIp !== 'string' ||
+      (value.status.pairingId !== undefined && !isNullableString(value.status.pairingId)))
+  ) {
     return false;
   }
   if (value.permissions !== null && !isSharePermissions(value.permissions)) {
@@ -1372,8 +1404,37 @@ export function isLanShareEventPayload(value: unknown): value is LanShareEventPa
   }
 }
 
+export function isLanRecentSourceAddress(value: unknown): value is LanRecentSourceAddress {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.endpoint === 'string' &&
+    typeof value.address === 'string' &&
+    typeof value.lastConnectedAt === 'string'
+  );
+}
+
+export function isLanTrustedReceiver(value: unknown): value is LanTrustedReceiver {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.pairingId === 'string' &&
+    typeof value.deviceLabel === 'string' &&
+    typeof value.allowCodeFreeReconnect === 'boolean' &&
+    isFiniteNumber(value.retentionDays) &&
+    isFiniteNumber(value.pairedAtMs) &&
+    isFiniteNumber(value.expiresAtMs) &&
+    isFiniteNumber(value.lastConnectedAtMs) &&
+    typeof value.lastPeerIp === 'string'
+  );
+}
+
 export function isLanImportSessionInfo(value: unknown): value is LanImportSessionInfo {
   if (!isRecord(value)) return false;
+  if (
+    value.reconnectedWithoutCode !== undefined &&
+    typeof value.reconnectedWithoutCode !== 'boolean'
+  ) {
+    return false;
+  }
   return (
     typeof value.sessionId === 'string' &&
     typeof value.address === 'string' &&

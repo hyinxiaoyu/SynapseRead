@@ -326,6 +326,24 @@ pub fn parse_lan_address(input: &str, policy: AddressPolicy) -> LanResult<Socket
     Ok(SocketAddrV4::new(ip, port))
 }
 
+/// Parses a user-entered IPv4 literal (`a.b.c.d` or `a.b.c.d:port`) and
+/// returns both its canonical `SocketAddrV4` endpoint and a normalized display
+/// string that preserves `:port` whenever the user provided one (#243).
+pub fn format_lan_address_preserving_port(
+    input: &str,
+    policy: AddressPolicy,
+) -> LanResult<(SocketAddrV4, String)> {
+    let trimmed = input.trim();
+    let has_explicit_port = trimmed.contains(':');
+    let addr = parse_lan_address(trimmed, policy)?;
+    let display = if has_explicit_port {
+        addr.to_string()
+    } else {
+        addr.ip().to_string()
+    };
+    Ok((addr, display))
+}
+
 /// Reason an incoming TCP peer was rejected before HTTP parsing (`T-05`, `OD-1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -690,5 +708,27 @@ mod tests {
                 .expect("loopback allowed in test policy"),
             SocketAddrV4::new(Ipv4Addr::LOCALHOST, 49319)
         );
+    }
+
+    #[test]
+    fn format_lan_address_preserves_explicit_port_and_normalizes_endpoint() {
+        let lan = AddressPolicy::lan_only();
+
+        let (addr, display) =
+            format_lan_address_preserving_port(" 192.168.1.42 ", lan).expect("valid bare ip");
+        assert_eq!(addr.to_string(), "192.168.1.42:49319");
+        assert_eq!(display, "192.168.1.42");
+
+        let (addr, display) = format_lan_address_preserving_port("192.168.1.42:49320", lan)
+            .expect("valid custom port");
+        assert_eq!(addr.to_string(), "192.168.1.42:49320");
+        assert_eq!(display, "192.168.1.42:49320");
+
+        let (addr, display) = format_lan_address_preserving_port("192.168.1.42:49319", lan)
+            .expect("valid explicit default port");
+        assert_eq!(addr.to_string(), "192.168.1.42:49319");
+        assert_eq!(display, "192.168.1.42:49319");
+
+        assert!(format_lan_address_preserving_port("example.com:49319", lan).is_err());
     }
 }

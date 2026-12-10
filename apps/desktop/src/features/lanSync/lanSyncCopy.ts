@@ -19,6 +19,21 @@ export function formatCountdown(remainingMs: number): string {
   return `${minutes}:${String(seconds).padStart(2, '0')}`;
 }
 
+export function formatRetentionDays(days: number): string {
+  return days === 1 ? '1 day' : `${days} days`;
+}
+
+export function formatPairingExpiry(expiresAtMs: number): string {
+  if (!Number.isFinite(expiresAtMs)) return 'Unknown';
+  const date = new Date(expiresAtMs);
+  if (Number.isNaN(date.getTime())) return 'Unknown';
+  return date.toLocaleDateString(undefined, {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+  });
+}
+
 export function formatCatalogFormatLabel(book: {
   format: DocumentFormat | null;
   rawFormat: string;
@@ -129,6 +144,22 @@ export function describeLanError(
           'The pairing code or session is no longer active. Start sharing or regenerate the code on the source device, then reconnect.',
         ],
         canRetry: true,
+      };
+    case 'lan_code_required':
+      return {
+        title: 'Pairing code required',
+        detail: 'Enter the 6-digit pairing code shown on the source device to connect.',
+        hints: [
+          'Code-free reconnect is only available after the source device enables it for this device and before the pairing expires.',
+        ],
+        canRetry: false,
+      };
+    case 'lan_pairing_invalid':
+      return {
+        title: 'Invalid pairing setting',
+        detail: error.message,
+        hints: ['Choose a valid retention period between 1 and 365 days and try again.'],
+        canRetry: false,
       };
     case 'lan_attempts_exceeded':
       return {

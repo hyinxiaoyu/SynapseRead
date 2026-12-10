@@ -3102,6 +3102,154 @@ fn lan_closing_rejects_late_share_start_and_import_connect_during_close_flush() 
 }
 
 #[test]
+fn lan_recent_addresses_and_trusted_receivers_ipc_contract_and_secret_isolation() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::in_dir(dir);
+
+    assert_eq!(
+        h.ok("lan_import_list_recent_addresses", json!({})),
+        json!([])
+    );
+    assert_eq!(h.ok("lan_import_has_saved_pairings", json!({})), false);
+    assert_eq!(
+        h.ok("lan_share_list_trusted_receivers", json!({})),
+        json!([])
+    );
+
+    // Code-free connect with no saved pairings returns `lan_code_required` and adds no address history.
+    let no_code_err = h
+        .call(
+            "lan_import_connect",
+            json!({
+                "input": {
+                    "address": "192.168.1.42:49320",
+                    "code": null,
+                    "operationId": "op-no-code"
+                }
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(no_code_err["code"], "lan_code_required");
+    assert_eq!(
+        h.ok("lan_import_list_recent_addresses", json!({})),
+        json!([])
+    );
+
+    // Invalid/loopback address still fails with `lan_address_invalid` even when `code` is null.
+    let loopback_no_code = h
+        .call(
+            "lan_import_connect",
+            json!({
+                "input": {
+                    "address": "127.0.0.1:49319",
+                    "code": null,
+                    "operationId": null
+                }
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(loopback_no_code["code"], "lan_address_invalid");
+
+    // Seed recent addresses and trusted receiver records directly in core DB and verify IPC JSON.
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    {
+        let state = h.app.state::<AppState>();
+        let mut db = state.database().unwrap();
+        db.record_lan_recent_source_address("192.168.1.42:49319", "192.168.1.42")
+            .unwrap();
+        db.record_lan_recent_source_address("192.168.1.50:49321", "192.168.1.50:49321")
+            .unwrap();
+        db.upsert_lan_trusted_receiver(
+            "pair-ipc-1",
+            "receiver-uuid-abc123",
+            "top-secret-hmac-key-must-never-cross-ipc",
+            7,
+            "192.168.1.88",
+            now_ms,
+        )
+        .unwrap();
+        db.upsert_lan_saved_source_pairing(
+            "source-uuid-1",
+            "pair-rx-1",
+            "local-dev-1",
+            "receiver-secret-must-never-cross-ipc",
+            now_ms,
+        )
+        .unwrap();
+    }
+
+    assert_eq!(h.ok("lan_import_has_saved_pairings", json!({})), true);
+    let recent = h.ok("lan_import_list_recent_addresses", json!({}));
+    let recent_arr = recent.as_array().unwrap();
+    assert_eq!(recent_arr.len(), 2);
+    assert_eq!(recent_arr[0]["address"], "192.168.1.50:49321");
+    assert_eq!(recent_arr[1]["address"], "192.168.1.42");
+    assert!(!recent.to_string().contains("secret"));
+
+    // Trusted receiver IPC JSON exposes controls and NEVER leaks the pairing secret.
+    let trusted = h.ok("lan_share_list_trusted_receivers", json!({}));
+    let trusted_json = trusted.to_string();
+    assert!(!trusted_json.contains("top-secret-hmac-key"));
+    assert!(!trusted_json.contains("secret"));
+    let first = &trusted.as_array().unwrap()[0];
+    assert_eq!(first["pairingId"], "pair-ipc-1");
+    assert_eq!(first["allowCodeFreeReconnect"], false);
+    assert_eq!(first["retentionDays"], 7);
+    assert_eq!(first["lastPeerIp"], "192.168.1.88");
+
+    // Enabling code-free reconnect & updating retention does NOT start any listener.
+    let updated = h.ok(
+        "lan_share_update_trusted_receiver",
+        json!({
+            "input": {
+                "pairingId": "pair-ipc-1",
+                "allowCodeFreeReconnect": true,
+                "retentionDays": 30
+            }
+        }),
+    );
+    assert_eq!(updated["allowCodeFreeReconnect"], true);
+    assert_eq!(updated["retentionDays"], 30);
+    assert!(!updated.to_string().contains("secret"));
+    assert_eq!(
+        h.ok("lan_share_status", json!({}))["status"]["state"],
+        "off",
+        "managing trusted devices must never start the LAN listener"
+    );
+
+    // Invalid retentionDays rejected by core.
+    let bad_retention = h
+        .call(
+            "lan_share_update_trusted_receiver",
+            json!({
+                "input": {
+                    "pairingId": "pair-ipc-1",
+                    "allowCodeFreeReconnect": true,
+                    "retentionDays": 0
+                }
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(bad_retention["code"], "lan_pairing_invalid");
+
+    // Forgetting deletes the pairing record.
+    assert_eq!(
+        h.ok(
+            "lan_share_forget_trusted_receiver",
+            json!({ "pairingId": "pair-ipc-1" })
+        ),
+        true
+    );
+    assert_eq!(
+        h.ok("lan_share_list_trusted_receivers", json!({})),
+        json!([])
+    );
+}
+
+#[test]
 fn lan_per_book_commit_grants_book1_before_book2_and_keeps_part_out_of_scope() {
     use synapse_core::domain::DocumentFormat;
     use synapse_core::fs_reader::hash_file;

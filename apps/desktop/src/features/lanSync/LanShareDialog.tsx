@@ -8,10 +8,13 @@ import {
   describeLanError,
   describeShareStopReason,
   formatCountdown,
+  formatPairingExpiry,
+  formatRetentionDays,
 } from '@/features/lanSync/lanSyncCopy';
 import { documentFormatLabel } from '@/lib/documentFormats';
 import { documentDisplayName } from '@/lib/documentTitles';
 import { useStudySyncStore } from '@/stores/useStudySyncStore';
+import { LAN_PAIRING_RETENTION_DAY_OPTIONS, type LanTrustedReceiver } from '@/types/domain';
 
 const ACTIVE_SHARE_POLL_MS = 2000;
 const COUNTDOWN_TICK_MS = 1000;
@@ -24,7 +27,11 @@ export function LanShareDialog({ open, onClose }: { open: boolean; onClose: () =
 function LanShareDialogBody({ onClose }: { onClose: () => void }) {
   const documents = useStudySyncStore((state) => state.documents);
   const lanShare = useStudySyncStore((state) => state.lanShare);
+  const trustedReceivers = useStudySyncStore((state) => state.lanTrustedReceivers);
   const loadLanInterfaces = useStudySyncStore((state) => state.loadLanInterfaces);
+  const loadLanTrustedReceivers = useStudySyncStore((state) => state.loadLanTrustedReceivers);
+  const updateLanTrustedReceiver = useStudySyncStore((state) => state.updateLanTrustedReceiver);
+  const forgetLanTrustedReceiver = useStudySyncStore((state) => state.forgetLanTrustedReceiver);
   const startLanShare = useStudySyncStore((state) => state.startLanShare);
   const refreshLanShareStatus = useStudySyncStore((state) => state.refreshLanShareStatus);
   const regenerateLanShareCode = useStudySyncStore((state) => state.regenerateLanShareCode);
@@ -40,6 +47,7 @@ function LanShareDialogBody({ onClose }: { onClose: () => void }) {
   const [includeBookmarks, setIncludeBookmarks] = useState(true);
   const [preferredInterfaceIp, setPreferredInterfaceIp] = useState<string>('');
   const [copyFeedback, setCopyFeedback] = useState<'idle' | 'copied' | 'fallback'>('idle');
+  const [busyPairingIds, setBusyPairingIds] = useState<ReadonlySet<string>>(() => new Set());
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const addressRef = useRef<HTMLSpanElement>(null);
@@ -51,10 +59,20 @@ function LanShareDialogBody({ onClose }: { onClose: () => void }) {
 
   useEffect(() => {
     void refreshLanShareStatus();
+    void loadLanTrustedReceivers();
     return () => {
       window.clearTimeout(copyFeedbackTimerRef.current);
     };
-  }, [refreshLanShareStatus]);
+  }, [loadLanTrustedReceivers, refreshLanShareStatus]);
+
+  const activePairingId =
+    snapshot.status.state === 'paired' ? (snapshot.status.pairingId ?? null) : null;
+
+  useEffect(() => {
+    if (snapshot.status.state === 'paired' || snapshot.status.state === 'off') {
+      void loadLanTrustedReceivers();
+    }
+  }, [activePairingId, loadLanTrustedReceivers, snapshot.status.state]);
 
   useEffect(() => {
     if (!isActive) {
@@ -126,6 +144,65 @@ function LanShareDialogBody({ onClose }: { onClose: () => void }) {
       else next.add(documentId);
       return next;
     });
+  };
+
+  const withPairingBusy = async (pairingId: string, action: () => Promise<unknown>) => {
+    setBusyPairingIds((prev) => new Set(prev).add(pairingId));
+    try {
+      await action();
+    } finally {
+      setBusyPairingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(pairingId);
+        return next;
+      });
+    }
+  };
+
+  const handleUpdateTrustedReceiver = (
+    receiver: LanTrustedReceiver,
+    patch: { allowCodeFreeReconnect?: boolean; retentionDays?: number },
+  ) => {
+    void withPairingBusy(receiver.pairingId, () =>
+      updateLanTrustedReceiver({
+        pairingId: receiver.pairingId,
+        allowCodeFreeReconnect: patch.allowCodeFreeReconnect ?? receiver.allowCodeFreeReconnect,
+        retentionDays: patch.retentionDays ?? receiver.retentionDays,
+      }),
+    );
+  };
+
+  const handleForgetTrustedReceiver = (pairingId: string) => {
+    void withPairingBusy(pairingId, () => forgetLanTrustedReceiver(pairingId));
+  };
+
+  const activeTrustedReceiver = useMemo(
+    () =>
+      activePairingId
+        ? (trustedReceivers.find((item) => item.pairingId === activePairingId) ?? null)
+        : null,
+    [activePairingId, trustedReceivers],
+  );
+
+  const otherTrustedReceivers = useMemo(
+    () =>
+      activeTrustedReceiver
+        ? trustedReceivers.filter((item) => item.pairingId !== activeTrustedReceiver.pairingId)
+        : trustedReceivers,
+    [activeTrustedReceiver, trustedReceivers],
+  );
+
+  const renderRetentionOptions = (currentDays: number) => {
+    const options: number[] = [...LAN_PAIRING_RETENTION_DAY_OPTIONS];
+    if (!options.includes(currentDays)) {
+      options.push(currentDays);
+      options.sort((a, b) => a - b);
+    }
+    return options.map((days) => (
+      <option key={days} value={days}>
+        {formatRetentionDays(days)}
+      </option>
+    ));
   };
 
   const handleStart = async () => {
@@ -684,18 +761,86 @@ function LanShareDialogBody({ onClose }: { onClose: () => void }) {
               {snapshot.status.state === 'paired' && (
                 <div
                   data-testid="lan-share-paired-peer"
-                  className="flex flex-wrap items-center justify-between gap-2 border-t pt-3 text-xs"
+                  className="space-y-3 border-t pt-3 text-xs"
                 >
-                  <div>
-                    <p className="font-medium text-muted-foreground">Connected receiver</p>
-                    <p
-                      data-testid="lan-share-peer-ip"
-                      className="font-mono text-sm font-semibold text-foreground"
-                    >
-                      {snapshot.status.peerIp}
-                    </p>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <p className="font-medium text-muted-foreground">Connected receiver</p>
+                      <p
+                        data-testid="lan-share-peer-ip"
+                        className="font-mono text-sm font-semibold text-foreground"
+                      >
+                        {snapshot.status.peerIp}
+                      </p>
+                    </div>
+                    <span className="text-muted-foreground">Session expires after 10 min idle</span>
                   </div>
-                  <span className="text-muted-foreground">Session expires after 10 min idle</span>
+
+                  {activeTrustedReceiver && (
+                    <div
+                      data-testid="lan-share-active-pairing-controls"
+                      className="space-y-2 rounded-md border bg-background p-3"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-medium text-foreground">
+                          {activeTrustedReceiver.deviceLabel}
+                        </span>
+                        <span className="text-[11px] text-muted-foreground">
+                          Expires {formatPairingExpiry(activeTrustedReceiver.expiresAtMs)}
+                        </span>
+                      </div>
+                      <label className="flex cursor-pointer items-center gap-2 text-foreground">
+                        <input
+                          type="checkbox"
+                          data-testid="lan-share-active-allow-reconnect"
+                          disabled={busyPairingIds.has(activeTrustedReceiver.pairingId)}
+                          checked={activeTrustedReceiver.allowCodeFreeReconnect}
+                          onChange={(event) =>
+                            handleUpdateTrustedReceiver(activeTrustedReceiver, {
+                              allowCodeFreeReconnect: event.target.checked,
+                            })
+                          }
+                        />
+                        <span>Allow reconnecting without a pairing code</span>
+                      </label>
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                        <label className="flex items-center gap-2 text-[11px] text-muted-foreground">
+                          <span>Keep pairing for</span>
+                          <select
+                            aria-label={`Retention period for ${activeTrustedReceiver.deviceLabel}`}
+                            data-testid="lan-share-active-retention-select"
+                            disabled={busyPairingIds.has(activeTrustedReceiver.pairingId)}
+                            value={activeTrustedReceiver.retentionDays}
+                            onChange={(event) =>
+                              handleUpdateTrustedReceiver(activeTrustedReceiver, {
+                                retentionDays: Number(event.target.value),
+                              })
+                            }
+                            className="h-7 rounded-md border border-input bg-background px-2 text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                          >
+                            {renderRetentionOptions(activeTrustedReceiver.retentionDays)}
+                          </select>
+                        </label>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          className="h-7 px-2 text-xs"
+                          data-testid="lan-share-active-forget"
+                          disabled={busyPairingIds.has(activeTrustedReceiver.pairingId)}
+                          onClick={() =>
+                            handleForgetTrustedReceiver(activeTrustedReceiver.pairingId)
+                          }
+                        >
+                          Forget device
+                        </Button>
+                      </div>
+                      <p className="text-[11px] text-muted-foreground">
+                        Applies only while you are actively sharing. Remembering a device never
+                        starts sharing automatically.
+                      </p>
+                    </div>
+                  )}
                 </div>
               )}
             </section>
@@ -745,6 +890,90 @@ function LanShareDialogBody({ onClose }: { onClose: () => void }) {
               sharing active in the toolbar.
             </p>
           </>
+        )}
+
+        {otherTrustedReceivers.length > 0 && (
+          <section
+            aria-label="Paired devices"
+            data-testid="lan-share-trusted-devices"
+            className="space-y-2 border-t pt-3"
+          >
+            <div className="space-y-0.5">
+              <h3 className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
+                Paired devices
+              </h3>
+              <p className="text-[11px] text-muted-foreground">
+                Code-free reconnect is opt-in and only applies while you are actively sharing.
+              </p>
+            </div>
+            <ul className="space-y-2">
+              {otherTrustedReceivers.map((receiver) => {
+                const isRowBusy = busyPairingIds.has(receiver.pairingId);
+                return (
+                  <li
+                    key={receiver.pairingId}
+                    data-testid={`lan-share-trusted-row-${receiver.pairingId}`}
+                    className="space-y-2 rounded-md border bg-muted/20 p-3 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-medium text-foreground">{receiver.deviceLabel}</span>
+                        <span className="font-mono text-[11px] text-muted-foreground">
+                          Last seen {receiver.lastPeerIp}
+                        </span>
+                      </div>
+                      <span className="text-[11px] text-muted-foreground">
+                        Expires {formatPairingExpiry(receiver.expiresAtMs)}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label className="flex cursor-pointer items-center gap-2 text-foreground">
+                        <input
+                          type="checkbox"
+                          data-testid={`lan-share-trusted-allow-${receiver.pairingId}`}
+                          disabled={isRowBusy}
+                          checked={receiver.allowCodeFreeReconnect}
+                          onChange={(event) =>
+                            handleUpdateTrustedReceiver(receiver, {
+                              allowCodeFreeReconnect: event.target.checked,
+                            })
+                          }
+                        />
+                        <span>Allow reconnect without code</span>
+                      </label>
+                      <div className="flex items-center gap-2">
+                        <select
+                          aria-label={`Retention period for ${receiver.deviceLabel}`}
+                          data-testid={`lan-share-trusted-retention-${receiver.pairingId}`}
+                          disabled={isRowBusy}
+                          value={receiver.retentionDays}
+                          onChange={(event) =>
+                            handleUpdateTrustedReceiver(receiver, {
+                              retentionDays: Number(event.target.value),
+                            })
+                          }
+                          className="h-7 rounded-md border border-input bg-background px-2 text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        >
+                          {renderRetentionOptions(receiver.retentionDays)}
+                        </select>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          className="h-7 px-2 text-xs"
+                          data-testid={`lan-share-trusted-forget-${receiver.pairingId}`}
+                          disabled={isRowBusy}
+                          onClick={() => handleForgetTrustedReceiver(receiver.pairingId)}
+                        >
+                          Forget
+                        </Button>
+                      </div>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
         )}
       </div>
     </LanSyncDialog>

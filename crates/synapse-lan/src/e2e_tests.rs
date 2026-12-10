@@ -5115,3 +5115,452 @@ async fn e2e_metadata_writes_block_and_keep_hidden_when_copy_deleted_before_writ
         assert!(book.needs_file_download);
     }
 }
+
+struct ManualWallClock {
+    now_ms: Mutex<i64>,
+}
+
+impl ManualWallClock {
+    fn new(start_ms: i64) -> Self {
+        Self {
+            now_ms: Mutex::new(start_ms),
+        }
+    }
+
+    fn set(&self, ms: i64) {
+        *self.now_ms.lock().expect("clock lock") = ms;
+    }
+
+    fn get(&self) -> i64 {
+        *self.now_ms.lock().expect("clock lock")
+    }
+}
+
+impl crate::pairing::WallClock for ManualWallClock {
+    fn now_ms(&self) -> i64 {
+        self.get()
+    }
+}
+
+async fn start_trusted_share_server(
+    source_db: Arc<Mutex<Database>>,
+    clock: Arc<ManualWallClock>,
+    snapshot_books: Vec<SnapshotBook>,
+) -> (SocketAddrV4, String, Arc<SessionManager>, LanListenerHandle) {
+    let bound = bind_auto_for_tests(
+        Ipv4Addr::LOCALHOST,
+        0..=0,
+        AddressPolicy::loopback_for_tests(),
+    )
+    .expect("bind loopback");
+    let addr = bound.local_addr;
+    let store = Arc::new(crate::pairing::SqliteTrustedPairingStore::with_clock(
+        Arc::clone(&source_db),
+        clock,
+        7,
+    ));
+    let (session, code) = SessionManager::new_with_pairing_store(
+        SessionConfig {
+            per_ip_max_attempts: 20,
+            ..SessionConfig::default()
+        },
+        Arc::new(TokioMonotonicClock),
+        SharePermissions {
+            positions: true,
+            bookmarks: true,
+        },
+        snapshot_books,
+        store,
+    )
+    .expect("session");
+    let session = Arc::new(session);
+    let api = Arc::new(SqliteSourceApiHandler::new(source_db));
+    let handler = Arc::new(LanHttpHandler::new(
+        addr,
+        Arc::clone(&session),
+        api,
+        HttpServerConfig::default(),
+    ));
+    let handle = LanListener::start(
+        bound,
+        PeerPolicy::loopback_for_tests(),
+        Arc::new(LoopbackInterfaceProvider),
+        Arc::new(TokioMonotonicClock),
+        ListenerConfig::default(),
+        handler,
+    );
+    session.attach_listener(handle.control());
+    (addr, code.expose().to_owned(), session, handle)
+}
+
+#[tokio::test]
+async fn trusted_device_reconnect_opt_in_restart_expiry_disable_forget_and_imposter_rejection_244()
+{
+    let source_dir = TempDir::new("trusted-src");
+    let receiver_dir = TempDir::new("trusted-rx");
+    let source_db_path = source_dir.path().join("source.sqlite3");
+    let receiver_db_path = receiver_dir.path().join("receiver.sqlite3");
+
+    let t0 = 1_700_000_000_000i64;
+    let wall_clock = Arc::new(ManualWallClock::new(t0));
+    let ms_per_day = 86_400_000i64;
+
+    // Seed a book on the source so we can also verify authenticated catalog fetches after reconnect.
+    let doc_path = source_dir.path().join("book.txt");
+    std::fs::write(&doc_path, b"Chapter 1\nTrusted reconnect book.\n").expect("write book");
+    let snapshot_books = {
+        let db = Database::open(&source_db_path).expect("open source db");
+        let doc = db.register_document(&doc_path).expect("register book");
+        vec![SnapshotBook {
+            document_id: doc.id,
+            snapshot_file_hash: doc.file_hash,
+        }]
+    };
+
+    let receiver_device_id = {
+        let mut rx_db = Database::open(&receiver_db_path).expect("open rx db");
+        rx_db.get_or_create_lan_device_id().expect("rx device id")
+    };
+
+    // Session 1: New device cannot reconnect without a code; must pair via 6-digit code.
+    let source_db = Arc::new(Mutex::new(
+        Database::open(&source_db_path).expect("open source db"),
+    ));
+    let (addr1, code1, _session1, mut handle1) = start_trusted_share_server(
+        Arc::clone(&source_db),
+        Arc::clone(&wall_clock),
+        snapshot_books.clone(),
+    )
+    .await;
+
+    let client1 =
+        LanClient::from_addr_for_tests(addr1, LanClientConfig::default()).expect("client");
+    let hello1 = client1.hello(&CancelToken::never()).await.expect("hello");
+    let source_id = hello1.source_id.clone().expect("sourceId advertised");
+    let challenge1 = hello1
+        .reconnect_challenge
+        .clone()
+        .expect("reconnectChallenge advertised");
+
+    // Unknown device trying code-free reconnect gets `lan_code_required`.
+    let err = client1
+        .reconnect(
+            "unknown-pairing",
+            &receiver_device_id,
+            &challenge1,
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            &CancelToken::never(),
+        )
+        .await
+        .expect_err("unpaired device must enter code");
+    assert_eq!(err.code(), "lan_code_required");
+
+    // Code-based pairing succeeds and issues persistent pairing proof (opt-in OFF by default).
+    let (paired1, issued) = client1
+        .pair_with_device(&code1, Some(&receiver_device_id), &CancelToken::never())
+        .await
+        .expect("pair with code");
+    let issued = issued.expect("source issues persistent pairing record");
+    assert_eq!(issued.source_id, source_id);
+
+    // Save pairing credential on receiver DB.
+    {
+        let mut rx_db = Database::open(&receiver_db_path).expect("open rx db");
+        rx_db
+            .upsert_lan_saved_source_pairing(
+                &issued.source_id,
+                &issued.pairing_id,
+                &receiver_device_id,
+                issued.secret.expose(),
+                t0,
+            )
+            .expect("save pairing on receiver");
+    }
+
+    // End session 1 cleanly.
+    paired1
+        .session_end(&CancelToken::never())
+        .await
+        .expect("end session 1");
+    handle1.wait_stopped().await;
+
+    // Session 2 (opt-in still OFF): code-free reconnect MUST be rejected until enabled on source!
+    let (addr2, _code2, _session2, mut handle2) = start_trusted_share_server(
+        Arc::clone(&source_db),
+        Arc::clone(&wall_clock),
+        snapshot_books.clone(),
+    )
+    .await;
+    let client2 =
+        LanClient::from_addr_for_tests(addr2, LanClientConfig::default()).expect("client2");
+    let hello2 = client2.hello(&CancelToken::never()).await.expect("hello2");
+    let challenge2 = hello2.reconnect_challenge.expect("challenge2");
+    assert_ne!(
+        challenge1, challenge2,
+        "each session gets a fresh challenge"
+    );
+    let proof2 = crate::pairing::compute_reconnect_proof(
+        issued.secret.expose(),
+        &issued.source_id,
+        &issued.pairing_id,
+        &receiver_device_id,
+        &challenge2,
+    );
+    let err = client2
+        .reconnect(
+            &issued.pairing_id,
+            &receiver_device_id,
+            &challenge2,
+            &proof2,
+            &CancelToken::never(),
+        )
+        .await
+        .expect_err("opt-in disabled must require code");
+    assert_eq!(err.code(), "lan_code_required");
+
+    // Enable code-free reconnect on source with 14-day retention.
+    {
+        let mut db = source_db.lock().expect("lock source db");
+        let updated = db
+            .update_lan_trusted_receiver(&issued.pairing_id, true, 14, t0 + 1000)
+            .expect("enable code-free reconnect");
+        assert!(updated.allow_code_free_reconnect);
+        assert_eq!(updated.retention_days, 14);
+    }
+
+    // Same-IP imposter WITHOUT the pairing secret MUST still be rejected.
+    let imposter_proof = crate::pairing::compute_reconnect_proof(
+        "wrong-imposter-secret",
+        &issued.source_id,
+        &issued.pairing_id,
+        &receiver_device_id,
+        &challenge2,
+    );
+    let err = client2
+        .reconnect(
+            &issued.pairing_id,
+            &receiver_device_id,
+            &challenge2,
+            &imposter_proof,
+            &CancelToken::never(),
+        )
+        .await
+        .expect_err("imposter on same IP without secret must enter code");
+    assert_eq!(err.code(), "lan_code_required");
+
+    // Replaying proof computed for session 1's challenge MUST be rejected.
+    let stale_proof = crate::pairing::compute_reconnect_proof(
+        issued.secret.expose(),
+        &issued.source_id,
+        &issued.pairing_id,
+        &receiver_device_id,
+        &challenge1,
+    );
+    let err = client2
+        .reconnect(
+            &issued.pairing_id,
+            &receiver_device_id,
+            &challenge1,
+            &stale_proof,
+            &CancelToken::never(),
+        )
+        .await
+        .expect_err("replayed challenge must be rejected");
+    assert_eq!(err.code(), "lan_code_required");
+
+    // Valid allowed receiver reconnects WITHOUT entering a pairing code!
+    let paired2 = client2
+        .reconnect(
+            &issued.pairing_id,
+            &receiver_device_id,
+            &challenge2,
+            &proof2,
+            &CancelToken::never(),
+        )
+        .await
+        .expect("trusted code-free reconnect succeeds");
+    let catalog = paired2
+        .catalog(&CancelToken::never())
+        .await
+        .expect("catalog works over reconnected session");
+    assert_eq!(catalog.books.len(), 1);
+
+    // Single-receiver session limit still enforced while paired via reconnect (`lan_session_busy`).
+    let err = client2
+        .reconnect(
+            &issued.pairing_id,
+            &receiver_device_id,
+            &challenge2,
+            &proof2,
+            &CancelToken::never(),
+        )
+        .await
+        .expect_err("second reconnect while paired returns session busy");
+    assert_eq!(err.code(), "lan_session_busy");
+
+    paired2
+        .session_end(&CancelToken::never())
+        .await
+        .expect("end session 2");
+    handle2.wait_stopped().await;
+    drop(source_db);
+
+    // Session 3 (simulated app restart on BOTH source and receiver, 10 days later — within 14-day retention):
+    wall_clock.set(t0 + 10 * ms_per_day);
+    let reopened_source_db = Arc::new(Mutex::new(
+        Database::open(&source_db_path).expect("reopen source db"),
+    ));
+    let reopened_rx_db = Database::open(&receiver_db_path).expect("reopen rx db");
+    let (addr3, _code3, _session3, mut handle3) = start_trusted_share_server(
+        Arc::clone(&reopened_source_db),
+        Arc::clone(&wall_clock),
+        snapshot_books.clone(),
+    )
+    .await;
+    let client3 =
+        LanClient::from_addr_for_tests(addr3, LanClientConfig::default()).expect("client3");
+    let hello3 = client3.hello(&CancelToken::never()).await.expect("hello3");
+    let saved = reopened_rx_db
+        .get_lan_saved_source_pairing(hello3.source_id.as_deref().expect("source id"))
+        .expect("lookup saved")
+        .expect("saved pairing survives restart");
+    let challenge3 = hello3.reconnect_challenge.expect("challenge3");
+    let proof3 = crate::pairing::compute_reconnect_proof(
+        &saved.secret_b64,
+        &saved.source_id,
+        &saved.pairing_id,
+        &saved.receiver_device_id,
+        &challenge3,
+    );
+    let paired3 = client3
+        .reconnect(
+            &saved.pairing_id,
+            &saved.receiver_device_id,
+            &challenge3,
+            &proof3,
+            &CancelToken::never(),
+        )
+        .await
+        .expect("code-free reconnect survives app restart within retention");
+    paired3
+        .session_end(&CancelToken::never())
+        .await
+        .expect("end session 3");
+    handle3.wait_stopped().await;
+
+    // Session 4: Disabling code-free reconnect restores the code prompt.
+    {
+        let mut db = reopened_source_db.lock().expect("lock source db");
+        db.update_lan_trusted_receiver(&saved.pairing_id, false, 14, wall_clock.get())
+            .expect("disable reconnect");
+    }
+    let (addr4, _code4, _session4, mut handle4) = start_trusted_share_server(
+        Arc::clone(&reopened_source_db),
+        Arc::clone(&wall_clock),
+        snapshot_books.clone(),
+    )
+    .await;
+    let client4 =
+        LanClient::from_addr_for_tests(addr4, LanClientConfig::default()).expect("client4");
+    let hello4 = client4.hello(&CancelToken::never()).await.expect("hello4");
+    let challenge4 = hello4.reconnect_challenge.expect("challenge4");
+    let proof4 = crate::pairing::compute_reconnect_proof(
+        &saved.secret_b64,
+        &saved.source_id,
+        &saved.pairing_id,
+        &saved.receiver_device_id,
+        &challenge4,
+    );
+    let err = client4
+        .reconnect(
+            &saved.pairing_id,
+            &saved.receiver_device_id,
+            &challenge4,
+            &proof4,
+            &CancelToken::never(),
+        )
+        .await
+        .expect_err("disabling reconnect restores code prompt");
+    assert_eq!(err.code(), "lan_code_required");
+
+    // Re-enable, then advance clock past retention expiry (15 days later) -> restores code prompt!
+    {
+        let mut db = reopened_source_db.lock().expect("lock source db");
+        db.update_lan_trusted_receiver(&saved.pairing_id, true, 14, wall_clock.get())
+            .expect("re-enable reconnect");
+    }
+    wall_clock.set(t0 + 15 * ms_per_day);
+    let err = client4
+        .reconnect(
+            &saved.pairing_id,
+            &saved.receiver_device_id,
+            &challenge4,
+            &proof4,
+            &CancelToken::never(),
+        )
+        .await
+        .expect_err("expired pairing restores code prompt");
+    assert_eq!(err.code(), "lan_code_required");
+    handle4.stop();
+    handle4.wait_stopped().await;
+
+    // Session 5: Fresh pairing -> allow -> forget -> restores code prompt.
+    let (addr5, code5, _session5, mut handle5) = start_trusted_share_server(
+        Arc::clone(&reopened_source_db),
+        Arc::clone(&wall_clock),
+        snapshot_books.clone(),
+    )
+    .await;
+    let client5 =
+        LanClient::from_addr_for_tests(addr5, LanClientConfig::default()).expect("client5");
+    let (paired5, issued5) = client5
+        .pair_with_device(&code5, Some(&receiver_device_id), &CancelToken::never())
+        .await
+        .expect("re-pair with code");
+    let issued5 = issued5.expect("new pairing issued");
+    {
+        let mut db = reopened_source_db.lock().expect("lock source db");
+        db.update_lan_trusted_receiver(&issued5.pairing_id, true, 7, wall_clock.get())
+            .expect("allow");
+        assert!(
+            db.forget_lan_trusted_receiver(&issued5.pairing_id)
+                .expect("forget")
+        );
+    }
+    paired5
+        .session_end(&CancelToken::never())
+        .await
+        .expect("end session 5");
+    handle5.wait_stopped().await;
+
+    let (addr6, _code6, _session6, mut handle6) = start_trusted_share_server(
+        Arc::clone(&reopened_source_db),
+        Arc::clone(&wall_clock),
+        snapshot_books,
+    )
+    .await;
+    let client6 =
+        LanClient::from_addr_for_tests(addr6, LanClientConfig::default()).expect("client6");
+    let hello6 = client6.hello(&CancelToken::never()).await.expect("hello6");
+    let challenge6 = hello6.reconnect_challenge.expect("challenge6");
+    let proof6 = crate::pairing::compute_reconnect_proof(
+        issued5.secret.expose(),
+        &issued5.source_id,
+        &issued5.pairing_id,
+        &receiver_device_id,
+        &challenge6,
+    );
+    let err = client6
+        .reconnect(
+            &issued5.pairing_id,
+            &receiver_device_id,
+            &challenge6,
+            &proof6,
+            &CancelToken::never(),
+        )
+        .await
+        .expect_err("forgotten pairing restores code prompt");
+    assert_eq!(err.code(), "lan_code_required");
+    handle6.stop();
+    handle6.wait_stopped().await;
+}

@@ -18,7 +18,9 @@ import {
   type LanImportPlanResult,
   type LanImportSessionInfo,
   type LanInterface,
+  type LanRecentSourceAddress,
   type LanShareSnapshot,
+  type LanTrustedReceiver,
   type MarkdownExportResult,
   type MindMapEdge,
   type NoteCard,
@@ -43,8 +45,10 @@ import {
   isLanImportProgress,
   isLanImportSessionInfo,
   isLanInterface,
+  isLanRecentSourceAddress,
   isLanShareEventPayload,
   isLanShareSnapshot,
+  isLanTrustedReceiver,
   isPlanProgress,
 } from '@/types/domain';
 
@@ -370,6 +374,26 @@ export function createTauriBackend(): StudyBackend {
         isLanShareSnapshot,
         'lan_share_disconnect_peer',
       ),
+    lanShareListTrustedReceivers: async () =>
+      assertPayloadArray<LanTrustedReceiver>(
+        await invoke<unknown>('lan_share_list_trusted_receivers'),
+        isLanTrustedReceiver,
+        'lan_share_list_trusted_receivers',
+      ),
+    lanShareUpdateTrustedReceiver: async (input) =>
+      assertPayload<LanTrustedReceiver>(
+        await invoke<unknown>('lan_share_update_trusted_receiver', {
+          input: {
+            pairingId: input.pairingId,
+            allowCodeFreeReconnect: input.allowCodeFreeReconnect,
+            retentionDays: input.retentionDays,
+          },
+        }),
+        isLanTrustedReceiver,
+        'lan_share_update_trusted_receiver',
+      ),
+    lanShareForgetTrustedReceiver: (pairingId) =>
+      invoke<boolean>('lan_share_forget_trusted_receiver', { pairingId }),
     onLanShareEvent: (listener) =>
       subscribe((isLive) =>
         listen<unknown>(LAN_SHARE_EVENT, (event) => {
@@ -379,12 +403,19 @@ export function createTauriBackend(): StudyBackend {
         }),
       ),
 
+    lanImportListRecentAddresses: async () =>
+      assertPayloadArray<LanRecentSourceAddress>(
+        await invoke<unknown>('lan_import_list_recent_addresses'),
+        isLanRecentSourceAddress,
+        'lan_import_list_recent_addresses',
+      ),
+    lanImportHasSavedPairings: () => invoke<boolean>('lan_import_has_saved_pairings'),
     lanImportConnect: async (input) =>
       assertPayload<LanImportSessionInfo>(
         await invoke<unknown>('lan_import_connect', {
           input: {
             address: input.address,
-            code: input.code,
+            code: input.code ?? null,
             operationId: input.operationId ?? null,
           },
         }),
