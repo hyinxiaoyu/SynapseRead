@@ -166,8 +166,10 @@ function LanShareDialogBody({ onClose }: { onClose: () => void }) {
     void withPairingBusy(receiver.pairingId, () =>
       updateLanTrustedReceiver({
         pairingId: receiver.pairingId,
-        allowCodeFreeReconnect: patch.allowCodeFreeReconnect ?? receiver.allowCodeFreeReconnect,
-        retentionDays: patch.retentionDays ?? receiver.retentionDays,
+        ...(patch.allowCodeFreeReconnect !== undefined
+          ? { allowCodeFreeReconnect: patch.allowCodeFreeReconnect }
+          : {}),
+        ...(patch.retentionDays !== undefined ? { retentionDays: patch.retentionDays } : {}),
       }),
     );
   };
@@ -835,9 +837,14 @@ function LanShareDialogBody({ onClose }: { onClose: () => void }) {
                           Forget device
                         </Button>
                       </div>
-                      <p className="text-[11px] text-muted-foreground">
-                        Applies only while you are actively sharing. Remembering a device never
-                        starts sharing automatically.
+                      <p
+                        data-testid="lan-share-active-reconnect-risk-note"
+                        className="text-[11px] text-muted-foreground"
+                      >
+                        Applies only while you are actively sharing; never starts sharing
+                        automatically. Only enable for devices paired on a trusted network: initial
+                        pairing runs over unencrypted HTTP where an active network attacker could
+                        substitute a device key (private keys stay on the receiving device).
                       </p>
                     </div>
                   )}
@@ -902,8 +909,14 @@ function LanShareDialogBody({ onClose }: { onClose: () => void }) {
               <h3 className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
                 Paired devices
               </h3>
-              <p className="text-[11px] text-muted-foreground">
-                Code-free reconnect is opt-in and only applies while you are actively sharing.
+              <p
+                data-testid="lan-share-trusted-reconnect-risk-note"
+                className="text-[11px] text-muted-foreground"
+              >
+                Code-free reconnect is opt-in and only applies while you are actively sharing. Only
+                enable for devices paired on a trusted network: initial pairing runs over
+                unencrypted HTTP where an active network attacker could substitute a device key
+                (private keys stay on the receiving device).
               </p>
             </div>
             <ul className="space-y-2">

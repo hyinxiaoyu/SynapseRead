@@ -3033,21 +3033,22 @@ impl Database {
     }
 
     /// Stores a new source-side pairing record created by a successful code-based
-    /// pairing (#244). Code-free reconnect ALWAYS starts disabled (`false`) so
-    /// the sharing device must explicitly opt in.
+    /// pairing (#244). Stores only the receiver's Ed25519 public key (zero
+    /// private keys on the source) and ALWAYS starts with code-free reconnect
+    /// disabled (`false`) so the sharing device must explicitly opt in.
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_lan_trusted_receiver(
         &mut self,
         pairing_id: &str,
         receiver_device_id: &str,
-        secret_b64: &str,
+        public_key_b64: &str,
         retention_days: u32,
         peer_ip: &str,
         now_ms: i64,
     ) -> CoreResult<LanTrustedReceiver> {
         validate_lan_token_field(pairing_id, "pairingId", 128)?;
         validate_lan_token_field(receiver_device_id, "receiverDeviceId", 128)?;
-        validate_lan_token_field(secret_b64, "secret", 128)?;
+        validate_lan_token_field(public_key_b64, "publicKey", 128)?;
         validate_lan_token_field(peer_ip, "peerIp", 64)?;
         validate_lan_pairing_retention_days(retention_days)?;
 
@@ -3063,14 +3064,14 @@ impl Database {
         )?;
         tx.execute(
             "INSERT INTO lan_trusted_receivers
-                 (pairing_id, receiver_device_id, secret_b64, allow_code_free_reconnect,
+                 (pairing_id, receiver_device_id, public_key_b64, allow_code_free_reconnect,
                   retention_days, paired_at_ms, expires_at_ms, last_connected_at_ms,
                   last_peer_ip)
              VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8)",
             params![
                 pairing_id,
                 receiver_device_id,
-                secret_b64,
+                public_key_b64,
                 retention_days,
                 now_ms,
                 expires_at_ms,
@@ -3101,8 +3102,8 @@ impl Database {
         Ok(saved)
     }
 
-    /// Looks up a non-expired source-side pairing record (including its internal
-    /// secret) for HMAC-SHA256 reconnect verification (#244).
+    /// Looks up a non-expired source-side pairing record (including the
+    /// receiver's Ed25519 public key) for reconnect signature verification (#244).
     pub fn get_lan_trusted_receiver_for_reconnect(
         &self,
         pairing_id: &str,
@@ -3115,7 +3116,7 @@ impl Database {
             .query_row(
                 "SELECT pairing_id, receiver_device_id, allow_code_free_reconnect,
                         retention_days, paired_at_ms, expires_at_ms, last_connected_at_ms,
-                        last_peer_ip, secret_b64
+                        last_peer_ip, public_key_b64
                  FROM lan_trusted_receivers
                  WHERE pairing_id = ?1
                    AND receiver_device_id = ?2
@@ -3126,7 +3127,7 @@ impl Database {
                     Ok(LanTrustedReceiverRecord {
                         info,
                         receiver_device_id: row.get(1)?,
-                        secret_b64: row.get(8)?,
+                        public_key_b64: row.get(8)?,
                     })
                 },
             )
@@ -3152,39 +3153,51 @@ impl Database {
         Ok(())
     }
 
-    /// Updates a source-side paired receiver's opt-in code-free reconnect flag
-    /// and retention period (#244). Changing `retention_days` recalculates
-    /// `expires_at_ms` from `now_ms`; toggling only `allow_code_free_reconnect`
-    /// keeps the existing expiry timestamp unchanged.
+    /// Partially updates a source-side paired receiver's opt-in code-free
+    /// reconnect flag and/or retention period (#244). Each field is applied
+    /// independently so changing retention can never overwrite the stored
+    /// opt-in toggle and toggling reconnect never shifts `expires_at_ms`.
     pub fn update_lan_trusted_receiver(
         &mut self,
         pairing_id: &str,
-        allow_code_free_reconnect: bool,
-        retention_days: u32,
+        allow_code_free_reconnect: Option<bool>,
+        retention_days: Option<u32>,
         now_ms: i64,
     ) -> CoreResult<LanTrustedReceiver> {
-        validate_lan_pairing_retention_days(retention_days)?;
+        if allow_code_free_reconnect.is_none() && retention_days.is_none() {
+            return Err(CoreError::InvalidLanPairing(
+                "at least one of allowCodeFreeReconnect or retentionDays must be provided"
+                    .to_owned(),
+            ));
+        }
+        if let Some(days) = retention_days {
+            validate_lan_pairing_retention_days(days)?;
+        }
         let tx = self.conn.transaction()?;
         tx.execute(
             "DELETE FROM lan_trusted_receivers WHERE expires_at_ms <= ?1",
             [now_ms],
         )?;
-        let existing: Option<(u32, i64)> = tx
+        let existing: Option<(i64, u32, i64)> = tx
             .query_row(
-                "SELECT retention_days, expires_at_ms
+                "SELECT allow_code_free_reconnect, retention_days, expires_at_ms
                  FROM lan_trusted_receivers
                  WHERE pairing_id = ?1 AND expires_at_ms > ?2",
                 params![pairing_id, now_ms],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
-        let Some((current_retention_days, current_expires_at_ms)) = existing else {
+        let Some((current_allow_int, current_retention_days, current_expires_at_ms)) = existing
+        else {
             return Err(not_found("paired device", pairing_id));
         };
-        let next_expires_at_ms = if current_retention_days == retention_days {
-            current_expires_at_ms
-        } else {
-            retention_expiry_ms(now_ms, retention_days)
+        let next_allow = allow_code_free_reconnect.unwrap_or(current_allow_int != 0);
+        let (next_retention_days, next_expires_at_ms) = match retention_days {
+            Some(days) if days != current_retention_days => {
+                (days, retention_expiry_ms(now_ms, days))
+            }
+            Some(days) => (days, current_expires_at_ms),
+            None => (current_retention_days, current_expires_at_ms),
         };
         tx.execute(
             "UPDATE lan_trusted_receivers
@@ -3194,8 +3207,8 @@ impl Database {
              WHERE pairing_id = ?1",
             params![
                 pairing_id,
-                i32::from(allow_code_free_reconnect),
-                retention_days,
+                i32::from(next_allow),
+                next_retention_days,
                 next_expires_at_ms,
             ],
         )?;
@@ -3223,36 +3236,37 @@ impl Database {
     }
 
     /// Saves or replaces a receiver-side source pairing credential keyed by
-    /// opaque `source_id` (never by IP address, #244).
+    /// opaque `source_id` (never by IP address, #244). The Ed25519 private key
+    /// stays strictly on the receiving device.
     pub fn upsert_lan_saved_source_pairing(
         &mut self,
         source_id: &str,
         pairing_id: &str,
         receiver_device_id: &str,
-        secret_b64: &str,
+        private_key_b64: &str,
         now_ms: i64,
     ) -> CoreResult<()> {
         validate_lan_token_field(source_id, "sourceId", 128)?;
         validate_lan_token_field(pairing_id, "pairingId", 128)?;
         validate_lan_token_field(receiver_device_id, "receiverDeviceId", 128)?;
-        validate_lan_token_field(secret_b64, "secret", 128)?;
+        validate_lan_token_field(private_key_b64, "privateKey", 128)?;
 
         let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT INTO lan_saved_source_pairings
-                 (source_id, pairing_id, receiver_device_id, secret_b64, paired_at_ms, last_connected_at_ms)
+                 (source_id, pairing_id, receiver_device_id, private_key_b64, paired_at_ms, last_connected_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (source_id) DO UPDATE SET
                  pairing_id = excluded.pairing_id,
                  receiver_device_id = excluded.receiver_device_id,
-                 secret_b64 = excluded.secret_b64,
+                 private_key_b64 = excluded.private_key_b64,
                  paired_at_ms = excluded.paired_at_ms,
                  last_connected_at_ms = excluded.last_connected_at_ms",
             params![
                 source_id,
                 pairing_id,
                 receiver_device_id,
-                secret_b64,
+                private_key_b64,
                 now_ms,
                 now_ms,
             ],
@@ -3279,7 +3293,7 @@ impl Database {
         let record = self
             .conn
             .query_row(
-                "SELECT source_id, pairing_id, receiver_device_id, secret_b64,
+                "SELECT source_id, pairing_id, receiver_device_id, private_key_b64,
                         paired_at_ms, last_connected_at_ms
                  FROM lan_saved_source_pairings
                  WHERE source_id = ?1",
@@ -3289,7 +3303,7 @@ impl Database {
                         source_id: row.get(0)?,
                         pairing_id: row.get(1)?,
                         receiver_device_id: row.get(2)?,
-                        secret_b64: row.get(3)?,
+                        private_key_b64: row.get(3)?,
                         paired_at_ms: row.get(4)?,
                         last_connected_at_ms: row.get(5)?,
                     })
@@ -11983,7 +11997,7 @@ mod tests {
                 .upsert_lan_trusted_receiver(
                     "pair-1",
                     "recv-abcdef1234",
-                    "secret-token-value",
+                    "public-key-value",
                     7,
                     "192.168.1.88",
                     t0,
@@ -11994,34 +12008,49 @@ mod tests {
             assert_eq!(created.device_label, "Device RECVAB");
             assert_eq!(created.expires_at_ms, t0 + 7 * MS_PER_DAY);
 
-            // Secret is redacted in Debug output.
             let full = db
                 .get_lan_trusted_receiver_for_reconnect("pair-1", "recv-abcdef1234", t0 + 1000)
                 .unwrap()
                 .expect("record exists");
-            assert!(!format!("{full:?}").contains("secret-token-value"));
+            assert_eq!(full.public_key_b64, "public-key-value");
 
-            // Toggling allow_code_free_reconnect without changing retention preserves expiry.
+            // Empty patch is rejected.
+            assert!(matches!(
+                db.update_lan_trusted_receiver("pair-1", None, None, t0 + 1000),
+                Err(CoreError::InvalidLanPairing(_))
+            ));
+
+            // Partial patch: changing retention alone keeps allow_code_free_reconnect = false.
+            let resized = db
+                .update_lan_trusted_receiver("pair-1", None, Some(14), t0 + 30_000)
+                .unwrap();
+            assert!(!resized.allow_code_free_reconnect);
+            assert_eq!(resized.retention_days, 14);
+            assert_eq!(resized.expires_at_ms, t0 + 30_000 + 14 * MS_PER_DAY);
+
+            // Partial patch: toggling allow_code_free_reconnect alone preserves retention and expiry.
             let enabled = db
-                .update_lan_trusted_receiver("pair-1", true, 7, t0 + 60_000)
+                .update_lan_trusted_receiver("pair-1", Some(true), None, t0 + 60_000)
                 .unwrap();
             assert!(enabled.allow_code_free_reconnect);
-            assert_eq!(enabled.expires_at_ms, created.expires_at_ms);
+            assert_eq!(enabled.retention_days, 14);
+            assert_eq!(enabled.expires_at_ms, resized.expires_at_ms);
 
-            // Changing retention period updates expiry from now_ms.
+            // Changing retention period updates expiry from now_ms while preserving allow flag.
             let extended = db
-                .update_lan_trusted_receiver("pair-1", true, 30, t0 + 120_000)
+                .update_lan_trusted_receiver("pair-1", None, Some(30), t0 + 120_000)
                 .unwrap();
+            assert!(extended.allow_code_free_reconnect);
             assert_eq!(extended.retention_days, 30);
             assert_eq!(extended.expires_at_ms, t0 + 120_000 + 30 * MS_PER_DAY);
 
             // Invalid retention period is rejected.
             assert!(matches!(
-                db.update_lan_trusted_receiver("pair-1", true, 0, t0),
+                db.update_lan_trusted_receiver("pair-1", Some(true), Some(0), t0),
                 Err(CoreError::InvalidLanPairing(_))
             ));
             assert!(matches!(
-                db.update_lan_trusted_receiver("pair-1", true, 366, t0),
+                db.update_lan_trusted_receiver("pair-1", Some(true), Some(366), t0),
                 Err(CoreError::InvalidLanPairing(_))
             ));
 
@@ -12033,13 +12062,13 @@ mod tests {
             assert_eq!(listed[0].last_peer_ip, "192.168.1.99");
             assert_eq!(listed[0].expires_at_ms, extended.expires_at_ms);
 
-            // Saved source pairings persist and redact secret in Debug.
+            // Saved source pairings persist and redact private key in Debug.
             assert!(!db.has_lan_saved_source_pairings().unwrap());
             db.upsert_lan_saved_source_pairing(
                 "source-1",
                 "pair-src-1",
                 &dev_id,
-                "receiver-secret-xyz",
+                "receiver-private-key-xyz",
                 t0,
             )
             .unwrap();
@@ -12048,7 +12077,7 @@ mod tests {
                 .get_lan_saved_source_pairing("source-1")
                 .unwrap()
                 .expect("saved pairing");
-            assert!(!format!("{saved:?}").contains("receiver-secret-xyz"));
+            assert!(!format!("{saved:?}").contains("receiver-private-key-xyz"));
             dev_id
         };
 

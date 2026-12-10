@@ -130,13 +130,16 @@ export function useLanImportConnect(): LanImportConnectController {
   }, []);
 
   const handleToggleSuggestions = useCallback(() => {
-    setSuggestionsOpen((prev) => {
-      const next = !prev;
-      setShowAllSuggestions(next);
+    if (effectiveSuggestionsOpen) {
+      setSuggestionsOpen(false);
+      setShowAllSuggestions(false);
       setActiveSuggestionIndex(-1);
-      return next;
-    });
-  }, []);
+    } else {
+      setSuggestionsOpen(true);
+      setShowAllSuggestions(true);
+      setActiveSuggestionIndex(-1);
+    }
+  }, [effectiveSuggestionsOpen]);
 
   const handleSelectSuggestion = useCallback(
     (selectedAddress: string) => {
@@ -489,6 +492,8 @@ export function LanImportConnectStep({
                 className="absolute right-1.5 inline-flex size-6 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50"
                 onMouseDown={(event) => {
                   event.preventDefault();
+                }}
+                onClick={() => {
                   addressInputRef.current?.focus();
                   controller.handleToggleSuggestions();
                 }}
@@ -522,6 +527,8 @@ export function LanImportConnectStep({
                     }
                     onMouseDown={(event) => {
                       event.preventDefault();
+                    }}
+                    onClick={() => {
                       controller.handleSelectSuggestion(entry.address);
                       addressInputRef.current?.focus();
                     }}

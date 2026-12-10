@@ -19,6 +19,7 @@ use tokio::sync::watch;
 
 use crate::error::{LanError, LanResult};
 use crate::listener::ConnectionHandler;
+use crate::pairing::ClientPairingRegistration;
 use crate::session::{AuthorizedContext, SessionManager};
 use crate::wire::{HelloResponse, IssuedPairingWire, PairRequest, PairResponse, ReconnectRequest};
 
@@ -444,11 +445,28 @@ where
                     );
                 }
             };
-            match session.pair_with_device(
-                peer_ip,
-                &parsed.code,
+            let registration = match (
                 parsed.client_device_id.as_deref(),
+                parsed.client_public_key.as_deref(),
+                parsed.key_proof.as_deref(),
             ) {
+                (Some(client_device_id), Some(client_public_key), Some(key_proof)) => {
+                    Some(ClientPairingRegistration {
+                        client_device_id,
+                        client_public_key,
+                        key_proof,
+                    })
+                }
+                (None, None, None) => None,
+                _ => {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        "lan_auth_invalid",
+                        "incomplete device pairing registration fields",
+                    );
+                }
+            };
+            match session.pair_with_device(peer_ip, &parsed.code, registration) {
                 Ok(outcome) => json_response(
                     StatusCode::OK,
                     &PairResponse {
@@ -458,7 +476,6 @@ where
                         pairing: outcome.pairing.map(|p| IssuedPairingWire {
                             source_id: p.source_id,
                             pairing_id: p.pairing_id,
-                            secret: p.secret.expose().to_owned(),
                         }),
                     },
                 ),
@@ -1438,6 +1455,8 @@ mod tests {
         let req = PairRequest {
             code: "842913".into(),
             client_device_id: None,
+            client_public_key: None,
+            key_proof: None,
         };
         let req_dbg = format!("{req:?}");
         assert!(

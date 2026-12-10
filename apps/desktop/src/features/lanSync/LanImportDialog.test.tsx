@@ -1941,8 +1941,8 @@ describe('LanImportDialog', () => {
     expect(onClose).not.toHaveBeenCalled();
 
     // Open suggestions via toggle and select the second entry -> fills input without auto-submitting.
-    fireEvent.mouseDown(screen.getByTestId('lan-import-address-suggestions-toggle'));
-    fireEvent.mouseDown(screen.getByTestId('lan-import-address-suggestion-1'));
+    fireEvent.click(screen.getByTestId('lan-import-address-suggestions-toggle'));
+    fireEvent.click(screen.getByTestId('lan-import-address-suggestion-1'));
     const addressInput = screen.getByTestId('lan-import-address-input') as HTMLInputElement;
     expect(addressInput.value).toBe('192.168.1.42');
     expect(store.getState().lanImport.phase).toBe('idle');
@@ -2032,5 +2032,167 @@ describe('LanImportDialog', () => {
       'data-error-code',
       'lan_code_required',
     );
+  });
+
+  it('commits recent source address history only after initial catalog load completes without cancellation (#243)', async () => {
+    let catalogGate: (() => Promise<void>) | null = null;
+    const backend = createMemoryBackend({
+      lanPeer: {
+        initialRecentAddresses: [
+          {
+            endpoint: '192.168.1.10:49319',
+            address: '192.168.1.10',
+            lastConnectedAt: '2026-11-20T00:00:00.000Z',
+          },
+          {
+            endpoint: '192.168.1.11:49320',
+            address: '192.168.1.11:49320',
+            lastConnectedAt: '2026-11-19T00:00:00.000Z',
+          },
+        ],
+        onBeforeCatalog: async () => {
+          if (catalogGate) {
+            await catalogGate();
+          }
+        },
+      },
+    });
+    const store = bindTestStore(backend);
+
+    const expectedUnchanged = ['192.168.1.10', '192.168.1.11:49320'];
+
+    // 1. Cancel before pairing completes -> history unchanged and order preserved.
+    let rejectPendingConnect!: (err: unknown) => void;
+    const connectSpy = vi.spyOn(backend, 'lanImportConnect').mockImplementationOnce(
+      () =>
+        new Promise((_, reject) => {
+          rejectPendingConnect = reject;
+        }),
+    );
+    const cancelSpy = vi.spyOn(backend, 'lanImportCancel');
+    const catalogSpy = vi.spyOn(backend, 'lanImportCatalog');
+
+    const beforePairPromise = store.getState().connectLanImport('192.168.1.71', '123456');
+    await waitFor(() => expect(connectSpy).toHaveBeenCalledTimes(1));
+    await store.getState().cancelLanImportOperation();
+    rejectPendingConnect({ code: 'lan_cancelled', message: 'cancelled' });
+    expect(await beforePairPromise).toBeNull();
+    expect((await backend.lanImportListRecentAddresses()).map((r) => r.address)).toEqual(
+      expectedUnchanged,
+    );
+
+    // 2. Pair succeeds, catalog hangs (still connecting), then cancel with same operationId ->
+    // connectLanImport returns null and new address is NOT written to history.
+    connectSpy.mockRestore();
+    const connectSpy2 = vi.spyOn(backend, 'lanImportConnect');
+    let releaseCatalogGate!: () => void;
+    let signalCatalogEntered!: () => void;
+    const catalogEntered = new Promise<void>((resolve) => {
+      signalCatalogEntered = resolve;
+    });
+    catalogGate = () => {
+      signalCatalogEntered();
+      return new Promise<void>((resolve) => {
+        releaseCatalogGate = resolve;
+      });
+    };
+
+    const duringCatalogPromise = store.getState().connectLanImport('192.168.1.72:49322', '123456');
+    await catalogEntered;
+    expect(store.getState().lanImport.phase).toBe('connecting');
+    const sharedOpId = connectSpy2.mock.calls[0]?.[0].operationId;
+    expect(sharedOpId).toBeTruthy();
+    expect(catalogSpy).toHaveBeenLastCalledWith(expect.any(String), sharedOpId);
+
+    cancelSpy.mockClear();
+    expect(await store.getState().cancelLanImportOperation()).toBe(true);
+    expect(cancelSpy).toHaveBeenCalledWith(sharedOpId);
+    releaseCatalogGate();
+    expect(await duringCatalogPromise).toBeNull();
+    expect(store.getState().lanImport.phase).toBe('idle');
+    expect((await backend.lanImportListRecentAddresses()).map((r) => r.address)).toEqual(
+      expectedUnchanged,
+    );
+
+    // 3. Pair succeeds, first catalog load fails -> new address is NOT written to history.
+    catalogGate = null;
+    catalogSpy.mockRejectedValueOnce({
+      code: 'lan_source_stopped',
+      message: 'source stopped sharing',
+    });
+    expect(await store.getState().connectLanImport('192.168.1.73', '123456')).toBeNull();
+    expect((await backend.lanImportListRecentAddresses()).map((r) => r.address)).toEqual(
+      expectedUnchanged,
+    );
+
+    // 4. Pair + first catalog succeeds, then disconnect cleanly -> new address committed at top
+    // while preserving the existing entries' order.
+    const session = await store.getState().connectLanImport('192.168.1.74', '123456');
+    expect(session).not.toBeNull();
+    expect(store.getState().lanImport.phase).toBe('catalog');
+    await store.getState().disconnectLanImport();
+    expect((await backend.lanImportListRecentAddresses()).map((r) => r.address)).toEqual([
+      '192.168.1.74',
+      ...expectedUnchanged,
+    ]);
+  });
+
+  it('expands all recent addresses on a single toggle click when input has zero matches (#243)', async () => {
+    const backend = createMemoryBackend({
+      lanPeer: {
+        initialRecentAddresses: [
+          {
+            endpoint: '192.168.1.50:49321',
+            address: '192.168.1.50:49321',
+            lastConnectedAt: '2026-11-20T00:00:00.000Z',
+          },
+          {
+            endpoint: '192.168.1.42:49319',
+            address: '192.168.1.42',
+            lastConnectedAt: '2026-11-19T00:00:00.000Z',
+          },
+        ],
+      },
+    });
+    const store = bindTestStore(backend);
+    const onClose = vi.fn();
+    render(<LanImportDialog open onClose={onClose} />);
+
+    // Wait for initial recent history load so the dropdown toggle appears.
+    const toggle = await screen.findByTestId('lan-import-address-suggestions-toggle');
+    const addressInput = screen.getByTestId('lan-import-address-input') as HTMLInputElement;
+
+    // Type an address that matches zero history entries -> list collapses.
+    fireEvent.change(addressInput, { target: { value: '10.99.99.99' } });
+    expect(screen.queryByTestId('lan-import-address-suggestions')).not.toBeInTheDocument();
+    expect(addressInput).toHaveAttribute('aria-expanded', 'false');
+
+    // A SINGLE click on the toggle immediately opens all recent addresses.
+    fireEvent.click(toggle);
+    const suggestions = screen.getByTestId('lan-import-address-suggestions');
+    expect(
+      within(suggestions)
+        .getAllByRole('option')
+        .map((el) => el.textContent),
+    ).toEqual(['192.168.1.50:49321', '192.168.1.42']);
+
+    // Selecting an entry only fills the address input without connecting.
+    fireEvent.click(screen.getByTestId('lan-import-address-suggestion-1'));
+    expect(addressInput.value).toBe('192.168.1.42');
+    expect(store.getState().lanImport.phase).toBe('idle');
+    expect(screen.queryByTestId('lan-import-address-suggestions')).not.toBeInTheDocument();
+
+    // Clicking toggle again opens full history; clicking once more collapses it.
+    fireEvent.click(toggle);
+    expect(screen.getByTestId('lan-import-address-suggestions')).toBeInTheDocument();
+    fireEvent.click(toggle);
+    expect(screen.queryByTestId('lan-import-address-suggestions')).not.toBeInTheDocument();
+
+    // Opening via toggle then pressing Escape collapses the list without closing the dialog.
+    fireEvent.click(toggle);
+    expect(screen.getByTestId('lan-import-address-suggestions')).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByTestId('lan-import-address-suggestions')).not.toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
   });
 });

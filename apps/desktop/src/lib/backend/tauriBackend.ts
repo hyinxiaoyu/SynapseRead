@@ -385,8 +385,8 @@ export function createTauriBackend(): StudyBackend {
         await invoke<unknown>('lan_share_update_trusted_receiver', {
           input: {
             pairingId: input.pairingId,
-            allowCodeFreeReconnect: input.allowCodeFreeReconnect,
-            retentionDays: input.retentionDays,
+            allowCodeFreeReconnect: input.allowCodeFreeReconnect ?? null,
+            retentionDays: input.retentionDays ?? null,
           },
         }),
         isLanTrustedReceiver,
@@ -422,9 +422,12 @@ export function createTauriBackend(): StudyBackend {
         isLanImportSessionInfo,
         'lan_import_connect',
       ),
-    lanImportCatalog: async (sessionId) =>
+    lanImportCatalog: async (sessionId, operationId) =>
       assertPayloadArray<CatalogBookClassification>(
-        await invoke<unknown>('lan_import_catalog', { sessionId }),
+        await invoke<unknown>('lan_import_catalog', {
+          sessionId,
+          operationId: operationId ?? null,
+        }),
         isCatalogBookClassification,
         'lan_import_catalog',
       ),

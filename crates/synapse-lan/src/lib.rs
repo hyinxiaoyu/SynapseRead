@@ -58,9 +58,9 @@ pub use orchestrator::{
     execute_import_with_stage_factory, plan_import,
 };
 pub use pairing::{
-    IssuedPairing, PairingSecret, ReconnectChallenge, SqliteTrustedPairingStore, SystemWallClock,
-    TrustedPairingStore, VerifiedReconnect, WallClock, compute_reconnect_proof, hmac_sha256,
-    is_valid_opaque_id, verify_reconnect_proof,
+    ClientPairingRegistration, DeviceSigningKey, IssuedPairing, ReconnectChallenge,
+    SqliteTrustedPairingStore, SystemWallClock, TrustedPairingStore, VerifiedReconnect, WallClock,
+    is_valid_opaque_id, verify_pair_proof, verify_reconnect_proof,
 };
 pub use session::{
     AuthorizedContext, BearerToken, DEFAULT_MAX_FAILED_ATTEMPTS, DEFAULT_PER_IP_MAX_ATTEMPTS,

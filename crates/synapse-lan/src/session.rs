@@ -13,7 +13,9 @@ use tokio::time::Instant;
 
 use crate::error::{LanError, LanResult};
 use crate::listener::{DEFAULT_CODE_EXPIRY, DEFAULT_IDLE_TIMEOUT, ListenerControl, MonotonicClock};
-use crate::pairing::{IssuedPairing, ReconnectChallenge, TrustedPairingStore, is_valid_opaque_id};
+use crate::pairing::{
+    ClientPairingRegistration, IssuedPairing, ReconnectChallenge, TrustedPairingStore,
+};
 
 /// Default failed pairing attempts before the current code locks (`OD-5`).
 pub const DEFAULT_MAX_FAILED_ATTEMPTS: u32 = 5;
@@ -422,13 +424,13 @@ impl SessionManager {
     }
 
     /// Attempts to pair a receiver using a 6-digit code (`POST /v1/pair`),
-    /// optionally issuing a persistent device pairing record when
-    /// `client_device_id` is provided and a [`TrustedPairingStore`] is attached.
+    /// optionally registering the receiver's Ed25519 public key after
+    /// verifying its Proof-of-Possession over the active session challenge.
     pub fn pair_with_device(
         &self,
         peer_ip: Ipv4Addr,
         candidate_code: &str,
-        client_device_id: Option<&str>,
+        registration: Option<ClientPairingRegistration<'_>>,
     ) -> LanResult<PairOutcome> {
         let now = self.clock.now();
         let mut inner = self.lock_inner();
@@ -447,19 +449,31 @@ impl SessionManager {
             candidate_code.len() == 6 && candidate_code.bytes().all(|b| b.is_ascii_digit());
         let candidate_digest = sha256_bytes(candidate_code.as_bytes());
 
-        let (matched, previous_code_digest, code_expires_at, failed_attempts) =
+        let (matched, previous_code_digest, code_expires_at, failed_attempts, session_challenge) =
             match &mut inner.phase {
                 SessionPhase::Listening {
                     code_digest,
                     code_expires_at,
                     failed_attempts,
-                    ..
+                    reconnect_challenge,
                 } => {
                     if valid_format && constant_time_eq_32(code_digest, &candidate_digest) {
-                        (true, *code_digest, *code_expires_at, *failed_attempts)
+                        (
+                            true,
+                            *code_digest,
+                            *code_expires_at,
+                            *failed_attempts,
+                            reconnect_challenge.as_ref().map(|c| c.expose().to_owned()),
+                        )
                     } else {
                         *failed_attempts = failed_attempts.saturating_add(1);
-                        (false, *code_digest, *code_expires_at, *failed_attempts)
+                        (
+                            false,
+                            *code_digest,
+                            *code_expires_at,
+                            *failed_attempts,
+                            None,
+                        )
                     }
                 }
                 _ => return Err(LanError::AuthExpired),
@@ -479,9 +493,9 @@ impl SessionManager {
             return Err(LanError::AuthInvalid);
         }
 
-        let issued_pairing = match (&self.pairing_store, client_device_id) {
-            (Some(store), Some(device_id)) if is_valid_opaque_id(device_id) => {
-                Some(store.record_code_pairing(device_id, peer_ip)?)
+        let issued_pairing = match (&self.pairing_store, registration, session_challenge) {
+            (Some(store), Some(reg), Some(challenge)) => {
+                Some(store.record_code_pairing(reg, &challenge, peer_ip)?)
             }
             _ => None,
         };

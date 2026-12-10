@@ -1022,8 +1022,8 @@ export interface LanTrustedReceiver {
 
 export interface LanTrustedReceiverUpdateInput {
   pairingId: string;
-  allowCodeFreeReconnect: boolean;
-  retentionDays: number;
+  allowCodeFreeReconnect?: boolean;
+  retentionDays?: number;
 }
 
 export interface LanShareSnapshot {

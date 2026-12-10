@@ -1,13 +1,21 @@
-//! Persistent device-specific pairing records and HMAC-SHA256 challenge-response
-//! proof verification for opt-in code-free LAN reconnect (ADR 0008, #244).
+//! Persistent device-specific Ed25519 public-key pairing records and
+//! challenge-response signature verification for opt-in code-free LAN
+//! reconnect (ADR 0008, #244).
 //!
 //! Security boundary:
-//! - Persistent pairing credentials are retained separately from active
-//!   ephemeral bearer sessions.
-//! - Trust is bound to `(source_id, pairing_id, receiver_device_id, secret)`
+//! - Persistent pairing records are retained separately from active ephemeral
+//!   bearer sessions.
+//! - The receiver generates an Ed25519 keypair locally and NEVER transmits its
+//!   private key over the network — neither during initial code-based pairing
+//!   (`POST /v1/pair`) nor during reconnect (`POST /v1/reconnect`).
+//! - Initial code-based pairing registers only the receiver's Ed25519 public
+//!   key after verifying a Proof-of-Possession signature bound to the session's
+//!   fresh random challenge. Plaintext HTTP traffic on `POST /v1/pair` carries
+//!   zero long-term secret material usable for subsequent session authentication.
+//! - Trust is bound to `(source_id, pairing_id, receiver_device_id, public_key)`
 //!   and NEVER to an IPv4 address alone.
 //! - Each sharing session generates a fresh 32-byte CSPRNG `ReconnectChallenge`
-//!   so reconnect proofs cannot be replayed across sessions.
+//!   so captured reconnect signatures cannot be replayed across sessions.
 //! - Code-free reconnect is strictly opt-in on the sharing device and enforced
 //!   only while an explicit sharing session is active in the `Listening` state.
 
@@ -18,15 +26,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use sha2::{Digest, Sha256};
+use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use synapse_core::db::Database;
 use synapse_core::domain::DEFAULT_LAN_PAIRING_RETENTION_DAYS;
 
 use crate::error::{LanError, LanResult};
 
-const PAIRING_SECRET_BYTES: usize = 32;
+const SIGNING_KEY_BYTES: usize = 32;
+const VERIFYING_KEY_BYTES: usize = 32;
+const SIGNATURE_BYTES: usize = 64;
 const RECONNECT_CHALLENGE_BYTES: usize = 32;
 const MAX_OPAQUE_ID_LEN: usize = 128;
+const PAIR_POP_DOMAIN_SEPARATOR: &str = "synapseread-lan-pair-v1";
 const RECONNECT_DOMAIN_SEPARATOR: &str = "synapseread-lan-reconnect-v1";
 
 /// Injectable wall-clock epoch milliseconds for deterministic retention/expiry
@@ -49,47 +60,89 @@ impl WallClock for SystemWallClock {
     }
 }
 
-/// 32-byte CSPRNG shared pairing secret encoded as base64url (no pad) with
-/// redacting `Debug` implementation (`S-13`).
-#[derive(Clone, PartialEq, Eq)]
-pub struct PairingSecret(String);
+/// Receiver-local Ed25519 signing key with redacting `Debug` implementation
+/// (`S-13`). Generated from OS CSPRNG and stored exclusively in the receiver's
+/// local SQLite database; never transmitted over the network or IPC.
+#[derive(Clone)]
+pub struct DeviceSigningKey {
+    inner: SigningKey,
+}
 
-impl PairingSecret {
+impl DeviceSigningKey {
+    /// Generates a fresh 32-byte CSPRNG Ed25519 signing key.
     pub fn generate() -> LanResult<Self> {
-        let mut raw = [0u8; PAIRING_SECRET_BYTES];
-        getrandom::fill(&mut raw).map_err(|err| {
-            LanError::BindFailed(format!("failed to generate pairing secret entropy: {err}"))
+        let mut seed = [0u8; SIGNING_KEY_BYTES];
+        getrandom::fill(&mut seed).map_err(|err| {
+            LanError::BindFailed(format!("failed to generate Ed25519 key entropy: {err}"))
         })?;
-        Ok(Self(URL_SAFE_NO_PAD.encode(raw)))
+        Ok(Self {
+            inner: SigningKey::from_bytes(&seed),
+        })
     }
 
-    pub fn from_wire(raw: String) -> LanResult<Self> {
-        if raw.is_empty()
-            || raw.len() > MAX_OPAQUE_ID_LEN
-            || raw
-                .bytes()
-                .any(|b| !matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'))
-        {
-            return Err(LanError::ProtocolIncompatible(
-                "source returned malformed pairing secret".into(),
-            ));
-        }
-        Ok(Self(raw))
+    /// Reconstructs a [`DeviceSigningKey`] from a locally persisted base64url
+    /// (no pad) 32-byte seed.
+    pub fn from_private_key_b64(encoded: &str) -> LanResult<Self> {
+        let bytes = URL_SAFE_NO_PAD
+            .decode(encoded)
+            .map_err(|_| LanError::CodeRequired)?;
+        let seed: [u8; SIGNING_KEY_BYTES] = bytes.try_into().map_err(|_| LanError::CodeRequired)?;
+        Ok(Self {
+            inner: SigningKey::from_bytes(&seed),
+        })
     }
 
-    pub fn expose(&self) -> &str {
-        &self.0
+    /// Encodes the 32-byte Ed25519 seed as base64url (no pad) solely for
+    /// receiver-local SQLite persistence.
+    pub fn to_private_key_b64(&self) -> String {
+        URL_SAFE_NO_PAD.encode(self.inner.to_bytes())
+    }
+
+    /// Returns the corresponding 32-byte Ed25519 public (verifying) key encoded
+    /// as base64url (no pad). Safe to transmit during pairing.
+    pub fn public_key_b64(&self) -> String {
+        URL_SAFE_NO_PAD.encode(self.inner.verifying_key().to_bytes())
+    }
+
+    /// Signs a domain-separated Proof-of-Possession over the session challenge
+    /// during code-based `POST /v1/pair`.
+    pub fn sign_pair_proof(
+        &self,
+        source_id: &str,
+        client_device_id: &str,
+        challenge: &str,
+    ) -> String {
+        let public_key_b64 = self.public_key_b64();
+        let message = pair_pop_message(source_id, client_device_id, challenge, &public_key_b64);
+        let sig = self.inner.sign(message.as_bytes());
+        URL_SAFE_NO_PAD.encode(sig.to_bytes())
+    }
+
+    /// Signs a domain-separated reconnect challenge for `POST /v1/reconnect`.
+    pub fn sign_reconnect_proof(
+        &self,
+        source_id: &str,
+        pairing_id: &str,
+        client_device_id: &str,
+        challenge: &str,
+    ) -> String {
+        let message = reconnect_message(source_id, pairing_id, client_device_id, challenge);
+        let sig = self.inner.sign(message.as_bytes());
+        URL_SAFE_NO_PAD.encode(sig.to_bytes())
     }
 }
 
-impl fmt::Debug for PairingSecret {
+impl fmt::Debug for DeviceSigningKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("PairingSecret([REDACTED])")
+        f.debug_struct("DeviceSigningKey")
+            .field("public_key_b64", &self.public_key_b64())
+            .field("private_key", &"[REDACTED]")
+            .finish()
     }
 }
 
-/// 32-byte CSPRNG per-session reconnect challenge nonce encoded as base64url
-/// (no pad) with redacting `Debug` implementation.
+/// 32-byte CSPRNG per-session challenge nonce encoded as base64url (no pad)
+/// with redacting `Debug` implementation.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ReconnectChallenge(String);
 
@@ -119,23 +172,32 @@ impl fmt::Debug for ReconnectChallenge {
     }
 }
 
-/// Pairing record issued once on successful code-based pairing (`POST /v1/pair`)
-/// when the receiver supplies an opaque `clientDeviceId`.
-#[derive(Clone, PartialEq, Eq)]
+/// Public-key registration fields sent by a receiver inside `POST /v1/pair`.
+/// Carries only the public key and a session-bound Proof-of-Possession
+/// signature — never a private key or reusable secret.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ClientPairingRegistration<'a> {
+    pub client_device_id: &'a str,
+    pub client_public_key: &'a str,
+    pub key_proof: &'a str,
+}
+
+impl fmt::Debug for ClientPairingRegistration<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientPairingRegistration")
+            .field("client_device_id", &self.client_device_id)
+            .field("client_public_key", &self.client_public_key)
+            .field("key_proof", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Non-secret pairing metadata returned on successful code-based pairing
+/// (`POST /v1/pair`). Contains zero private keys or secrets.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IssuedPairing {
     pub source_id: String,
     pub pairing_id: String,
-    pub secret: PairingSecret,
-}
-
-impl fmt::Debug for IssuedPairing {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("IssuedPairing")
-            .field("source_id", &self.source_id)
-            .field("pairing_id", &self.pairing_id)
-            .field("secret", &"[REDACTED]")
-            .finish()
-    }
 }
 
 /// Verified trusted-reconnect identity returned by [`TrustedPairingStore`].
@@ -154,75 +216,81 @@ pub fn is_valid_opaque_id(value: &str) -> bool {
             .all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'))
 }
 
-/// Pure-Rust RFC 2104 HMAC-SHA256 using the workspace `sha2` crate.
-pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
-    const BLOCK_SIZE: usize = 64;
-    let mut key_block = [0u8; BLOCK_SIZE];
-    if key.len() > BLOCK_SIZE {
-        let hashed = Sha256::digest(key);
-        key_block[..32].copy_from_slice(&hashed);
-    } else {
-        key_block[..key.len()].copy_from_slice(key);
-    }
-
-    let mut o_key_pad = [0x5cu8; BLOCK_SIZE];
-    let mut i_key_pad = [0x36u8; BLOCK_SIZE];
-    for idx in 0..BLOCK_SIZE {
-        o_key_pad[idx] ^= key_block[idx];
-        i_key_pad[idx] ^= key_block[idx];
-    }
-
-    let mut inner = Sha256::new();
-    inner.update(i_key_pad);
-    inner.update(message);
-    let inner_digest = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(o_key_pad);
-    outer.update(inner_digest);
-    let outer_digest = outer.finalize();
-
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&outer_digest);
-    out
+fn pair_pop_message(
+    source_id: &str,
+    client_device_id: &str,
+    challenge: &str,
+    public_key_b64: &str,
+) -> String {
+    format!(
+        "{PAIR_POP_DOMAIN_SEPARATOR}\n{source_id}\n{client_device_id}\n{challenge}\n{public_key_b64}"
+    )
 }
 
-/// Computes the domain-separated HMAC-SHA256 reconnect proof encoded as
-/// base64url (no pad).
-pub fn compute_reconnect_proof(
-    secret: &str,
+fn reconnect_message(
     source_id: &str,
     pairing_id: &str,
     client_device_id: &str,
     challenge: &str,
 ) -> String {
-    let message = format!(
+    format!(
         "{RECONNECT_DOMAIN_SEPARATOR}\n{source_id}\n{pairing_id}\n{client_device_id}\n{challenge}"
-    );
-    let mac = hmac_sha256(secret.as_bytes(), message.as_bytes());
-    URL_SAFE_NO_PAD.encode(mac)
+    )
 }
 
-/// Verifies a candidate base64url reconnect proof in constant time.
+fn decode_verifying_key(public_key_b64: &str) -> Option<VerifyingKey> {
+    let raw = URL_SAFE_NO_PAD.decode(public_key_b64).ok()?;
+    let bytes: [u8; VERIFYING_KEY_BYTES] = raw.try_into().ok()?;
+    VerifyingKey::from_bytes(&bytes).ok()
+}
+
+fn decode_signature(signature_b64: &str) -> Option<Signature> {
+    let raw = URL_SAFE_NO_PAD.decode(signature_b64).ok()?;
+    let bytes: [u8; SIGNATURE_BYTES] = raw.try_into().ok()?;
+    Some(Signature::from_bytes(&bytes))
+}
+
+/// Verifies a receiver's Ed25519 Proof-of-Possession signature during
+/// `POST /v1/pair` using strict Ed25519 verification.
+pub fn verify_pair_proof(
+    public_key_b64: &str,
+    source_id: &str,
+    client_device_id: &str,
+    challenge: &str,
+    candidate_proof: &str,
+) -> bool {
+    let Some(verifying_key) = decode_verifying_key(public_key_b64) else {
+        return false;
+    };
+    let Some(signature) = decode_signature(candidate_proof) else {
+        return false;
+    };
+    let message = pair_pop_message(source_id, client_device_id, challenge, public_key_b64);
+    verifying_key
+        .verify_strict(message.as_bytes(), &signature)
+        .is_ok()
+}
+
+/// Verifies a receiver's Ed25519 reconnect signature over a fresh per-session
+/// challenge using strict Ed25519 verification.
 pub fn verify_reconnect_proof(
-    secret: &str,
+    public_key_b64: &str,
     source_id: &str,
     pairing_id: &str,
     client_device_id: &str,
     challenge: &str,
     candidate_proof: &str,
 ) -> bool {
-    let Ok(candidate_bytes) = URL_SAFE_NO_PAD.decode(candidate_proof) else {
+    let Some(verifying_key) = decode_verifying_key(public_key_b64) else {
         return false;
     };
-    if candidate_bytes.len() != 32 {
+    let Some(signature) = decode_signature(candidate_proof) else {
         return false;
-    }
-    let message = format!(
-        "{RECONNECT_DOMAIN_SEPARATOR}\n{source_id}\n{pairing_id}\n{client_device_id}\n{challenge}"
-    );
-    let expected = hmac_sha256(secret.as_bytes(), message.as_bytes());
-    constant_time_eq_slice(&expected, &candidate_bytes)
+    };
+    let message = reconnect_message(source_id, pairing_id, client_device_id, challenge);
+    verifying_key
+        .verify_strict(message.as_bytes(), &signature)
+        .is_ok()
 }
 
 fn constant_time_eq_slice(a: &[u8], b: &[u8]) -> bool {
@@ -237,13 +305,14 @@ fn constant_time_eq_slice(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// Persistence adapter invoked by [`crate::session::SessionManager`] for
-/// source-side trusted device records (`#244`).
+/// source-side trusted device public-key records (`#244`).
 pub trait TrustedPairingStore: Send + Sync {
     fn source_id(&self) -> LanResult<String>;
 
     fn record_code_pairing(
         &self,
-        receiver_device_id: &str,
+        registration: ClientPairingRegistration<'_>,
+        challenge: &str,
         peer_ip: Ipv4Addr,
     ) -> LanResult<IssuedPairing>;
 
@@ -301,23 +370,34 @@ impl TrustedPairingStore for SqliteTrustedPairingStore {
 
     fn record_code_pairing(
         &self,
-        receiver_device_id: &str,
+        registration: ClientPairingRegistration<'_>,
+        challenge: &str,
         peer_ip: Ipv4Addr,
     ) -> LanResult<IssuedPairing> {
-        if !is_valid_opaque_id(receiver_device_id) {
+        if !is_valid_opaque_id(registration.client_device_id) {
             return Err(LanError::AuthInvalid);
         }
-        let secret = PairingSecret::generate()?;
-        let pairing_id = generate_opaque_id()?;
+
         let now_ms = self.clock.now_ms();
         let peer_ip_str = peer_ip.to_string();
 
         let mut db = self.lock_db();
         let source_id = db.get_or_create_lan_device_id()?;
+        if !verify_pair_proof(
+            registration.client_public_key,
+            &source_id,
+            registration.client_device_id,
+            challenge,
+            registration.key_proof,
+        ) {
+            return Err(LanError::AuthInvalid);
+        }
+
+        let pairing_id = generate_opaque_id()?;
         db.upsert_lan_trusted_receiver(
             &pairing_id,
-            receiver_device_id,
-            secret.expose(),
+            registration.client_device_id,
+            registration.client_public_key,
             self.default_retention_days,
             &peer_ip_str,
             now_ms,
@@ -325,7 +405,6 @@ impl TrustedPairingStore for SqliteTrustedPairingStore {
         Ok(IssuedPairing {
             source_id,
             pairing_id,
-            secret,
         })
     }
 
@@ -354,7 +433,7 @@ impl TrustedPairingStore for SqliteTrustedPairingStore {
             return Err(LanError::CodeRequired);
         }
         if !verify_reconnect_proof(
-            &record.secret_b64,
+            &record.public_key_b64,
             &source_id,
             &record.info.pairing_id,
             &record.receiver_device_id,
@@ -383,107 +462,76 @@ fn generate_opaque_id() -> LanResult<String> {
 mod tests {
     use super::*;
 
-    fn hex_encode(bytes: &[u8]) -> String {
-        let mut out = String::with_capacity(bytes.len() * 2);
-        for byte in bytes {
-            use std::fmt::Write as _;
-            let _ = write!(out, "{byte:02x}");
-        }
-        out
-    }
-
     #[test]
-    fn hmac_sha256_matches_rfc_4231_vectors() {
-        // Test Case 1: 20-byte key of 0x0b, message "Hi There"
-        let key1 = [0x0bu8; 20];
-        let mac1 = hmac_sha256(&key1, b"Hi There");
-        assert_eq!(
-            hex_encode(&mac1),
-            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
-        );
+    fn ed25519_pair_and_reconnect_proofs_bind_all_fields_and_redact_private_key() {
+        let key = DeviceSigningKey::generate().expect("generate key");
+        let private_b64 = key.to_private_key_b64();
+        let public_b64 = key.public_key_b64();
+        assert_ne!(private_b64, public_b64);
+        assert!(!format!("{key:?}").contains(&private_b64));
 
-        // Test Case 2: key "Jefe", message "what do ya want for nothing?"
-        let mac2 = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
-        assert_eq!(
-            hex_encode(&mac2),
-            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
-        );
+        // Round-trip private key from persisted base64url seed.
+        let reloaded =
+            DeviceSigningKey::from_private_key_b64(&private_b64).expect("reload signing key");
+        assert_eq!(reloaded.public_key_b64(), public_b64);
 
-        // Test Case 6: 131-byte key (longer than SHA-256 block size of 64 bytes)
-        let key6 = [0xaau8; 131];
-        let mac6 = hmac_sha256(
-            &key6,
-            b"Test Using Larger Than Block-Size Key - Hash Key First",
-        );
-        assert_eq!(
-            hex_encode(&mac6),
-            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
-        );
-    }
-
-    #[test]
-    fn reconnect_proof_binds_source_pairing_device_and_challenge() {
-        let secret = PairingSecret::generate().expect("secret");
         let challenge = ReconnectChallenge::generate().expect("challenge");
-        assert!(!format!("{secret:?}").contains(secret.expose()));
         assert!(!format!("{challenge:?}").contains(challenge.expose()));
 
-        let proof = compute_reconnect_proof(
-            secret.expose(),
+        // Pair Proof-of-Possession verifies strictly and rejects tampering.
+        let pair_proof = key.sign_pair_proof("source-1", "device-1", challenge.expose());
+        assert!(verify_pair_proof(
+            &public_b64,
             "source-1",
-            "pair-1",
             "device-1",
             challenge.expose(),
-        );
-        assert!(verify_reconnect_proof(
-            secret.expose(),
-            "source-1",
-            "pair-1",
+            &pair_proof,
+        ));
+        assert!(!verify_pair_proof(
+            &public_b64,
+            "source-2",
             "device-1",
             challenge.expose(),
-            &proof
+            &pair_proof,
+        ));
+        assert!(!verify_pair_proof(
+            &public_b64,
+            "source-1",
+            "device-1",
+            "other-challenge",
+            &pair_proof,
         ));
 
-        // Any tampered input invalidates the proof.
-        assert!(!verify_reconnect_proof(
-            secret.expose(),
-            "source-2",
-            "pair-1",
-            "device-1",
-            challenge.expose(),
-            &proof
-        ));
-        assert!(!verify_reconnect_proof(
-            secret.expose(),
-            "source-1",
-            "pair-2",
-            "device-1",
-            challenge.expose(),
-            &proof
-        ));
-        assert!(!verify_reconnect_proof(
-            secret.expose(),
-            "source-1",
-            "pair-1",
-            "device-2",
-            challenge.expose(),
-            &proof
-        ));
-        assert!(!verify_reconnect_proof(
-            secret.expose(),
-            "source-1",
-            "pair-1",
-            "device-1",
-            "different-challenge",
-            &proof
-        ));
-        assert!(!verify_reconnect_proof(
-            "wrong-secret",
+        // Reconnect proof verifies strictly and rejects cross-domain reuse or wrong key.
+        let reconnect_proof =
+            reloaded.sign_reconnect_proof("source-1", "pair-1", "device-1", challenge.expose());
+        assert!(verify_reconnect_proof(
+            &public_b64,
             "source-1",
             "pair-1",
             "device-1",
             challenge.expose(),
-            &proof
+            &reconnect_proof,
+        ));
+        assert!(!verify_reconnect_proof(
+            &public_b64,
+            "source-1",
+            "pair-1",
+            "device-1",
+            challenge.expose(),
+            &pair_proof,
+        ));
+
+        let other_key = DeviceSigningKey::generate().expect("other key");
+        let forged_proof =
+            other_key.sign_reconnect_proof("source-1", "pair-1", "device-1", challenge.expose());
+        assert!(!verify_reconnect_proof(
+            &public_b64,
+            "source-1",
+            "pair-1",
+            "device-1",
+            challenge.expose(),
+            &forged_proof,
         ));
     }
 

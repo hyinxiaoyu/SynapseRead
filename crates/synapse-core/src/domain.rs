@@ -1385,33 +1385,25 @@ pub struct LanTrustedReceiver {
     pub last_peer_ip: String,
 }
 
-/// Internal Rust-only trusted receiver record including the shared secret used
-/// for HMAC-SHA256 challenge-response verification. Never serialized across IPC.
-#[derive(Clone, PartialEq, Eq)]
+/// Internal Rust-only trusted receiver record including the receiver's Ed25519
+/// public key used for challenge-response signature verification. Never
+/// serialized across IPC and holds zero receiver private keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LanTrustedReceiverRecord {
     pub info: LanTrustedReceiver,
     pub receiver_device_id: String,
-    pub secret_b64: String,
+    pub public_key_b64: String,
 }
 
-impl std::fmt::Debug for LanTrustedReceiverRecord {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LanTrustedReceiverRecord")
-            .field("info", &self.info)
-            .field("receiver_device_id", &self.receiver_device_id)
-            .field("secret_b64", &"[REDACTED]")
-            .finish()
-    }
-}
-
-/// Internal Rust-only saved source pairing credential held by a receiver (#244).
-/// Never serialized across IPC.
+/// Internal Rust-only saved source pairing credential held locally by a
+/// receiver (#244). Its Ed25519 private key never leaves the receiver device
+/// and is never serialized across IPC.
 #[derive(Clone, PartialEq, Eq)]
 pub struct LanSavedSourcePairing {
     pub source_id: String,
     pub pairing_id: String,
     pub receiver_device_id: String,
-    pub secret_b64: String,
+    pub private_key_b64: String,
     pub paired_at_ms: i64,
     pub last_connected_at_ms: i64,
 }
@@ -1422,7 +1414,7 @@ impl std::fmt::Debug for LanSavedSourcePairing {
             .field("source_id", &self.source_id)
             .field("pairing_id", &self.pairing_id)
             .field("receiver_device_id", &self.receiver_device_id)
-            .field("secret_b64", &"[REDACTED]")
+            .field("private_key_b64", &"[REDACTED]")
             .field("paired_at_ms", &self.paired_at_ms)
             .field("last_connected_at_ms", &self.last_connected_at_ms)
             .finish()

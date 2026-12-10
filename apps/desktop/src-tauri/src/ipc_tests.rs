@@ -3189,36 +3189,63 @@ fn lan_recent_addresses_and_trusted_receivers_ipc_contract_and_secret_isolation(
     assert_eq!(recent_arr[1]["address"], "192.168.1.42");
     assert!(!recent.to_string().contains("secret"));
 
-    // Trusted receiver IPC JSON exposes controls and NEVER leaks the pairing secret.
+    // Trusted receiver IPC JSON exposes controls and NEVER leaks any private keys or secrets.
     let trusted = h.ok("lan_share_list_trusted_receivers", json!({}));
     let trusted_json = trusted.to_string();
     assert!(!trusted_json.contains("top-secret-hmac-key"));
     assert!(!trusted_json.contains("secret"));
+    assert!(!trusted_json.contains("privateKey"));
     let first = &trusted.as_array().unwrap()[0];
     assert_eq!(first["pairingId"], "pair-ipc-1");
     assert_eq!(first["allowCodeFreeReconnect"], false);
     assert_eq!(first["retentionDays"], 7);
     assert_eq!(first["lastPeerIp"], "192.168.1.88");
 
-    // Enabling code-free reconnect & updating retention does NOT start any listener.
-    let updated = h.ok(
+    // Partial patch: changing retentionDays alone preserves allowCodeFreeReconnect = false
+    // and NEVER starts any listener.
+    let retention_only = h.ok(
         "lan_share_update_trusted_receiver",
         json!({
             "input": {
                 "pairingId": "pair-ipc-1",
-                "allowCodeFreeReconnect": true,
                 "retentionDays": 30
             }
         }),
     );
-    assert_eq!(updated["allowCodeFreeReconnect"], true);
-    assert_eq!(updated["retentionDays"], 30);
-    assert!(!updated.to_string().contains("secret"));
+    assert_eq!(retention_only["allowCodeFreeReconnect"], false);
+    assert_eq!(retention_only["retentionDays"], 30);
+    assert!(!retention_only.to_string().contains("secret"));
     assert_eq!(
         h.ok("lan_share_status", json!({}))["status"]["state"],
         "off",
         "managing trusted devices must never start the LAN listener"
     );
+
+    // Partial patch: toggling allowCodeFreeReconnect alone preserves retentionDays = 30.
+    let allow_only = h.ok(
+        "lan_share_update_trusted_receiver",
+        json!({
+            "input": {
+                "pairingId": "pair-ipc-1",
+                "allowCodeFreeReconnect": true
+            }
+        }),
+    );
+    assert_eq!(allow_only["allowCodeFreeReconnect"], true);
+    assert_eq!(allow_only["retentionDays"], 30);
+
+    // Empty partial patch is rejected by core.
+    let empty_patch = h
+        .call(
+            "lan_share_update_trusted_receiver",
+            json!({
+                "input": {
+                    "pairingId": "pair-ipc-1"
+                }
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(empty_patch["code"], "lan_pairing_invalid");
 
     // Invalid retentionDays rejected by core.
     let bad_retention = h
@@ -3227,13 +3254,24 @@ fn lan_recent_addresses_and_trusted_receivers_ipc_contract_and_secret_isolation(
             json!({
                 "input": {
                     "pairingId": "pair-ipc-1",
-                    "allowCodeFreeReconnect": true,
                     "retentionDays": 0
                 }
             }),
         )
         .unwrap_err();
     assert_eq!(bad_retention["code"], "lan_pairing_invalid");
+
+    // `lan_import_catalog` accepts optional `operationId` matching `lan_import_connect`.
+    let catalog_err = h
+        .call(
+            "lan_import_catalog",
+            json!({
+                "sessionId": "missing-session",
+                "operationId": "shared-connect-op"
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(catalog_err["code"], "lan_auth_expired");
 
     // Forgetting deletes the pairing record.
     assert_eq!(

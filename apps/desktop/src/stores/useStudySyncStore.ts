@@ -1891,6 +1891,9 @@ export function createStudySyncStore(backend: StudyBackend) {
     let lanImportEpoch = 0;
     let lanImportOpSeq = 0;
     let lanImportCatalogSeq = 0;
+    let lanTrustedReceiversSeq = 0;
+    const lanTrustedMutationSeqById = new Map<string, number>();
+    const cancelledLanImportOps = new Set<string>();
     let activeImportSessionId: string | null = null;
     let activeDisconnectPromise: Promise<void> | null = null;
     const textWindowSessionDocumentIds = new Map<string, string>();
@@ -4970,11 +4973,18 @@ export function createStudySyncStore(backend: StudyBackend) {
       },
 
       async loadLanTrustedReceivers() {
+        const requestSeq = (lanTrustedReceiversSeq += 1);
         try {
           const trusted = await backend.lanShareListTrustedReceivers();
+          if (lanTrustedReceiversSeq !== requestSeq) {
+            return get().lanTrustedReceivers;
+          }
           set({ lanTrustedReceivers: trusted });
           return trusted;
         } catch (error) {
+          if (lanTrustedReceiversSeq !== requestSeq) {
+            return get().lanTrustedReceivers;
+          }
           set((state) => ({
             lanShare: { ...state.lanShare, error: toIpcError(error) },
           }));
@@ -4983,8 +4993,14 @@ export function createStudySyncStore(backend: StudyBackend) {
       },
 
       async updateLanTrustedReceiver(input) {
+        const mutationSeq = (lanTrustedMutationSeqById.get(input.pairingId) ?? 0) + 1;
+        lanTrustedMutationSeqById.set(input.pairingId, mutationSeq);
         try {
           const updated = await backend.lanShareUpdateTrustedReceiver(input);
+          lanTrustedReceiversSeq += 1;
+          if (lanTrustedMutationSeqById.get(input.pairingId) !== mutationSeq) {
+            return updated;
+          }
           set((state) => ({
             lanTrustedReceivers: state.lanTrustedReceivers.some(
               (item) => item.pairingId === updated.pairingId,
@@ -5005,8 +5021,14 @@ export function createStudySyncStore(backend: StudyBackend) {
       },
 
       async forgetLanTrustedReceiver(pairingId) {
+        const mutationSeq = (lanTrustedMutationSeqById.get(pairingId) ?? 0) + 1;
+        lanTrustedMutationSeqById.set(pairingId, mutationSeq);
         try {
           const removed = await backend.lanShareForgetTrustedReceiver(pairingId);
+          lanTrustedReceiversSeq += 1;
+          if (lanTrustedMutationSeqById.get(pairingId) !== mutationSeq) {
+            return removed;
+          }
           set((state) => ({
             lanTrustedReceivers: state.lanTrustedReceivers.filter(
               (item) => item.pairingId !== pairingId,
@@ -5066,13 +5088,21 @@ export function createStudySyncStore(backend: StudyBackend) {
         });
         try {
           const session = await backend.lanImportConnect({ address, code, operationId });
-          if (lanImportEpoch !== epoch) {
-            // Disconnect or a newer connect invalidated this pairing while in flight;
-            // proactively end the orphaned session on the source.
+          if (lanImportEpoch !== epoch || cancelledLanImportOps.has(operationId)) {
+            // Disconnect, Cancel, or a newer connect invalidated this pairing while
+            // in flight; proactively end the orphaned session on the source.
             void backend.lanImportDisconnect(session.sessionId).catch(() => undefined);
+            if (lanImportEpoch === epoch) {
+              set({
+                lanImport: {
+                  ...INITIAL_LAN_IMPORT_SLICE,
+                  phase: 'idle',
+                  error: { code: 'lan_cancelled', message: 'Connection cancelled.' },
+                },
+              });
+            }
             return null;
           }
-          void get().loadLanImportHistory();
           // Expose `sessionId` immediately so a Disconnect during slow catalog fetch
           // can tear down this session synchronously and cleanly.
           activeImportSessionId = session.sessionId;
@@ -5086,8 +5116,22 @@ export function createStudySyncStore(backend: StudyBackend) {
                 }
               : state,
           );
-          const rawCatalog = await backend.lanImportCatalog(session.sessionId);
-          if (lanImportEpoch !== epoch) {
+          const rawCatalog = await backend.lanImportCatalog(session.sessionId, operationId);
+          if (lanImportEpoch !== epoch || cancelledLanImportOps.has(operationId)) {
+            if (lanImportEpoch === epoch) {
+              const staleSessionId = activeImportSessionId;
+              activeImportSessionId = null;
+              if (staleSessionId) {
+                void backend.lanImportDisconnect(staleSessionId).catch(() => undefined);
+              }
+              set({
+                lanImport: {
+                  ...INITIAL_LAN_IMPORT_SLICE,
+                  phase: 'idle',
+                  error: { code: 'lan_cancelled', message: 'Connection cancelled.' },
+                },
+              });
+            }
             return null;
           }
           const catalog = rawCatalog.filter(isCatalogBookClassification);
@@ -5104,6 +5148,9 @@ export function createStudySyncStore(backend: StudyBackend) {
               error: null,
             },
           });
+          // Refresh history only once initial catalog load succeeds and the
+          // connection is still active (#243).
+          void get().loadLanImportHistory();
           return session;
         } catch (error) {
           if (lanImportEpoch !== epoch) {
@@ -5122,6 +5169,8 @@ export function createStudySyncStore(backend: StudyBackend) {
             },
           });
           return null;
+        } finally {
+          cancelledLanImportOps.delete(operationId);
         }
       },
 
@@ -5342,6 +5391,7 @@ export function createStudySyncStore(backend: StudyBackend) {
       async cancelLanImportOperation() {
         const operationId = get().lanImport.activeOperationId;
         if (!operationId) return false;
+        cancelledLanImportOps.add(operationId);
         try {
           return await backend.lanImportCancel(operationId);
         } catch {

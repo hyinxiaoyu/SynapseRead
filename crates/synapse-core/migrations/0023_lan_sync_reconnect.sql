@@ -31,7 +31,7 @@ CREATE INDEX idx_lan_recent_source_addresses_order
 CREATE TABLE lan_trusted_receivers (
     pairing_id                TEXT PRIMARY KEY NOT NULL,
     receiver_device_id        TEXT NOT NULL UNIQUE,
-    secret_b64                TEXT NOT NULL,
+    public_key_b64            TEXT NOT NULL,
     allow_code_free_reconnect INTEGER NOT NULL DEFAULT 0 CHECK (allow_code_free_reconnect IN (0, 1)),
     retention_days            INTEGER NOT NULL CHECK (retention_days > 0),
     paired_at_ms              INTEGER NOT NULL,
@@ -47,7 +47,7 @@ CREATE TABLE lan_saved_source_pairings (
     source_id            TEXT PRIMARY KEY NOT NULL,
     pairing_id           TEXT NOT NULL,
     receiver_device_id   TEXT NOT NULL,
-    secret_b64           TEXT NOT NULL,
+    private_key_b64      TEXT NOT NULL,
     paired_at_ms         INTEGER NOT NULL,
     last_connected_at_ms INTEGER NOT NULL
 );

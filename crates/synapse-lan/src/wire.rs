@@ -31,12 +31,20 @@ pub struct HelloResponse {
 }
 
 /// `POST /v1/pair` request payload.
+///
+/// When registering a receiver for future opt-in code-free reconnect (#244),
+/// the receiver sends only its Ed25519 public key and a Proof-of-Possession
+/// signature bound to the session's challenge — never a private key or secret.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PairRequest {
     pub code: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_public_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_proof: Option<String>,
 }
 
 impl fmt::Debug for PairRequest {
@@ -44,28 +52,20 @@ impl fmt::Debug for PairRequest {
         f.debug_struct("PairRequest")
             .field("code", &"[REDACTED]")
             .field("client_device_id", &self.client_device_id)
+            .field("client_public_key", &self.client_public_key)
+            .field("key_proof", &self.key_proof.as_ref().map(|_| "[REDACTED]"))
             .finish()
     }
 }
 
-/// Persistent device pairing proof returned once inside `POST /v1/pair` when
-/// the receiver supplies an opaque `clientDeviceId` (#244).
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Non-secret pairing metadata returned once inside `POST /v1/pair` when the
+/// receiver registered an Ed25519 public key (#244). Contains zero secrets or
+/// reusable authentication material.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IssuedPairingWire {
     pub source_id: String,
     pub pairing_id: String,
-    pub secret: String,
-}
-
-impl fmt::Debug for IssuedPairingWire {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("IssuedPairingWire")
-            .field("source_id", &self.source_id)
-            .field("pairing_id", &self.pairing_id)
-            .field("secret", &"[REDACTED]")
-            .finish()
-    }
 }
 
 /// `POST /v1/pair` and `POST /v1/reconnect` success response payload.

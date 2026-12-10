@@ -24,7 +24,7 @@ use tokio::sync::watch;
 use crate::address::{AddressPolicy, parse_lan_address};
 use crate::error::{LanError, LanResult};
 use crate::http::{ErrorResponseBody, PROTOCOL_HEADER, PROTOCOL_VERSION, is_valid_sha256_hex};
-use crate::pairing::{IssuedPairing, PairingSecret, is_valid_opaque_id};
+use crate::pairing::{ClientPairingRegistration, IssuedPairing, is_valid_opaque_id};
 use crate::session::SharePermissions;
 use crate::wire::{IssuedPairingWire, ReconnectRequest};
 
@@ -273,6 +273,10 @@ struct PairRequestWire<'a> {
     code: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     client_device_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_public_key: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key_proof: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -690,18 +694,20 @@ impl LanClient {
     }
 
     /// Pairs with the source via `POST /v1/pair` using the 6-digit code and an
-    /// optional opaque `client_device_id`, returning both the [`PairedClient`]
-    /// and any persistent [`IssuedPairing`] issued by the source (`#244`).
+    /// optional public-key [`ClientPairingRegistration`], returning both the
+    /// [`PairedClient`] and any non-secret [`IssuedPairing`] metadata (`#244`).
     pub async fn pair_with_device(
         &self,
         code: &str,
-        client_device_id: Option<&str>,
+        registration: Option<ClientPairingRegistration<'_>>,
         cancel: &CancelToken,
     ) -> LanResult<(PairedClient, Option<IssuedPairing>)> {
         let mut cancel = cancel.clone();
         let payload = serde_json::to_vec(&PairRequestWire {
             code,
-            client_device_id,
+            client_device_id: registration.map(|r| r.client_device_id),
+            client_public_key: registration.map(|r| r.client_public_key),
+            key_proof: registration.map(|r| r.key_proof),
         })
         .map_err(|err| {
             LanError::ProtocolIncompatible(format!("failed to encode pair request: {err}"))
@@ -741,11 +747,9 @@ impl LanClient {
         let token = ReceiverToken::from_wire(wire.token)?;
         let issued_pairing = match wire.pairing {
             Some(p) if is_valid_opaque_id(&p.source_id) && is_valid_opaque_id(&p.pairing_id) => {
-                let secret = PairingSecret::from_wire(p.secret)?;
                 Some(IssuedPairing {
                     source_id: p.source_id,
                     pairing_id: p.pairing_id,
-                    secret,
                 })
             }
             Some(_) => {

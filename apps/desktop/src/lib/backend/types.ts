@@ -237,7 +237,10 @@ export interface StudyBackend extends DocumentContentReader {
   lanImportListRecentAddresses(): Promise<LanRecentSourceAddress[]>;
   lanImportHasSavedPairings(): Promise<boolean>;
   lanImportConnect(input: LanImportConnectInput): Promise<LanImportSessionInfo>;
-  lanImportCatalog(sessionId: string): Promise<CatalogBookClassification[]>;
+  lanImportCatalog(
+    sessionId: string,
+    operationId?: string | null,
+  ): Promise<CatalogBookClassification[]>;
   lanImportPlan(
     input: LanImportPlanInput,
     onProgress: (progress: PlanProgress) => void,

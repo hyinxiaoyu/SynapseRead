@@ -5248,22 +5248,93 @@ async fn trusted_device_reconnect_opt_in_restart_expiry_disable_forget_and_impos
             "unknown-pairing",
             &receiver_device_id,
             &challenge1,
-            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             &CancelToken::never(),
         )
         .await
         .expect_err("unpaired device must enter code");
     assert_eq!(err.code(), "lan_code_required");
 
-    // Code-based pairing succeeds and issues persistent pairing proof (opt-in OFF by default).
-    let (paired1, issued) = client1
-        .pair_with_device(&code1, Some(&receiver_device_id), &CancelToken::never())
-        .await
-        .expect("pair with code");
-    let issued = issued.expect("source issues persistent pairing record");
-    assert_eq!(issued.source_id, source_id);
+    // Generate receiver-local Ed25519 keypair (private key NEVER crosses HTTP).
+    let signing_key1 = crate::pairing::DeviceSigningKey::generate().expect("generate ed25519 key");
+    let public_key1 = signing_key1.public_key_b64();
+    let private_key1_b64 = signing_key1.to_private_key_b64();
+    let pair_proof1 = signing_key1.sign_pair_proof(&source_id, &receiver_device_id, &challenge1);
 
-    // Save pairing credential on receiver DB.
+    // Tampered Proof-of-Possession signature is rejected and does NOT register any device.
+    let rogue_key = crate::pairing::DeviceSigningKey::generate().expect("rogue key");
+    let bad_pop = rogue_key.sign_pair_proof(&source_id, &receiver_device_id, &challenge1);
+    let err = client1
+        .pair_with_device(
+            &code1,
+            Some(crate::pairing::ClientPairingRegistration {
+                client_device_id: &receiver_device_id,
+                client_public_key: &public_key1,
+                key_proof: &bad_pop,
+            }),
+            &CancelToken::never(),
+        )
+        .await
+        .expect_err("mismatched PoP signature must fail");
+    assert_eq!(err.code(), "lan_auth_invalid");
+
+    // Execute raw plaintext HTTP `POST /v1/pair` directly over TCP to inspect EVERY byte
+    // crossing the wire during initial code-based pairing (`[P1]` regression).
+    let raw_pair_req_body = serde_json::to_string(&crate::wire::PairRequest {
+        code: code1.clone(),
+        client_device_id: Some(receiver_device_id.clone()),
+        client_public_key: Some(public_key1.clone()),
+        key_proof: Some(pair_proof1.clone()),
+    })
+    .expect("serialize pair request");
+    assert!(
+        !raw_pair_req_body.contains(&private_key1_b64),
+        "plaintext /v1/pair request must never contain the receiver private key"
+    );
+    let raw_pair_http_response = {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let mut stream = tokio::net::TcpStream::connect(addr1)
+            .await
+            .expect("raw tcp connect");
+        let http_req = format!(
+            "POST /v1/pair HTTP/1.1\r\nHost: {addr1}\r\nX-SynapseRead-Protocol: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{raw_pair_req_body}",
+            raw_pair_req_body.len()
+        );
+        stream
+            .write_all(http_req.as_bytes())
+            .await
+            .expect("write raw pair request");
+        let mut raw_resp = Vec::new();
+        stream
+            .read_to_end(&mut raw_resp)
+            .await
+            .expect("read raw pair response");
+        String::from_utf8(raw_resp).expect("utf-8 HTTP response")
+    };
+    let (_, raw_pair_resp_body) = raw_pair_http_response
+        .split_once("\r\n\r\n")
+        .expect("HTTP headers/body separator");
+    assert!(
+        raw_pair_http_response.starts_with("HTTP/1.1 200 OK"),
+        "expected 200 OK on /v1/pair, got: {raw_pair_http_response}"
+    );
+    assert!(
+        !raw_pair_resp_body.contains("secret") && !raw_pair_resp_body.contains(&private_key1_b64),
+        "plaintext /v1/pair response must carry zero secret/private-key material: {raw_pair_resp_body}"
+    );
+    let wire_pair_resp: crate::wire::PairResponse =
+        serde_json::from_str(raw_pair_resp_body).expect("parse PairResponse");
+    let captured_session_token = wire_pair_resp.token.clone();
+    let issued_wire = wire_pair_resp
+        .pairing
+        .expect("source issues non-secret pairing metadata");
+    assert_eq!(issued_wire.source_id, source_id);
+    let issued = crate::pairing::IssuedPairing {
+        source_id: issued_wire.source_id,
+        pairing_id: issued_wire.pairing_id,
+    };
+
+    // Save private key locally on receiver DB (never sent over HTTP).
     {
         let mut rx_db = Database::open(&receiver_db_path).expect("open rx db");
         rx_db
@@ -5271,17 +5342,14 @@ async fn trusted_device_reconnect_opt_in_restart_expiry_disable_forget_and_impos
                 &issued.source_id,
                 &issued.pairing_id,
                 &receiver_device_id,
-                issued.secret.expose(),
+                &private_key1_b64,
                 t0,
             )
             .expect("save pairing on receiver");
     }
 
-    // End session 1 cleanly.
-    paired1
-        .session_end(&CancelToken::never())
-        .await
-        .expect("end session 1");
+    // Stop session 1 cleanly.
+    handle1.stop();
     handle1.wait_stopped().await;
 
     // Session 2 (opt-in still OFF): code-free reconnect MUST be rejected until enabled on source!
@@ -5299,8 +5367,7 @@ async fn trusted_device_reconnect_opt_in_restart_expiry_disable_forget_and_impos
         challenge1, challenge2,
         "each session gets a fresh challenge"
     );
-    let proof2 = crate::pairing::compute_reconnect_proof(
-        issued.secret.expose(),
+    let proof2 = signing_key1.sign_reconnect_proof(
         &issued.source_id,
         &issued.pairing_id,
         &receiver_device_id,
@@ -5322,15 +5389,35 @@ async fn trusted_device_reconnect_opt_in_restart_expiry_disable_forget_and_impos
     {
         let mut db = source_db.lock().expect("lock source db");
         let updated = db
-            .update_lan_trusted_receiver(&issued.pairing_id, true, 14, t0 + 1000)
+            .update_lan_trusted_receiver(&issued.pairing_id, Some(true), Some(14), t0 + 1000)
             .expect("enable code-free reconnect");
         assert!(updated.allow_code_free_reconnect);
         assert_eq!(updated.retention_days, 14);
     }
 
-    // Same-IP imposter WITHOUT the pairing secret MUST still be rejected.
-    let imposter_proof = crate::pairing::compute_reconnect_proof(
-        "wrong-imposter-secret",
+    // Passive eavesdropper who captured 100% of plaintext session 1 traffic (`pair_proof1`,
+    // `public_key1`, `code1`, `captured_session_token`) CANNOT authenticate in session 2!
+    for captured_material in [
+        pair_proof1.as_str(),
+        public_key1.as_str(),
+        code1.as_str(),
+        captured_session_token.as_str(),
+    ] {
+        let err = client2
+            .reconnect(
+                &issued.pairing_id,
+                &receiver_device_id,
+                &challenge2,
+                captured_material,
+                &CancelToken::never(),
+            )
+            .await
+            .expect_err("material captured from plaintext /v1/pair must never authenticate later");
+        assert_eq!(err.code(), "lan_code_required");
+    }
+
+    // Same-IP imposter with a different Ed25519 key MUST still be rejected.
+    let imposter_proof = rogue_key.sign_reconnect_proof(
         &issued.source_id,
         &issued.pairing_id,
         &receiver_device_id,
@@ -5345,12 +5432,11 @@ async fn trusted_device_reconnect_opt_in_restart_expiry_disable_forget_and_impos
             &CancelToken::never(),
         )
         .await
-        .expect_err("imposter on same IP without secret must enter code");
+        .expect_err("imposter on same IP without private key must enter code");
     assert_eq!(err.code(), "lan_code_required");
 
     // Replaying proof computed for session 1's challenge MUST be rejected.
-    let stale_proof = crate::pairing::compute_reconnect_proof(
-        issued.secret.expose(),
+    let stale_proof = signing_key1.sign_reconnect_proof(
         &issued.source_id,
         &issued.pairing_id,
         &receiver_device_id,
@@ -5424,9 +5510,11 @@ async fn trusted_device_reconnect_opt_in_restart_expiry_disable_forget_and_impos
         .get_lan_saved_source_pairing(hello3.source_id.as_deref().expect("source id"))
         .expect("lookup saved")
         .expect("saved pairing survives restart");
+    let reloaded_key =
+        crate::pairing::DeviceSigningKey::from_private_key_b64(&saved.private_key_b64)
+            .expect("reload private key after restart");
     let challenge3 = hello3.reconnect_challenge.expect("challenge3");
-    let proof3 = crate::pairing::compute_reconnect_proof(
-        &saved.secret_b64,
+    let proof3 = reloaded_key.sign_reconnect_proof(
         &saved.source_id,
         &saved.pairing_id,
         &saved.receiver_device_id,
@@ -5451,7 +5539,7 @@ async fn trusted_device_reconnect_opt_in_restart_expiry_disable_forget_and_impos
     // Session 4: Disabling code-free reconnect restores the code prompt.
     {
         let mut db = reopened_source_db.lock().expect("lock source db");
-        db.update_lan_trusted_receiver(&saved.pairing_id, false, 14, wall_clock.get())
+        db.update_lan_trusted_receiver(&saved.pairing_id, Some(false), None, wall_clock.get())
             .expect("disable reconnect");
     }
     let (addr4, _code4, _session4, mut handle4) = start_trusted_share_server(
@@ -5464,8 +5552,7 @@ async fn trusted_device_reconnect_opt_in_restart_expiry_disable_forget_and_impos
         LanClient::from_addr_for_tests(addr4, LanClientConfig::default()).expect("client4");
     let hello4 = client4.hello(&CancelToken::never()).await.expect("hello4");
     let challenge4 = hello4.reconnect_challenge.expect("challenge4");
-    let proof4 = crate::pairing::compute_reconnect_proof(
-        &saved.secret_b64,
+    let proof4 = reloaded_key.sign_reconnect_proof(
         &saved.source_id,
         &saved.pairing_id,
         &saved.receiver_device_id,
@@ -5486,7 +5573,7 @@ async fn trusted_device_reconnect_opt_in_restart_expiry_disable_forget_and_impos
     // Re-enable, then advance clock past retention expiry (15 days later) -> restores code prompt!
     {
         let mut db = reopened_source_db.lock().expect("lock source db");
-        db.update_lan_trusted_receiver(&saved.pairing_id, true, 14, wall_clock.get())
+        db.update_lan_trusted_receiver(&saved.pairing_id, Some(true), None, wall_clock.get())
             .expect("re-enable reconnect");
     }
     wall_clock.set(t0 + 15 * ms_per_day);
@@ -5513,14 +5600,27 @@ async fn trusted_device_reconnect_opt_in_restart_expiry_disable_forget_and_impos
     .await;
     let client5 =
         LanClient::from_addr_for_tests(addr5, LanClientConfig::default()).expect("client5");
+    let hello5 = client5.hello(&CancelToken::never()).await.expect("hello5");
+    let challenge5 = hello5.reconnect_challenge.expect("challenge5");
+    let signing_key5 = crate::pairing::DeviceSigningKey::generate().expect("key5");
+    let pub5 = signing_key5.public_key_b64();
+    let pop5 = signing_key5.sign_pair_proof(&source_id, &receiver_device_id, &challenge5);
     let (paired5, issued5) = client5
-        .pair_with_device(&code5, Some(&receiver_device_id), &CancelToken::never())
+        .pair_with_device(
+            &code5,
+            Some(crate::pairing::ClientPairingRegistration {
+                client_device_id: &receiver_device_id,
+                client_public_key: &pub5,
+                key_proof: &pop5,
+            }),
+            &CancelToken::never(),
+        )
         .await
         .expect("re-pair with code");
     let issued5 = issued5.expect("new pairing issued");
     {
         let mut db = reopened_source_db.lock().expect("lock source db");
-        db.update_lan_trusted_receiver(&issued5.pairing_id, true, 7, wall_clock.get())
+        db.update_lan_trusted_receiver(&issued5.pairing_id, Some(true), Some(7), wall_clock.get())
             .expect("allow");
         assert!(
             db.forget_lan_trusted_receiver(&issued5.pairing_id)
@@ -5543,8 +5643,7 @@ async fn trusted_device_reconnect_opt_in_restart_expiry_disable_forget_and_impos
         LanClient::from_addr_for_tests(addr6, LanClientConfig::default()).expect("client6");
     let hello6 = client6.hello(&CancelToken::never()).await.expect("hello6");
     let challenge6 = hello6.reconnect_challenge.expect("challenge6");
-    let proof6 = crate::pairing::compute_reconnect_proof(
-        issued5.secret.expose(),
+    let proof6 = signing_key5.sign_reconnect_proof(
         &issued5.source_id,
         &issued5.pairing_id,
         &receiver_device_id,

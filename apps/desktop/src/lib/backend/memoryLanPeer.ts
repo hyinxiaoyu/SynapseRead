@@ -90,6 +90,8 @@ export interface MemoryLanPeerOptions {
   peerSourceId?: string;
   /** Optional async hook called before each book in plan/execute/commit (for deterministic cancellation tests). */
   onBeforeBookStep?: (phase: 'plan' | 'execute' | 'commit', bookId: string) => Promise<void>;
+  /** Optional async hook called before initial/refresh catalog classification (for deterministic cancellation tests). */
+  onBeforeCatalog?: (sessionId: string) => Promise<void>;
 }
 
 export interface MemoryLanHostContext {
@@ -337,6 +339,7 @@ interface InternalPlan {
 
 interface InternalReceiverSession {
   address: string;
+  pendingRecentAddress: { endpoint: string; display: string } | null;
   permissions: SharePermissions;
   catalog: ResolvedPeerBook[];
   plans: Map<string, InternalPlan>;
@@ -412,7 +415,15 @@ function createMemoryLanAdapterInner(
   ]);
   const savedSourcePairings = new Set<string>();
   const sessions = new Map<string, InternalReceiverSession>();
-  const activeOps = new Map<string, { sessionId: string | null; cancelled: boolean }>();
+  const activeOps = new Map<
+    string,
+    {
+      sessionId: string | null;
+      cancelled: boolean;
+      resolveCancel: () => void;
+      cancelledPromise: Promise<void>;
+    }
+  >();
 
   const pruneExpiredTrustedReceivers = (nowMs: number) => {
     for (const [id, record] of trustedReceivers) {
@@ -562,11 +573,26 @@ function createMemoryLanAdapterInner(
   const registerOp = (
     operationId?: string | null,
     sessionId: string | null = null,
-  ): { key: string; state: { sessionId: string | null; cancelled: boolean } } => {
+  ): {
+    key: string;
+    state: {
+      sessionId: string | null;
+      cancelled: boolean;
+      resolveCancel: () => void;
+      cancelledPromise: Promise<void>;
+    };
+  } => {
     const key = operationId && operationId.trim().length > 0 ? operationId : crypto.randomUUID();
     const prev = activeOps.get(key);
-    if (prev) prev.cancelled = true;
-    const state = { sessionId, cancelled: false };
+    if (prev) {
+      prev.cancelled = true;
+      prev.resolveCancel();
+    }
+    let resolveCancel = () => {};
+    const cancelledPromise = new Promise<void>((resolve) => {
+      resolveCancel = resolve;
+    });
+    const state = { sessionId, cancelled: false, resolveCancel, cancelledPromise };
     activeOps.set(key, state);
     return { key, state };
   };
@@ -689,10 +715,17 @@ function createMemoryLanAdapterInner(
     async lanShareUpdateTrustedReceiver(
       input: LanTrustedReceiverUpdateInput,
     ): Promise<LanTrustedReceiver> {
+      if (input.allowCodeFreeReconnect === undefined && input.retentionDays === undefined) {
+        throw host.fail(
+          'lan_pairing_invalid',
+          'at least one of allowCodeFreeReconnect or retentionDays must be provided',
+        );
+      }
       if (
-        !Number.isInteger(input.retentionDays) ||
-        input.retentionDays < 1 ||
-        input.retentionDays > 365
+        input.retentionDays !== undefined &&
+        (!Number.isInteger(input.retentionDays) ||
+          input.retentionDays < 1 ||
+          input.retentionDays > 365)
       ) {
         throw host.fail('lan_pairing_invalid', 'retentionDays must be between 1 and 365');
       }
@@ -702,14 +735,16 @@ function createMemoryLanAdapterInner(
       if (!existing) {
         throw host.fail('not_found', `paired device not found: ${input.pairingId}`);
       }
+      const nextAllow = input.allowCodeFreeReconnect ?? existing.allowCodeFreeReconnect;
+      const nextRetentionDays = input.retentionDays ?? existing.retentionDays;
       const nextExpiresAtMs =
-        existing.retentionDays === input.retentionDays
-          ? existing.expiresAtMs
-          : nowMs + input.retentionDays * MS_PER_DAY;
+        input.retentionDays !== undefined && input.retentionDays !== existing.retentionDays
+          ? nowMs + input.retentionDays * MS_PER_DAY
+          : existing.expiresAtMs;
       const updated: LanTrustedReceiver = {
         ...existing,
-        allowCodeFreeReconnect: input.allowCodeFreeReconnect,
-        retentionDays: input.retentionDays,
+        allowCodeFreeReconnect: nextAllow,
+        retentionDays: nextRetentionDays,
         expiresAtMs: nextExpiresAtMs,
       };
       trustedReceivers.set(updated.pairingId, updated);
@@ -772,10 +807,10 @@ function createMemoryLanAdapterInner(
           failedPairAttempts = 0;
           savedSourcePairings.add(currentPeerSourceId);
         }
-        recordRecentAddress(parsed.endpoint, parsed.display);
         const sessionId = crypto.randomUUID();
         sessions.set(sessionId, {
           address: parsed.endpoint,
+          pendingRecentAddress: { endpoint: parsed.endpoint, display: parsed.display },
           permissions: { ...peerPermissions },
           catalog: [],
           plans: new Map(),
@@ -793,38 +828,61 @@ function createMemoryLanAdapterInner(
       }
     },
 
-    async lanImportCatalog(sessionId: string): Promise<CatalogBookClassification[]> {
+    async lanImportCatalog(
+      sessionId: string,
+      operationId?: string | null,
+    ): Promise<CatalogBookClassification[]> {
       stats.catalogCount += 1;
       const err = takeCommandError('lanImportCatalog');
       if (err) throw err;
       const session = sessions.get(sessionId);
       if (!session) throw host.fail('lan_auth_expired', 'receiver session expired');
-      const peerBooks = resolvePeerBooks();
-      session.catalog = peerBooks;
-
-      const results: CatalogBookClassification[] = [];
-      for (const peer of peerBooks) {
-        // Catalog uses cheap stat-only classification (`F-19`: verifyHash = false).
-        const { state, localDoc } = await classifyBook(peer, false);
-        results.push({
-          bookId: peer.bookId,
-          title: peer.title,
-          format: peer.format,
-          rawFormat: peer.rawFormat,
-          extension: peer.extension,
-          sizeBytes: peer.sizeBytes,
-          fileAvailable: peer.fileAvailable,
-          hasPosition: session.permissions.positions ? peer.position !== null : null,
-          bookmarkCount: session.permissions.bookmarks ? peer.bookmarks.length : null,
-          state,
-          eligible: isEligible(state),
-          needsFileDownload: needsFileDownload(state),
-          localDocumentId: localDoc?.id ?? null,
-          localTitle: localDoc?.title ?? null,
-          localHiddenFromRecent: Boolean(localDoc?.hiddenFromRecentAt),
-        });
+      const op = registerOp(operationId, sessionId);
+      try {
+        if (options.onBeforeCatalog) {
+          await Promise.race([options.onBeforeCatalog(sessionId), op.state.cancelledPromise]);
+        }
+        if (op.state.cancelled || !sessions.has(sessionId)) {
+          throw host.fail('lan_cancelled', 'LAN operation cancelled');
+        }
+        const peerBooks = resolvePeerBooks();
+        const results: CatalogBookClassification[] = [];
+        for (const peer of peerBooks) {
+          // Catalog uses cheap stat-only classification (`F-19`: verifyHash = false).
+          const { state, localDoc } = await classifyBook(peer, false);
+          results.push({
+            bookId: peer.bookId,
+            title: peer.title,
+            format: peer.format,
+            rawFormat: peer.rawFormat,
+            extension: peer.extension,
+            sizeBytes: peer.sizeBytes,
+            fileAvailable: peer.fileAvailable,
+            hasPosition: session.permissions.positions ? peer.position !== null : null,
+            bookmarkCount: session.permissions.bookmarks ? peer.bookmarks.length : null,
+            state,
+            eligible: isEligible(state),
+            needsFileDownload: needsFileDownload(state),
+            localDocumentId: localDoc?.id ?? null,
+            localTitle: localDoc?.title ?? null,
+            localHiddenFromRecent: Boolean(localDoc?.hiddenFromRecentAt),
+          });
+        }
+        if (op.state.cancelled || !sessions.has(sessionId)) {
+          throw host.fail('lan_cancelled', 'LAN operation cancelled');
+        }
+        session.catalog = peerBooks;
+        if (session.pendingRecentAddress !== null) {
+          const pending = session.pendingRecentAddress;
+          session.pendingRecentAddress = null;
+          recordRecentAddress(pending.endpoint, pending.display);
+        }
+        return results;
+      } finally {
+        if (activeOps.get(op.key) === op.state) {
+          activeOps.delete(op.key);
+        }
       }
-      return results;
     },
 
     async lanImportPlan(
@@ -1614,6 +1672,7 @@ function createMemoryLanAdapterInner(
       const op = activeOps.get(operationId);
       if (!op) return false;
       op.cancelled = true;
+      op.resolveCancel();
       return true;
     },
 
@@ -1622,6 +1681,7 @@ function createMemoryLanAdapterInner(
       for (const op of activeOps.values()) {
         if (op.sessionId === sessionId) {
           op.cancelled = true;
+          op.resolveCancel();
         }
       }
       sessions.delete(sessionId);
