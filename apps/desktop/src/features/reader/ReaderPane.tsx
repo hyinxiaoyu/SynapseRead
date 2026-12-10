@@ -28,11 +28,16 @@ import { createPortal } from 'react-dom';
 import { Button } from '@/components/ui/button';
 import { commandTooltip } from '@/features/commands/commands';
 import { isEditableShortcutTarget, useCommands } from '@/features/commands/registry';
+import { LanSyncDialog } from '@/features/lanSync/LanSyncDialog';
 import { excerptActionLabel } from '@/features/mindmap/nestingLabel';
 import { useReaderChromeTheme } from '@/features/reader/appearance/useReaderChromeTheme';
 import { requestActivePageFocus } from '@/features/reader/focusPage';
 import { describeResumeLocation } from '@/features/reader/resumeLocation';
-import { RECENT_EMPTY_STATE_LIMIT, RecentDocumentList } from '@/features/reader/RecentDocumentList';
+import {
+  HiddenSyncedDocumentsSection,
+  RECENT_EMPTY_STATE_LIMIT,
+  RecentDocumentList,
+} from '@/features/reader/RecentDocumentList';
 import { ReaderPopoverLayer, ReaderPopoverSlotProvider } from '@/features/reader/ReaderNotice';
 import { TOOLBAR_HEIGHT_PX } from '@/features/reader/ReaderToolbar';
 import { viewerRegistry } from '@/features/reader/viewerRegistry';
@@ -45,6 +50,7 @@ import {
   selectBookmarks,
   selectDocumentAnnotations,
   selectHasUndoableAnnotationDeletion,
+  selectHiddenManagedDocuments,
   selectHighlights,
   selectLatestUndoableAnnotationDeletion,
   selectLatestUndoableDeletionKind,
@@ -126,6 +132,7 @@ export function ReaderPane({
   immediateNotice?: ReactNode;
 }) {
   const documents = useStudySyncStore((state) => state.documents);
+  const annotations = useStudySyncStore((state) => state.annotations);
   const openDocumentIds = useStudySyncStore((state) => state.openDocumentIds);
   const activeDocumentId = useStudySyncStore((state) => state.activeDocumentId);
   const selection = useStudySyncStore((state) => state.selection);
@@ -133,6 +140,8 @@ export function ReaderPane({
   const openDocument = useStudySyncStore((state) => state.openDocument);
   const reopenRecentDocument = useStudySyncStore((state) => state.reopenRecentDocument);
   const hideRecentDocument = useStudySyncStore((state) => state.hideRecentDocument);
+  const restoreRecentDocument = useStudySyncStore((state) => state.restoreRecentDocument);
+  const deleteManagedDocumentCopy = useStudySyncStore((state) => state.deleteManagedDocumentCopy);
   const reopenClosedDocument = useStudySyncStore((state) => state.reopenClosedDocument);
   const closedDocumentIds = useStudySyncStore((state) => state.closedDocumentIds);
   const lockedDocumentIds = useStudySyncStore((state) => state.lockedDocumentIds);
@@ -147,12 +156,17 @@ export function ReaderPane({
   const jumpRequest = useStudySyncStore((state) => state.jumpRequest);
   const [recentMenuOpen, setRecentMenuOpen] = useState(false);
   const [tabMenuOpen, setTabMenuOpen] = useState(false);
+  const [pendingDeleteManagedDocId, setPendingDeleteManagedDocId] = useState<string | null>(null);
+  const [deletingManagedCopy, setDeletingManagedCopy] = useState(false);
   const [tabOverflow, setTabOverflow] = useState({ left: false, right: false });
   const [focusedTabId, setFocusedTabId] = useState<string | null>(null);
   const tablistRef = useRef<HTMLDivElement>(null);
   const tabItemRefs = useRef(new Map<string, HTMLDivElement>());
   const recentMenuRootRef = useRef<HTMLDivElement>(null);
   const recentMenuToggleRef = useRef<HTMLButtonElement>(null);
+  const emptyStateRecentRef = useRef<HTMLDivElement>(null);
+  const deleteCancelButtonRef = useRef<HTMLButtonElement>(null);
+  const deleteEntryPointRef = useRef<'popover' | 'empty-state' | null>(null);
   const tabMenuRootRef = useRef<HTMLDivElement>(null);
   const tabMenuToggleRef = useRef<HTMLButtonElement>(null);
   const tabOverflowItemRefs = useRef(new Map<string, HTMLButtonElement>());
@@ -188,6 +202,24 @@ export function ReaderPane({
     [openDocumentIds, documents],
   );
   const recentDocuments = useMemo(() => selectRecentDocuments(documents), [documents]);
+  const hiddenManagedDocuments = useMemo(
+    () => selectHiddenManagedDocuments(documents),
+    [documents],
+  );
+  const hasAnyRecentOrHiddenManaged =
+    recentDocuments.length > 0 || hiddenManagedDocuments.length > 0;
+  const pendingDeleteManagedDoc = useMemo(
+    () =>
+      pendingDeleteManagedDocId !== null
+        ? (documents.find((doc) => doc.id === pendingDeleteManagedDocId) ?? null)
+        : null,
+    [documents, pendingDeleteManagedDocId],
+  );
+  const pendingDeleteAnnotationCount = useMemo(() => {
+    if (!pendingDeleteManagedDoc) return 0;
+    return annotations.filter((ann) => ann.documentId === pendingDeleteManagedDoc.id).length;
+  }, [annotations, pendingDeleteManagedDoc]);
+
   const tabLabels = useMemo(() => documentTabLabels(openDocuments), [openDocuments]);
   const focusedTabDocument =
     focusedTabId !== null && !immersive
@@ -500,13 +532,79 @@ export function ReaderPane({
 
   const handleRemoveRecent = useCallback(
     (documentId: string) => {
-      if (recentDocuments.length <= 1 && recentDocuments.some((doc) => doc.id === documentId)) {
+      const target = documents.find((doc) => doc.id === documentId);
+      const willHaveHiddenManaged =
+        hiddenManagedDocuments.length > 0 || Boolean(target?.isManagedCopy);
+      if (
+        !willHaveHiddenManaged &&
+        recentDocuments.length <= 1 &&
+        recentDocuments.some((doc) => doc.id === documentId)
+      ) {
         setRecentMenuOpen(false);
       }
       void hideRecentDocument(documentId);
     },
-    [hideRecentDocument, recentDocuments],
+    [documents, hiddenManagedDocuments.length, hideRecentDocument, recentDocuments],
   );
+
+  const handleRestoreHiddenManaged = useCallback(
+    (documentId: string) => {
+      void restoreRecentDocument(documentId);
+    },
+    [restoreRecentDocument],
+  );
+
+  const handleRequestDeleteManagedCopy = useCallback(
+    (documentId: string, entryPoint: 'popover' | 'empty-state') => {
+      deleteEntryPointRef.current = entryPoint;
+      setRecentMenuOpen(false);
+      setPendingDeleteManagedDocId(documentId);
+    },
+    [],
+  );
+
+  const handleRequestDeleteManagedCopyFromPopover = useCallback(
+    (documentId: string) => handleRequestDeleteManagedCopy(documentId, 'popover'),
+    [handleRequestDeleteManagedCopy],
+  );
+
+  const handleRequestDeleteManagedCopyFromEmptyState = useCallback(
+    (documentId: string) => handleRequestDeleteManagedCopy(documentId, 'empty-state'),
+    [handleRequestDeleteManagedCopy],
+  );
+
+  const resolveDeleteDialogFocusFallback = useCallback((): HTMLElement | null => {
+    const entryPoint = deleteEntryPointRef.current;
+    if (entryPoint === 'empty-state') {
+      const container = emptyStateRecentRef.current;
+      if (container && container.isConnected) {
+        const nextControl = container.querySelector<HTMLElement>(
+          '[data-testid="recent-document-item"], [data-testid="hidden-synced-document-item"], [data-testid="hidden-synced-documents-toggle"]',
+        );
+        if (nextControl && nextControl.isConnected) {
+          return nextControl;
+        }
+      }
+    }
+    if (recentMenuToggleRef.current && recentMenuToggleRef.current.isConnected) {
+      return recentMenuToggleRef.current;
+    }
+    if (openButtonRef.current && openButtonRef.current.isConnected) {
+      return openButtonRef.current;
+    }
+    return null;
+  }, []);
+
+  const handleConfirmDeleteManagedCopy = useCallback(async () => {
+    if (!pendingDeleteManagedDocId || deletingManagedCopy) return;
+    setDeletingManagedCopy(true);
+    try {
+      await deleteManagedDocumentCopy(pendingDeleteManagedDocId);
+      setPendingDeleteManagedDocId(null);
+    } finally {
+      setDeletingManagedCopy(false);
+    }
+  }, [deleteManagedDocumentCopy, deletingManagedCopy, pendingDeleteManagedDocId]);
 
   const releaseTabPointerFocus = useCallback((event: ReactMouseEvent<HTMLButtonElement>) => {
     if (event.button !== 0) return;
@@ -765,7 +863,7 @@ export function ReaderPane({
             )}
           </div>
         )}
-        {recentDocuments.length > 0 && (
+        {hasAnyRecentOrHiddenManaged && (
           <div ref={recentMenuRootRef} className="contents">
             <Button
               ref={recentMenuToggleRef}
@@ -793,15 +891,34 @@ export function ReaderPane({
                 data-reader-popover=""
                 className="absolute top-10 right-2 z-40 w-80 origin-top-right animate-in rounded-md border bg-background p-1.5 shadow-md animation-duration-150 fade-in-0 slide-in-from-top-1 zoom-in-[0.96] motion-reduce:animate-none"
               >
-                <p className="px-2 py-1 text-xs font-medium text-muted-foreground">
-                  Recent documents
-                </p>
-                <RecentDocumentList
-                  documents={recentDocuments}
-                  onOpen={handleOpenRecent}
-                  onRemove={handleRemoveRecent}
-                  className="max-h-60 overflow-y-auto"
-                />
+                {recentDocuments.length > 0 && (
+                  <>
+                    <p className="px-2 py-1 text-xs font-medium text-muted-foreground">
+                      Recent documents
+                    </p>
+                    <RecentDocumentList
+                      documents={recentDocuments}
+                      onOpen={handleOpenRecent}
+                      onRemove={handleRemoveRecent}
+                      onDeleteManagedCopy={handleRequestDeleteManagedCopyFromPopover}
+                      className="max-h-60 overflow-y-auto"
+                    />
+                  </>
+                )}
+                {hiddenManagedDocuments.length > 0 && (
+                  <HiddenSyncedDocumentsSection
+                    documents={hiddenManagedDocuments}
+                    defaultExpanded={recentDocuments.length === 0}
+                    onOpen={handleOpenRecent}
+                    onRestore={handleRestoreHiddenManaged}
+                    onDeleteManagedCopy={handleRequestDeleteManagedCopyFromPopover}
+                    className={
+                      recentDocuments.length > 0
+                        ? 'mt-1.5 max-h-48 overflow-y-auto'
+                        : 'border-t-0 pt-0 max-h-60 overflow-y-auto'
+                    }
+                  />
+                )}
               </div>
             )}
           </div>
@@ -862,21 +979,39 @@ export function ReaderPane({
           <div data-testid="reader-empty-state" className="h-full overflow-y-auto">
             <div className="flex min-h-full flex-col items-center justify-center gap-5 p-6 text-center text-sm text-muted-foreground">
               <p>Open a {SUPPORTED_FORMAT_LIST} file to start reading.</p>
-              {recentDocuments.length > 0 && (
+              {hasAnyRecentOrHiddenManaged && (
                 <div
+                  ref={emptyStateRecentRef}
                   role="region"
                   aria-label="Recent documents"
                   data-testid="empty-state-recent-documents"
                   className="w-full max-w-md rounded-md border bg-background p-3 text-left shadow-xs"
                 >
-                  <p className="mb-2 text-xs font-medium text-muted-foreground">Continue reading</p>
-                  <RecentDocumentList
-                    documents={recentDocuments}
-                    limit={RECENT_EMPTY_STATE_LIMIT}
-                    onOpen={handleOpenRecent}
-                    onRemove={handleRemoveRecent}
-                    className="max-h-[min(28rem,60vh)] overflow-y-auto"
-                  />
+                  {recentDocuments.length > 0 && (
+                    <>
+                      <p className="mb-2 text-xs font-medium text-muted-foreground">
+                        Continue reading
+                      </p>
+                      <RecentDocumentList
+                        documents={recentDocuments}
+                        limit={RECENT_EMPTY_STATE_LIMIT}
+                        onOpen={handleOpenRecent}
+                        onRemove={handleRemoveRecent}
+                        onDeleteManagedCopy={handleRequestDeleteManagedCopyFromEmptyState}
+                        className="max-h-[min(28rem,60vh)] overflow-y-auto"
+                      />
+                    </>
+                  )}
+                  {hiddenManagedDocuments.length > 0 && (
+                    <HiddenSyncedDocumentsSection
+                      documents={hiddenManagedDocuments}
+                      defaultExpanded={recentDocuments.length === 0}
+                      onOpen={handleOpenRecent}
+                      onRestore={handleRestoreHiddenManaged}
+                      onDeleteManagedCopy={handleRequestDeleteManagedCopyFromEmptyState}
+                      className={recentDocuments.length > 0 ? 'mt-2' : 'border-t-0 pt-0'}
+                    />
+                  )}
                 </div>
               )}
             </div>
@@ -891,6 +1026,78 @@ export function ReaderPane({
             </ReaderPopoverLayer>
           ))}
       </div>
+      {pendingDeleteManagedDoc &&
+        createPortal(
+          <LanSyncDialog
+            open
+            size="sm"
+            testId="delete-managed-copy-dialog"
+            title="Delete local synced copy?"
+            dismissible={!deletingManagedCopy}
+            dismissBlockedHint="Wait for the deletion to finish"
+            initialFocusRef={deleteCancelButtonRef}
+            restoreFocusFallback={resolveDeleteDialogFocusFallback}
+            onClose={() => {
+              if (!deletingManagedCopy) {
+                setPendingDeleteManagedDocId(null);
+              }
+            }}
+            footer={
+              <div className="ml-auto flex items-center justify-end gap-2">
+                <Button
+                  ref={deleteCancelButtonRef}
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  data-testid="delete-managed-copy-cancel"
+                  disabled={deletingManagedCopy}
+                  onClick={() => setPendingDeleteManagedDocId(null)}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  data-testid="delete-managed-copy-confirm"
+                  disabled={deletingManagedCopy}
+                  className="border-destructive/40 text-destructive hover:bg-destructive/10"
+                  onClick={() => void handleConfirmDeleteManagedCopy()}
+                >
+                  {deletingManagedCopy ? 'Deleting…' : 'Delete local copy'}
+                </Button>
+              </div>
+            }
+          >
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              {pendingDeleteAnnotationCount > 0 ? (
+                <>
+                  Remove the synced file for{' '}
+                  <strong className="font-medium text-foreground">
+                    {documentDisplayName(pendingDeleteManagedDoc)}
+                  </strong>{' '}
+                  from this device to free disk space. Your {pendingDeleteAnnotationCount}{' '}
+                  {pendingDeleteAnnotationCount === 1
+                    ? 'highlight or note'
+                    : 'highlights and notes'}{' '}
+                  and MindMap cards will be kept, and you can restore the file later via LAN sync or
+                  relinking.
+                </>
+              ) : (
+                <>
+                  Remove the synced copy of{' '}
+                  <strong className="font-medium text-foreground">
+                    {documentDisplayName(pendingDeleteManagedDoc)}
+                  </strong>{' '}
+                  from this device to free disk space. Any highlights or MindMap cards are
+                  preserved; otherwise its reading position and bookmarks on this device will be
+                  removed. You can import it again later from another device.
+                </>
+              )}
+            </p>
+          </LanSyncDialog>,
+          window.document.body,
+        )}
       {focusedTabDocument &&
         focusedTabTooltipText !== null &&
         createPortal(

@@ -1336,6 +1336,7 @@ mod tests {
                 last_progress: None,
                 hidden_from_recent_at: None,
                 display_title: Some("The Design of Reading Tools".to_owned()),
+                is_managed_copy: false,
             },
             Document {
                 id: "doc-2".to_owned(),
@@ -1350,6 +1351,7 @@ mod tests {
                 last_progress: None,
                 hidden_from_recent_at: None,
                 display_title: None,
+                is_managed_copy: false,
             },
         ];
 

@@ -12,6 +12,7 @@ import {
   type CreatedExcerpt,
   type DeletedCard,
   type DeletedEdge,
+  type DeleteManagedCopyResult,
   type DocumentSourceStatus,
   type LanImportExecutionReport,
   type LanImportPlanResult,
@@ -137,6 +138,10 @@ export function createTauriBackend(): StudyBackend {
       invoke<StudyDocument>('touch_document_opened', { documentId }),
     hideDocumentFromRecent: (documentId) =>
       invoke<StudyDocument>('hide_document_from_recent', { documentId }),
+    restoreDocumentToRecent: (documentId) =>
+      invoke<StudyDocument>('restore_document_to_recent', { documentId }),
+    deleteManagedDocumentCopy: (documentId) =>
+      invoke<DeleteManagedCopyResult>('delete_managed_document_copy', { documentId }),
     setDocumentDisplayTitle: (documentId, displayTitle, expectedFileHash) =>
       invoke<StudyDocument | null>('set_document_display_title', {
         documentId,

@@ -49,12 +49,38 @@ pub fn grant_documents<R: Runtime>(app: &impl Manager<R>, documents: &[Document]
 /// Grants everything the database says the webview may load: every registered
 /// document, plus the capture directory. Scopes are not persisted between
 /// launches, so this runs at every startup.
+///
+/// Managed-library paths awaiting staged-deletion recovery (or occupied by a
+/// symlink inside `<app-data>/library/`) are skipped by both symlink
+/// normalization and asset-protocol granting so an external symlink target is
+/// never adopted into the database or exposed to the webview (#225).
 pub fn grant_all<R: Runtime>(app: &impl Manager<R>, state: &AppState) -> IpcResult<()> {
     let database = state.database()?;
     // Heal any already-registered symlink rows from earlier versions (#227)
     // before granting scopes and before the webview reads `list_documents`.
     database.normalize_symlink_document_paths()?;
-    grant_documents(app, &database.list_documents()?)?;
+    let pending_recovery = database.pending_recovery_library_filenames()?;
+    let managed_library = database.managed_library();
+    let grantable_documents: Vec<Document> = database
+        .list_documents()?
+        .into_iter()
+        .filter(|doc| {
+            let stored = Path::new(&doc.file_path);
+            let Some(library) = managed_library else {
+                return true;
+            };
+            if library.path_targets_library_filename(stored, &pending_recovery) {
+                return false;
+            }
+            if library.path_in_library_dir_nofollow(stored)
+                && std::fs::symlink_metadata(stored).is_ok_and(|meta| meta.file_type().is_symlink())
+            {
+                return false;
+            }
+            true
+        })
+        .collect();
+    grant_documents(app, &grantable_documents)?;
     if let Some(captures) = database.captures_directory() {
         // Not recursive, and the glob skips dotfiles such as in-progress writes.
         // The database beside this directory stays out of scope.

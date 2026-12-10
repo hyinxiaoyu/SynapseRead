@@ -10,6 +10,7 @@ import {
   toggleBookBookmarks,
   toggleBookFile,
   toggleBookPosition,
+  toggleBookRestoreToRecent,
   toggleSingleBookmark,
 } from '@/features/lanSync/importDecisions';
 import {
@@ -348,6 +349,29 @@ export function LanImportPreviewStep({
                             your existing copy without modifying your current file or reading data.
                           </p>
                         )}
+                      </div>
+                    ) : book.localHiddenFromRecent ? (
+                      <div className="space-y-1">
+                        <label className="flex items-start gap-2 font-medium text-foreground">
+                          <input
+                            type="checkbox"
+                            data-testid={`lan-import-restore-recent-checkbox-${bookId}`}
+                            className="mt-0.5 size-4 rounded border-border accent-primary"
+                            checked={decision.restoreToRecent}
+                            disabled={isPreparingCloseFlush}
+                            onChange={(event) =>
+                              onUpdateDecision(
+                                bookId,
+                                toggleBookRestoreToRecent(book, decision, event.target.checked),
+                              )
+                            }
+                          />
+                          <span>Restore to Recent (no file transfer needed)</span>
+                        </label>
+                        <p className="pl-6 text-muted-foreground">
+                          This book is already on this device but hidden from Recent. Restoring
+                          makes it visible in Recent again without transferring the file.
+                        </p>
                       </div>
                     ) : (
                       <p

@@ -133,6 +133,8 @@ pub struct CatalogBookClassification {
     pub needs_file_download: bool,
     pub local_document_id: Option<String>,
     pub local_title: Option<String>,
+    #[serde(default)]
+    pub local_hidden_from_recent: bool,
 }
 
 /// Progress update emitted by [`plan_import`] as each selected book finishes
@@ -247,6 +249,8 @@ pub struct BookPlanSummary {
     pub needs_file_download: bool,
     pub local_document_id: Option<String>,
     pub local_title: Option<String>,
+    #[serde(default)]
+    pub local_hidden_from_recent: bool,
     pub position: PositionPlanSummary,
     pub bookmarks: BookmarkPlanSummary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -326,6 +330,8 @@ impl ImportPlan {
             .map(|b| BookImportDecision {
                 book_id: b.summary.book_id.clone(),
                 import_file: b.summary.needs_file_download,
+                restore_to_recent: b.summary.local_hidden_from_recent
+                    && !b.summary.needs_file_download,
                 import_position: b.summary.position.default_adopt,
                 import_bookmarks: b.summary.bookmarks.default_import,
                 selected_bookmark_indices: None,
@@ -353,6 +359,10 @@ impl ImportPlan {
 pub struct BookImportDecision {
     pub book_id: String,
     pub import_file: bool,
+    /// Explicit user choice to unhide an `AlreadyPresent` book in Recent
+    /// without transferring file bytes (#225).
+    #[serde(default)]
+    pub restore_to_recent: bool,
     pub import_position: bool,
     pub import_bookmarks: bool,
     /// Optional per-bookmark selection by preview `index` from
@@ -415,6 +425,7 @@ pub struct BookCommitEvent {
     pub file_result: Option<ImportDocumentResult>,
     pub position_replaced: bool,
     pub inserted_bookmarks: Vec<Bookmark>,
+    pub restored_to_recent: bool,
 }
 
 /// Outcome of an individual component (`file`, `position`, or `bookmarks`) for
@@ -461,6 +472,12 @@ pub struct BookImportResult {
     pub position: ComponentOutcome,
     pub bookmarks: ComponentOutcome,
     pub bookmark_counts: BookmarkExecutionSummary,
+    #[serde(default)]
+    pub restored_to_recent: bool,
+    /// Outcome of an explicitly requested `restore_to_recent` action (#225).
+    /// `None` when the decision did not request `restore_to_recent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_to_recent: Option<ComponentOutcome>,
 }
 
 /// Streaming progress events emitted during [`execute_import`].
@@ -584,6 +601,10 @@ pub async fn classify_catalog(
                     needs_file_download: c.state.needs_file_download(),
                     local_document_id: c.local_doc.as_ref().map(|d| d.id.clone()),
                     local_title: c.local_doc.as_ref().map(|d| d.title.clone()),
+                    local_hidden_from_recent: c
+                        .local_doc
+                        .as_ref()
+                        .is_some_and(|d| d.hidden_from_recent_at.is_some()),
                 }
             })
             .collect();
@@ -875,6 +896,10 @@ async fn plan_single_book(
                 needs_file_download: false,
                 local_document_id: candidate.local_doc.as_ref().map(|d| d.id.clone()),
                 local_title: candidate.local_doc.as_ref().map(|d| d.title.clone()),
+                local_hidden_from_recent: candidate
+                    .local_doc
+                    .as_ref()
+                    .is_some_and(|d| d.hidden_from_recent_at.is_some()),
                 position: PositionPlanSummary {
                     local_has_position: expected_cursor.anchor.is_some(),
                     local_progress: expected_cursor.progress,
@@ -981,6 +1006,10 @@ async fn plan_single_book(
             needs_file_download: effective_state.needs_file_download(),
             local_document_id: candidate.local_doc.as_ref().map(|d| d.id.clone()),
             local_title: candidate.local_doc.as_ref().map(|d| d.title.clone()),
+            local_hidden_from_recent: candidate
+                .local_doc
+                .as_ref()
+                .is_some_and(|d| d.hidden_from_recent_at.is_some()),
             position: position_summary,
             bookmarks: bookmarks_summary,
             plan_error,
@@ -1335,6 +1364,8 @@ pub(crate) type BeforeMetadataWritesHook = Arc<dyn Fn(&str, &str) + Send + Sync>
 pub(crate) type OnRepublishChunkHook = Arc<dyn Fn(&str, u64) + Send + Sync>;
 #[cfg(test)]
 pub(crate) type AfterRepublishBeforeLockHook = Arc<dyn Fn(&str, &Path) + Send + Sync>;
+#[cfg(test)]
+pub(crate) type FailRestoreToRecentHook = Arc<dyn Fn(&str) -> Option<CoreError> + Send + Sync>;
 
 /// Test-only deterministic synchronization hooks for exercising race windows
 /// between pre-checks, staging, DB commits, and metadata writes.
@@ -1346,6 +1377,7 @@ pub(crate) struct ExecuteTestHooks {
     pub before_metadata_writes: Option<BeforeMetadataWritesHook>,
     pub on_republish_chunk: Option<OnRepublishChunkHook>,
     pub after_republish_before_lock: Option<AfterRepublishBeforeLockHook>,
+    pub fail_restore_to_recent: Option<FailRestoreToRecentHook>,
     pub republish_chunk_size: Option<usize>,
 }
 
@@ -1467,6 +1499,12 @@ where
                     reason: "book is not present in the active import plan".into(),
                 },
                 bookmark_counts: BookmarkExecutionSummary::default(),
+                restored_to_recent: false,
+                restore_to_recent: decision
+                    .restore_to_recent
+                    .then(|| ComponentOutcome::Blocked {
+                        reason: "book is not present in the active import plan".into(),
+                    }),
             };
             on_progress(ImportProgress::BookCompleted {
                 book_id: decision.book_id.clone(),
@@ -1556,9 +1594,13 @@ where
                 reason: Some(reason.clone()),
             },
             bookmarks: ComponentOutcome::Skipped {
-                reason: Some(reason),
+                reason: Some(reason.clone()),
             },
             bookmark_counts: BookmarkExecutionSummary::default(),
+            restored_to_recent: false,
+            restore_to_recent: decision
+                .restore_to_recent
+                .then_some(ComponentOutcome::Blocked { reason }),
         };
         on_progress(ImportProgress::BookCompleted {
             book_id,
@@ -1584,6 +1626,12 @@ where
                 reason: "unsupported document format".into(),
             },
             bookmark_counts: BookmarkExecutionSummary::default(),
+            restored_to_recent: false,
+            restore_to_recent: decision
+                .restore_to_recent
+                .then(|| ComponentOutcome::Blocked {
+                    reason: "unsupported document format".into(),
+                }),
         };
         on_progress(ImportProgress::BookCompleted {
             book_id,
@@ -1622,6 +1670,12 @@ where
                     ComponentOutcome::Skipped { reason: None }
                 },
                 bookmark_counts: BookmarkExecutionSummary::default(),
+                restored_to_recent: false,
+                restore_to_recent: decision
+                    .restore_to_recent
+                    .then(|| ComponentOutcome::Blocked {
+                        reason: "book is not present in the active import plan".into(),
+                    }),
             };
             on_progress(ImportProgress::BookCompleted {
                 book_id,
@@ -1765,6 +1819,10 @@ where
                                 ComponentOutcome::Skipped { reason: None }
                             },
                             bookmark_counts: BookmarkExecutionSummary::default(),
+                            restored_to_recent: false,
+                            restore_to_recent: decision
+                                .restore_to_recent
+                                .then_some(ComponentOutcome::Cancelled),
                         };
                         on_progress(ImportProgress::BookCompleted {
                             book_id,
@@ -1867,6 +1925,23 @@ where
 
                         let doc_res = match first_attempt {
                             Ok(res) => {
+                                // Restoring a missing managed-library copy writes directly
+                                // to the document's existing `<app-data>/library/<sha256>.<ext>`
+                                // path, so `import_document` sees the file already on disk
+                                // and returns `AlreadyPresent`. Promote to `Repaired` when
+                                // THIS publish created that exact file (#225).
+                                let res = match res {
+                                    ImportDocumentResult::AlreadyPresent(doc)
+                                        if published.created()
+                                            && same_path_on_disk(
+                                                Path::new(&doc.file_path),
+                                                published.path(),
+                                            ) =>
+                                    {
+                                        ImportDocumentResult::Repaired(doc)
+                                    }
+                                    other => other,
+                                };
                                 if matches!(res, ImportDocumentResult::AlreadyPresent(_)) {
                                     let guard = db_clone.lock().map_err(|_| {
                                         LanError::Core(CoreError::Io(std::io::Error::other(
@@ -1948,6 +2023,18 @@ where
                                     book_format,
                                 ) {
                                     Ok(res) => {
+                                        let res = match res {
+                                            ImportDocumentResult::AlreadyPresent(doc)
+                                                if republished.created()
+                                                    && same_path_on_disk(
+                                                        Path::new(&doc.file_path),
+                                                        republished.path(),
+                                                    ) =>
+                                            {
+                                                ImportDocumentResult::Repaired(doc)
+                                            }
+                                            other => other,
+                                        };
                                         if matches!(res, ImportDocumentResult::AlreadyPresent(_)) {
                                             let _ = synapse_core::library::PublishedFile::cleanup_many_if_unreferenced(
                                                 [republished, published],
@@ -2064,11 +2151,17 @@ where
                                 ComponentOutcome::Skipped { reason: None }
                             },
                             bookmarks: if decision.import_bookmarks {
-                                ComponentOutcome::Blocked { reason }
+                                ComponentOutcome::Blocked {
+                                    reason: reason.clone(),
+                                }
                             } else {
                                 ComponentOutcome::Skipped { reason: None }
                             },
                             bookmark_counts: BookmarkExecutionSummary::default(),
+                            restored_to_recent: false,
+                            restore_to_recent: decision
+                                .restore_to_recent
+                                .then_some(ComponentOutcome::Blocked { reason }),
                         };
                         on_progress(ImportProgress::BookCompleted {
                             book_id,
@@ -2103,6 +2196,10 @@ where
                                 ComponentOutcome::Skipped { reason: None }
                             },
                             bookmark_counts: BookmarkExecutionSummary::default(),
+                            restored_to_recent: false,
+                            restore_to_recent: decision
+                                .restore_to_recent
+                                .then_some(ComponentOutcome::Cancelled),
                         };
                         on_progress(ImportProgress::BookCompleted {
                             book_id,
@@ -2236,11 +2333,17 @@ where
                         ComponentOutcome::Skipped { reason: None }
                     },
                     bookmarks: if decision.import_bookmarks {
-                        ComponentOutcome::Blocked { reason }
+                        ComponentOutcome::Blocked {
+                            reason: reason.clone(),
+                        }
                     } else {
                         ComponentOutcome::Skipped { reason: None }
                     },
                     bookmark_counts: BookmarkExecutionSummary::default(),
+                    restored_to_recent: false,
+                    restore_to_recent: decision
+                        .restore_to_recent
+                        .then_some(ComponentOutcome::Blocked { reason }),
                 };
                 on_progress(ImportProgress::BookCompleted {
                     book_id,
@@ -2275,9 +2378,42 @@ where
         hook(&book_id, &target_doc.id);
     }
 
-    // ---- Step 2: Position (`Database::replace_cursor_if_for_hash`) --------
+    // Track whether the local document was hidden before this import step so we
+    // can report `restored_to_recent` when any file, position, bookmark, or
+    // explicit restore write clears `hidden_from_recent_at` (#225).
+    let mut restored_to_recent = planned.summary.local_hidden_from_recent
+        && matches!(file_commit_result, Some(ImportDocumentResult::Repaired(_)));
+    let mut target_doc_was_hidden =
+        !restored_to_recent && target_doc.hidden_from_recent_at.is_some();
+
+    // ---- Step 2: Position (`Database::replace_cursor_if_for_target`) ------
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum MetadataTargetAbort {
+        Relinked,
+        MissingFile,
+        DocumentDeleted,
+    }
+    impl MetadataTargetAbort {
+        fn block_reason(self) -> String {
+            match self {
+                Self::Relinked => {
+                    "local document was relinked to a different file; return to the catalog to refresh"
+                        .into()
+                }
+                Self::MissingFile => {
+                    "local file is missing on disk; return to the catalog to restore the file"
+                        .into()
+                }
+                Self::DocumentDeleted => {
+                    "local book was removed; return to the catalog to re-import it".into()
+                }
+            }
+        }
+    }
+
     let mut position_replaced = false;
-    let mut target_relinked = false;
+    let mut target_abort: Option<MetadataTargetAbort> = None;
+    let mut final_document_id = Some(target_doc.id.clone());
     let position_outcome = if !decision.import_position {
         ComponentOutcome::Skipped { reason: None }
     } else if let Some(next_cursor) = planned.remote_cursor.clone() {
@@ -2319,6 +2455,10 @@ where
         match cas_res {
             Ok(Ok(ReplaceCursorResult::Replaced)) => {
                 position_replaced = true;
+                if target_doc_was_hidden {
+                    restored_to_recent = true;
+                    target_doc_was_hidden = false;
+                }
                 if let Some(ref applied) = planned.remote_cursor {
                     planned.expected_cursor = applied.clone();
                 }
@@ -2338,7 +2478,7 @@ where
                 }
             }
             Ok(Err(LanError::Core(CoreError::LanHashMismatch(_)))) => {
-                target_relinked = true;
+                target_abort = Some(MetadataTargetAbort::Relinked);
                 planned.summary.state = BookSyncState::LocalFileChanged;
                 planned.summary.eligible = false;
                 ComponentOutcome::Failed {
@@ -2346,6 +2486,30 @@ where
                         "lan_local_file_changed",
                         "local document was relinked to a different file before position update",
                     ),
+                }
+            }
+            Ok(Err(LanError::Core(CoreError::NotFound {
+                entity: "document_file",
+                ..
+            }))) => {
+                target_abort = Some(MetadataTargetAbort::MissingFile);
+                planned.summary.state = BookSyncState::MissingFile;
+                planned.summary.needs_file_download = true;
+                ComponentOutcome::Blocked {
+                    reason: MetadataTargetAbort::MissingFile.block_reason(),
+                }
+            }
+            Ok(Err(LanError::Core(CoreError::NotFound {
+                entity: "document", ..
+            }))) => {
+                target_abort = Some(MetadataTargetAbort::DocumentDeleted);
+                planned.summary.state = BookSyncState::New;
+                planned.summary.local_document_id = None;
+                planned.summary.needs_file_download = true;
+                planned.summary.local_hidden_from_recent = false;
+                final_document_id = None;
+                ComponentOutcome::Blocked {
+                    reason: MetadataTargetAbort::DocumentDeleted.block_reason(),
                 }
             }
             Ok(Err(err)) | Err(err) => ComponentOutcome::Failed {
@@ -2363,15 +2527,15 @@ where
         }
     };
 
-    // ---- Step 3: Bookmarks (`Database::import_bookmarks_for_hash`) --------
+    // ---- Step 3: Bookmarks (`Database::import_bookmarks_for_target`) ------
     let mut inserted_bookmarks = Vec::new();
     let mut bookmark_counts = BookmarkExecutionSummary::default();
 
     let bookmarks_outcome = if !decision.import_bookmarks {
         ComponentOutcome::Skipped { reason: None }
-    } else if target_relinked {
+    } else if let Some(abort) = target_abort {
         ComponentOutcome::Blocked {
-            reason: "local document was relinked to a different file".into(),
+            reason: abort.block_reason(),
         }
     } else {
         match select_planned_bookmarks(planned, decision.selected_bookmark_indices.as_deref()) {
@@ -2415,6 +2579,9 @@ where
 
                 match bm_res {
                     Ok(Ok(report)) => {
+                        if (report.inserted > 0 || report.existing > 0) && target_doc_was_hidden {
+                            restored_to_recent = true;
+                        }
                         bookmark_counts = BookmarkExecutionSummary {
                             inserted: report.inserted,
                             existing: report.existing,
@@ -2424,6 +2591,7 @@ where
                         ComponentOutcome::Applied
                     }
                     Ok(Err(LanError::Core(CoreError::LanHashMismatch(_)))) => {
+                        target_abort = Some(MetadataTargetAbort::Relinked);
                         planned.summary.state = BookSyncState::LocalFileChanged;
                         planned.summary.eligible = false;
                         ComponentOutcome::Failed {
@@ -2431,6 +2599,30 @@ where
                                 "lan_local_file_changed",
                                 "local document was relinked to a different file before bookmark import",
                             ),
+                        }
+                    }
+                    Ok(Err(LanError::Core(CoreError::NotFound {
+                        entity: "document_file",
+                        ..
+                    }))) => {
+                        target_abort = Some(MetadataTargetAbort::MissingFile);
+                        planned.summary.state = BookSyncState::MissingFile;
+                        planned.summary.needs_file_download = true;
+                        ComponentOutcome::Blocked {
+                            reason: MetadataTargetAbort::MissingFile.block_reason(),
+                        }
+                    }
+                    Ok(Err(LanError::Core(CoreError::NotFound {
+                        entity: "document", ..
+                    }))) => {
+                        target_abort = Some(MetadataTargetAbort::DocumentDeleted);
+                        planned.summary.state = BookSyncState::New;
+                        planned.summary.local_document_id = None;
+                        planned.summary.needs_file_download = true;
+                        planned.summary.local_hidden_from_recent = false;
+                        final_document_id = None;
+                        ComponentOutcome::Blocked {
+                            reason: MetadataTargetAbort::DocumentDeleted.block_reason(),
                         }
                     }
                     Ok(Err(err)) | Err(err) => ComponentOutcome::Failed {
@@ -2441,9 +2633,101 @@ where
         }
     };
 
+    // ---- Step 3.5: Explicit restore to Recent for hidden AlreadyPresent (#225)
+    let restore_to_recent_outcome = if !decision.restore_to_recent {
+        None
+    } else if let Some(abort) = target_abort {
+        Some(ComponentOutcome::Blocked {
+            reason: abort.block_reason(),
+        })
+    } else if restored_to_recent {
+        Some(ComponentOutcome::Applied)
+    } else {
+        #[cfg(test)]
+        let injected_error = hooks
+            .fail_restore_to_recent
+            .as_ref()
+            .and_then(|hook| hook(&book_id));
+        #[cfg(not(test))]
+        let injected_error: Option<CoreError> = None;
+
+        let restore_res = if let Some(err) = injected_error {
+            Ok(Err(LanError::Core(err)))
+        } else {
+            let db_clone = Arc::clone(db);
+            let doc_id = target_doc.id.clone();
+            let expected_hash = book_id.clone();
+            let expected_path = target_doc.file_path.clone();
+            tokio::task::spawn_blocking(move || -> LanResult<(Document, bool)> {
+                let mut guard = db_clone.lock().map_err(|_| {
+                    LanError::Core(CoreError::Io(std::io::Error::other(
+                        "database lock poisoned",
+                    )))
+                })?;
+                Ok(guard.restore_document_to_recent_for_target(
+                    &doc_id,
+                    &expected_hash,
+                    &expected_path,
+                )?)
+            })
+            .await
+            .map_err(|err| LanError::Core(CoreError::Io(std::io::Error::other(err.to_string()))))
+        };
+
+        match restore_res {
+            Ok(Ok((_, true))) => {
+                restored_to_recent = true;
+                Some(ComponentOutcome::Applied)
+            }
+            Ok(Ok((_, false))) => Some(ComponentOutcome::Skipped {
+                reason: Some("already visible in Recent".into()),
+            }),
+            Ok(Err(LanError::Core(CoreError::NotFound {
+                entity: "document", ..
+            }))) => {
+                planned.summary.state = BookSyncState::New;
+                planned.summary.local_document_id = None;
+                planned.summary.needs_file_download = true;
+                planned.summary.local_hidden_from_recent = false;
+                final_document_id = None;
+                Some(ComponentOutcome::Blocked {
+                    reason: "local book was removed; return to the catalog to re-import it".into(),
+                })
+            }
+            Ok(Err(LanError::Core(CoreError::NotFound {
+                entity: "document_file",
+                ..
+            }))) => {
+                planned.summary.state = BookSyncState::MissingFile;
+                planned.summary.needs_file_download = true;
+                Some(ComponentOutcome::Blocked {
+                    reason:
+                        "local file is missing on disk; return to the catalog to restore the file"
+                            .into(),
+                })
+            }
+            Ok(Err(LanError::Core(CoreError::LanHashMismatch(_)))) => {
+                planned.summary.state = BookSyncState::LocalFileChanged;
+                planned.summary.eligible = false;
+                Some(ComponentOutcome::Blocked {
+                    reason: "local document was relinked to a different file; return to the catalog to refresh".into(),
+                })
+            }
+            Ok(Err(err)) | Err(err) => Some(ComponentOutcome::Failed {
+                error: ImportErrorInfo::from_lan_error(&err),
+            }),
+        }
+    };
+
+    if restored_to_recent {
+        planned.summary.local_hidden_from_recent = false;
+    }
+
     // ---- Step 4: Per-book commit callback BEFORE completion event (`R2-07`)
-    let committed_anything =
-        file_commit_result.is_some() || position_replaced || !inserted_bookmarks.is_empty();
+    let committed_anything = file_commit_result.is_some()
+        || position_replaced
+        || !inserted_bookmarks.is_empty()
+        || restored_to_recent;
 
     if committed_anything {
         let refreshed_doc = {
@@ -2467,17 +2751,20 @@ where
             file_result: file_commit_result,
             position_replaced,
             inserted_bookmarks,
+            restored_to_recent,
         });
     }
 
     let result = BookImportResult {
         book_id: book_id.clone(),
-        document_id: Some(target_doc.id),
+        document_id: final_document_id,
         state: planned.summary.state,
         file: file_outcome,
         position: position_outcome,
         bookmarks: bookmarks_outcome,
         bookmark_counts,
+        restored_to_recent,
+        restore_to_recent: restore_to_recent_outcome,
     };
 
     on_progress(ImportProgress::BookCompleted {
@@ -2564,6 +2851,18 @@ async fn find_and_verify_local_by_hash(
     )
     .await
     .map_err(|err| LanError::Core(CoreError::Io(std::io::Error::other(err.to_string()))))?
+}
+
+/// Returns `true` if `a` and `b` refer to the same file path on disk
+/// (comparing canonicalized paths so platform aliases like `/var` vs `/private/var` match).
+fn same_path_on_disk(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    matches!(
+        (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+        (Ok(ca), Ok(cb)) if ca == cb
+    )
 }
 
 /// Returns `true` if any row in `documents` references `published_path`
@@ -2737,11 +3036,17 @@ fn local_file_changed_result(
             ComponentOutcome::Skipped { reason: None }
         },
         bookmarks: if decision.import_bookmarks {
-            ComponentOutcome::Blocked { reason }
+            ComponentOutcome::Blocked {
+                reason: reason.clone(),
+            }
         } else {
             ComponentOutcome::Skipped { reason: None }
         },
         bookmark_counts: BookmarkExecutionSummary::default(),
+        restored_to_recent: false,
+        restore_to_recent: decision
+            .restore_to_recent
+            .then_some(ComponentOutcome::Blocked { reason }),
     }
 }
 
@@ -2767,12 +3072,18 @@ fn failed_file_result(
         },
         bookmarks: if decision.import_bookmarks {
             ComponentOutcome::Blocked {
-                reason: block_reason,
+                reason: block_reason.clone(),
             }
         } else {
             ComponentOutcome::Skipped { reason: None }
         },
         bookmark_counts: BookmarkExecutionSummary::default(),
+        restored_to_recent: false,
+        restore_to_recent: decision
+            .restore_to_recent
+            .then_some(ComponentOutcome::Blocked {
+                reason: block_reason,
+            }),
     }
 }
 

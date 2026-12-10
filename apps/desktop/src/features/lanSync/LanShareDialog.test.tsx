@@ -273,4 +273,49 @@ describe('LanShareDialog', () => {
     expect(screen.getByTestId('lan-share-stop-banner')).toHaveTextContent('Needs attention');
     expect(screen.getByTestId('lan-share-stop-banner')).toHaveTextContent('network changed');
   });
+
+  it('excludes hidden books from Entire library by default, supports opt-in inclusion, and badges hidden books in Selected scope (#225)', async () => {
+    const backend = createMemoryBackend({ lanPeer: { confirmShare: false } });
+    const startSpy = vi.spyOn(backend, 'lanShareStart');
+    const docs: StudyDocument[] = [
+      makeDoc({ id: 'doc-visible', title: 'Visible Book' }),
+      makeDoc({
+        id: 'doc-hidden',
+        title: 'Hidden Synced Book',
+        filePath: '/library/hidden.txt',
+        hiddenFromRecentAt: '2026-11-21T00:00:00.000Z',
+        isManagedCopy: true,
+      }),
+    ];
+    bindTestStore(backend, docs);
+
+    render(<LanShareDialog open onClose={() => undefined} />);
+    await waitFor(() =>
+      expect(screen.getByTestId('lan-share-single-interface')).toBeInTheDocument(),
+    );
+
+    // By default Entire library shares only the 1 visible book.
+    expect(screen.getByText(/Entire library \(1 book\)/)).toBeInTheDocument();
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('lan-share-start'));
+    });
+    expect(startSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ documentIds: ['doc-visible'] }),
+    );
+
+    // Opting in via the include-hidden checkbox shares both books.
+    fireEvent.click(screen.getByTestId('lan-share-include-hidden'));
+    expect(screen.getByText(/Entire library \(2 books\)/)).toBeInTheDocument();
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('lan-share-start'));
+    });
+    expect(startSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ documentIds: ['doc-visible', 'doc-hidden'] }),
+    );
+
+    // Switching to Selected books clearly badges the hidden book.
+    fireEvent.click(screen.getByTestId('lan-share-scope-selected'));
+    expect(screen.getByTestId('lan-share-book-hidden-doc-hidden')).toHaveTextContent('Hidden');
+    expect(screen.queryByTestId('lan-share-book-hidden-doc-visible')).not.toBeInTheDocument();
+  });
 });

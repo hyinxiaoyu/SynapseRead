@@ -25,6 +25,7 @@ import {
   type CreatedCard,
   DEFAULT_READING_PREFERENCES,
   DEFAULT_WORKSPACE_PANE_LAYOUT,
+  type DeleteManagedCopyResult,
   type DocumentAnchorVerificationReport,
   type DocumentContentReader,
   type DocumentSourceStatus,
@@ -309,6 +310,8 @@ export interface StudySyncState {
   openDocument(): Promise<void>;
   reopenRecentDocument(documentId: string): Promise<void>;
   hideRecentDocument(documentId: string): Promise<void>;
+  restoreRecentDocument(documentId: string): Promise<void>;
+  deleteManagedDocumentCopy(documentId: string): Promise<DeleteManagedCopyResult | null>;
   reportDocumentTitle(documentId: string, title: string, expectedFileHash: string): Promise<void>;
   /** Records reader-verified anchor match/mismatch outcomes for a document's current `fileHash` (#181). */
   reportAnchorVerification(report: DocumentAnchorVerificationReport): void;
@@ -614,6 +617,24 @@ export function selectRecentDocuments(documents: readonly StudyDocument[]): Stud
   return documents
     .filter((document) => !document.hiddenFromRecentAt)
     .sort((a, b) => {
+      const aTime = a.lastOpenedAt ?? a.createdAt;
+      const bTime = b.lastOpenedAt ?? b.createdAt;
+      if (aTime !== bTime) return bTime.localeCompare(aTime);
+      return b.id.localeCompare(a.id);
+    });
+}
+
+/**
+ * Managed-library documents (e.g. LAN-synced books stored under `<app-data>/library/`)
+ * that were hidden from Recent, newest-hidden first (#225).
+ */
+export function selectHiddenManagedDocuments(documents: readonly StudyDocument[]): StudyDocument[] {
+  return documents
+    .filter((document) => Boolean(document.hiddenFromRecentAt) && Boolean(document.isManagedCopy))
+    .sort((a, b) => {
+      const aHidden = a.hiddenFromRecentAt ?? '';
+      const bHidden = b.hiddenFromRecentAt ?? '';
+      if (aHidden !== bHidden) return bHidden.localeCompare(aHidden);
       const aTime = a.lastOpenedAt ?? a.createdAt;
       const bTime = b.lastOpenedAt ?? b.createdAt;
       if (aTime !== bTime) return bTime.localeCompare(aTime);
@@ -2201,6 +2222,105 @@ export function createStudySyncStore(backend: StudyBackend) {
         } finally {
           await op.finish();
         }
+      },
+
+      async restoreRecentDocument(documentId) {
+        if (!get().documents.some((doc) => doc.id === documentId)) return;
+        const op = beginRecentOp(documentId);
+        try {
+          await guarded(async () => {
+            const updated = await backend.restoreDocumentToRecent(documentId);
+            if (!op.isUncontested()) {
+              op.markOverlapIfNeeded();
+              return;
+            }
+            set((state) => ({
+              documents: state.documents.map((doc) =>
+                doc.id === documentId
+                  ? { ...doc, hiddenFromRecentAt: updated.hiddenFromRecentAt ?? null }
+                  : doc,
+              ),
+            }));
+          });
+        } finally {
+          await op.finish();
+        }
+      },
+
+      async deleteManagedDocumentCopy(documentId) {
+        const existing = get().documents.find((doc) => doc.id === documentId);
+        if (!existing) return null;
+        const release = acquireLock(documentId);
+        let result: DeleteManagedCopyResult | null = null;
+        try {
+          if (
+            get().openDocumentIds.includes(documentId) ||
+            (mountedViewerCounts.get(documentId) ?? 0) > 0
+          ) {
+            await get().closeDocumentAndFlush(documentId);
+          }
+          await guarded(async () => {
+            const deleted = await backend.deleteManagedDocumentCopy(documentId);
+            result = deleted;
+            if (deleted.documentDeleted) {
+              set((state) => {
+                const nextOpen = state.openDocumentIds.filter((id) => id !== documentId);
+                const nextActive =
+                  state.activeDocumentId === documentId
+                    ? (nextOpen.at(-1) ?? null)
+                    : state.activeDocumentId;
+                const nextStatuses = { ...state.documentSourceStatuses };
+                delete nextStatuses[documentId];
+                const nextPdfLayouts = { ...state.pdfLayouts };
+                delete nextPdfLayouts[documentId];
+                const nextVerifications = { ...state.anchorVerificationByDocumentId };
+                delete nextVerifications[documentId];
+                const nextNonces = { ...state.relinkedNonceByDocumentId };
+                delete nextNonces[documentId];
+                return {
+                  documents: state.documents.filter((doc) => doc.id !== documentId),
+                  openDocumentIds: nextOpen,
+                  closedDocumentIds: withoutClosed(state.closedDocumentIds, documentId),
+                  activeDocumentId: nextActive,
+                  bookmarks: state.bookmarks.filter((bm) => bm.documentId !== documentId),
+                  documentSourceStatuses: nextStatuses,
+                  pdfLayouts: nextPdfLayouts,
+                  anchorVerificationByDocumentId: nextVerifications,
+                  relinkedNonceByDocumentId: nextNonces,
+                  selection: state.selection?.documentId === documentId ? null : state.selection,
+                  jumpRequest:
+                    state.jumpRequest?.documentId === documentId ? null : state.jumpRequest,
+                };
+              });
+              persistSession();
+            } else {
+              const kept = deleted.document ?? null;
+              set((state) => ({
+                documents: kept
+                  ? state.documents.map((doc) => (doc.id === documentId ? kept : doc))
+                  : state.documents,
+                closedDocumentIds: withoutClosed(state.closedDocumentIds, documentId),
+                ...(deleted.fileDeleted
+                  ? {
+                      documentSourceStatuses: {
+                        ...state.documentSourceStatuses,
+                        [documentId]: {
+                          documentId,
+                          state: 'missing' as const,
+                          currentFileHash: null,
+                          fileSizeBytes: null,
+                        },
+                      },
+                    }
+                  : {}),
+              }));
+              persistSession();
+            }
+          });
+        } finally {
+          release();
+        }
+        return result;
       },
 
       async reportDocumentTitle(documentId, title, expectedFileHash) {

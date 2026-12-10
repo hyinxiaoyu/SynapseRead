@@ -1441,6 +1441,82 @@ fn hide_document_from_recent_persists_across_relaunch_and_reopening_clears_it() 
 }
 
 #[test]
+fn restore_document_to_recent_and_delete_managed_copy_over_ipc_225() {
+    let h = Harness::new();
+
+    // External document reports isManagedCopy: false and refuses managed copy deletion.
+    let ext = h.register("external-book.txt", "external user file");
+    assert_eq!(ext["isManagedCopy"], false);
+    let err = h
+        .call(
+            "delete_managed_document_copy",
+            json!({ "documentId": ext["id"] }),
+        )
+        .unwrap_err();
+    assert_eq!(err["code"], "invalid_graph");
+
+    // Seed a managed-library book directly via core import_document.
+    let (managed_id, managed_path) = {
+        let state = h.app.state::<AppState>();
+        let mut db = state.database().unwrap();
+        let lib = db.managed_library().unwrap().clone();
+        let payload = b"managed book bytes";
+        let tmp = h.dir.path().join("seed-src.txt");
+        std::fs::write(&tmp, payload).unwrap();
+        let hash = synapse_core::fs_reader::hash_file(&tmp).unwrap();
+        let dest = lib
+            .target_path(synapse_core::domain::DocumentFormat::Txt, &hash, "txt")
+            .unwrap();
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, payload).unwrap();
+        let res = db
+            .import_document(
+                &dest,
+                &hash,
+                "Synced Novel",
+                synapse_core::domain::DocumentFormat::Txt,
+            )
+            .unwrap();
+        (res.document().id.clone(), dest)
+    };
+
+    let listed = h.ok("list_documents", json!({}));
+    let managed = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == managed_id)
+        .unwrap();
+    assert_eq!(managed["isManagedCopy"], true);
+
+    // Hide and restore via restore_document_to_recent (without changing lastOpenedAt).
+    let hidden = h.ok(
+        "hide_document_from_recent",
+        json!({ "documentId": managed_id }),
+    );
+    assert!(hidden["hiddenFromRecentAt"].is_string());
+    let restored = h.ok(
+        "restore_document_to_recent",
+        json!({ "documentId": managed_id }),
+    );
+    assert_eq!(restored["hiddenFromRecentAt"], Value::Null);
+    assert_eq!(restored["lastOpenedAt"], Value::Null);
+    assert_eq!(restored["isManagedCopy"], true);
+
+    // Deleting an unannotated managed copy removes both the DB row and managed file.
+    let deleted = h.ok(
+        "delete_managed_document_copy",
+        json!({ "documentId": managed_id }),
+    );
+    assert_eq!(deleted["documentId"], managed_id);
+    assert_eq!(deleted["documentDeleted"], true);
+    assert_eq!(deleted["fileDeleted"], true);
+    assert_eq!(deleted["preservedAnnotations"], 0);
+    assert_eq!(deleted["document"], Value::Null);
+    assert!(!managed_path.exists());
+}
+
+#[test]
 fn set_document_display_title_sanitizes_persists_and_clears_over_ipc() {
     let h = Harness::new();
     let doc = h.register("pg1342.txt", "pride and prejudice");
@@ -3090,6 +3166,7 @@ fn lan_per_book_commit_grants_book1_before_book2_and_keeps_part_out_of_scope() {
             file_result: Some(import1),
             position_replaced: false,
             inserted_bookmarks: Vec::new(),
+            restored_to_recent: false,
         },
     );
 
@@ -4657,4 +4734,273 @@ fn os_open_batches_preserve_arrival_sequences_when_older_hash_finishes_last() {
     );
     assert!(h.asset_allowed(&older));
     assert!(h.asset_allowed(&newer));
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_grant_all_skips_pending_recovery_symlink_and_recovers_original_book_225() {
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+    use synapse_core::domain::{DocumentFormat, ImportDocumentResult};
+    use synapse_core::fs_reader::hash_file;
+
+    const ENV_PHASE: &str = "SYNAPSE_TEST_TAURI_RECOVERY_PHASE";
+    const ENV_DATA_DIR: &str = "SYNAPSE_TEST_TAURI_RECOVERY_DATA_DIR";
+    const ENV_DOC_ID: &str = "SYNAPSE_TEST_TAURI_RECOVERY_DOC_ID";
+    const ENV_MANAGED_PATH: &str = "SYNAPSE_TEST_TAURI_RECOVERY_MANAGED_PATH";
+    const ENV_EXTERNAL_PATH: &str = "SYNAPSE_TEST_TAURI_RECOVERY_EXTERNAL_PATH";
+    const ENV_SIBLING_PATH: &str = "SYNAPSE_TEST_TAURI_RECOVERY_SIBLING_PATH";
+
+    let original_bytes = b"Original synced book content restored after symlink conflict\n";
+
+    // Child subprocess entrypoint: runs an independent Tauri MockRuntime startup
+    // (`AppState::open` -> `Database::open` sole-connection reconcile -> `grant_all`)
+    // and verifies DB paths, asset protocol scope, and IPC read behavior.
+    if let Ok(phase) = std::env::var(ENV_PHASE) {
+        let data_dir = PathBuf::from(std::env::var(ENV_DATA_DIR).unwrap());
+        let managed_doc_id = std::env::var(ENV_DOC_ID).unwrap();
+        let managed_path = PathBuf::from(std::env::var(ENV_MANAGED_PATH).unwrap());
+        let external_secret = PathBuf::from(std::env::var(ENV_EXTERNAL_PATH).unwrap());
+        let canonical_external = std::fs::canonicalize(&external_secret).unwrap();
+        let sibling_path = PathBuf::from(std::env::var(ENV_SIBLING_PATH).unwrap());
+
+        let state = AppState::open(&data_dir.join("test.sqlite3")).unwrap();
+        assert!(
+            state.database().unwrap().is_sole_connection(),
+            "phase {phase} must acquire sole-connection lock"
+        );
+        let app = crate::with_commands(mock_builder())
+            .manage(state)
+            .manage(CloseFlushCoordinator::default())
+            .manage(PendingOpenFiles::default())
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        let window = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+
+        let state_ref = app.state::<AppState>();
+        grant_all(app.handle(), &state_ref).unwrap();
+
+        let invoke = |cmd: &str, args: Value| -> Result<Value, Value> {
+            get_ipc_response(
+                &window,
+                InvokeRequest {
+                    cmd: cmd.into(),
+                    callback: CallbackFn(0),
+                    error: CallbackFn(1),
+                    url: LOCAL_ORIGIN.parse().unwrap(),
+                    body: InvokeBody::Json(args),
+                    headers: Default::default(),
+                    invoke_key: INVOKE_KEY.to_string(),
+                },
+            )
+            .map(|body| body.deserialize::<Value>().unwrap())
+        };
+
+        let listed = invoke("list_documents", json!({})).unwrap();
+        let managed_row = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["id"].as_str() == Some(managed_doc_id.as_str()))
+            .expect("managed document row must exist");
+        let scope = app.asset_protocol_scope();
+
+        match phase.as_str() {
+            "launch1" => {
+                // 1a. DB row keeps original managed path (never rewritten to external target).
+                assert_eq!(
+                    managed_row["filePath"].as_str().unwrap(),
+                    managed_path.to_string_lossy(),
+                    "first launch must NOT rewrite pending-recovery managed path to symlink target"
+                );
+                // 1b. Neither external file nor conflicting managed slot is granted in asset scope.
+                assert!(
+                    !scope.is_allowed(&external_secret),
+                    "unregistered external symlink target must NOT be granted in asset scope"
+                );
+                assert!(
+                    !scope.is_allowed(&canonical_external),
+                    "canonical external symlink target must NOT be granted in asset scope"
+                );
+                assert!(
+                    !scope.is_allowed(&managed_path),
+                    "pending-recovery managed path must NOT be granted while conflict exists"
+                );
+                assert!(
+                    scope.is_allowed(&sibling_path),
+                    "unrelated healthy documents must still be granted normally"
+                );
+                // 1c. IPC readers and verification refuse to follow the conflicting symlink.
+                let verify = invoke(
+                    "verify_document_source",
+                    json!({ "documentId": managed_doc_id }),
+                )
+                .unwrap();
+                assert_eq!(verify["state"], "missing");
+                assert!(
+                    invoke(
+                        "read_text_stream",
+                        json!({
+                            "documentId": managed_doc_id,
+                            "encoding": null,
+                            "streamId": null,
+                            "onChunk": "__CHANNEL__:1"
+                        }),
+                    )
+                    .is_err(),
+                    "read_text_stream must not read conflicting external symlink target"
+                );
+            }
+            "launch2" => {
+                // 2a. DB row still points at managed_path and is marked as managed copy.
+                assert_eq!(
+                    managed_row["filePath"].as_str().unwrap(),
+                    managed_path.to_string_lossy()
+                );
+                assert_eq!(managed_row["isManagedCopy"], true);
+                // 2b. Restored managed file is granted; external file stays denied.
+                assert!(scope.is_allowed(&managed_path));
+                assert!(!scope.is_allowed(&external_secret));
+                assert!(!scope.is_allowed(&canonical_external));
+                // 2c. Original book verifies healthy and opens/streams cleanly over IPC.
+                let verify = invoke(
+                    "verify_document_source",
+                    json!({ "documentId": managed_doc_id }),
+                )
+                .unwrap();
+                assert_eq!(verify["state"], "ok");
+                let chunks = invoke(
+                    "read_text_stream",
+                    json!({
+                        "documentId": managed_doc_id,
+                        "encoding": null,
+                        "streamId": null,
+                        "onChunk": "__CHANNEL__:2"
+                    }),
+                )
+                .unwrap();
+                assert!(chunks.as_u64().unwrap() >= 1);
+                assert_eq!(std::fs::read(&managed_path).unwrap(), original_bytes);
+            }
+            other => panic!("unexpected phase: {other}"),
+        }
+        return;
+    }
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let external_dir = tempfile::tempdir().unwrap();
+    let external_secret = external_dir.path().join("unregistered-secret.txt");
+    std::fs::write(
+        &external_secret,
+        b"EXTERNAL SECRET CONTENT - MUST NEVER BE GRANTED\n",
+    )
+    .unwrap();
+
+    // Seed a managed-library book and a normal sibling book, then simulate an
+    // uncommitted staged deletion (file moved to `sync-staging/` with its
+    // `.intent.json` manifest, SQLite transaction never committed).
+    let (managed_doc_id, managed_path, sibling_path, staging_dir) = {
+        let mut db =
+            synapse_core::db::Database::open(&data_dir.path().join("test.sqlite3")).unwrap();
+        let sibling_path = data_dir.path().join("normal-sibling.txt");
+        std::fs::write(&sibling_path, b"normal sibling document").unwrap();
+        let _sibling = db.register_document(&sibling_path).unwrap();
+
+        let seed_tmp = data_dir.path().join("seed-managed.txt");
+        std::fs::write(&seed_tmp, original_bytes).unwrap();
+        let file_hash = hash_file(&seed_tmp).unwrap();
+        std::fs::remove_file(&seed_tmp).unwrap();
+
+        let lib = db.managed_library().unwrap().clone();
+        let managed_path = lib
+            .target_path(DocumentFormat::Txt, &file_hash, "txt")
+            .unwrap();
+        std::fs::create_dir_all(managed_path.parent().unwrap()).unwrap();
+        std::fs::write(&managed_path, original_bytes).unwrap();
+        let ImportDocumentResult::Created(doc) = db
+            .import_document(
+                &managed_path,
+                &file_hash,
+                "Synced Novel",
+                DocumentFormat::Txt,
+            )
+            .unwrap()
+        else {
+            panic!("expected Created");
+        };
+
+        // Stage deletion without committing SQLite and leak the guard to match
+        // an abrupt process crash before `tx.commit()`.
+        let lease = lib.try_acquire_publish_exclusive_lock().unwrap().unwrap();
+        let staged = lib
+            .stage_managed_file_for_deletion(&managed_path, &lease)
+            .unwrap()
+            .expect("staged deletion");
+        std::mem::forget(staged);
+        drop(lease);
+
+        let staging_dir = lib.staging_dir();
+        (doc.id, managed_path, sibling_path, staging_dir)
+    };
+
+    assert!(!managed_path.exists());
+    // Occupy the managed-library path with a symlink to an unregistered external file.
+    symlink(&external_secret, &managed_path).unwrap();
+
+    let run_launch = |phase: &str| {
+        let exe = std::env::current_exe().unwrap();
+        let output = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg("ipc_tests::startup_grant_all_skips_pending_recovery_symlink_and_recovers_original_book_225")
+            .env(ENV_PHASE, phase)
+            .env(ENV_DATA_DIR, data_dir.path())
+            .env(ENV_DOC_ID, &managed_doc_id)
+            .env(ENV_MANAGED_PATH, &managed_path)
+            .env(ENV_EXTERNAL_PATH, &external_secret)
+            .env(ENV_SIBLING_PATH, &sibling_path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "phase {phase} failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+
+    // Launch #1: symlink occupies managed path -> DB untouched, external file NOT granted,
+    // symlink and staged recovery files remain intact.
+    run_launch("launch1");
+    assert!(
+        std::fs::symlink_metadata(&managed_path)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        std::fs::read_dir(&staging_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .count(),
+        2,
+        "staged book and intent manifest must remain preserved during conflict"
+    );
+
+    // Clear conflict (remove symlink) -> Launch #2 restores original book, empties staging,
+    // grants managed path, keeps external file denied, and opens original book cleanly.
+    std::fs::remove_file(&managed_path).unwrap();
+    run_launch("launch2");
+
+    let restored_meta = std::fs::symlink_metadata(&managed_path).unwrap();
+    assert!(!restored_meta.file_type().is_symlink() && restored_meta.is_file());
+    assert_eq!(std::fs::read(&managed_path).unwrap(), original_bytes);
+    assert_eq!(
+        std::fs::read_dir(&staging_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .count(),
+        0
+    );
 }

@@ -301,6 +301,10 @@ pub struct LanBookImportResult {
     pub position: LanComponentOutcome,
     pub bookmarks: LanComponentOutcome,
     pub bookmark_counts: BookmarkExecutionSummary,
+    #[serde(default)]
+    pub restored_to_recent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_to_recent: Option<LanComponentOutcome>,
 }
 
 impl From<BookImportResult> for LanBookImportResult {
@@ -313,6 +317,8 @@ impl From<BookImportResult> for LanBookImportResult {
             position: value.position.into(),
             bookmarks: value.bookmarks.into(),
             bookmark_counts: value.bookmark_counts,
+            restored_to_recent: value.restored_to_recent,
+            restore_to_recent: value.restore_to_recent.map(Into::into),
         }
     }
 }

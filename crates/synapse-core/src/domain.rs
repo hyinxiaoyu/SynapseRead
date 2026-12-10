@@ -252,6 +252,27 @@ pub struct Document {
     /// PDF `Info.Title`), keeping the filename stem in `title` untouched.
     #[serde(default)]
     pub display_title: Option<String>,
+    /// Derived at read time: `true` when `file_path` lives inside SynapseRead's
+    /// managed library (`<app-data>/library/`), such as a LAN-synced copy (#225).
+    #[serde(default)]
+    pub is_managed_copy: bool,
+}
+
+/// Outcome of deleting a managed-library copy to reclaim disk space (#225).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteManagedCopyResult {
+    pub document_id: String,
+    /// `true` when the `documents` row was removed (zero live annotations).
+    /// `false` when live annotations exist and the row was kept to preserve highlights/cards.
+    pub document_deleted: bool,
+    /// `true` when the managed file on disk was removed.
+    pub file_deleted: bool,
+    /// Number of live annotations preserved on the kept document row (`0` when `document_deleted`).
+    pub preserved_annotations: u64,
+    /// Updated document record when `document_deleted` is `false`.
+    #[serde(default)]
+    pub document: Option<Document>,
 }
 
 /// Saved reading position and progress for a document, used as the expected

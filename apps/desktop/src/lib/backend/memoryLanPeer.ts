@@ -693,6 +693,7 @@ function createMemoryLanAdapterInner(
           needsFileDownload: needsFileDownload(state),
           localDocumentId: localDoc?.id ?? null,
           localTitle: localDoc?.title ?? null,
+          localHiddenFromRecent: Boolean(localDoc?.hiddenFromRecentAt),
         });
       }
       return results;
@@ -824,6 +825,7 @@ function createMemoryLanAdapterInner(
             needsFileDownload: needsDownload,
             localDocumentId: localDoc?.id ?? null,
             localTitle: localDoc?.title ?? null,
+            localHiddenFromRecent: Boolean(localDoc?.hiddenFromRecentAt),
             position: {
               remoteAvailable: remotePos !== null,
               remoteProgress: remotePos?.progress ?? null,
@@ -865,6 +867,9 @@ function createMemoryLanAdapterInner(
           .map((b) => ({
             bookId: b.summary.bookId,
             importFile: b.summary.needsFileDownload,
+            ...(b.summary.localHiddenFromRecent && !b.summary.needsFileDownload
+              ? { restoreToRecent: true }
+              : {}),
             importPosition: b.summary.position.defaultAdopt,
             importBookmarks: b.summary.bookmarks.defaultImport,
             overridePositionConflict: false,
@@ -964,6 +969,8 @@ function createMemoryLanAdapterInner(
           let targetDoc: StudyDocument | null = planned.summary.localDocumentId
             ? (host.documents.get(planned.summary.localDocumentId) ?? null)
             : null;
+          let restoredToRecent = false;
+          let targetDocWasHidden = Boolean(targetDoc?.hiddenFromRecentAt);
           const fileRequiredButSkipped = planned.summary.needsFileDownload && !decision.importFile;
 
           if (decision.importFile && planned.summary.needsFileDownload) {
@@ -1167,12 +1174,19 @@ function createMemoryLanAdapterInner(
                 host.files[destPath] = planned.peer.bytes;
 
                 if (targetDoc) {
+                  const wasHidden = Boolean(targetDoc.hiddenFromRecentAt);
                   const repaired: StudyDocument = {
                     ...targetDoc,
                     filePath: destPath,
+                    hiddenFromRecentAt: null,
+                    isManagedCopy: destPath.startsWith('/library/'),
                   };
                   host.documents.set(repaired.id, repaired);
                   targetDoc = repaired;
+                  if (wasHidden) {
+                    restoredToRecent = true;
+                    targetDocWasHidden = false;
+                  }
                 } else {
                   const created: StudyDocument = {
                     id: crypto.randomUUID(),
@@ -1187,6 +1201,7 @@ function createMemoryLanAdapterInner(
                     lastOpenedAt: null,
                     hiddenFromRecentAt: null,
                     displayTitle: null,
+                    isManagedCopy: true,
                   };
                   host.documents.set(created.id, created);
                   targetDoc = created;
@@ -1202,6 +1217,58 @@ function createMemoryLanAdapterInner(
             }
           }
 
+          type MetadataTargetAbort =
+            | { kind: 'documentDeleted'; reason: string }
+            | { kind: 'relinked'; reason: string }
+            | { kind: 'missingFile'; reason: string };
+          const targetAbortRef: { current: MetadataTargetAbort | null } = { current: null };
+          let finalDocumentId: string | null = targetDoc?.id ?? null;
+
+          const verifyMetadataTarget = ():
+            { ok: true; doc: StudyDocument } | { ok: false; abort: MetadataTargetAbort } => {
+            if (targetAbortRef.current) return { ok: false, abort: targetAbortRef.current };
+            const liveDoc = targetDoc ? (host.documents.get(targetDoc.id) ?? null) : null;
+            if (!liveDoc) {
+              planned.summary.state = 'new';
+              planned.summary.localDocumentId = null;
+              planned.summary.needsFileDownload = true;
+              planned.summary.localHiddenFromRecent = false;
+              finalDocumentId = null;
+              const abort: MetadataTargetAbort = {
+                kind: 'documentDeleted',
+                reason: 'local book was removed; return to the catalog to re-import it',
+              };
+              targetAbortRef.current = abort;
+              return { ok: false, abort };
+            }
+            if (
+              liveDoc.fileHash !== planned.peer.bookId ||
+              (targetDoc && liveDoc.filePath !== targetDoc.filePath)
+            ) {
+              planned.summary.state = 'localFileChanged';
+              planned.summary.eligible = false;
+              const abort: MetadataTargetAbort = {
+                kind: 'relinked',
+                reason:
+                  'local document was relinked to a different file; return to the catalog to refresh',
+              };
+              targetAbortRef.current = abort;
+              return { ok: false, abort };
+            }
+            if (!(liveDoc.filePath in host.files)) {
+              planned.summary.state = 'missingFile';
+              planned.summary.needsFileDownload = true;
+              const abort: MetadataTargetAbort = {
+                kind: 'missingFile',
+                reason: 'local file is missing on disk; return to the catalog to restore the file',
+              };
+              targetAbortRef.current = abort;
+              return { ok: false, abort };
+            }
+            targetDoc = liveDoc;
+            return { ok: true, doc: liveDoc };
+          };
+
           let positionOutcome: LanComponentOutcome = { status: 'skipped' };
           if (
             !fileRequiredButSkipped &&
@@ -1210,37 +1277,58 @@ function createMemoryLanAdapterInner(
             planned.plannedPosition &&
             fileOutcome.status !== 'failed'
           ) {
-            const currentCursor: InternalCursorSnapshot = {
-              anchor: targetDoc.lastCursorAnchor,
-              progress: targetDoc.lastProgress ?? null,
-            };
-            const casExpected =
-              decision.overridePositionConflict && planned.conflictCursor !== null
-                ? planned.conflictCursor
-                : planned.expectedCursor;
-
-            if (!cursorsEqual(currentCursor, casExpected)) {
-              planned.conflictCursor = currentCursor;
-              positionOutcome = {
-                status: 'conflict',
-                code: 'lan_position_conflict',
-                hasCurrentPosition: currentCursor.anchor !== null,
-                currentProgress: currentCursor.progress,
-              };
+            const check = verifyMetadataTarget();
+            if (!check.ok) {
+              positionOutcome =
+                check.abort.kind === 'relinked'
+                  ? {
+                      status: 'failed',
+                      error: {
+                        code: 'lan_local_file_changed',
+                        message:
+                          'local document was relinked to a different file before position update',
+                      },
+                    }
+                  : { status: 'blocked', reason: check.abort.reason };
             } else {
-              const updated: StudyDocument = {
-                ...targetDoc,
-                lastCursorAnchor: planned.plannedPosition.anchor,
-                lastProgress: planned.plannedPosition.progress,
+              const verifiedDoc = check.doc;
+              const currentCursor: InternalCursorSnapshot = {
+                anchor: verifiedDoc.lastCursorAnchor,
+                progress: verifiedDoc.lastProgress ?? null,
               };
-              host.documents.set(updated.id, updated);
-              targetDoc = updated;
-              planned.expectedCursor = {
-                anchor: updated.lastCursorAnchor,
-                progress: updated.lastProgress ?? null,
-              };
-              planned.conflictCursor = null;
-              positionOutcome = { status: 'applied' };
+              const casExpected =
+                decision.overridePositionConflict && planned.conflictCursor !== null
+                  ? planned.conflictCursor
+                  : planned.expectedCursor;
+
+              if (!cursorsEqual(currentCursor, casExpected)) {
+                planned.conflictCursor = currentCursor;
+                positionOutcome = {
+                  status: 'conflict',
+                  code: 'lan_position_conflict',
+                  hasCurrentPosition: currentCursor.anchor !== null,
+                  currentProgress: currentCursor.progress,
+                };
+              } else {
+                const updated: StudyDocument = {
+                  ...verifiedDoc,
+                  lastCursorAnchor: planned.plannedPosition.anchor,
+                  lastProgress: planned.plannedPosition.progress,
+                  hiddenFromRecentAt: null,
+                };
+                host.documents.set(updated.id, updated);
+                targetDoc = updated;
+                if (targetDocWasHidden) {
+                  restoredToRecent = true;
+                  targetDocWasHidden = false;
+                }
+                planned.expectedCursor = {
+                  anchor: updated.lastCursorAnchor,
+                  progress: updated.lastProgress ?? null,
+                };
+                planned.conflictCursor = null;
+                positionOutcome = { status: 'applied' };
+              }
             }
           }
 
@@ -1255,46 +1343,126 @@ function createMemoryLanAdapterInner(
             targetDoc &&
             fileOutcome.status !== 'failed'
           ) {
-            const allowedIndices = decision.selectedBookmarkIndices
-              ? new Set(decision.selectedBookmarkIndices)
-              : null;
-            const existingKeys = new Set<string>();
-            for (const bm of host.bookmarks.values()) {
-              if (bm.documentId === targetDoc.id && bm.sourceFileHash === targetDoc.fileHash) {
-                existingKeys.add(bookmarkLocationKey(bm.anchor));
+            const priorAbort = targetAbortRef.current;
+            if (priorAbort !== null) {
+              bookmarksOutcome = { status: 'blocked', reason: priorAbort.reason };
+            } else {
+              const check = verifyMetadataTarget();
+              if (!check.ok) {
+                bookmarksOutcome =
+                  check.abort.kind === 'relinked'
+                    ? {
+                        status: 'failed',
+                        error: {
+                          code: 'lan_local_file_changed',
+                          message:
+                            'local document was relinked to a different file before bookmark import',
+                        },
+                      }
+                    : { status: 'blocked', reason: check.abort.reason };
+              } else {
+                const verifiedDoc = check.doc;
+                const allowedIndices = decision.selectedBookmarkIndices
+                  ? new Set(decision.selectedBookmarkIndices)
+                  : null;
+                const existingKeys = new Set<string>();
+                for (const bm of host.bookmarks.values()) {
+                  if (
+                    bm.documentId === verifiedDoc.id &&
+                    bm.sourceFileHash === verifiedDoc.fileHash
+                  ) {
+                    existingKeys.add(bookmarkLocationKey(bm.anchor));
+                  }
+                }
+                for (const [bIdx, entry] of planned.importableBookmarks.entries()) {
+                  if (allowedIndices !== null && !allowedIndices.has(bIdx)) continue;
+                  if (!entry.anchor) continue;
+                  const key = bookmarkLocationKey(entry.anchor);
+                  if (existingKeys.has(key)) {
+                    existing += 1;
+                    continue;
+                  }
+                  existingKeys.add(key);
+                  const created: Bookmark = {
+                    id: crypto.randomUUID(),
+                    documentId: verifiedDoc.id,
+                    anchor: entry.anchor,
+                    label: entry.label ?? defaultBookmarkLabel(entry.anchor),
+                    sourceFileHash: verifiedDoc.fileHash,
+                    createdAt: entry.createdAt ?? host.monotonicNow(),
+                  };
+                  host.bookmarks.set(created.id, created);
+                  inserted += 1;
+                }
+                if ((inserted > 0 || existing > 0) && targetDocWasHidden) {
+                  const unhidden: StudyDocument = {
+                    ...verifiedDoc,
+                    hiddenFromRecentAt: null,
+                  };
+                  host.documents.set(unhidden.id, unhidden);
+                  targetDoc = unhidden;
+                  restoredToRecent = true;
+                  targetDocWasHidden = false;
+                }
+                bookmarksOutcome = inserted > 0 ? { status: 'applied' } : { status: 'skipped' };
               }
             }
-            for (const [bIdx, entry] of planned.importableBookmarks.entries()) {
-              if (allowedIndices !== null && !allowedIndices.has(bIdx)) continue;
-              if (!entry.anchor) continue;
-              const key = bookmarkLocationKey(entry.anchor);
-              if (existingKeys.has(key)) {
-                existing += 1;
-                continue;
-              }
-              existingKeys.add(key);
-              const created: Bookmark = {
-                id: crypto.randomUUID(),
-                documentId: targetDoc.id,
-                anchor: entry.anchor,
-                label: entry.label ?? defaultBookmarkLabel(entry.anchor),
-                sourceFileHash: targetDoc.fileHash,
-                createdAt: entry.createdAt ?? host.monotonicNow(),
+          }
+
+          let restoreToRecentOutcome: LanComponentOutcome | undefined;
+
+          if (decision.restoreToRecent) {
+            const priorAbort = targetAbortRef.current;
+            if (fileRequiredButSkipped) {
+              restoreToRecentOutcome = {
+                status: 'blocked',
+                reason: 'file import was not selected',
               };
-              host.bookmarks.set(created.id, created);
-              inserted += 1;
+            } else if (fileOutcome.status === 'failed') {
+              restoreToRecentOutcome = { status: 'blocked', reason: 'file transfer failed' };
+            } else if (priorAbort !== null) {
+              restoreToRecentOutcome = { status: 'blocked', reason: priorAbort.reason };
+            } else if (restoredToRecent) {
+              restoreToRecentOutcome = { status: 'applied' };
+            } else {
+              const check = verifyMetadataTarget();
+              if (!check.ok) {
+                restoreToRecentOutcome = { status: 'blocked', reason: check.abort.reason };
+              } else if (check.doc.hiddenFromRecentAt) {
+                const unhidden: StudyDocument = {
+                  ...check.doc,
+                  hiddenFromRecentAt: null,
+                };
+                host.documents.set(unhidden.id, unhidden);
+                targetDoc = unhidden;
+                restoredToRecent = true;
+                targetDocWasHidden = false;
+                restoreToRecentOutcome = { status: 'applied' };
+              } else {
+                restoreToRecentOutcome = {
+                  status: 'skipped',
+                  reason: 'already visible in Recent',
+                };
+              }
             }
-            bookmarksOutcome = inserted > 0 ? { status: 'applied' } : { status: 'skipped' };
+          }
+
+          if (restoredToRecent) {
+            planned.summary.localHiddenFromRecent = false;
           }
 
           const result: LanBookImportResult = {
             bookId: planned.peer.bookId,
-            documentId: targetDoc?.id ?? null,
+            documentId: finalDocumentId,
             state: planned.summary.state,
             file: fileOutcome,
             position: positionOutcome,
             bookmarks: bookmarksOutcome,
             bookmarkCounts: { inserted, existing, skipped },
+            ...(restoredToRecent ? { restoredToRecent: true } : {}),
+            ...(restoreToRecentOutcome !== undefined
+              ? { restoreToRecent: restoreToRecentOutcome }
+              : {}),
           };
           results.push(result);
           onProgress({

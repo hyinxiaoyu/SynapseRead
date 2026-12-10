@@ -26,6 +26,7 @@ function getFocusableElements(container: HTMLElement): HTMLElement[] {
 }
 
 const SIZE_CLASSES = {
+  sm: 'max-w-md',
   md: 'max-w-xl',
   lg: 'max-w-3xl',
 } as const;
@@ -39,6 +40,8 @@ export interface LanSyncDialogProps {
   dismissible?: boolean;
   dismissBlockedHint?: string;
   initialFocusRef?: RefObject<HTMLElement | null>;
+  /** Fallback element to focus on close when the original trigger is no longer in the DOM. */
+  restoreFocusFallback?: () => HTMLElement | null;
   testId: string;
   size?: keyof typeof SIZE_CLASSES;
   headerExtra?: ReactNode;
@@ -63,6 +66,7 @@ function LanSyncDialogContent({
   dismissible = true,
   dismissBlockedHint,
   initialFocusRef,
+  restoreFocusFallback,
   testId,
   size = 'md',
   headerExtra,
@@ -75,11 +79,13 @@ function LanSyncDialogContent({
   const onCloseRef = useRef(onClose);
   const dismissibleRef = useRef(dismissible);
   const initialFocusRefRef = useRef(initialFocusRef);
+  const restoreFocusFallbackRef = useRef(restoreFocusFallback);
 
   useLayoutEffect(() => {
     onCloseRef.current = onClose;
     dismissibleRef.current = dismissible;
     initialFocusRefRef.current = initialFocusRef;
+    restoreFocusFallbackRef.current = restoreFocusFallback;
   });
 
   useLayoutEffect(() => {
@@ -148,9 +154,25 @@ function LanSyncDialogContent({
     commandStatesChanged();
     return () => {
       window.removeEventListener('keydown', onKeyDown, true);
-      if (previousFocused && previousFocused.isConnected) {
+      const restoreFallback = () => {
+        const fallback = restoreFocusFallbackRef.current?.() ?? null;
+        if (fallback && fallback.isConnected) {
+          fallback.focus({ preventScroll: true });
+        }
+      };
+      if (previousFocused && previousFocused.isConnected && previousFocused !== document.body) {
         previousFocused.focus({ preventScroll: true });
+      } else {
+        restoreFallback();
       }
+      // React runs sibling deletion cleanups before traversing surviving subtrees, so a trigger
+      // row deleted in the same commit can detach after this cleanup runs and drop focus to body.
+      queueMicrotask(() => {
+        const active = document.activeElement;
+        if (active === null || active === document.body || !active.isConnected) {
+          restoreFallback();
+        }
+      });
       commandStatesChanged();
     };
   }, []);

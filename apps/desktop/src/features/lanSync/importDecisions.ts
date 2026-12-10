@@ -10,6 +10,7 @@ import type {
 export interface EditableBookDecision {
   bookId: string;
   importFile: boolean;
+  restoreToRecent: boolean;
   importPosition: boolean;
   importBookmarks: boolean;
   selectedBookmarkIndices: number[];
@@ -31,6 +32,7 @@ export function createInitialDecisions(
       byId[book.bookId] = {
         bookId: book.bookId,
         importFile: false,
+        restoreToRecent: false,
         importPosition: false,
         importBookmarks: false,
         selectedBookmarkIndices: [],
@@ -44,6 +46,7 @@ export function createInitialDecisions(
       byId[book.bookId] = {
         bookId: book.bookId,
         importFile: false,
+        restoreToRecent: false,
         importPosition: false,
         importBookmarks: false,
         selectedBookmarkIndices: newIndices,
@@ -53,6 +56,10 @@ export function createInitialDecisions(
 
     const defaultDecision = plan.defaultDecisions.find((item) => item.bookId === book.bookId);
     const importFile = book.needsFileDownload ? (defaultDecision?.importFile ?? true) : false;
+    const restoreToRecent =
+      !book.needsFileDownload &&
+      Boolean(book.localHiddenFromRecent) &&
+      (defaultDecision?.restoreToRecent ?? true);
     const fileActive = !book.needsFileDownload || importFile;
     const importPosition =
       fileActive &&
@@ -66,6 +73,7 @@ export function createInitialDecisions(
     byId[book.bookId] = {
       bookId: book.bookId,
       importFile,
+      restoreToRecent,
       importPosition,
       importBookmarks,
       selectedBookmarkIndices: newIndices,
@@ -99,6 +107,15 @@ export function toggleBookFile(
     importBookmarks: book.bookmarks.defaultImport && nextIndices.length > 0,
     selectedBookmarkIndices: nextIndices,
   };
+}
+
+export function toggleBookRestoreToRecent(
+  book: BookPlanSummary,
+  decision: EditableBookDecision,
+  nextRestore: boolean,
+): EditableBookDecision {
+  if (!book.eligible || book.needsFileDownload || !book.localHiddenFromRecent) return decision;
+  return { ...decision, restoreToRecent: nextRestore };
 }
 
 export function toggleBookPosition(
@@ -165,6 +182,8 @@ export function buildImportDecisions(
     const editable = decisionsMap[book.bookId];
     if (!editable) continue;
     const importFile = book.needsFileDownload && editable.importFile;
+    const restoreToRecent =
+      !book.needsFileDownload && Boolean(book.localHiddenFromRecent) && editable.restoreToRecent;
     const fileActive = !book.needsFileDownload || importFile;
     const importPosition = fileActive && book.position.remoteAvailable && editable.importPosition;
     const newIndices = allNewBookmarkIndices(book);
@@ -174,11 +193,12 @@ export function buildImportDecisions(
       editable.importBookmarks &&
       editable.selectedBookmarkIndices.length > 0;
 
-    if (!importFile && !importPosition && !importBookmarks) continue;
+    if (!importFile && !restoreToRecent && !importPosition && !importBookmarks) continue;
 
     const decision: BookImportDecision = {
       bookId: book.bookId,
       importFile,
+      ...(restoreToRecent ? { restoreToRecent: true } : {}),
       importPosition,
       importBookmarks,
       overridePositionConflict: false,
@@ -200,6 +220,7 @@ export function formatImportActionSummary(
 ): string {
   let downloadCount = 0;
   let restoreCount = 0;
+  let restoreRecentCount = 0;
   let positionCount = 0;
   let bookmarkCount = 0;
 
@@ -208,6 +229,8 @@ export function formatImportActionSummary(
     const decision = decisionsMap[book.bookId];
     if (!decision) continue;
     const importFile = book.needsFileDownload && decision.importFile;
+    const restoreToRecent =
+      !book.needsFileDownload && Boolean(book.localHiddenFromRecent) && decision.restoreToRecent;
     const fileActive = !book.needsFileDownload || importFile;
 
     if (importFile) {
@@ -216,6 +239,9 @@ export function formatImportActionSummary(
       } else {
         downloadCount += 1;
       }
+    }
+    if (restoreToRecent) {
+      restoreRecentCount += 1;
     }
     if (fileActive && book.position.remoteAvailable && decision.importPosition) {
       positionCount += 1;
@@ -228,6 +254,7 @@ export function formatImportActionSummary(
   const parts: string[] = [];
   if (downloadCount > 0) parts.push(`Download ${plural(downloadCount, 'book')}`);
   if (restoreCount > 0) parts.push(`restore ${plural(restoreCount, 'file')}`);
+  if (restoreRecentCount > 0) parts.push(`restore ${plural(restoreRecentCount, 'book')} to Recent`);
   if (positionCount > 0) parts.push(`use ${plural(positionCount, 'source position')}`);
   if (bookmarkCount > 0) parts.push(`add ${plural(bookmarkCount, 'bookmark')}`);
 
@@ -260,6 +287,7 @@ function outcomeNeedsRetry(outcome: LanComponentOutcome): boolean {
 function resultNeedsRetry(result: LanBookImportResult): boolean {
   return (
     outcomeNeedsRetry(result.file) ||
+    (result.restoreToRecent !== undefined && outcomeNeedsRetry(result.restoreToRecent)) ||
     outcomeNeedsRetry(result.position) ||
     outcomeNeedsRetry(result.bookmarks)
   );
@@ -282,17 +310,23 @@ export function buildRetryFailedDecisions(
     if (!resultNeedsRetry(result)) continue;
 
     const retryFile = prev.importFile && result.file.status !== 'applied';
+    const retryRestoreToRecent =
+      prev.restoreToRecent === true &&
+      result.restoredToRecent !== true &&
+      result.restoreToRecent !== undefined &&
+      outcomeNeedsRetry(result.restoreToRecent);
     const retryPosition =
       prev.importPosition &&
       result.position.status !== 'applied' &&
       result.position.status !== 'conflict';
     const retryBookmarks = prev.importBookmarks && result.bookmarks.status !== 'applied';
 
-    if (!retryFile && !retryPosition && !retryBookmarks) continue;
+    if (!retryFile && !retryRestoreToRecent && !retryPosition && !retryBookmarks) continue;
 
     const decision: BookImportDecision = {
       bookId: prev.bookId,
       importFile: retryFile,
+      ...(retryRestoreToRecent ? { restoreToRecent: true } : {}),
       importPosition: retryPosition,
       importBookmarks: retryBookmarks,
       overridePositionConflict: false,
@@ -335,8 +369,10 @@ export function mergeExecutionReports(
 
     const decision = submittedByBookId.get(updated.bookId);
     const requestedFile = decision?.importFile === true;
+    const requestedRestore = decision?.restoreToRecent === true;
     const requestedPosition = decision?.importPosition === true;
     const requestedBookmarks = decision?.importBookmarks === true;
+    const mergedRestore = requestedRestore ? updated.restoreToRecent : existing.restoreToRecent;
 
     merged.set(updated.bookId, {
       ...existing,
@@ -346,6 +382,8 @@ export function mergeExecutionReports(
       position: requestedPosition ? updated.position : existing.position,
       bookmarks: requestedBookmarks ? updated.bookmarks : existing.bookmarks,
       bookmarkCounts: requestedBookmarks ? updated.bookmarkCounts : existing.bookmarkCounts,
+      ...(existing.restoredToRecent || updated.restoredToRecent ? { restoredToRecent: true } : {}),
+      ...(mergedRestore !== undefined ? { restoreToRecent: mergedRestore } : {}),
     });
   }
   const report: LanImportExecutionReport = {

@@ -1397,6 +1397,70 @@ describe('memory backend card delete and restore', () => {
     });
   });
 
+  it('restores hidden documents to Recent and safely deletes managed copies (#225)', async () => {
+    const extBytes = new TextEncoder().encode('external file');
+    const plainManagedBytes = new TextEncoder().encode('plain managed file');
+    const annotatedManagedBytes = new TextEncoder().encode('annotated managed file');
+    const backend = createMemoryBackend({
+      library: {
+        '/books/external.txt': extBytes,
+        '/library/plain.txt': plainManagedBytes,
+        '/library/annotated.txt': annotatedManagedBytes,
+      },
+    });
+
+    const externalDoc = (await backend.pickDocument())!;
+    const plainManaged = (await backend.pickDocument())!;
+    const annotatedManaged = (await backend.pickDocument())!;
+    expect(externalDoc.isManagedCopy).toBe(false);
+    expect(plainManaged.isManagedCopy).toBe(true);
+    expect(annotatedManaged.isManagedCopy).toBe(true);
+
+    // External files cannot be deleted via deleteManagedDocumentCopy.
+    await expect(backend.deleteManagedDocumentCopy(externalDoc.id)).rejects.toMatchObject({
+      code: 'invalid_graph',
+    });
+
+    // Hide and restore without touching lastOpenedAt.
+    const openedBefore = plainManaged.lastOpenedAt;
+    await backend.hideDocumentFromRecent(plainManaged.id);
+    const restored = await backend.restoreDocumentToRecent(plainManaged.id);
+    expect(restored.hiddenFromRecentAt).toBeNull();
+    expect(restored.lastOpenedAt).toBe(openedBefore);
+
+    // Deleting an unannotated managed copy removes the row and file.
+    const deletedPlain = await backend.deleteManagedDocumentCopy(plainManaged.id);
+    expect(deletedPlain).toMatchObject({
+      documentId: plainManaged.id,
+      documentDeleted: true,
+      fileDeleted: true,
+      preservedAnnotations: 0,
+      document: null,
+    });
+    expect((await backend.listDocuments()).some((d) => d.id === plainManaged.id)).toBe(false);
+
+    // Deleting an annotated managed copy preserves row + annotations and removes only the file.
+    const notebook = await backend.createNotebook('Notes');
+    await backend.createExcerpt({
+      documentId: annotatedManaged.id,
+      notebookId: notebook.id,
+      anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 9, lineIndex: 0 },
+      excerptText: 'annotated',
+      excerptImagePng: null,
+      color: '#fde047',
+      parentNodeId: null,
+      posX: 0,
+      posY: 0,
+    });
+    const deletedAnn = await backend.deleteManagedDocumentCopy(annotatedManaged.id);
+    expect(deletedAnn.documentDeleted).toBe(false);
+    expect(deletedAnn.fileDeleted).toBe(true);
+    expect(deletedAnn.preservedAnnotations).toBe(1);
+    expect(deletedAnn.document?.hiddenFromRecentAt).toBeTruthy();
+    expect((await backend.verifyDocumentSource(annotatedManaged.id)).state).toBe('missing');
+    expect((await backend.loadNotebookGraph(notebook.id)).annotations).toHaveLength(1);
+  });
+
   it('sets, sanitizes, persists, and clears displayTitle only on content relink', async () => {
     const original = new TextEncoder().encode('original edition');
     const revised = new TextEncoder().encode('revised edition');
@@ -2331,5 +2395,65 @@ describe('memory backend card delete and restore', () => {
     expect((await backend.getPdfLayout(original.id)).rotation).toBe(180);
     expect((await backend.listDocuments()).some((d) => d.id === dupC.id)).toBe(false);
     expect((await backend.listDocuments()).some((d) => d.id === dupB.id)).toBe(true);
+  });
+
+  it('keeps undoable soft-deleted annotations, captures, card links, and sibling Undo history when deleting a managed copy (#225)', async () => {
+    const capturePng = 'iVBORw0KGgo=';
+    const backend = createMemoryBackend({
+      library: {
+        '/library/1111111111111111111111111111111111111111111111111111111111111111.txt':
+          new TextEncoder().encode('Managed book one'),
+        '/library/2222222222222222222222222222222222222222222222222222222222222222.txt':
+          new TextEncoder().encode('Managed book two'),
+      },
+    });
+    const notebook = await backend.createNotebook('Undo Test');
+    const doc1 = (await backend.pickDocument())!;
+    const doc2 = (await backend.pickDocument())!;
+
+    const excerpt1 = await backend.createExcerpt({
+      documentId: doc1.id,
+      notebookId: notebook.id,
+      anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 7, lineIndex: 0 },
+      excerptText: 'Managed',
+      excerptImagePng: capturePng,
+      color: '#fde047',
+      parentNodeId: null,
+      posX: 0,
+      posY: 0,
+    });
+    const excerpt2 = await backend.createExcerpt({
+      documentId: doc2.id,
+      notebookId: notebook.id,
+      anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 7, lineIndex: 0 },
+      excerptText: 'Managed',
+      excerptImagePng: null,
+      color: '#fde047',
+      parentNodeId: null,
+      posX: 100,
+      posY: 0,
+    });
+
+    await backend.deleteAnnotation(excerpt1.annotation.id);
+    await backend.deleteAnnotation(excerpt2.annotation.id);
+
+    const deletion = await backend.deleteManagedDocumentCopy(doc1.id);
+    expect(deletion.fileDeleted).toBe(true);
+    expect(deletion.documentDeleted).toBe(false);
+    expect(deletion.document?.id).toBe(doc1.id);
+    expect((await backend.verifyDocumentSource(doc1.id)).state).toBe('missing');
+
+    // Undo restores Book 1's annotation + capture + card link and Book 2's annotation cleanly.
+    const restored1 = await backend.restoreAnnotation(excerpt1.annotation.id);
+    expect(restored1.annotation.id).toBe(excerpt1.annotation.id);
+    expect(restored1.annotation.excerptImagePath).toBe(excerpt1.annotation.excerptImagePath);
+    expect(restored1.cards.map((c) => c.id)).toContain(excerpt1.card.id);
+    expect(await backend.captureUrl(excerpt1.annotation.id)).toBe(
+      `data:image/png;base64,${capturePng}`,
+    );
+
+    const restored2 = await backend.restoreAnnotation(excerpt2.annotation.id);
+    expect(restored2.annotation.id).toBe(excerpt2.annotation.id);
+    expect(restored2.cards.map((c) => c.id)).toContain(excerpt2.card.id);
   });
 });

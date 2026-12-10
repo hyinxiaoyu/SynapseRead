@@ -1,6 +1,7 @@
 //! SQLite persistence: migrations and every query the app runs.
 
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use rusqlite::types::Type;
@@ -14,12 +15,12 @@ use crate::domain::{
     AnchorLocation, Annotation, AnnotationPatch, AnnotationStyle, Bookmark, BookmarkImportReport,
     BookmarkSkipReason, CardOrigin, CardPatch, CreateAnnotationInput, CreateBookmarkInput,
     CreateCardForAnnotationInput, CreateCardInput, CreateExcerptInput, CreatedCard, CreatedExcerpt,
-    CursorSnapshot, DeletedCard, DeletedEdge, Document, DocumentFormat, DocumentSourceState,
-    DocumentSourceStatus, DuplicatePdfLayoutChoice, DuplicatePdfLayoutConflict,
-    DuplicatePdfLayoutResolution, ExportBookmark, ExportCatalogBook, ExportPosition,
-    ImportBookmarkEntry, ImportDocumentResult, ImportLimits, MindMapEdge, MindMapNode,
-    NodeLayoutPatch, NoteCard, NotebookGraph, PageTransition, PdfDisplayMode, PdfLayout,
-    PdfZoomMode, ReadingPreferences, ReanchorAnnotationInput, RelinkDocumentResult,
+    CursorSnapshot, DeleteManagedCopyResult, DeletedCard, DeletedEdge, Document, DocumentFormat,
+    DocumentSourceState, DocumentSourceStatus, DuplicatePdfLayoutChoice,
+    DuplicatePdfLayoutConflict, DuplicatePdfLayoutResolution, ExportBookmark, ExportCatalogBook,
+    ExportPosition, ImportBookmarkEntry, ImportDocumentResult, ImportLimits, MindMapEdge,
+    MindMapNode, NodeLayoutPatch, NoteCard, NotebookGraph, PageTransition, PdfDisplayMode,
+    PdfLayout, PdfZoomMode, ReadingPreferences, ReanchorAnnotationInput, RelinkDocumentResult,
     ReplaceCursorResult, RestoredAnnotation, RestoredCard, RestoredEdge, ScrollPageTransition,
     SkippedBookmark, StudyNotebook, Viewport, WorkspacePaneLayout, WorkspaceSession,
     sanitize_import_title, sanitize_single_line, truncate_chars,
@@ -56,6 +57,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0019_card_origin.sql"),
     include_str!("../migrations/0020_edge_undo_snapshots.sql"),
     include_str!("../migrations/0021_anchor_source_file_hash.sql"),
+    include_str!("../migrations/0022_managed_deletion_commits.sql"),
 ];
 
 const CARD_TITLE_MAX_CHARS: usize = 80;
@@ -184,6 +186,16 @@ impl Database {
         self.sole_connection_on_open
     }
 
+    fn committed_deletion_tokens(&self) -> CoreResult<HashSet<String>> {
+        let mut commit_stmt = self
+            .conn
+            .prepare("SELECT token FROM managed_deletion_commits")?;
+        let committed_tokens: HashSet<String> = commit_stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<_, _>>()?;
+        Ok(committed_tokens)
+    }
+
     fn reconcile_managed_library(&self) -> CoreResult<()> {
         let Some(library) = &self.library else {
             return Ok(());
@@ -193,8 +205,46 @@ impl Database {
             .query_map([], |row| row.get::<_, String>(0))?
             .map(|res| res.map(PathBuf::from))
             .collect::<Result<_, _>>()?;
-        let _ = library.reconcile(&referenced_paths)?;
+        let committed_tokens = self.committed_deletion_tokens()?;
+        let (_report, retained_tokens) =
+            library.reconcile_with_commits(&referenced_paths, &committed_tokens)?;
+        for token in committed_tokens {
+            if !retained_tokens.contains(&token) {
+                let _ = self.conn.execute(
+                    "DELETE FROM managed_deletion_commits WHERE token = ?1",
+                    [token],
+                );
+            }
+        }
         Ok(())
+    }
+
+    /// Returns managed-library filenames that currently have an uncommitted
+    /// staged deletion waiting in `sync-staging/` for recovery (#225).
+    pub fn pending_recovery_library_filenames(&self) -> CoreResult<HashSet<OsString>> {
+        let Some(library) = &self.library else {
+            return Ok(HashSet::new());
+        };
+        let committed_tokens = self.committed_deletion_tokens()?;
+        library.pending_recovery_filenames(&committed_tokens)
+    }
+
+    /// Returns `true` when `path` addresses a `<app-data>/library/<name>` slot
+    /// that is awaiting recovery from `sync-staging/`, or is currently occupied
+    /// by a symlink inside `<app-data>/library/` (which must never be normalized
+    /// to an external file or granted to the webview: #225).
+    pub fn is_managed_path_blocked_for_access(&self, path: &Path) -> CoreResult<bool> {
+        let Some(library) = &self.library else {
+            return Ok(false);
+        };
+        if !library.path_in_library_dir_nofollow(path) {
+            return Ok(false);
+        }
+        if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Ok(true);
+        }
+        let pending = self.pending_recovery_library_filenames()?;
+        Ok(library.path_targets_library_filename(path, &pending))
     }
 
     pub fn schema_version(&self) -> CoreResult<u32> {
@@ -212,6 +262,38 @@ impl Database {
             .transpose()
     }
 
+    fn decorate_document(&self, mut document: Document) -> Document {
+        document.is_managed_copy = self
+            .library
+            .as_ref()
+            .is_some_and(|library| library.contains_path(Path::new(&document.file_path)));
+        document
+    }
+
+    fn decorate_relink_outcome(&self, outcome: RelinkCommitOutcome) -> RelinkCommitOutcome {
+        match outcome {
+            RelinkCommitOutcome::Completed(mut result) => {
+                result.document = self.decorate_document(result.document);
+                RelinkCommitOutcome::Completed(result)
+            }
+            other => other,
+        }
+    }
+
+    fn decorate_import_result(&self, result: ImportDocumentResult) -> ImportDocumentResult {
+        match result {
+            ImportDocumentResult::Created(doc) => {
+                ImportDocumentResult::Created(self.decorate_document(doc))
+            }
+            ImportDocumentResult::Repaired(doc) => {
+                ImportDocumentResult::Repaired(self.decorate_document(doc))
+            }
+            ImportDocumentResult::AlreadyPresent(doc) => {
+                ImportDocumentResult::AlreadyPresent(self.decorate_document(doc))
+            }
+        }
+    }
+
     /// Registers the file at `path`, or returns the existing record when this
     /// content is already known. A known file found at a new path has its
     /// stored path updated, keeping its annotations attached.
@@ -220,6 +302,7 @@ impl Database {
         let _publish_lease = self.acquire_publish_shared_lock()?;
         ensure_existing_regular_file(path)?;
         upsert_document_with_hash(&self.conn, path, &file_hash)
+            .map(|doc| self.decorate_document(doc))
     }
 
     /// Commits a document registration inside a transaction using a `file_hash`
@@ -235,7 +318,7 @@ impl Database {
         let tx = self.conn.transaction()?;
         let document = upsert_document_with_hash(&tx, path, file_hash)?;
         tx.commit()?;
-        Ok(document)
+        Ok(self.decorate_document(document))
     }
 
     pub fn touch_document_opened(&self, document_id: &str) -> CoreResult<Document> {
@@ -247,12 +330,12 @@ impl Database {
             [document_id],
         )?;
         expect_changed(changed, "document", document_id)?;
-        get_document_in_conn(&self.conn, document_id)
+        Ok(self.decorate_document(get_document_in_conn(&self.conn, document_id)?))
     }
 
     /// Hides a document from the Recent / Continue reading lists without
     /// modifying its annotations, cards, bookmarks, or reading cursor.
-    /// Opening or relinking the document clears the flag again.
+    /// Opening, relinking, or restoring the document clears the flag again.
     pub fn hide_document_from_recent(&self, document_id: &str) -> CoreResult<Document> {
         let changed = self.conn.execute(
             "UPDATE documents
@@ -261,7 +344,222 @@ impl Database {
             [document_id],
         )?;
         expect_changed(changed, "document", document_id)?;
-        get_document_in_conn(&self.conn, document_id)
+        Ok(self.decorate_document(get_document_in_conn(&self.conn, document_id)?))
+    }
+
+    /// Restores a previously hidden document to the Recent / Continue reading
+    /// lists without modifying `last_opened_at` or any study records (#225).
+    pub fn restore_document_to_recent(&self, document_id: &str) -> CoreResult<Document> {
+        let changed = self.conn.execute(
+            "UPDATE documents
+             SET hidden_from_recent_at = NULL
+             WHERE id = ?1",
+            [document_id],
+        )?;
+        expect_changed(changed, "document", document_id)?;
+        Ok(self.decorate_document(get_document_in_conn(&self.conn, document_id)?))
+    }
+
+    /// Like [`Self::restore_document_to_recent`], additionally verifying under
+    /// the managed-library shared lease and inside a transaction that
+    /// `file_hash`, `file_path`, and the on-disk regular file all still match
+    /// the expected target (used by LAN import when restoring a hidden
+    /// `AlreadyPresent` book). Returns `(document, was_hidden)`.
+    pub fn restore_document_to_recent_for_target(
+        &mut self,
+        document_id: &str,
+        expected_file_hash: &str,
+        expected_file_path: &str,
+    ) -> CoreResult<(Document, bool)> {
+        let _publish_lease = self.acquire_publish_shared_lock()?;
+        let tx = self.conn.transaction()?;
+        let verified = verify_lan_target_in_tx(
+            &tx,
+            document_id,
+            expected_file_hash,
+            expected_file_path,
+            "restoring visibility",
+        )?;
+        let was_hidden = verified.hidden_from_recent_at.is_some();
+        if was_hidden {
+            tx.execute(
+                "UPDATE documents SET hidden_from_recent_at = NULL WHERE id = ?1",
+                [document_id],
+            )?;
+        }
+        let updated = get_document_in_conn(&tx, document_id)?;
+        tx.commit()?;
+        Ok((self.decorate_document(updated), was_hidden))
+    }
+
+    /// Reclaims disk space for a managed-library copy (`<app-data>/library/...`)
+    /// without destroying highlights, notes, captures, undoable deletions, or
+    /// MindMap cards (#225).
+    ///
+    /// - Rejects external user-owned files outside the managed library.
+    /// - Stages the managed file move on the same volume (`<app-data>/sync-staging/`)
+    ///   BEFORE committing SQLite so a permission/I/O error never deletes rows
+    ///   while leaving the file behind, and a DB commit failure restores the
+    ///   file back to `<app-data>/library/`.
+    /// - When the document has zero retained annotations (counting both live
+    ///   annotations and soft-deleted annotations still eligible for Undo in the
+    ///   current session), deletes the `documents` row (cascading bookmarks and
+    ///   PDF layout) and scrubs `workspace_session`.
+    /// - When any retained annotation exists, keeps the `documents` row and all
+    ///   study records/captures/card links intact, hides the document from
+    ///   Recent, and removes only the managed file on disk so space is freed
+    ///   safely while Undo and later LAN recovery remain intact.
+    pub fn delete_managed_document_copy(
+        &mut self,
+        document_id: &str,
+    ) -> CoreResult<DeleteManagedCopyResult> {
+        self.delete_managed_document_copy_with_hooks(document_id, || Ok(()), || {})
+    }
+
+    #[cfg(test)]
+    fn delete_managed_document_copy_with_hook<F>(
+        &mut self,
+        document_id: &str,
+        before_commit: F,
+    ) -> CoreResult<DeleteManagedCopyResult>
+    where
+        F: FnOnce() -> CoreResult<()>,
+    {
+        self.delete_managed_document_copy_with_hooks(document_id, before_commit, || {})
+    }
+
+    fn delete_managed_document_copy_with_hooks<F, G>(
+        &mut self,
+        document_id: &str,
+        before_commit: F,
+        after_commit_before_purge: G,
+    ) -> CoreResult<DeleteManagedCopyResult>
+    where
+        F: FnOnce() -> CoreResult<()>,
+        G: FnOnce(),
+    {
+        let Some(library) = self.library.clone() else {
+            return Err(CoreError::InvalidGraph(
+                "managed library is unavailable for this database".into(),
+            ));
+        };
+        let initial = get_document_in_conn(&self.conn, document_id)?;
+        if !library.contains_path(Path::new(&initial.file_path)) {
+            return Err(CoreError::InvalidGraph(
+                "only synced copies stored in the managed library can be deleted".into(),
+            ));
+        }
+
+        // Non-blocking exclusive lock avoids deadlocking against an active LAN
+        // import that holds a shared lease while waiting on `Mutex<Database>`.
+        let Some(exclusive_lease) = library.try_acquire_publish_exclusive_lock()? else {
+            return Err(CoreError::InvalidGraph(
+                "cannot delete local copy while another file transfer is in progress — try again in a moment"
+                    .into(),
+            ));
+        };
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current = get_document_in_conn(&tx, document_id)?;
+        if !library.contains_path(Path::new(&current.file_path)) {
+            return Err(CoreError::InvalidGraph(
+                "only synced copies stored in the managed library can be deleted".into(),
+            ));
+        }
+
+        // Count both live and soft-deleted (current-session undoable) annotations
+        // as retained study data so Delete local copy never breaks Undo (#225).
+        let retained_annotations_i64: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM annotations WHERE document_id = ?1",
+            [document_id],
+            |row| row.get(0),
+        )?;
+        let retained_annotations = u64::try_from(retained_annotations_i64).unwrap_or(0);
+
+        let target_path = PathBuf::from(&current.file_path);
+        let other_row_references_path =
+            has_other_document_referencing_path(&tx, document_id, &target_path)?;
+
+        let (document_deleted, updated_doc) = if retained_annotations == 0 {
+            tx.execute("DELETE FROM documents WHERE id = ?1", [document_id])?;
+            scrub_document_from_workspace_session(&tx, document_id)?;
+            (true, None)
+        } else {
+            tx.execute(
+                "UPDATE documents
+                 SET hidden_from_recent_at = COALESCE(
+                     hidden_from_recent_at,
+                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                 )
+                 WHERE id = ?1",
+                [document_id],
+            )?;
+            scrub_document_from_workspace_session(&tx, document_id)?;
+            let updated = get_document_in_conn(&tx, document_id)?;
+            (false, Some(updated))
+        };
+
+        // Persist an intent manifest and move the managed file to same-volume
+        // `sync-staging/` BEFORE committing SQLite, then record the deletion
+        // token inside `tx` so startup reconciliation can distinguish committed
+        // deletions (purge) from uncommitted crashes (restore back to `library/`).
+        let staged_deletion = if other_row_references_path {
+            None
+        } else {
+            library.stage_managed_file_for_deletion(&target_path, &exclusive_lease)?
+        };
+        let file_deleted = staged_deletion.is_some();
+        let staged_token = staged_deletion.as_ref().map(|s| s.token().to_owned());
+
+        if let Some(ref token) = staged_token
+            && let Err(err) = tx.execute(
+                "INSERT INTO managed_deletion_commits (token) VALUES (?1)",
+                [token],
+            )
+        {
+            drop(tx);
+            if let Some(staged) = staged_deletion {
+                let _ = staged.rollback();
+            }
+            return Err(err.into());
+        }
+
+        if let Err(err) = before_commit() {
+            drop(tx);
+            if let Some(staged) = staged_deletion {
+                let _ = staged.rollback();
+            }
+            return Err(err);
+        }
+
+        if let Err(err) = tx.commit() {
+            if let Some(staged) = staged_deletion {
+                let _ = staged.rollback();
+            }
+            return Err(err.into());
+        }
+
+        after_commit_before_purge();
+
+        if let Some(staged) = staged_deletion
+            && staged.commit_and_purge()
+            && let Some(ref token) = staged_token
+        {
+            let _ = self.conn.execute(
+                "DELETE FROM managed_deletion_commits WHERE token = ?1",
+                [token],
+            );
+        }
+
+        Ok(DeleteManagedCopyResult {
+            document_id: current.id,
+            document_deleted,
+            file_deleted,
+            preserved_annotations: retained_annotations,
+            document: updated_doc.map(|doc| self.decorate_document(doc)),
+        })
     }
 
     /// Stores or clears a sanitized single-line metadata display title only for
@@ -287,13 +585,22 @@ impl Database {
             }
             return Err(not_found("document", document_id));
         }
-        Ok(Some(get_document_in_conn(&self.conn, document_id)?))
+        Ok(Some(self.decorate_document(get_document_in_conn(
+            &self.conn,
+            document_id,
+        )?)))
     }
 
     /// Resolves any already-registered symlink `documents.file_path` rows to
     /// their canonical targets on disk when those targets exist as regular
     /// files (#227), preserving each row's `title` and `file_hash`.
+    ///
+    /// Never normalizes managed-library slots (`<app-data>/library/<name>`) or
+    /// slots awaiting staged-deletion recovery so a conflicting symlink at a
+    /// managed path can never hijack a database row or point it at an external
+    /// unregistered file (#225).
     pub fn normalize_symlink_document_paths(&self) -> CoreResult<usize> {
+        let pending_recovery = self.pending_recovery_library_filenames()?;
         let mut statement = self.conn.prepare("SELECT id, file_path FROM documents")?;
         let rows: Vec<(String, String)> = statement
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
@@ -301,6 +608,12 @@ impl Database {
         let mut updated = 0usize;
         for (id, stored_path) in rows {
             let stored = Path::new(&stored_path);
+            if let Some(library) = &self.library
+                && (library.path_targets_library_filename(stored, &pending_recovery)
+                    || library.path_in_library_dir_nofollow(stored))
+            {
+                continue;
+            }
             let canonical = canonicalize_if_symlink(stored);
             if canonical != stored && is_existing_regular_file(&canonical) {
                 let canonical_str = canonical.to_string_lossy();
@@ -320,6 +633,7 @@ impl Database {
             .prepare(&format!("{DOCUMENT_SELECT} ORDER BY created_at, id"))?;
         Ok(statement
             .query_map([], map_document)?
+            .map(|res| res.map(|doc| self.decorate_document(doc)))
             .collect::<Result<_, _>>()?)
     }
 
@@ -335,7 +649,14 @@ impl Database {
             )
             .optional()?
             .ok_or_else(|| not_found("document", document_id))?;
-        Ok(PathBuf::from(path))
+        let path_buf = PathBuf::from(path);
+        if self.is_managed_path_blocked_for_access(&path_buf)? {
+            return Err(CoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "managed document copy is awaiting recovery",
+            )));
+        }
+        Ok(path_buf)
     }
 
     /// Saves the reading position, and how far through the document it is as a
@@ -418,39 +739,58 @@ impl Database {
         expected: &CursorSnapshot,
         next: &CursorSnapshot,
     ) -> CoreResult<ReplaceCursorResult> {
+        let _publish_lease = if expected_file_path.is_some() {
+            self.acquire_publish_shared_lock()?
+        } else {
+            None
+        };
         let tx = self.conn.transaction()?;
-        let (file_hash, file_path, current): (String, String, CursorSnapshot) = tx
-            .query_row(
-                "SELECT file_hash, file_path, last_cursor_anchor, last_progress FROM documents WHERE id = ?1",
-                [document_id],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        CursorSnapshot {
-                            anchor: optional_json_column(row, 2)?,
-                            progress: row.get(3)?,
-                        },
-                    ))
-                },
-            )
-            .optional()?
-            .ok_or_else(|| not_found("document", document_id))?;
+        let current = if let (Some(required_hash), Some(required_path)) =
+            (expected_file_hash, expected_file_path)
+        {
+            verify_lan_target_in_tx(
+                &tx,
+                document_id,
+                required_hash,
+                required_path,
+                "cursor update",
+            )?
+            .cursor
+        } else {
+            let (file_hash, file_path, current): (String, String, CursorSnapshot) = tx
+                .query_row(
+                    "SELECT file_hash, file_path, last_cursor_anchor, last_progress FROM documents WHERE id = ?1",
+                    [document_id],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            CursorSnapshot {
+                                anchor: optional_json_column(row, 2)?,
+                                progress: row.get(3)?,
+                            },
+                        ))
+                    },
+                )
+                .optional()?
+                .ok_or_else(|| not_found("document", document_id))?;
 
-        if let Some(required_hash) = expected_file_hash
-            && file_hash != required_hash
-        {
-            return Err(CoreError::LanHashMismatch(
-                "target document file hash changed before cursor update".into(),
-            ));
-        }
-        if let Some(required_path) = expected_file_path
-            && file_path != required_path
-        {
-            return Err(CoreError::LanHashMismatch(
-                "target document file path changed before cursor update".into(),
-            ));
-        }
+            if let Some(required_hash) = expected_file_hash
+                && file_hash != required_hash
+            {
+                return Err(CoreError::LanHashMismatch(
+                    "target document file hash changed before cursor update".into(),
+                ));
+            }
+            if let Some(required_path) = expected_file_path
+                && file_path != required_path
+            {
+                return Err(CoreError::LanHashMismatch(
+                    "target document file path changed before cursor update".into(),
+                ));
+            }
+            current
+        };
 
         if !current.matches(expected) {
             return Ok(ReplaceCursorResult::Conflict { current });
@@ -474,7 +814,11 @@ impl Database {
             .map(serde_json::to_string)
             .transpose()?;
         let changed = tx.execute(
-            "UPDATE documents SET last_cursor_anchor = ?2, last_progress = ?3 WHERE id = ?1",
+            "UPDATE documents
+             SET last_cursor_anchor = ?2,
+                 last_progress = ?3,
+                 hidden_from_recent_at = NULL
+             WHERE id = ?1",
             params![document_id, anchor_json, next.progress],
         )?;
         expect_changed(changed, "document", document_id)?;
@@ -483,13 +827,21 @@ impl Database {
     }
 
     pub fn get_document(&self, document_id: &str) -> CoreResult<Document> {
-        get_document_in_conn(&self.conn, document_id)
+        Ok(self.decorate_document(get_document_in_conn(&self.conn, document_id)?))
     }
 
     /// Checks whether a registered document's file is present and matches its
     /// recorded SHA-256 `file_hash`, without mutating the database.
     pub fn verify_document_source(&self, document_id: &str) -> CoreResult<DocumentSourceStatus> {
         let document = self.get_document(document_id)?;
+        if self.is_managed_path_blocked_for_access(Path::new(&document.file_path))? {
+            return Ok(DocumentSourceStatus {
+                document_id: document.id,
+                state: DocumentSourceState::Missing,
+                current_file_hash: None,
+                file_size_bytes: None,
+            });
+        }
         verify_document_file(&document)
     }
 
@@ -588,8 +940,10 @@ impl Database {
         )?;
         if result.layout_conflict.is_none() {
             tx.commit()?;
+        } else {
+            drop(tx);
         }
-        Ok(RelinkCommitOutcome::Completed(Box::new(result)))
+        Ok(self.decorate_relink_outcome(RelinkCommitOutcome::Completed(Box::new(result))))
     }
 
     /// Confirms an in-place modification to a document's already-registered
@@ -690,8 +1044,10 @@ impl Database {
         )?;
         if result.layout_conflict.is_none() {
             tx.commit()?;
+        } else {
+            drop(tx);
         }
-        Ok(RelinkCommitOutcome::Completed(Box::new(result)))
+        Ok(self.decorate_relink_outcome(RelinkCommitOutcome::Completed(Box::new(result))))
     }
 
     // ---- LAN Sync Import / Export ----------------------------------------
@@ -727,7 +1083,7 @@ impl Database {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let result = import_document_in_conn(&tx, path, file_hash, &sanitized_title, format)?;
         tx.commit()?;
-        Ok(result)
+        Ok(self.decorate_import_result(result))
     }
 
     /// Reads privacy-filtered catalog metadata for a LAN sync session snapshot.
@@ -2201,30 +2557,49 @@ impl Database {
         entries: &[ImportBookmarkEntry],
         limits: &ImportLimits,
     ) -> CoreResult<BookmarkImportReport> {
+        let _publish_lease = if expected_file_path.is_some() {
+            self.acquire_publish_shared_lock()?
+        } else {
+            None
+        };
         let tx = self.conn.transaction()?;
-        let (doc_format, file_hash, file_path): (String, String, String) = tx
-            .query_row(
-                "SELECT format, file_hash, file_path FROM documents WHERE id = ?1",
-                [document_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?
-            .ok_or_else(|| not_found("document", document_id))?;
+        let (doc_format, file_hash) = if let (Some(required_hash), Some(required_path)) =
+            (expected_file_hash, expected_file_path)
+        {
+            let verified = verify_lan_target_in_tx(
+                &tx,
+                document_id,
+                required_hash,
+                required_path,
+                "bookmark import",
+            )?;
+            (verified.format, verified.file_hash)
+        } else {
+            let (doc_format, file_hash, file_path): (String, String, String) = tx
+                .query_row(
+                    "SELECT format, file_hash, file_path FROM documents WHERE id = ?1",
+                    [document_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?
+                .ok_or_else(|| not_found("document", document_id))?;
 
-        if let Some(required_hash) = expected_file_hash
-            && file_hash != required_hash
-        {
-            return Err(CoreError::LanHashMismatch(
-                "target document file hash changed before bookmark import".into(),
-            ));
-        }
-        if let Some(required_path) = expected_file_path
-            && file_path != required_path
-        {
-            return Err(CoreError::LanHashMismatch(
-                "target document file path changed before bookmark import".into(),
-            ));
-        }
+            if let Some(required_hash) = expected_file_hash
+                && file_hash != required_hash
+            {
+                return Err(CoreError::LanHashMismatch(
+                    "target document file hash changed before bookmark import".into(),
+                ));
+            }
+            if let Some(required_path) = expected_file_path
+                && file_path != required_path
+            {
+                return Err(CoreError::LanHashMismatch(
+                    "target document file path changed before bookmark import".into(),
+                ));
+            }
+            (doc_format, file_hash)
+        };
 
         let count_i64: i64 = tx.query_row(
             "SELECT COUNT(*) FROM bookmarks WHERE document_id = ?1 AND deleted_at IS NULL",
@@ -2346,6 +2721,15 @@ impl Database {
                     });
                 }
             }
+        }
+
+        if inserted > 0 || existing > 0 {
+            tx.execute(
+                "UPDATE documents
+                 SET hidden_from_recent_at = NULL
+                 WHERE id = ?1 AND hidden_from_recent_at IS NOT NULL",
+                [document_id],
+            )?;
         }
 
         tx.commit()?;
@@ -2973,6 +3357,76 @@ fn is_existing_regular_file(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
 }
 
+struct VerifiedLanTarget {
+    format: String,
+    file_hash: String,
+    hidden_from_recent_at: Option<String>,
+    cursor: CursorSnapshot,
+}
+
+/// Shared publish-locked target check used by LAN import writes that can unhide
+/// a document (`restore_document_to_recent_for_target`,
+/// `replace_cursor_if_for_target`, and `import_bookmarks_for_target`): ensures
+/// the row still exists, its `file_hash` and `file_path` still match, and the
+/// on-disk file is still present before mutating SQLite (#225).
+fn verify_lan_target_in_tx(
+    tx: &Transaction<'_>,
+    document_id: &str,
+    expected_file_hash: &str,
+    expected_file_path: &str,
+    action: &str,
+) -> CoreResult<VerifiedLanTarget> {
+    let (format, file_hash, file_path, hidden_from_recent_at, cursor): (
+        String,
+        String,
+        String,
+        Option<String>,
+        CursorSnapshot,
+    ) = tx
+        .query_row(
+            "SELECT format, file_hash, file_path, hidden_from_recent_at,
+                    last_cursor_anchor, last_progress
+             FROM documents
+             WHERE id = ?1",
+            [document_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    CursorSnapshot {
+                        anchor: optional_json_column(row, 4)?,
+                        progress: row.get(5)?,
+                    },
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| not_found("document", document_id))?;
+
+    if file_hash != expected_file_hash {
+        return Err(CoreError::LanHashMismatch(format!(
+            "target document file hash changed before {action}"
+        )));
+    }
+    if file_path != expected_file_path {
+        return Err(CoreError::LanHashMismatch(format!(
+            "target document file path changed before {action}"
+        )));
+    }
+    if !is_existing_regular_file(Path::new(&file_path)) {
+        return Err(not_found("document_file", document_id));
+    }
+
+    Ok(VerifiedLanTarget {
+        format,
+        file_hash,
+        hidden_from_recent_at,
+        cursor,
+    })
+}
+
 fn ensure_existing_regular_file(path: &Path) -> CoreResult<()> {
     let meta = std::fs::metadata(path).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
@@ -3056,11 +3510,19 @@ fn import_document_in_conn(
             }
             let file_path = path.to_string_lossy();
             conn.execute(
-                "UPDATE documents SET file_path = ?2 WHERE id = ?1",
+                "UPDATE documents SET file_path = ?2, hidden_from_recent_at = NULL WHERE id = ?1",
                 params![existing.id, file_path],
             )?;
             let repaired = get_document_in_conn(conn, &existing.id)?;
             return Ok(ImportDocumentResult::Repaired(repaired));
+        }
+        if existing.hidden_from_recent_at.is_some() {
+            conn.execute(
+                "UPDATE documents SET hidden_from_recent_at = NULL WHERE id = ?1",
+                [&existing.id],
+            )?;
+            let unhidden = get_document_in_conn(conn, &existing.id)?;
+            return Ok(ImportDocumentResult::AlreadyPresent(unhidden));
         }
         return Ok(ImportDocumentResult::AlreadyPresent(existing));
     }
@@ -3661,7 +4123,73 @@ fn map_document(row: &Row<'_>) -> rusqlite::Result<Document> {
         last_progress: row.get(9)?,
         hidden_from_recent_at: row.get(10)?,
         display_title: row.get(11)?,
+        is_managed_copy: false,
     })
+}
+
+fn has_other_document_referencing_path(
+    tx: &Transaction<'_>,
+    exclude_document_id: &str,
+    target_path: &Path,
+) -> CoreResult<bool> {
+    let target_canonical = std::fs::canonicalize(target_path).ok();
+    let mut statement = tx.prepare("SELECT id, file_path FROM documents WHERE id != ?1")?;
+    let rows = statement
+        .query_map([exclude_document_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (_id, other_raw) in rows {
+        let other = Path::new(&other_raw);
+        if other == target_path {
+            return Ok(true);
+        }
+        if let (Some(target_canon), Ok(other_canon)) =
+            (target_canonical.as_ref(), std::fs::canonicalize(other))
+            && target_canon == &other_canon
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn scrub_document_from_workspace_session(
+    tx: &Transaction<'_>,
+    document_id: &str,
+) -> CoreResult<()> {
+    let row: Option<(Vec<String>, Option<String>)> = tx
+        .query_row(
+            "SELECT open_document_ids, active_document_id FROM workspace_session WHERE id = 1",
+            [],
+            |row| Ok((json_column(row, 0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((open_ids, active_id)) = row else {
+        return Ok(());
+    };
+    let had_open = open_ids.iter().any(|id| id == document_id);
+    let had_active = active_id.as_deref() == Some(document_id);
+    if !had_open && !had_active {
+        return Ok(());
+    }
+    let next_open: Vec<String> = open_ids
+        .into_iter()
+        .filter(|id| id != document_id)
+        .collect();
+    let next_active = active_id
+        .filter(|id| id != document_id && next_open.contains(id))
+        .or_else(|| next_open.last().cloned());
+    let next_open_json = serde_json::to_string(&next_open)?;
+    tx.execute(
+        "UPDATE workspace_session
+         SET open_document_ids = ?1,
+             active_document_id = ?2,
+             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+         WHERE id = 1",
+        params![next_open_json, next_active],
+    )?;
+    Ok(())
 }
 
 const NOTEBOOK_SELECT: &str = "SELECT id, title, viewport_json, created_at FROM study_notebooks";
@@ -7387,6 +7915,1158 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn lan_import_paths_and_restore_clear_hidden_from_recent_225() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("lan-unhide.sqlite3")).unwrap();
+        let lib = db.managed_library().unwrap().clone();
+
+        let content = b"managed book content for issue 225";
+        let external_source = dir.path().join("src.txt");
+        std::fs::write(&external_source, content).unwrap();
+        let file_hash = hash_file(&external_source).unwrap();
+        let managed_path = lib
+            .target_path(DocumentFormat::Txt, &file_hash, "txt")
+            .unwrap();
+        std::fs::create_dir_all(managed_path.parent().unwrap()).unwrap();
+        std::fs::write(&managed_path, content).unwrap();
+
+        let ImportDocumentResult::Created(doc) = db
+            .import_document(
+                &managed_path,
+                &file_hash,
+                "Synced Book",
+                DocumentFormat::Txt,
+            )
+            .unwrap()
+        else {
+            panic!("expected Created");
+        };
+        assert!(doc.is_managed_copy);
+        assert_eq!(doc.hidden_from_recent_at, None);
+
+        // External documents are never marked as managed copies.
+        let other_ext = dir.path().join("external.txt");
+        std::fs::write(&other_ext, "external book").unwrap();
+        let ext_doc = db.register_document(&other_ext).unwrap();
+        assert!(!ext_doc.is_managed_copy);
+
+        // 1. restore_document_to_recent clears hidden_from_recent_at without setting last_opened_at.
+        let hidden = db.hide_document_from_recent(&doc.id).unwrap();
+        assert!(hidden.hidden_from_recent_at.is_some());
+        let restored = db.restore_document_to_recent(&doc.id).unwrap();
+        assert_eq!(restored.hidden_from_recent_at, None);
+        assert_eq!(restored.last_opened_at, None);
+        assert!(restored.is_managed_copy);
+
+        // 2. restore_document_to_recent_for_target verifies hash and path before unhiding.
+        db.hide_document_from_recent(&doc.id).unwrap();
+        assert!(matches!(
+            db.restore_document_to_recent_for_target(&doc.id, "wrong-hash", &doc.file_path),
+            Err(CoreError::LanHashMismatch(_))
+        ));
+        assert!(
+            db.get_document(&doc.id)
+                .unwrap()
+                .hidden_from_recent_at
+                .is_some()
+        );
+        let (restored_target, was_hidden) = db
+            .restore_document_to_recent_for_target(&doc.id, &file_hash, &doc.file_path)
+            .unwrap();
+        assert!(was_hidden);
+        assert_eq!(restored_target.hidden_from_recent_at, None);
+
+        // 3. import_document (AlreadyPresent) clears hidden_from_recent_at on a hidden book.
+        db.hide_document_from_recent(&doc.id).unwrap();
+        let ImportDocumentResult::AlreadyPresent(reimported) = db
+            .import_document(
+                &managed_path,
+                &file_hash,
+                "Synced Book",
+                DocumentFormat::Txt,
+            )
+            .unwrap()
+        else {
+            panic!("expected AlreadyPresent");
+        };
+        assert_eq!(reimported.hidden_from_recent_at, None);
+        assert!(reimported.is_managed_copy);
+
+        // 4. import_document (Repaired) clears hidden_from_recent_at when restoring a missing file.
+        db.hide_document_from_recent(&doc.id).unwrap();
+        std::fs::remove_file(&managed_path).unwrap();
+        std::fs::write(&managed_path, content).unwrap();
+        // Temporarily remove managed_path, import from replacement path so Repaired runs.
+        std::fs::remove_file(&managed_path).unwrap();
+        let replacement = lib.library_dir().join(format!("{file_hash}.txt"));
+        // Verify Repaired path when file was missing before write:
+        let missing_before = db.hide_document_from_recent(&doc.id).unwrap();
+        assert!(missing_before.hidden_from_recent_at.is_some());
+        let alt_path = dir.path().join("repaired.txt");
+        std::fs::write(&alt_path, content).unwrap();
+        let ImportDocumentResult::Repaired(repaired) = db
+            .import_document(&alt_path, &file_hash, "Synced Book", DocumentFormat::Txt)
+            .unwrap()
+        else {
+            panic!("expected Repaired");
+        };
+        assert_eq!(repaired.hidden_from_recent_at, None);
+        // Move back to managed_path for the remaining checks.
+        std::fs::remove_file(&alt_path).unwrap();
+        std::fs::write(&replacement, content).unwrap();
+        let ImportDocumentResult::Repaired(back_managed) = db
+            .import_document(&replacement, &file_hash, "Synced Book", DocumentFormat::Txt)
+            .unwrap()
+        else {
+            panic!("expected Repaired back to managed library");
+        };
+        assert!(back_managed.is_managed_copy);
+
+        // 5. replace_cursor_if clears hidden_from_recent_at.
+        db.hide_document_from_recent(&doc.id).unwrap();
+        let expected_cursor = CursorSnapshot::default();
+        let next_cursor = CursorSnapshot {
+            anchor: Some(txt_anchor()),
+            progress: Some(0.5),
+        };
+        let cas = db
+            .replace_cursor_if(&doc.id, &expected_cursor, &next_cursor)
+            .unwrap();
+        assert_eq!(cas, ReplaceCursorResult::Replaced);
+        assert_eq!(
+            db.get_document(&doc.id).unwrap().hidden_from_recent_at,
+            None
+        );
+
+        // 6. import_bookmarks clears hidden_from_recent_at.
+        db.hide_document_from_recent(&doc.id).unwrap();
+        let bm_report = db
+            .import_bookmarks(
+                &doc.id,
+                &[ImportBookmarkEntry {
+                    anchor: txt_anchor(),
+                    label: Some("Synced mark".to_owned()),
+                    created_at: None,
+                }],
+                &ImportLimits::default(),
+            )
+            .unwrap();
+        assert_eq!(bm_report.inserted, 1);
+        assert_eq!(
+            db.get_document(&doc.id).unwrap().hidden_from_recent_at,
+            None
+        );
+    }
+
+    #[test]
+    fn delete_managed_document_copy_reclaims_space_and_preserves_annotations_225() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("managed-delete.sqlite3")).unwrap();
+        let lib = db.managed_library().unwrap().clone();
+        let notebook = db.create_notebook("Notes").unwrap();
+
+        // 1. External files are refused and never deleted.
+        let external_path = dir.path().join("user-owned.txt");
+        std::fs::write(&external_path, "do not delete me").unwrap();
+        let external_doc = db.register_document(&external_path).unwrap();
+        assert!(!external_doc.is_managed_copy);
+        assert!(matches!(
+            db.delete_managed_document_copy(&external_doc.id),
+            Err(CoreError::InvalidGraph(_))
+        ));
+        assert!(external_path.exists());
+        assert!(db.get_document(&external_doc.id).is_ok());
+
+        // 2. Managed book with zero annotations (and a bookmark):
+        //    deletes row, cascades bookmark, scrubs session, and removes disk file.
+        let plain_bytes = b"plain synced book";
+        let plain_tmp = dir.path().join("plain-src.txt");
+        std::fs::write(&plain_tmp, plain_bytes).unwrap();
+        let plain_hash = hash_file(&plain_tmp).unwrap();
+        let plain_managed = lib
+            .target_path(DocumentFormat::Txt, &plain_hash, "txt")
+            .unwrap();
+        std::fs::create_dir_all(plain_managed.parent().unwrap()).unwrap();
+        std::fs::write(&plain_managed, plain_bytes).unwrap();
+        let ImportDocumentResult::Created(plain_doc) = db
+            .import_document(
+                &plain_managed,
+                &plain_hash,
+                "Plain Synced",
+                DocumentFormat::Txt,
+            )
+            .unwrap()
+        else {
+            panic!("expected Created");
+        };
+        db.create_bookmark(&CreateBookmarkInput {
+            document_id: plain_doc.id.clone(),
+            anchor: txt_anchor(),
+            label: Some("Mark".to_owned()),
+            expected_file_hash: None,
+        })
+        .unwrap();
+        db.save_workspace_session(&WorkspaceSession {
+            open_document_ids: vec![external_doc.id.clone(), plain_doc.id.clone()],
+            active_document_id: Some(plain_doc.id.clone()),
+            immersive: false,
+            pane_layout: WorkspacePaneLayout::default(),
+        })
+        .unwrap();
+
+        // While a shared publish lease is held, deletion returns a busy error without mutating DB or disk.
+        {
+            let _shared_lease = lib.acquire_publish_shared_lock().unwrap();
+            assert!(matches!(
+                db.delete_managed_document_copy(&plain_doc.id),
+                Err(CoreError::InvalidGraph(_))
+            ));
+            assert!(plain_managed.exists());
+            assert!(db.get_document(&plain_doc.id).is_ok());
+        }
+
+        let deleted_plain = db.delete_managed_document_copy(&plain_doc.id).unwrap();
+        assert!(deleted_plain.document_deleted);
+        assert!(deleted_plain.file_deleted);
+        assert_eq!(deleted_plain.preserved_annotations, 0);
+        assert_eq!(deleted_plain.document, None);
+        assert!(!plain_managed.exists());
+        assert!(matches!(
+            db.get_document(&plain_doc.id),
+            Err(CoreError::NotFound { .. })
+        ));
+        assert!(db.list_bookmarks().unwrap().is_empty());
+        let session = db.get_workspace_session().unwrap();
+        assert_eq!(session.open_document_ids, vec![external_doc.id.clone()]);
+        assert_eq!(session.active_document_id, Some(external_doc.id));
+
+        // 3. Managed book WITH live highlights/cards: keeps row & study records, hides from Recent,
+        //    and removes only the managed file on disk so space is freed safely.
+        let annotated_bytes = b"annotated synced book";
+        let ann_tmp = dir.path().join("ann-src.txt");
+        std::fs::write(&ann_tmp, annotated_bytes).unwrap();
+        let ann_hash = hash_file(&ann_tmp).unwrap();
+        let ann_managed = lib
+            .target_path(DocumentFormat::Txt, &ann_hash, "txt")
+            .unwrap();
+        std::fs::write(&ann_managed, annotated_bytes).unwrap();
+        let ImportDocumentResult::Created(ann_doc) = db
+            .import_document(
+                &ann_managed,
+                &ann_hash,
+                "Annotated Synced",
+                DocumentFormat::Txt,
+            )
+            .unwrap()
+        else {
+            panic!("expected Created");
+        };
+        let excerpt = db
+            .create_excerpt(&CreateExcerptInput {
+                document_id: ann_doc.id.clone(),
+                notebook_id: notebook.id.clone(),
+                anchor: txt_anchor(),
+                excerpt_text: Some("annotated".to_owned()),
+                excerpt_image_png: None,
+                color: "#fde047".to_owned(),
+                parent_node_id: None,
+                pos_x: 0.0,
+                pos_y: 0.0,
+                location_label: None,
+                expected_file_hash: None,
+            })
+            .unwrap();
+
+        let deleted_ann = db.delete_managed_document_copy(&ann_doc.id).unwrap();
+        assert!(!deleted_ann.document_deleted);
+        assert!(deleted_ann.file_deleted);
+        assert_eq!(deleted_ann.preserved_annotations, 1);
+        let kept_doc = deleted_ann.document.expect("kept document returned");
+        assert_eq!(kept_doc.id, ann_doc.id);
+        assert!(kept_doc.is_managed_copy);
+        assert!(kept_doc.hidden_from_recent_at.is_some());
+        assert!(!ann_managed.exists());
+
+        // Highlights and MindMap cards stay intact.
+        let graph = db.load_notebook_graph(&notebook.id).unwrap();
+        assert_eq!(graph.annotations.len(), 1);
+        assert_eq!(graph.annotations[0].id, excerpt.annotation.id);
+        assert_eq!(graph.cards.len(), 1);
+        assert_eq!(graph.cards[0].id, excerpt.card.id);
+
+        // Re-importing the managed file repairs the missing file and restores Recent visibility.
+        std::fs::write(&ann_managed, annotated_bytes).unwrap();
+        let ImportDocumentResult::AlreadyPresent(restored) = db
+            .import_document(
+                &ann_managed,
+                &ann_hash,
+                "Annotated Synced",
+                DocumentFormat::Txt,
+            )
+            .unwrap()
+        else {
+            panic!("expected AlreadyPresent when file restored in place");
+        };
+        assert_eq!(restored.id, ann_doc.id);
+        assert_eq!(restored.hidden_from_recent_at, None);
+    }
+
+    #[test]
+    fn delete_managed_document_copy_rolls_back_on_file_or_db_failure_225() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("atomic-delete.sqlite3")).unwrap();
+        let lib = db.managed_library().unwrap().clone();
+        let notebook = db.create_notebook("Notes").unwrap();
+
+        let seed_managed = |db: &mut Database, name: &str, bytes: &[u8]| -> (Document, PathBuf) {
+            let tmp = dir.path().join(name);
+            std::fs::write(&tmp, bytes).unwrap();
+            let hash = hash_file(&tmp).unwrap();
+            let managed = lib.target_path(DocumentFormat::Txt, &hash, "txt").unwrap();
+            std::fs::create_dir_all(managed.parent().unwrap()).unwrap();
+            std::fs::write(&managed, bytes).unwrap();
+            let ImportDocumentResult::Created(doc) = db
+                .import_document(&managed, &hash, name, DocumentFormat::Txt)
+                .unwrap()
+            else {
+                panic!("expected Created");
+            };
+            (doc, managed)
+        };
+
+        let (plain_doc, plain_managed) = seed_managed(&mut db, "plain-book", b"plain synced text");
+        let (ann_doc, ann_managed) =
+            seed_managed(&mut db, "annotated-book", b"annotated synced text");
+
+        let cursor = txt_anchor();
+        db.update_document_cursor(&plain_doc.id, &cursor, Some(0.6))
+            .unwrap();
+        db.create_bookmark(&CreateBookmarkInput {
+            document_id: plain_doc.id.clone(),
+            anchor: cursor.clone(),
+            label: Some("Saved mark".to_owned()),
+            expected_file_hash: None,
+        })
+        .unwrap();
+        db.update_document_cursor(&ann_doc.id, &cursor, Some(0.4))
+            .unwrap();
+        db.create_excerpt(&CreateExcerptInput {
+            document_id: ann_doc.id.clone(),
+            notebook_id: notebook.id.clone(),
+            anchor: cursor.clone(),
+            excerpt_text: Some("annotated".to_owned()),
+            excerpt_image_png: None,
+            color: "#fde047".to_owned(),
+            parent_node_id: None,
+            pos_x: 0.0,
+            pos_y: 0.0,
+            location_label: None,
+            expected_file_hash: None,
+        })
+        .unwrap();
+        db.save_workspace_session(&WorkspaceSession {
+            open_document_ids: vec![plain_doc.id.clone(), ann_doc.id.clone()],
+            active_document_id: Some(plain_doc.id.clone()),
+            immersive: false,
+            pane_layout: WorkspacePaneLayout::default(),
+        })
+        .unwrap();
+
+        // A. File move error (read-only library directory on Unix) leaves DB and disk intact, and retry succeeds.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let lib_dir = lib.library_dir();
+            std::fs::set_permissions(&lib_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+            let plain_err = db.delete_managed_document_copy(&plain_doc.id).unwrap_err();
+            assert_eq!(plain_err.code(), "io");
+            let ann_err = db.delete_managed_document_copy(&ann_doc.id).unwrap_err();
+            assert_eq!(ann_err.code(), "io");
+
+            std::fs::set_permissions(&lib_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            // Original documents, bookmarks, reading positions, session, and files remain intact.
+            let plain_after = db.get_document(&plain_doc.id).unwrap();
+            assert_eq!(plain_after.last_cursor_anchor, Some(cursor.clone()));
+            assert_eq!(plain_after.last_progress, Some(0.6));
+            assert_eq!(plain_after.hidden_from_recent_at, None);
+            assert_eq!(db.list_bookmarks().unwrap().len(), 1);
+            assert!(plain_managed.is_file());
+
+            let ann_after = db.get_document(&ann_doc.id).unwrap();
+            assert_eq!(ann_after.hidden_from_recent_at, None);
+            assert!(ann_managed.is_file());
+            assert_eq!(
+                db.get_workspace_session().unwrap().open_document_ids,
+                vec![plain_doc.id.clone(), ann_doc.id.clone()]
+            );
+        }
+
+        // B. Injected DB commit failure after staging rolls back the staged file to library/ and keeps DB untouched.
+        for (doc_id, managed_path) in [(&plain_doc.id, &plain_managed), (&ann_doc.id, &ann_managed)]
+        {
+            let err = db
+                .delete_managed_document_copy_with_hook(doc_id, || {
+                    // At hook time, the file has been staged out of library/.
+                    assert!(!managed_path.exists());
+                    Err(CoreError::Io(std::io::Error::other("injected commit fail")))
+                })
+                .unwrap_err();
+            assert_eq!(err.code(), "io");
+            assert!(
+                managed_path.is_file(),
+                "staged file must be moved back to library/ when commit fails"
+            );
+            let staging_entries = std::fs::read_dir(lib.staging_dir())
+                .unwrap()
+                .filter_map(Result::ok)
+                .count();
+            assert_eq!(
+                staging_entries, 0,
+                "staging directory must be clean after rollback"
+            );
+        }
+
+        // Both documents, bookmarks, reading positions, and session are still untouched.
+        let plain_before_retry = db.get_document(&plain_doc.id).unwrap();
+        assert_eq!(plain_before_retry.last_progress, Some(0.6));
+        assert_eq!(db.list_bookmarks().unwrap().len(), 1);
+        assert_eq!(
+            db.get_document(&ann_doc.id).unwrap().hidden_from_recent_at,
+            None
+        );
+
+        // C. Retrying after failure resolves succeeds and frees disk space for both copies.
+        let retry_plain = db.delete_managed_document_copy(&plain_doc.id).unwrap();
+        assert!(retry_plain.document_deleted);
+        assert!(retry_plain.file_deleted);
+        assert!(!plain_managed.exists());
+        assert!(db.list_bookmarks().unwrap().is_empty());
+
+        let retry_ann = db.delete_managed_document_copy(&ann_doc.id).unwrap();
+        assert!(!retry_ann.document_deleted);
+        assert!(retry_ann.file_deleted);
+        assert_eq!(retry_ann.preserved_annotations, 1);
+        assert!(!ann_managed.exists());
+        assert!(
+            db.get_document(&ann_doc.id)
+                .unwrap()
+                .hidden_from_recent_at
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn delete_managed_document_copy_preserves_undoable_annotations_captures_and_card_links_225() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("undo-delete.sqlite3")).unwrap();
+        let lib = db.managed_library().unwrap().clone();
+        let notebook = db.create_notebook("Notes").unwrap();
+
+        // Synced book with a capture excerpt linked to a MindMap card.
+        let bytes1 = b"synced book with capture excerpt";
+        let tmp1 = dir.path().join("book1.txt");
+        std::fs::write(&tmp1, bytes1).unwrap();
+        let hash1 = hash_file(&tmp1).unwrap();
+        let managed1 = lib.target_path(DocumentFormat::Txt, &hash1, "txt").unwrap();
+        std::fs::create_dir_all(managed1.parent().unwrap()).unwrap();
+        std::fs::write(&managed1, bytes1).unwrap();
+        let ImportDocumentResult::Created(doc1) = db
+            .import_document(&managed1, &hash1, "Synced With Undo", DocumentFormat::Txt)
+            .unwrap()
+        else {
+            panic!("expected Created");
+        };
+
+        // Second book with its own undoable deletion to verify cross-book Undo stays intact.
+        let path2 = dir.path().join("book2.txt");
+        std::fs::write(&path2, "second book content").unwrap();
+        let doc2 = db.register_document(&path2).unwrap();
+
+        let excerpt1 = db
+            .create_excerpt(&CreateExcerptInput {
+                document_id: doc1.id.clone(),
+                notebook_id: notebook.id.clone(),
+                anchor: txt_anchor(),
+                excerpt_text: Some("synced".to_owned()),
+                excerpt_image_png: Some(PNG_BASE64.to_owned()),
+                color: "#fde047".to_owned(),
+                parent_node_id: None,
+                pos_x: 0.0,
+                pos_y: 0.0,
+                location_label: None,
+                expected_file_hash: None,
+            })
+            .unwrap();
+        let capture_rel = excerpt1
+            .annotation
+            .excerpt_image_path
+            .clone()
+            .expect("capture path");
+        let capture_abs = db
+            .capture_path(&excerpt1.annotation.id)
+            .unwrap()
+            .expect("resolved capture path");
+        assert!(capture_abs.is_file());
+
+        let ann2 = db
+            .create_annotation(&CreateAnnotationInput {
+                document_id: doc2.id.clone(),
+                notebook_id: notebook.id.clone(),
+                anchor: txt_anchor(),
+                excerpt_text: Some("second".to_owned()),
+                excerpt_image_png: None,
+                note: None,
+                color: "#fde047".to_owned(),
+                style: AnnotationStyle::Highlight,
+                location_label: None,
+                expected_file_hash: None,
+            })
+            .unwrap();
+
+        // Delete the last (only) annotation on doc1 and the annotation on doc2.
+        db.delete_annotation(&excerpt1.annotation.id).unwrap();
+        db.delete_annotation(&ann2.id).unwrap();
+
+        // Deleting doc1's local copy frees the managed file but preserves the document row,
+        // soft-deleted annotation, capture PNG, and card link so Undo still works.
+        let deleted = db.delete_managed_document_copy(&doc1.id).unwrap();
+        assert!(!deleted.document_deleted);
+        assert!(deleted.file_deleted);
+        assert_eq!(deleted.preserved_annotations, 1);
+        assert!(!managed1.exists());
+        assert!(capture_abs.is_file());
+
+        // Undo restores doc1's annotation, capture PNG, and card link cleanly.
+        let restored1 = db.restore_annotation(&excerpt1.annotation.id).unwrap();
+        assert_eq!(restored1.annotation.id, excerpt1.annotation.id);
+        assert_eq!(
+            restored1.annotation.excerpt_image_path.as_deref(),
+            Some(capture_rel.as_str())
+        );
+        assert_eq!(restored1.cards.len(), 1);
+        assert_eq!(restored1.cards[0].id, excerpt1.card.id);
+        assert_eq!(
+            restored1.cards[0].annotation_ids,
+            vec![excerpt1.annotation.id]
+        );
+
+        // Second book's Undo history also remains intact.
+        let restored2 = db.restore_annotation(&ann2.id).unwrap();
+        assert_eq!(restored2.annotation.id, ann2.id);
+    }
+
+    #[test]
+    fn delete_managed_document_copy_crash_recovery_before_and_after_commit_225() {
+        const ENV_DB: &str = "SYNAPSE_TEST_CRASH_DB";
+        const ENV_DOC: &str = "SYNAPSE_TEST_CRASH_DOC";
+        const ENV_STAGE: &str = "SYNAPSE_TEST_CRASH_STAGE";
+        const CRASH_EXIT_CODE: i32 = 99;
+
+        // Child subprocess entrypoint: runs `delete_managed_document_copy_with_hooks`
+        // and exits abruptly without unwinding or Drop at the requested stage.
+        if let (Ok(db_path), Ok(doc_id), Ok(stage)) = (
+            std::env::var(ENV_DB),
+            std::env::var(ENV_DOC),
+            std::env::var(ENV_STAGE),
+        ) {
+            let mut db = Database::open(Path::new(&db_path)).unwrap();
+            let _ = match stage.as_str() {
+                "before_commit" => db.delete_managed_document_copy_with_hooks(
+                    &doc_id,
+                    || std::process::exit(CRASH_EXIT_CODE),
+                    || {},
+                ),
+                "after_commit" => db.delete_managed_document_copy_with_hooks(
+                    &doc_id,
+                    || Ok(()),
+                    || std::process::exit(CRASH_EXIT_CODE),
+                ),
+                other => panic!("unexpected crash stage: {other}"),
+            };
+            panic!("child process should have exited before returning");
+        }
+
+        let spawn_crash_child = |db_path: &Path, doc_id: &str, stage: &str| {
+            let exe = std::env::current_exe().unwrap();
+            let status = std::process::Command::new(exe)
+                .arg("--exact")
+                .arg("db::tests::delete_managed_document_copy_crash_recovery_before_and_after_commit_225")
+                .env(ENV_DB, db_path)
+                .env(ENV_DOC, doc_id)
+                .env(ENV_STAGE, stage)
+                .status()
+                .unwrap();
+            assert_eq!(
+                status.code(),
+                Some(CRASH_EXIT_CODE),
+                "expected child crash exit {CRASH_EXIT_CODE} at stage {stage}"
+            );
+        };
+
+        let seed_managed_book =
+            |db_path: &Path, bytes: &[u8], title: &str, annotated: bool, hidden: bool| {
+                let mut db = Database::open(db_path).unwrap();
+                let lib = db.managed_library().unwrap().clone();
+                let tmp = db_path.parent().unwrap().join(format!("{title}.tmp.txt"));
+                std::fs::write(&tmp, bytes).unwrap();
+                let hash = hash_file(&tmp).unwrap();
+                let _ = std::fs::remove_file(&tmp);
+                let managed = lib.target_path(DocumentFormat::Txt, &hash, "txt").unwrap();
+                std::fs::create_dir_all(managed.parent().unwrap()).unwrap();
+                std::fs::write(&managed, bytes).unwrap();
+                let ImportDocumentResult::Created(doc) = db
+                    .import_document(&managed, &hash, title, DocumentFormat::Txt)
+                    .unwrap()
+                else {
+                    panic!("expected Created");
+                };
+                db.update_document_cursor(&doc.id, &txt_anchor(), Some(0.55))
+                    .unwrap();
+                db.create_bookmark(&CreateBookmarkInput {
+                    document_id: doc.id.clone(),
+                    anchor: txt_anchor(),
+                    label: Some("Saved place".to_owned()),
+                    expected_file_hash: None,
+                })
+                .unwrap();
+                if annotated {
+                    let nb = db.create_notebook("Notes").unwrap();
+                    db.create_excerpt(&CreateExcerptInput {
+                        document_id: doc.id.clone(),
+                        notebook_id: nb.id,
+                        anchor: txt_anchor(),
+                        excerpt_text: Some("important".to_owned()),
+                        excerpt_image_png: Some(PNG_BASE64.to_owned()),
+                        color: "#fde047".to_owned(),
+                        parent_node_id: None,
+                        pos_x: 0.0,
+                        pos_y: 0.0,
+                        location_label: None,
+                        expected_file_hash: None,
+                    })
+                    .unwrap();
+                }
+                if hidden {
+                    db.hide_document_from_recent(&doc.id).unwrap();
+                }
+                (doc.id, managed, lib)
+            };
+
+        let count_staging = |lib: &ManagedLibrary| -> usize {
+            if !lib.staging_dir().exists() {
+                return 0;
+            }
+            std::fs::read_dir(lib.staging_dir())
+                .unwrap()
+                .filter_map(Result::ok)
+                .count()
+        };
+
+        // 1. Unannotated book: crash AFTER staging, BEFORE SQLite commit.
+        //    Verify failed restore (read-only library/) preserves staging files for retry,
+        //    then next startup restores the original file cleanly.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("crash-unann-before.sqlite3");
+            let bytes = b"unannotated copy crashed before commit";
+            let (doc_id, managed, lib) =
+                seed_managed_book(&db_path, bytes, "UnannBefore", false, false);
+
+            spawn_crash_child(&db_path, &doc_id, "before_commit");
+            assert!(
+                !managed.exists(),
+                "child moved managed file into sync-staging before exiting"
+            );
+            assert_eq!(
+                count_staging(&lib),
+                2,
+                "both .trash payload and .intent.json manifest must exist after pre-commit crash"
+            );
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let lib_dir = lib.library_dir();
+                let orig_mode = std::fs::metadata(&lib_dir).unwrap().permissions().mode();
+                std::fs::set_permissions(&lib_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+                // First restart with read-only library/ must NOT delete the staged copy!
+                let db_readonly = Database::open(&db_path).unwrap();
+                assert!(db_readonly.get_document(&doc_id).is_ok());
+                assert!(!managed.exists());
+                assert_eq!(
+                    count_staging(&lib),
+                    2,
+                    "failed startup restore must preserve staged file and intent manifest for retry"
+                );
+                drop(db_readonly);
+
+                std::fs::set_permissions(&lib_dir, std::fs::Permissions::from_mode(orig_mode))
+                    .unwrap();
+            }
+
+            // Next restart restores the original file back into library/ with exact bytes.
+            let db_recovered = Database::open(&db_path).unwrap();
+            assert!(
+                managed.is_file(),
+                "uncommitted staged deletion must restore original managed file on startup"
+            );
+            assert_eq!(std::fs::read(&managed).unwrap(), bytes);
+            assert_eq!(count_staging(&lib), 0);
+            let doc = db_recovered.get_document(&doc_id).unwrap();
+            assert_eq!(doc.last_progress, Some(0.55));
+            assert_eq!(db_recovered.list_bookmarks().unwrap().len(), 1);
+        }
+
+        // 2. Annotated book (already hidden): crash AFTER staging, BEFORE SQLite commit ->
+        //    startup must restore the managed file even though the document row stays in both states.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("crash-ann-before.sqlite3");
+            let bytes = b"annotated hidden copy crashed before commit";
+            let (doc_id, managed, lib) =
+                seed_managed_book(&db_path, bytes, "AnnBefore", true, true);
+
+            spawn_crash_child(&db_path, &doc_id, "before_commit");
+            assert!(!managed.exists());
+            assert_eq!(count_staging(&lib), 2);
+
+            let db_recovered = Database::open(&db_path).unwrap();
+            assert!(
+                managed.is_file(),
+                "uncommitted deletion of annotated hidden book must restore its file on startup"
+            );
+            assert_eq!(std::fs::read(&managed).unwrap(), bytes);
+            assert_eq!(count_staging(&lib), 0);
+            assert!(
+                db_recovered
+                    .get_document(&doc_id)
+                    .unwrap()
+                    .hidden_from_recent_at
+                    .is_some()
+            );
+        }
+
+        // 3. Unannotated book: crash AFTER SQLite commit, BEFORE purge ->
+        //    startup sees commit token, purges staging files, and keeps book + file deleted.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("crash-unann-after.sqlite3");
+            let bytes = b"unannotated copy crashed after commit";
+            let (doc_id, managed, lib) =
+                seed_managed_book(&db_path, bytes, "UnannAfter", false, false);
+
+            spawn_crash_child(&db_path, &doc_id, "after_commit");
+            assert!(!managed.exists());
+            assert_eq!(
+                count_staging(&lib),
+                2,
+                "staged files still present right after commit before purge"
+            );
+
+            let db_recovered = Database::open(&db_path).unwrap();
+            assert!(
+                !managed.exists(),
+                "committed deletion must NOT restore file on startup"
+            );
+            assert_eq!(count_staging(&lib), 0);
+            assert!(db_recovered.get_document(&doc_id).is_err());
+            assert!(db_recovered.list_bookmarks().unwrap().is_empty());
+        }
+
+        // 4. Annotated book (already hidden): crash AFTER SQLite commit, BEFORE purge ->
+        //    startup sees commit token, purges staging files, does NOT restore file,
+        //    and preserves document row + annotations + cards.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("crash-ann-after.sqlite3");
+            let bytes = b"annotated hidden copy crashed after commit";
+            let (doc_id, managed, lib) = seed_managed_book(&db_path, bytes, "AnnAfter", true, true);
+
+            spawn_crash_child(&db_path, &doc_id, "after_commit");
+            assert!(!managed.exists());
+            assert_eq!(count_staging(&lib), 2);
+
+            let db_recovered = Database::open(&db_path).unwrap();
+            assert!(
+                !managed.exists(),
+                "committed deletion of annotated book must NOT restore file on startup"
+            );
+            assert_eq!(count_staging(&lib), 0);
+            let doc = db_recovered.get_document(&doc_id).unwrap();
+            assert!(doc.hidden_from_recent_at.is_some());
+            let notebooks = db_recovered.list_notebooks().unwrap();
+            let graph = db_recovered.load_notebook_graph(&notebooks[0].id).unwrap();
+            assert_eq!(graph.annotations.len(), 1);
+            assert_eq!(graph.cards.len(), 1);
+        }
+    }
+
+    #[test]
+    fn delete_managed_document_copy_startup_recovery_preserves_conflicts_and_recovers_after_clear_225()
+     {
+        let spawn_pre_commit_crash = |db_path: &Path, doc_id: &str| {
+            let exe = std::env::current_exe().unwrap();
+            let status = std::process::Command::new(exe)
+                .arg("--exact")
+                .arg("db::tests::delete_managed_document_copy_crash_recovery_before_and_after_commit_225")
+                .env("SYNAPSE_TEST_CRASH_DB", db_path)
+                .env("SYNAPSE_TEST_CRASH_DOC", doc_id)
+                .env("SYNAPSE_TEST_CRASH_STAGE", "before_commit")
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(99));
+        };
+
+        let seed_and_crash = |dir: &Path, name: &str, bytes: &[u8]| {
+            let db_path = dir.join(format!("{name}.sqlite3"));
+            let (doc_id, managed, lib) = {
+                let mut db = Database::open(&db_path).unwrap();
+                let lib = db.managed_library().unwrap().clone();
+                let tmp = dir.join(format!("{name}.seed.txt"));
+                std::fs::write(&tmp, bytes).unwrap();
+                let hash = hash_file(&tmp).unwrap();
+                let _ = std::fs::remove_file(&tmp);
+                let managed = lib.target_path(DocumentFormat::Txt, &hash, "txt").unwrap();
+                std::fs::create_dir_all(managed.parent().unwrap()).unwrap();
+                std::fs::write(&managed, bytes).unwrap();
+                let ImportDocumentResult::Created(doc) = db
+                    .import_document(&managed, &hash, name, DocumentFormat::Txt)
+                    .unwrap()
+                else {
+                    panic!("expected Created");
+                };
+                (doc.id, managed, lib)
+            };
+            spawn_pre_commit_crash(&db_path, &doc_id);
+            assert!(!managed.exists());
+            (db_path, doc_id, managed, lib)
+        };
+
+        let count_staging = |lib: &ManagedLibrary| -> usize {
+            if !lib.staging_dir().exists() {
+                return 0;
+            }
+            std::fs::read_dir(lib.staging_dir())
+                .unwrap()
+                .filter_map(Result::ok)
+                .count()
+        };
+
+        // Case A: Directory occupying original path -> preserve directory, staged copy, and intent;
+        // once directory is removed, next startup restores the original book cleanly.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let orig_bytes = b"original book protected against directory occupation";
+            let (db_path, doc_id, managed, lib) =
+                seed_and_crash(dir.path(), "DirConflict", orig_bytes);
+
+            std::fs::create_dir(&managed).unwrap();
+            let sentinel = managed.join("keep-me.txt");
+            std::fs::write(&sentinel, b"user data inside dir").unwrap();
+
+            let db_conflict = Database::open(&db_path).unwrap();
+            assert!(db_conflict.get_document(&doc_id).is_ok());
+            assert!(managed.is_dir());
+            assert_eq!(std::fs::read(&sentinel).unwrap(), b"user data inside dir");
+            assert_eq!(
+                count_staging(&lib),
+                2,
+                "directory conflict must preserve staged book and intent manifest"
+            );
+            drop(db_conflict);
+
+            std::fs::remove_dir_all(&managed).unwrap();
+            let db_recovered = Database::open(&db_path).unwrap();
+            assert!(db_recovered.get_document(&doc_id).is_ok());
+            assert!(managed.is_file());
+            assert_eq!(std::fs::read(&managed).unwrap(), orig_bytes);
+            assert_eq!(count_staging(&lib), 0);
+        }
+
+        // Case B: Regular file with different contents (same length) at original path ->
+        // preserve conflicting file, staged copy, and intent; recover after clearing conflict.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let orig_bytes = b"original book bytes AAA";
+            let other_bytes = b"original book bytes BBB";
+            let (db_path, doc_id, managed, lib) =
+                seed_and_crash(dir.path(), "DiffFileConflict", orig_bytes);
+
+            std::fs::write(&managed, other_bytes).unwrap();
+
+            let db_conflict = Database::open(&db_path).unwrap();
+            assert!(db_conflict.get_document(&doc_id).is_ok());
+            assert_eq!(std::fs::read(&managed).unwrap(), other_bytes);
+            assert_eq!(
+                count_staging(&lib),
+                2,
+                "different-content file conflict must preserve staged book and intent manifest"
+            );
+            drop(db_conflict);
+
+            std::fs::remove_file(&managed).unwrap();
+            let db_recovered = Database::open(&db_path).unwrap();
+            assert!(db_recovered.get_document(&doc_id).is_ok());
+            assert_eq!(std::fs::read(&managed).unwrap(), orig_bytes);
+            assert_eq!(count_staging(&lib), 0);
+        }
+
+        // Case C: Symlink (both pointing to identical bytes and dangling) at original path ->
+        // never follow, overwrite, or delete symlink; preserve staged copy and recover after clear.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let dir = tempfile::tempdir().unwrap();
+            let orig_bytes = b"original book protected against symlink conflict";
+            let (db_path, doc_id, managed, lib) =
+                seed_and_crash(dir.path(), "SymlinkConflict", orig_bytes);
+
+            // C1: Symlink pointing to an external file with identical bytes must STILL be treated as conflict.
+            let external = dir.path().join("external-identical.txt");
+            std::fs::write(&external, orig_bytes).unwrap();
+            symlink(&external, &managed).unwrap();
+
+            let db_symlink = Database::open(&db_path).unwrap();
+            assert!(db_symlink.get_document(&doc_id).is_ok());
+            assert!(
+                std::fs::symlink_metadata(&managed)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "conflicting symlink must stay untouched"
+            );
+            assert_eq!(count_staging(&lib), 2);
+            drop(db_symlink);
+
+            // C2: Dangling symlink at original path must ALSO be preserved (not swept as unreferenced).
+            std::fs::remove_file(&managed).unwrap();
+            symlink(dir.path().join("does-not-exist.txt"), &managed).unwrap();
+
+            let db_dangling = Database::open(&db_path).unwrap();
+            assert!(db_dangling.get_document(&doc_id).is_ok());
+            assert!(
+                std::fs::symlink_metadata(&managed)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "dangling symlink at conflict path must stay untouched"
+            );
+            assert_eq!(count_staging(&lib), 2);
+            drop(db_dangling);
+
+            std::fs::remove_file(&managed).unwrap();
+            let db_recovered = Database::open(&db_path).unwrap();
+            assert!(db_recovered.get_document(&doc_id).is_ok());
+            let meta = std::fs::symlink_metadata(&managed).unwrap();
+            assert!(!meta.file_type().is_symlink() && meta.is_file());
+            assert_eq!(std::fs::read(&managed).unwrap(), orig_bytes);
+            assert_eq!(count_staging(&lib), 0);
+        }
+
+        // Case D: Unreadable regular file at original path -> preserve target + staged copy + intent;
+        // recover once conflict is removed.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let orig_bytes = b"original book protected against unreadable file";
+            let (db_path, doc_id, managed, lib) =
+                seed_and_crash(dir.path(), "UnreadableConflict", orig_bytes);
+
+            std::fs::write(&managed, orig_bytes).unwrap();
+            std::fs::set_permissions(&managed, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+            // Skip assertion only if running as root (where chmod 000 is still readable).
+            let unreadable = std::fs::File::open(&managed).is_err();
+            if unreadable {
+                let db_unreadable = Database::open(&db_path).unwrap();
+                assert!(db_unreadable.get_document(&doc_id).is_ok());
+                assert_eq!(
+                    count_staging(&lib),
+                    2,
+                    "unreadable target file must preserve staged book and intent manifest"
+                );
+                drop(db_unreadable);
+            }
+
+            std::fs::set_permissions(&managed, std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::fs::remove_file(&managed).unwrap();
+            let db_recovered = Database::open(&db_path).unwrap();
+            assert!(db_recovered.get_document(&doc_id).is_ok());
+            assert_eq!(std::fs::read(&managed).unwrap(), orig_bytes);
+            assert_eq!(count_staging(&lib), 0);
+        }
+
+        // Case E: Byte-for-byte identical regular non-symlink file already at original path ->
+        // cleans up staged copy and intent manifest while keeping the identical file intact.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let orig_bytes = b"original book already restored identically";
+            let (db_path, doc_id, managed, lib) =
+                seed_and_crash(dir.path(), "IdenticalCopy", orig_bytes);
+
+            std::fs::write(&managed, orig_bytes).unwrap();
+
+            let db_clean = Database::open(&db_path).unwrap();
+            assert!(db_clean.get_document(&doc_id).is_ok());
+            assert_eq!(std::fs::read(&managed).unwrap(), orig_bytes);
+            assert_eq!(
+                count_staging(&lib),
+                0,
+                "identical regular file at original path allows cleaning staged copy and intent"
+            );
+        }
+    }
+
+    #[test]
+    fn delete_managed_document_copy_in_process_rollback_respects_target_conflicts_225() {
+        let count_staging = |lib: &ManagedLibrary| -> usize {
+            if !lib.staging_dir().exists() {
+                return 0;
+            }
+            std::fs::read_dir(lib.staging_dir())
+                .unwrap()
+                .filter_map(Result::ok)
+                .count()
+        };
+
+        let seed = |dir: &Path, name: &str, bytes: &[u8]| {
+            let db_path = dir.join(format!("{name}.sqlite3"));
+            let mut db = Database::open(&db_path).unwrap();
+            let lib = db.managed_library().unwrap().clone();
+            let tmp = dir.join(format!("{name}.seed.txt"));
+            std::fs::write(&tmp, bytes).unwrap();
+            let hash = hash_file(&tmp).unwrap();
+            let _ = std::fs::remove_file(&tmp);
+            let managed = lib.target_path(DocumentFormat::Txt, &hash, "txt").unwrap();
+            std::fs::create_dir_all(managed.parent().unwrap()).unwrap();
+            std::fs::write(&managed, bytes).unwrap();
+            let ImportDocumentResult::Created(doc) = db
+                .import_document(&managed, &hash, name, DocumentFormat::Txt)
+                .unwrap()
+            else {
+                panic!("expected Created");
+            };
+            (db_path, db, doc.id, managed, lib)
+        };
+
+        // 1. Different-content file placed at original path before in-process rollback ->
+        //    must NOT overwrite conflicting file; keeps staged copy + intent; next startup recovers.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let orig_bytes = b"in-process rollback original content";
+            let conflict_bytes = b"conflicting content must not be clobbered";
+            let (db_path, mut db, doc_id, managed, lib) =
+                seed(dir.path(), "RollbackDiffFile", orig_bytes);
+
+            let managed_clone = managed.clone();
+            let err = db
+                .delete_managed_document_copy_with_hook(&doc_id, move || {
+                    std::fs::write(&managed_clone, conflict_bytes).unwrap();
+                    Err(CoreError::Io(std::io::Error::other("injected db error")))
+                })
+                .unwrap_err();
+            assert_eq!(err.code(), "io");
+            assert_eq!(
+                std::fs::read(&managed).unwrap(),
+                conflict_bytes,
+                "in-process rollback must not clobber conflicting file at original path"
+            );
+            assert_eq!(count_staging(&lib), 2);
+            drop(db);
+
+            std::fs::remove_file(&managed).unwrap();
+            let db_recovered = Database::open(&db_path).unwrap();
+            assert!(db_recovered.get_document(&doc_id).is_ok());
+            assert_eq!(std::fs::read(&managed).unwrap(), orig_bytes);
+            assert_eq!(count_staging(&lib), 0);
+        }
+
+        // 2. Directory placed at original path before in-process rollback -> preserves dir + staging.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let orig_bytes = b"in-process rollback dir conflict";
+            let (db_path, mut db, doc_id, managed, lib) =
+                seed(dir.path(), "RollbackDir", orig_bytes);
+
+            let managed_clone = managed.clone();
+            let _ = db
+                .delete_managed_document_copy_with_hook(&doc_id, move || {
+                    std::fs::create_dir(&managed_clone).unwrap();
+                    Err(CoreError::Io(std::io::Error::other("injected db error")))
+                })
+                .unwrap_err();
+            assert!(managed.is_dir());
+            assert_eq!(count_staging(&lib), 2);
+            drop(db);
+
+            std::fs::remove_dir(&managed).unwrap();
+            let db_recovered = Database::open(&db_path).unwrap();
+            assert!(db_recovered.get_document(&doc_id).is_ok());
+            assert_eq!(std::fs::read(&managed).unwrap(), orig_bytes);
+            assert_eq!(count_staging(&lib), 0);
+        }
+
+        // 3. Symlink placed at original path before in-process rollback -> never clobbers/follows.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let dir = tempfile::tempdir().unwrap();
+            let orig_bytes = b"in-process rollback symlink conflict";
+            let (db_path, mut db, doc_id, managed, lib) =
+                seed(dir.path(), "RollbackSymlink", orig_bytes);
+
+            let ext = dir.path().join("ext.txt");
+            std::fs::write(&ext, orig_bytes).unwrap();
+            let managed_clone = managed.clone();
+            let ext_clone = ext.clone();
+            let _ = db
+                .delete_managed_document_copy_with_hook(&doc_id, move || {
+                    symlink(&ext_clone, &managed_clone).unwrap();
+                    Err(CoreError::Io(std::io::Error::other("injected db error")))
+                })
+                .unwrap_err();
+            assert!(
+                std::fs::symlink_metadata(&managed)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(count_staging(&lib), 2);
+            drop(db);
+
+            std::fs::remove_file(&managed).unwrap();
+            let db_recovered = Database::open(&db_path).unwrap();
+            assert!(db_recovered.get_document(&doc_id).is_ok());
+            assert_eq!(std::fs::read(&managed).unwrap(), orig_bytes);
+            assert_eq!(count_staging(&lib), 0);
+        }
+
+        // 4. Identical regular file placed at original path before in-process rollback ->
+        //    cleans staged copy + intent while leaving the identical file intact.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let orig_bytes = b"in-process rollback identical file";
+            let (_db_path, mut db, doc_id, managed, lib) =
+                seed(dir.path(), "RollbackIdentical", orig_bytes);
+
+            let managed_clone = managed.clone();
+            let _ = db
+                .delete_managed_document_copy_with_hook(&doc_id, move || {
+                    std::fs::write(&managed_clone, orig_bytes).unwrap();
+                    Err(CoreError::Io(std::io::Error::other("injected db error")))
+                })
+                .unwrap_err();
+            assert!(managed.is_file());
+            assert_eq!(std::fs::read(&managed).unwrap(), orig_bytes);
+            assert_eq!(count_staging(&lib), 0);
+        }
     }
 
     #[test]

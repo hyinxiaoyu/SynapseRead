@@ -33,6 +33,7 @@ function LanShareDialogBody({ onClose }: { onClose: () => void }) {
   const clearLanShareError = useStudySyncStore((state) => state.clearLanShareError);
 
   const [scopeMode, setScopeMode] = useState<'all' | 'selected'>('all');
+  const [includeHiddenInAll, setIncludeHiddenInAll] = useState(false);
   const [selectedBookIds, setSelectedBookIds] = useState<ReadonlySet<string>>(() => new Set());
   const [searchQuery, setSearchQuery] = useState('');
   const [includePositions, setIncludePositions] = useState(true);
@@ -87,6 +88,16 @@ function LanShareDialogBody({ onClose }: { onClose: () => void }) {
     return interfaces[0]?.subnet.ip ?? '';
   }, [interfaces, preferredInterfaceIp]);
 
+  const visibleDocuments = useMemo(
+    () => documents.filter((doc) => !doc.hiddenFromRecentAt),
+    [documents],
+  );
+  const hiddenDocumentsCount = documents.length - visibleDocuments.length;
+  const allScopeDocuments = useMemo(
+    () => (includeHiddenInAll ? documents : visibleDocuments),
+    [documents, includeHiddenInAll, visibleDocuments],
+  );
+
   const filteredDocuments = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
     if (!query) return documents;
@@ -104,8 +115,8 @@ function LanShareDialogBody({ onClose }: { onClose: () => void }) {
   }, [documents, selectedBookIds]);
 
   const targetDocumentIds = useMemo(
-    () => (scopeMode === 'all' ? documents.map((doc) => doc.id) : validSelectedIds),
-    [documents, scopeMode, validSelectedIds],
+    () => (scopeMode === 'all' ? allScopeDocuments.map((doc) => doc.id) : validSelectedIds),
+    [allScopeDocuments, scopeMode, validSelectedIds],
   );
 
   const toggleBookSelection = (documentId: string) => {
@@ -328,18 +339,35 @@ function LanShareDialogBody({ onClose }: { onClose: () => void }) {
                 Books to share
               </h3>
               <div role="radiogroup" aria-label="Share scope" className="space-y-2">
-                <label className="flex cursor-pointer items-center gap-2 rounded-md border px-3 py-2 text-xs hover:bg-accent/50">
-                  <input
-                    type="radio"
-                    name="lan-share-scope"
-                    data-testid="lan-share-scope-all"
-                    checked={scopeMode === 'all'}
-                    onChange={() => setScopeMode('all')}
-                  />
-                  <span className="font-medium text-foreground">
-                    Entire library ({documents.length} {documents.length === 1 ? 'book' : 'books'})
-                  </span>
-                </label>
+                <div className="space-y-1.5 rounded-md border px-3 py-2 text-xs hover:bg-accent/50">
+                  <label className="flex cursor-pointer items-center gap-2">
+                    <input
+                      type="radio"
+                      name="lan-share-scope"
+                      data-testid="lan-share-scope-all"
+                      checked={scopeMode === 'all'}
+                      onChange={() => setScopeMode('all')}
+                    />
+                    <span className="font-medium text-foreground">
+                      Entire library ({allScopeDocuments.length}{' '}
+                      {allScopeDocuments.length === 1 ? 'book' : 'books'})
+                    </span>
+                  </label>
+                  {hiddenDocumentsCount > 0 && (
+                    <label className="flex cursor-pointer items-center gap-2 pl-5 text-[11px] text-muted-foreground">
+                      <input
+                        type="checkbox"
+                        data-testid="lan-share-include-hidden"
+                        checked={includeHiddenInAll}
+                        onChange={(event) => {
+                          setScopeMode('all');
+                          setIncludeHiddenInAll(event.target.checked);
+                        }}
+                      />
+                      <span>Include {hiddenDocumentsCount} hidden from Recent</span>
+                    </label>
+                  )}
+                </div>
 
                 <label className="flex cursor-pointer items-center gap-2 rounded-md border px-3 py-2 text-xs hover:bg-accent/50">
                   <input
@@ -414,8 +442,18 @@ function LanShareDialogBody({ onClose }: { onClose: () => void }) {
                                   {documentDisplayName(doc)}
                                 </span>
                               </span>
-                              <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] uppercase text-muted-foreground">
-                                {documentFormatLabel(doc)}
+                              <span className="flex shrink-0 items-center gap-1.5">
+                                {doc.hiddenFromRecentAt && (
+                                  <span
+                                    data-testid={`lan-share-book-hidden-${doc.id}`}
+                                    className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-medium text-amber-950 dark:text-amber-100"
+                                  >
+                                    Hidden
+                                  </span>
+                                )}
+                                <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] uppercase text-muted-foreground">
+                                  {documentFormatLabel(doc)}
+                                </span>
                               </span>
                             </label>
                           </li>
