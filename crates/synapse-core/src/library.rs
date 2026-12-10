@@ -210,20 +210,24 @@ impl ManagedLibrary {
         }
     }
 
-    /// Safely deletes a regular managed-library file while holding an exclusive
-    /// [`PublishExclusiveLease`], verifying non-symlink canonical containment
-    /// inside `<app-data>/library/`. Returns `Ok(false)` if already missing.
-    pub fn remove_managed_file(
+    /// Safely moves a regular managed-library file into `<app-data>/sync-staging/`
+    /// on the same volume while holding an exclusive [`PublishExclusiveLease`],
+    /// verifying non-symlink canonical containment inside `<app-data>/library/`.
+    ///
+    /// Callers commit SQLite first, then call [`StagedDeletion::commit_and_purge`]
+    /// on success or [`StagedDeletion::rollback`] (also run on `Drop`) on error so
+    /// SQLite and disk never diverge (#225). Returns `Ok(None)` if already missing.
+    pub fn stage_managed_file_for_deletion(
         &self,
         path: &Path,
         _lease: &PublishExclusiveLease,
-    ) -> CoreResult<bool> {
+    ) -> CoreResult<Option<StagedDeletion>> {
         let Some(canonical_library_dir) = self.resolve_safe_managed_dir(LIBRARY_DIR)? else {
-            return Ok(false);
+            return Ok(None);
         };
         let meta = match fs::symlink_metadata(path) {
             Ok(meta) => meta,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(map_storage_io_error(err)),
         };
         if meta.file_type().is_symlink() || !meta.is_file() {
@@ -237,9 +241,15 @@ impl ManagedLibrary {
                 "file is outside the managed library directory".into(),
             ));
         }
-        match fs::remove_file(&canonical_entry) {
-            Ok(()) => Ok(true),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        let staging_dir = ensure_safe_managed_dir(&self.data_dir, SYNC_STAGING_DIR)?;
+        let staged_path = staging_dir.join(format!("delete-{}.trash", Uuid::new_v4()));
+        match fs::rename(&canonical_entry, &staged_path) {
+            Ok(()) => Ok(Some(StagedDeletion {
+                original_path: canonical_entry,
+                staged_path,
+                committed: false,
+            })),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(map_storage_io_error(err)),
         }
     }
@@ -446,6 +456,44 @@ impl Drop for PublishExclusiveLease {
     fn drop(&mut self) {
         if let Some(lock) = self.0.take() {
             let _ = lock.unlock();
+        }
+    }
+}
+
+/// A managed-library file moved into `<app-data>/sync-staging/` pending a
+/// SQLite transaction commit (#225).
+///
+/// Dropping without calling [`Self::commit_and_purge`] automatically moves the
+/// file back to its original path in `<app-data>/library/`. If the process
+/// crashes after SQLite commits but before purge finishes, sole-connection
+/// startup [`ManagedLibrary::reconcile`] cleans up `sync-staging/`.
+#[derive(Debug)]
+pub struct StagedDeletion {
+    original_path: PathBuf,
+    staged_path: PathBuf,
+    committed: bool,
+}
+
+impl StagedDeletion {
+    /// Restores the staged file back to its original managed-library path.
+    pub fn rollback(mut self) -> io::Result<()> {
+        self.committed = true;
+        fs::rename(&self.staged_path, &self.original_path)
+    }
+
+    /// Marks the SQLite deletion durable and removes the staged file.
+    /// Any final unlink error is tolerated because startup `reconcile` purges
+    /// `sync-staging/` safely.
+    pub fn commit_and_purge(mut self) {
+        self.committed = true;
+        let _ = fs::remove_file(&self.staged_path);
+    }
+}
+
+impl Drop for StagedDeletion {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::rename(&self.staged_path, &self.original_path);
         }
     }
 }

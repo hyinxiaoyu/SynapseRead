@@ -2396,4 +2396,64 @@ describe('memory backend card delete and restore', () => {
     expect((await backend.listDocuments()).some((d) => d.id === dupC.id)).toBe(false);
     expect((await backend.listDocuments()).some((d) => d.id === dupB.id)).toBe(true);
   });
+
+  it('keeps undoable soft-deleted annotations, captures, card links, and sibling Undo history when deleting a managed copy (#225)', async () => {
+    const capturePng = 'iVBORw0KGgo=';
+    const backend = createMemoryBackend({
+      library: {
+        '/library/1111111111111111111111111111111111111111111111111111111111111111.txt':
+          new TextEncoder().encode('Managed book one'),
+        '/library/2222222222222222222222222222222222222222222222222222222222222222.txt':
+          new TextEncoder().encode('Managed book two'),
+      },
+    });
+    const notebook = await backend.createNotebook('Undo Test');
+    const doc1 = (await backend.pickDocument())!;
+    const doc2 = (await backend.pickDocument())!;
+
+    const excerpt1 = await backend.createExcerpt({
+      documentId: doc1.id,
+      notebookId: notebook.id,
+      anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 7, lineIndex: 0 },
+      excerptText: 'Managed',
+      excerptImagePng: capturePng,
+      color: '#fde047',
+      parentNodeId: null,
+      posX: 0,
+      posY: 0,
+    });
+    const excerpt2 = await backend.createExcerpt({
+      documentId: doc2.id,
+      notebookId: notebook.id,
+      anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 7, lineIndex: 0 },
+      excerptText: 'Managed',
+      excerptImagePng: null,
+      color: '#fde047',
+      parentNodeId: null,
+      posX: 100,
+      posY: 0,
+    });
+
+    await backend.deleteAnnotation(excerpt1.annotation.id);
+    await backend.deleteAnnotation(excerpt2.annotation.id);
+
+    const deletion = await backend.deleteManagedDocumentCopy(doc1.id);
+    expect(deletion.fileDeleted).toBe(true);
+    expect(deletion.documentDeleted).toBe(false);
+    expect(deletion.document?.id).toBe(doc1.id);
+    expect((await backend.verifyDocumentSource(doc1.id)).state).toBe('missing');
+
+    // Undo restores Book 1's annotation + capture + card link and Book 2's annotation cleanly.
+    const restored1 = await backend.restoreAnnotation(excerpt1.annotation.id);
+    expect(restored1.annotation.id).toBe(excerpt1.annotation.id);
+    expect(restored1.annotation.excerptImagePath).toBe(excerpt1.annotation.excerptImagePath);
+    expect(restored1.cards.map((c) => c.id)).toContain(excerpt1.card.id);
+    expect(await backend.captureUrl(excerpt1.annotation.id)).toBe(
+      `data:image/png;base64,${capturePng}`,
+    );
+
+    const restored2 = await backend.restoreAnnotation(excerpt2.annotation.id);
+    expect(restored2.annotation.id).toBe(excerpt2.annotation.id);
+    expect(restored2.cards.map((c) => c.id)).toContain(excerpt2.card.id);
+  });
 });

@@ -287,6 +287,7 @@ function outcomeNeedsRetry(outcome: LanComponentOutcome): boolean {
 function resultNeedsRetry(result: LanBookImportResult): boolean {
   return (
     outcomeNeedsRetry(result.file) ||
+    (result.restoreToRecent !== undefined && outcomeNeedsRetry(result.restoreToRecent)) ||
     outcomeNeedsRetry(result.position) ||
     outcomeNeedsRetry(result.bookmarks)
   );
@@ -309,7 +310,11 @@ export function buildRetryFailedDecisions(
     if (!resultNeedsRetry(result)) continue;
 
     const retryFile = prev.importFile && result.file.status !== 'applied';
-    const retryRestoreToRecent = prev.restoreToRecent === true && result.restoredToRecent !== true;
+    const retryRestoreToRecent =
+      prev.restoreToRecent === true &&
+      result.restoredToRecent !== true &&
+      result.restoreToRecent !== undefined &&
+      outcomeNeedsRetry(result.restoreToRecent);
     const retryPosition =
       prev.importPosition &&
       result.position.status !== 'applied' &&
@@ -364,8 +369,10 @@ export function mergeExecutionReports(
 
     const decision = submittedByBookId.get(updated.bookId);
     const requestedFile = decision?.importFile === true;
+    const requestedRestore = decision?.restoreToRecent === true;
     const requestedPosition = decision?.importPosition === true;
     const requestedBookmarks = decision?.importBookmarks === true;
+    const mergedRestore = requestedRestore ? updated.restoreToRecent : existing.restoreToRecent;
 
     merged.set(updated.bookId, {
       ...existing,
@@ -376,6 +383,7 @@ export function mergeExecutionReports(
       bookmarks: requestedBookmarks ? updated.bookmarks : existing.bookmarks,
       bookmarkCounts: requestedBookmarks ? updated.bookmarkCounts : existing.bookmarkCounts,
       ...(existing.restoredToRecent || updated.restoredToRecent ? { restoredToRecent: true } : {}),
+      ...(mergedRestore !== undefined ? { restoreToRecent: mergedRestore } : {}),
     });
   }
   const report: LanImportExecutionReport = {

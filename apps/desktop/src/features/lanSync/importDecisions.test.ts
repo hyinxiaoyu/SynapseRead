@@ -475,4 +475,97 @@ describe('importDecisions', () => {
     expect(formatImportActionSummary(plan, map)).toBe('No changes selected');
     expect(buildImportDecisions(plan, map)).toEqual([]);
   });
+
+  it('retries failed restoreToRecent without retrying blocked restoreToRecent and merges restored state (#225)', () => {
+    const initialDecisions = [
+      {
+        bookId: 'b-blocked',
+        importFile: false,
+        restoreToRecent: true,
+        importPosition: false,
+        importBookmarks: false,
+      },
+      {
+        bookId: 'b-failed',
+        importFile: false,
+        restoreToRecent: true,
+        importPosition: false,
+        importBookmarks: false,
+      },
+    ];
+    const initialReport: LanImportExecutionReport = {
+      cancelled: false,
+      books: [
+        {
+          bookId: 'b-blocked',
+          documentId: null,
+          state: 'new',
+          file: { status: 'skipped' },
+          position: { status: 'skipped' },
+          bookmarks: { status: 'skipped' },
+          bookmarkCounts: { inserted: 0, existing: 0, skipped: 0 },
+          restoredToRecent: false,
+          restoreToRecent: {
+            status: 'blocked',
+            reason:
+              'Local book was removed after planning. Refresh the import plan to re-import it.',
+          },
+        },
+        {
+          bookId: 'b-failed',
+          documentId: 'doc-failed',
+          state: 'alreadyPresent',
+          file: { status: 'skipped' },
+          position: { status: 'skipped' },
+          bookmarks: { status: 'skipped' },
+          bookmarkCounts: { inserted: 0, existing: 0, skipped: 0 },
+          restoredToRecent: false,
+          restoreToRecent: {
+            status: 'failed',
+            error: { code: 'io', message: 'database temporarily busy' },
+          },
+        },
+      ],
+    };
+
+    const retries = buildRetryFailedDecisions(initialReport, initialDecisions);
+    expect(retries).toEqual([
+      {
+        bookId: 'b-failed',
+        importFile: false,
+        restoreToRecent: true,
+        importPosition: false,
+        importBookmarks: false,
+        overridePositionConflict: false,
+      },
+    ]);
+
+    const merged = mergeExecutionReports(
+      initialReport,
+      {
+        cancelled: false,
+        books: [
+          {
+            bookId: 'b-failed',
+            documentId: 'doc-failed',
+            state: 'alreadyPresent',
+            file: { status: 'skipped' },
+            position: { status: 'skipped' },
+            bookmarks: { status: 'skipped' },
+            bookmarkCounts: { inserted: 0, existing: 0, skipped: 0 },
+            restoredToRecent: true,
+            restoreToRecent: { status: 'applied' },
+          },
+        ],
+      },
+      retries,
+    );
+    expect(merged.books.find((b) => b.bookId === 'b-blocked')?.restoreToRecent?.status).toBe(
+      'blocked',
+    );
+    expect(merged.books.find((b) => b.bookId === 'b-failed')).toMatchObject({
+      restoredToRecent: true,
+      restoreToRecent: { status: 'applied' },
+    });
+  });
 });

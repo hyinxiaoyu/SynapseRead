@@ -2635,6 +2635,224 @@ describe('ReaderPane tab commands', () => {
       unsub();
     }
   });
+
+  it('traps focus in the delete local copy confirmation dialog and restores focus from both empty-state and Recent popover entries (#225)', async () => {
+    const firstBytes = new TextEncoder().encode('First managed copy');
+    const secondBytes = new TextEncoder().encode('Second managed copy');
+    const baseBackend = createMemoryBackend({
+      library: {
+        '/library/1111111111111111111111111111111111111111111111111111111111111111.txt': firstBytes,
+        '/library/2222222222222222222222222222222222222222222222222222222222222222.txt':
+          secondBytes,
+      },
+    });
+    let releaseDeferredDelete: (() => void) | null = null;
+    let holdNextDelete = false;
+    const backend = {
+      ...baseBackend,
+      deleteManagedDocumentCopy: async (documentId: string) => {
+        if (holdNextDelete) {
+          holdNextDelete = false;
+          await new Promise<void>((resolve) => {
+            releaseDeferredDelete = resolve;
+          });
+        }
+        return baseBackend.deleteManagedDocumentCopy(documentId);
+      },
+    };
+
+    const customStore = createStudySyncStore(backend);
+    const unsub = customStore.subscribe((next) => {
+      useStudySyncStore.setState(next);
+    });
+    useStudySyncStore.setState(customStore.getState(), true);
+    const store = () => customStore.getState();
+
+    try {
+      await store().initialize();
+      await store().openDocument();
+      const firstId = store().activeDocumentId!;
+      await store().openDocument();
+      const secondId = store().activeDocumentId!;
+      store().closeDocument(firstId);
+      store().closeDocument(secondId);
+
+      render(<ReaderPane />);
+
+      // 1) Empty-state entry point: opening focuses Cancel, Tab/Shift+Tab stays trapped,
+      //    and Escape restores focus to the triggering delete button.
+      const emptyStateDeleteFirst = screen
+        .getAllByTestId('recent-document-delete-copy')
+        .find((el) => el.getAttribute('data-document-id') === firstId)!;
+      emptyStateDeleteFirst.focus();
+      expect(emptyStateDeleteFirst).toHaveFocus();
+      fireEvent.click(emptyStateDeleteFirst);
+
+      const dialog = screen.getByTestId('delete-managed-copy-dialog');
+      const cancelBtn = screen.getByTestId('delete-managed-copy-cancel');
+      const confirmBtn = screen.getByTestId('delete-managed-copy-confirm');
+      const closeBtn = screen.getByRole('button', { name: 'Close Delete local synced copy?' });
+      expect(cancelBtn).toHaveFocus();
+
+      // Forward Tab from confirm wraps to close button; Shift+Tab from close wraps to confirm.
+      confirmBtn.focus();
+      fireEvent.keyDown(window, { key: 'Tab' });
+      expect(closeBtn).toHaveFocus();
+      fireEvent.keyDown(window, { key: 'Tab', shiftKey: true });
+      expect(confirmBtn).toHaveFocus();
+      expect(dialog.contains(document.activeElement)).toBe(true);
+
+      fireEvent.keyDown(window, { key: 'Escape' });
+      expect(screen.queryByTestId('delete-managed-copy-dialog')).not.toBeInTheDocument();
+      expect(emptyStateDeleteFirst).toHaveFocus();
+
+      // 2) Pending deletion locks Escape; completing deletion removes the row and focuses a
+      //    remaining empty-state Recent item instead of dropping focus to document.body.
+      holdNextDelete = true;
+      fireEvent.click(emptyStateDeleteFirst);
+      expect(screen.getByTestId('delete-managed-copy-cancel')).toHaveFocus();
+      fireEvent.click(screen.getByTestId('delete-managed-copy-confirm'));
+
+      await waitFor(() => expect(releaseDeferredDelete).not.toBeNull());
+      fireEvent.keyDown(window, { key: 'Escape' });
+      expect(screen.getByTestId('delete-managed-copy-dialog')).toBeInTheDocument();
+
+      releaseDeferredDelete!();
+      await waitFor(() =>
+        expect(screen.queryByTestId('delete-managed-copy-dialog')).not.toBeInTheDocument(),
+      );
+      const remainingItem = screen.getByTestId('recent-document-item');
+      expect(remainingItem.getAttribute('data-document-id')).toBe(secondId);
+      await waitFor(() => expect(remainingItem).toHaveFocus());
+
+      // 3) Recent popover entry point: Escape restores focus to the Recent toggle button;
+      //    deleting the last remaining book falls back to the Open button.
+      const recentToggle = screen.getByTestId('recent-documents-toggle');
+      fireEvent.click(recentToggle);
+      const popover = screen.getByTestId('recent-documents-menu');
+      const popoverDeleteBtn = popover.querySelector<HTMLButtonElement>(
+        `[data-testid="recent-document-delete-copy"][data-document-id="${secondId}"]`,
+      )!;
+      popoverDeleteBtn.focus();
+      fireEvent.click(popoverDeleteBtn);
+
+      expect(screen.getByTestId('delete-managed-copy-cancel')).toHaveFocus();
+      fireEvent.keyDown(window, { key: 'Escape' });
+      expect(screen.queryByTestId('delete-managed-copy-dialog')).not.toBeInTheDocument();
+      expect(recentToggle).toHaveFocus();
+
+      // Re-open from popover and confirm deleting the very last book -> Recent button unmounts
+      // and focus lands cleanly on Open rather than document.body.
+      fireEvent.click(recentToggle);
+      const popoverDeleteAgain = screen
+        .getByTestId('recent-documents-menu')
+        .querySelector<HTMLButtonElement>(
+          `[data-testid="recent-document-delete-copy"][data-document-id="${secondId}"]`,
+        )!;
+      popoverDeleteAgain.focus();
+      fireEvent.click(popoverDeleteAgain);
+      expect(screen.getByTestId('delete-managed-copy-cancel')).toHaveFocus();
+      fireEvent.click(screen.getByTestId('delete-managed-copy-confirm'));
+
+      await waitFor(() =>
+        expect(screen.queryByTestId('delete-managed-copy-dialog')).not.toBeInTheDocument(),
+      );
+      expect(screen.queryByTestId('recent-documents-toggle')).not.toBeInTheDocument();
+      await waitFor(() => expect(screen.getByRole('button', { name: 'Open' })).toHaveFocus());
+    } finally {
+      unsub();
+    }
+  });
+
+  it('preserves undoable last-annotation history, capture, and card links across Delete local copy (#225)', async () => {
+    const firstBytes = new TextEncoder().encode('First synced book with capture');
+    const secondBytes = new TextEncoder().encode('Second synced book with note');
+    const capturePng = 'iVBORw0KGgo=';
+    const backend = createMemoryBackend({
+      library: {
+        '/library/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.txt': firstBytes,
+        '/library/dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd.txt':
+          secondBytes,
+      },
+    });
+    const customStore = createStudySyncStore(backend);
+    const unsub = customStore.subscribe((next) => {
+      useStudySyncStore.setState(next);
+    });
+    useStudySyncStore.setState(customStore.getState(), true);
+    const store = () => customStore.getState();
+
+    try {
+      await store().initialize();
+      await store().openDocument();
+      const firstId = store().activeDocumentId!;
+      await store().openDocument();
+      const secondId = store().activeDocumentId!;
+      const notebookId = store().notebook!.id;
+
+      const excerpt1 = await backend.createExcerpt({
+        documentId: firstId,
+        notebookId,
+        anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 12, lineIndex: 0 },
+        excerptText: 'First synced',
+        excerptImagePng: capturePng,
+        color: '#fde047',
+        parentNodeId: null,
+        posX: 0,
+        posY: 0,
+      });
+      const excerpt2 = await backend.createExcerpt({
+        documentId: secondId,
+        notebookId,
+        anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 13, lineIndex: 0 },
+        excerptText: 'Second synced',
+        excerptImagePng: null,
+        color: '#fde047',
+        parentNodeId: null,
+        posX: 200,
+        posY: 0,
+      });
+      const refreshedGraph = await backend.loadNotebookGraph(notebookId);
+      customStore.setState({
+        annotations: refreshedGraph.annotations,
+        cards: refreshedGraph.cards,
+        nodes: refreshedGraph.nodes,
+      });
+
+      // Delete the last annotation on Book 1, then delete Book 2's annotation (both undoable).
+      await store().removeAnnotation(excerpt1.annotation.id);
+      await store().removeAnnotation(excerpt2.annotation.id);
+      expect(store().annotations).toHaveLength(0);
+
+      // Confirm Delete local copy on Book 1 while its last annotation is still undoable.
+      store().closeDocument(firstId);
+      store().closeDocument(secondId);
+      render(<ReaderPane />);
+
+      const deleteFirstBtn = screen
+        .getAllByTestId('recent-document-delete-copy')
+        .find((el) => el.getAttribute('data-document-id') === firstId)!;
+      fireEvent.click(deleteFirstBtn);
+      fireEvent.click(screen.getByTestId('delete-managed-copy-confirm'));
+
+      await waitFor(() => expect(store().documentSourceStatuses[firstId]?.state).toBe('missing'));
+      expect(store().documents.some((d) => d.id === firstId)).toBe(true);
+
+      // Undo restores Book 2's annotation, then Undo again restores Book 1's annotation, capture, and card link.
+      await store().undoRemoveAnnotation();
+      expect(store().annotations.map((a) => a.id)).toEqual([excerpt2.annotation.id]);
+
+      await store().undoRemoveAnnotation();
+      expect(store().error).toBeNull();
+      const restoredAnn1 = store().annotations.find((a) => a.id === excerpt1.annotation.id);
+      expect(restoredAnn1).toBeDefined();
+      expect(restoredAnn1?.excerptImagePath).toBe(excerpt1.annotation.excerptImagePath);
+      const restoredCard1 = store().cards.find((c) => c.id === excerpt1.card.id);
+      expect(restoredCard1?.annotationIds).toContain(excerpt1.annotation.id);
+    } finally {
+      unsub();
+    }
+  });
 });
 
 describe('describeResumeLocation', () => {

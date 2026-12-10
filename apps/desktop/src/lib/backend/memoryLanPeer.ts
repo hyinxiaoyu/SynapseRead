@@ -1317,21 +1317,67 @@ function createMemoryLanAdapterInner(
             bookmarksOutcome = inserted > 0 ? { status: 'applied' } : { status: 'skipped' };
           }
 
-          if (
-            !fileRequiredButSkipped &&
-            decision.restoreToRecent &&
-            targetDoc &&
-            targetDocWasHidden &&
-            fileOutcome.status !== 'failed'
-          ) {
-            const unhidden: StudyDocument = {
-              ...targetDoc,
-              hiddenFromRecentAt: null,
-            };
-            host.documents.set(unhidden.id, unhidden);
-            targetDoc = unhidden;
-            restoredToRecent = true;
-            targetDocWasHidden = false;
+          let restoreToRecentOutcome: LanComponentOutcome | undefined;
+          let finalDocumentId: string | null = targetDoc?.id ?? null;
+
+          if (decision.restoreToRecent) {
+            if (fileRequiredButSkipped) {
+              restoreToRecentOutcome = {
+                status: 'blocked',
+                reason: 'file import was not selected',
+              };
+            } else if (fileOutcome.status === 'failed') {
+              restoreToRecentOutcome = { status: 'blocked', reason: 'file transfer failed' };
+            } else if (restoredToRecent) {
+              restoreToRecentOutcome = { status: 'applied' };
+            } else {
+              const liveDoc = targetDoc ? (host.documents.get(targetDoc.id) ?? null) : null;
+              if (!liveDoc) {
+                planned.summary.state = 'new';
+                planned.summary.localDocumentId = null;
+                planned.summary.needsFileDownload = true;
+                planned.summary.localHiddenFromRecent = false;
+                finalDocumentId = null;
+                restoreToRecentOutcome = {
+                  status: 'blocked',
+                  reason: 'local book was removed; return to the catalog to re-import it',
+                };
+              } else if (
+                liveDoc.fileHash !== planned.peer.bookId ||
+                (targetDoc && liveDoc.filePath !== targetDoc.filePath)
+              ) {
+                planned.summary.state = 'localFileChanged';
+                planned.summary.eligible = false;
+                restoreToRecentOutcome = {
+                  status: 'blocked',
+                  reason:
+                    'local document was relinked to a different file; return to the catalog to refresh',
+                };
+              } else if (!(liveDoc.filePath in host.files)) {
+                planned.summary.state = 'missingFile';
+                planned.summary.needsFileDownload = true;
+                restoreToRecentOutcome = {
+                  status: 'blocked',
+                  reason:
+                    'local file is missing on disk; return to the catalog to restore the file',
+                };
+              } else if (liveDoc.hiddenFromRecentAt) {
+                const unhidden: StudyDocument = {
+                  ...liveDoc,
+                  hiddenFromRecentAt: null,
+                };
+                host.documents.set(unhidden.id, unhidden);
+                targetDoc = unhidden;
+                restoredToRecent = true;
+                targetDocWasHidden = false;
+                restoreToRecentOutcome = { status: 'applied' };
+              } else {
+                restoreToRecentOutcome = {
+                  status: 'skipped',
+                  reason: 'already visible in Recent',
+                };
+              }
+            }
           }
 
           if (restoredToRecent) {
@@ -1340,13 +1386,16 @@ function createMemoryLanAdapterInner(
 
           const result: LanBookImportResult = {
             bookId: planned.peer.bookId,
-            documentId: targetDoc?.id ?? null,
+            documentId: finalDocumentId,
             state: planned.summary.state,
             file: fileOutcome,
             position: positionOutcome,
             bookmarks: bookmarksOutcome,
             bookmarkCounts: { inserted, existing, skipped },
             ...(restoredToRecent ? { restoredToRecent: true } : {}),
+            ...(restoreToRecentOutcome !== undefined
+              ? { restoreToRecent: restoreToRecentOutcome }
+              : {}),
           };
           results.push(result);
           onProgress({

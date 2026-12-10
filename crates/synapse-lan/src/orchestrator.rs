@@ -474,6 +474,10 @@ pub struct BookImportResult {
     pub bookmark_counts: BookmarkExecutionSummary,
     #[serde(default)]
     pub restored_to_recent: bool,
+    /// Outcome of an explicitly requested `restore_to_recent` action (#225).
+    /// `None` when the decision did not request `restore_to_recent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_to_recent: Option<ComponentOutcome>,
 }
 
 /// Streaming progress events emitted during [`execute_import`].
@@ -1360,6 +1364,8 @@ pub(crate) type BeforeMetadataWritesHook = Arc<dyn Fn(&str, &str) + Send + Sync>
 pub(crate) type OnRepublishChunkHook = Arc<dyn Fn(&str, u64) + Send + Sync>;
 #[cfg(test)]
 pub(crate) type AfterRepublishBeforeLockHook = Arc<dyn Fn(&str, &Path) + Send + Sync>;
+#[cfg(test)]
+pub(crate) type FailRestoreToRecentHook = Arc<dyn Fn(&str) -> Option<CoreError> + Send + Sync>;
 
 /// Test-only deterministic synchronization hooks for exercising race windows
 /// between pre-checks, staging, DB commits, and metadata writes.
@@ -1371,6 +1377,7 @@ pub(crate) struct ExecuteTestHooks {
     pub before_metadata_writes: Option<BeforeMetadataWritesHook>,
     pub on_republish_chunk: Option<OnRepublishChunkHook>,
     pub after_republish_before_lock: Option<AfterRepublishBeforeLockHook>,
+    pub fail_restore_to_recent: Option<FailRestoreToRecentHook>,
     pub republish_chunk_size: Option<usize>,
 }
 
@@ -1493,6 +1500,11 @@ where
                 },
                 bookmark_counts: BookmarkExecutionSummary::default(),
                 restored_to_recent: false,
+                restore_to_recent: decision
+                    .restore_to_recent
+                    .then(|| ComponentOutcome::Blocked {
+                        reason: "book is not present in the active import plan".into(),
+                    }),
             };
             on_progress(ImportProgress::BookCompleted {
                 book_id: decision.book_id.clone(),
@@ -1582,10 +1594,13 @@ where
                 reason: Some(reason.clone()),
             },
             bookmarks: ComponentOutcome::Skipped {
-                reason: Some(reason),
+                reason: Some(reason.clone()),
             },
             bookmark_counts: BookmarkExecutionSummary::default(),
             restored_to_recent: false,
+            restore_to_recent: decision
+                .restore_to_recent
+                .then_some(ComponentOutcome::Blocked { reason }),
         };
         on_progress(ImportProgress::BookCompleted {
             book_id,
@@ -1612,6 +1627,11 @@ where
             },
             bookmark_counts: BookmarkExecutionSummary::default(),
             restored_to_recent: false,
+            restore_to_recent: decision
+                .restore_to_recent
+                .then(|| ComponentOutcome::Blocked {
+                    reason: "unsupported document format".into(),
+                }),
         };
         on_progress(ImportProgress::BookCompleted {
             book_id,
@@ -1651,6 +1671,11 @@ where
                 },
                 bookmark_counts: BookmarkExecutionSummary::default(),
                 restored_to_recent: false,
+                restore_to_recent: decision
+                    .restore_to_recent
+                    .then(|| ComponentOutcome::Blocked {
+                        reason: "book is not present in the active import plan".into(),
+                    }),
             };
             on_progress(ImportProgress::BookCompleted {
                 book_id,
@@ -1795,6 +1820,9 @@ where
                             },
                             bookmark_counts: BookmarkExecutionSummary::default(),
                             restored_to_recent: false,
+                            restore_to_recent: decision
+                                .restore_to_recent
+                                .then_some(ComponentOutcome::Cancelled),
                         };
                         on_progress(ImportProgress::BookCompleted {
                             book_id,
@@ -2123,12 +2151,17 @@ where
                                 ComponentOutcome::Skipped { reason: None }
                             },
                             bookmarks: if decision.import_bookmarks {
-                                ComponentOutcome::Blocked { reason }
+                                ComponentOutcome::Blocked {
+                                    reason: reason.clone(),
+                                }
                             } else {
                                 ComponentOutcome::Skipped { reason: None }
                             },
                             bookmark_counts: BookmarkExecutionSummary::default(),
                             restored_to_recent: false,
+                            restore_to_recent: decision
+                                .restore_to_recent
+                                .then_some(ComponentOutcome::Blocked { reason }),
                         };
                         on_progress(ImportProgress::BookCompleted {
                             book_id,
@@ -2164,6 +2197,9 @@ where
                             },
                             bookmark_counts: BookmarkExecutionSummary::default(),
                             restored_to_recent: false,
+                            restore_to_recent: decision
+                                .restore_to_recent
+                                .then_some(ComponentOutcome::Cancelled),
                         };
                         on_progress(ImportProgress::BookCompleted {
                             book_id,
@@ -2297,12 +2333,17 @@ where
                         ComponentOutcome::Skipped { reason: None }
                     },
                     bookmarks: if decision.import_bookmarks {
-                        ComponentOutcome::Blocked { reason }
+                        ComponentOutcome::Blocked {
+                            reason: reason.clone(),
+                        }
                     } else {
                         ComponentOutcome::Skipped { reason: None }
                     },
                     bookmark_counts: BookmarkExecutionSummary::default(),
                     restored_to_recent: false,
+                    restore_to_recent: decision
+                        .restore_to_recent
+                        .then_some(ComponentOutcome::Blocked { reason }),
                 };
                 on_progress(ImportProgress::BookCompleted {
                     book_id,
@@ -2491,7 +2532,6 @@ where
                     Ok(Ok(report)) => {
                         if (report.inserted > 0 || report.existing > 0) && target_doc_was_hidden {
                             restored_to_recent = true;
-                            target_doc_was_hidden = false;
                         }
                         bookmark_counts = BookmarkExecutionSummary {
                             inserted: report.inserted,
@@ -2521,37 +2561,93 @@ where
     };
 
     // ---- Step 3.5: Explicit restore to Recent for hidden AlreadyPresent (#225)
-    if decision.restore_to_recent && !target_relinked && target_doc_was_hidden {
-        let db_clone = Arc::clone(db);
-        let doc_id = target_doc.id.clone();
-        let expected_hash = book_id.clone();
-        let expected_path = target_doc.file_path.clone();
-        let restore_res = tokio::task::spawn_blocking(move || -> LanResult<Document> {
-            let mut guard = db_clone.lock().map_err(|_| {
-                LanError::Core(CoreError::Io(std::io::Error::other(
-                    "database lock poisoned",
-                )))
-            })?;
-            Ok(guard.restore_document_to_recent_for_target(
-                &doc_id,
-                &expected_hash,
-                &expected_path,
-            )?)
+    let mut final_document_id = Some(target_doc.id.clone());
+    let restore_to_recent_outcome = if !decision.restore_to_recent {
+        None
+    } else if target_relinked {
+        Some(ComponentOutcome::Blocked {
+            reason:
+                "local document was relinked to a different file; return to the catalog to refresh"
+                    .into(),
         })
-        .await
-        .map_err(|err| LanError::Core(CoreError::Io(std::io::Error::other(err.to_string()))));
+    } else if restored_to_recent {
+        Some(ComponentOutcome::Applied)
+    } else {
+        #[cfg(test)]
+        let injected_error = hooks
+            .fail_restore_to_recent
+            .as_ref()
+            .and_then(|hook| hook(&book_id));
+        #[cfg(not(test))]
+        let injected_error: Option<CoreError> = None;
+
+        let restore_res = if let Some(err) = injected_error {
+            Ok(Err(LanError::Core(err)))
+        } else {
+            let db_clone = Arc::clone(db);
+            let doc_id = target_doc.id.clone();
+            let expected_hash = book_id.clone();
+            let expected_path = target_doc.file_path.clone();
+            tokio::task::spawn_blocking(move || -> LanResult<(Document, bool)> {
+                let mut guard = db_clone.lock().map_err(|_| {
+                    LanError::Core(CoreError::Io(std::io::Error::other(
+                        "database lock poisoned",
+                    )))
+                })?;
+                Ok(guard.restore_document_to_recent_for_target(
+                    &doc_id,
+                    &expected_hash,
+                    &expected_path,
+                )?)
+            })
+            .await
+            .map_err(|err| LanError::Core(CoreError::Io(std::io::Error::other(err.to_string()))))
+        };
 
         match restore_res {
-            Ok(Ok(_)) => {
+            Ok(Ok((_, true))) => {
                 restored_to_recent = true;
+                Some(ComponentOutcome::Applied)
+            }
+            Ok(Ok((_, false))) => Some(ComponentOutcome::Skipped {
+                reason: Some("already visible in Recent".into()),
+            }),
+            Ok(Err(LanError::Core(CoreError::NotFound {
+                entity: "document", ..
+            }))) => {
+                planned.summary.state = BookSyncState::New;
+                planned.summary.local_document_id = None;
+                planned.summary.needs_file_download = true;
+                planned.summary.local_hidden_from_recent = false;
+                final_document_id = None;
+                Some(ComponentOutcome::Blocked {
+                    reason: "local book was removed; return to the catalog to re-import it".into(),
+                })
+            }
+            Ok(Err(LanError::Core(CoreError::NotFound {
+                entity: "document_file",
+                ..
+            }))) => {
+                planned.summary.state = BookSyncState::MissingFile;
+                planned.summary.needs_file_download = true;
+                Some(ComponentOutcome::Blocked {
+                    reason:
+                        "local file is missing on disk; return to the catalog to restore the file"
+                            .into(),
+                })
             }
             Ok(Err(LanError::Core(CoreError::LanHashMismatch(_)))) => {
                 planned.summary.state = BookSyncState::LocalFileChanged;
                 planned.summary.eligible = false;
+                Some(ComponentOutcome::Blocked {
+                    reason: "local document was relinked to a different file; return to the catalog to refresh".into(),
+                })
             }
-            Ok(Err(_)) | Err(_) => {}
+            Ok(Err(err)) | Err(err) => Some(ComponentOutcome::Failed {
+                error: ImportErrorInfo::from_lan_error(&err),
+            }),
         }
-    }
+    };
 
     if restored_to_recent {
         planned.summary.local_hidden_from_recent = false;
@@ -2591,13 +2687,14 @@ where
 
     let result = BookImportResult {
         book_id: book_id.clone(),
-        document_id: Some(target_doc.id),
+        document_id: final_document_id,
         state: planned.summary.state,
         file: file_outcome,
         position: position_outcome,
         bookmarks: bookmarks_outcome,
         bookmark_counts,
         restored_to_recent,
+        restore_to_recent: restore_to_recent_outcome,
     };
 
     on_progress(ImportProgress::BookCompleted {
@@ -2869,12 +2966,17 @@ fn local_file_changed_result(
             ComponentOutcome::Skipped { reason: None }
         },
         bookmarks: if decision.import_bookmarks {
-            ComponentOutcome::Blocked { reason }
+            ComponentOutcome::Blocked {
+                reason: reason.clone(),
+            }
         } else {
             ComponentOutcome::Skipped { reason: None }
         },
         bookmark_counts: BookmarkExecutionSummary::default(),
         restored_to_recent: false,
+        restore_to_recent: decision
+            .restore_to_recent
+            .then_some(ComponentOutcome::Blocked { reason }),
     }
 }
 
@@ -2900,13 +3002,18 @@ fn failed_file_result(
         },
         bookmarks: if decision.import_bookmarks {
             ComponentOutcome::Blocked {
-                reason: block_reason,
+                reason: block_reason.clone(),
             }
         } else {
             ComponentOutcome::Skipped { reason: None }
         },
         bookmark_counts: BookmarkExecutionSummary::default(),
         restored_to_recent: false,
+        restore_to_recent: decision
+            .restore_to_recent
+            .then_some(ComponentOutcome::Blocked {
+                reason: block_reason,
+            }),
     }
 }
 

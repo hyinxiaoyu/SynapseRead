@@ -310,21 +310,24 @@ impl Database {
         Ok(self.decorate_document(get_document_in_conn(&self.conn, document_id)?))
     }
 
-    /// Like [`Self::restore_document_to_recent`], additionally verifying inside
-    /// a transaction that `file_hash` and `file_path` still match the expected
-    /// target (used by LAN import when restoring a hidden `AlreadyPresent` book).
+    /// Like [`Self::restore_document_to_recent`], additionally verifying under
+    /// the managed-library shared lease and inside a transaction that
+    /// `file_hash`, `file_path`, and the on-disk regular file all still match
+    /// the expected target (used by LAN import when restoring a hidden
+    /// `AlreadyPresent` book). Returns `(document, was_hidden)`.
     pub fn restore_document_to_recent_for_target(
         &mut self,
         document_id: &str,
         expected_file_hash: &str,
         expected_file_path: &str,
-    ) -> CoreResult<Document> {
+    ) -> CoreResult<(Document, bool)> {
+        let _publish_lease = self.acquire_publish_shared_lock()?;
         let tx = self.conn.transaction()?;
-        let (file_hash, file_path): (String, String) = tx
+        let (file_hash, file_path, hidden_at): (String, String, Option<String>) = tx
             .query_row(
-                "SELECT file_hash, file_path FROM documents WHERE id = ?1",
+                "SELECT file_hash, file_path, hidden_from_recent_at FROM documents WHERE id = ?1",
                 [document_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?
             .ok_or_else(|| not_found("document", document_id))?;
@@ -338,30 +341,53 @@ impl Database {
                 "target document file path changed before restoring visibility".into(),
             ));
         }
-        tx.execute(
-            "UPDATE documents SET hidden_from_recent_at = NULL WHERE id = ?1",
-            [document_id],
-        )?;
+        if !is_existing_regular_file(Path::new(&file_path)) {
+            return Err(not_found("document_file", document_id));
+        }
+        let was_hidden = hidden_at.is_some();
+        if was_hidden {
+            tx.execute(
+                "UPDATE documents SET hidden_from_recent_at = NULL WHERE id = ?1",
+                [document_id],
+            )?;
+        }
         let updated = get_document_in_conn(&tx, document_id)?;
         tx.commit()?;
-        Ok(self.decorate_document(updated))
+        Ok((self.decorate_document(updated), was_hidden))
     }
 
     /// Reclaims disk space for a managed-library copy (`<app-data>/library/...`)
-    /// without destroying highlights, notes, or MindMap cards (#225).
+    /// without destroying highlights, notes, captures, undoable deletions, or
+    /// MindMap cards (#225).
     ///
     /// - Rejects external user-owned files outside the managed library.
-    /// - When the document has zero live annotations, deletes the `documents`
-    ///   row (cascading bookmarks and PDF layout), purges any soft-deleted
-    ///   annotations for that document, and removes the managed file on disk.
-    /// - When live annotations exist, keeps the `documents` row and all study
-    ///   records intact, hides the document from Recent, and removes only the
-    ///   managed file on disk so space is freed while highlights/cards remain
-    ///   preserved and the file can be restored later via LAN sync or relink.
+    /// - Stages the managed file move on the same volume (`<app-data>/sync-staging/`)
+    ///   BEFORE committing SQLite so a permission/I/O error never deletes rows
+    ///   while leaving the file behind, and a DB commit failure restores the
+    ///   file back to `<app-data>/library/`.
+    /// - When the document has zero retained annotations (counting both live
+    ///   annotations and soft-deleted annotations still eligible for Undo in the
+    ///   current session), deletes the `documents` row (cascading bookmarks and
+    ///   PDF layout) and scrubs `workspace_session`.
+    /// - When any retained annotation exists, keeps the `documents` row and all
+    ///   study records/captures/card links intact, hides the document from
+    ///   Recent, and removes only the managed file on disk so space is freed
+    ///   safely while Undo and later LAN recovery remain intact.
     pub fn delete_managed_document_copy(
         &mut self,
         document_id: &str,
     ) -> CoreResult<DeleteManagedCopyResult> {
+        self.delete_managed_document_copy_with_hook(document_id, || Ok(()))
+    }
+
+    fn delete_managed_document_copy_with_hook<F>(
+        &mut self,
+        document_id: &str,
+        before_commit: F,
+    ) -> CoreResult<DeleteManagedCopyResult>
+    where
+        F: FnOnce() -> CoreResult<()>,
+    {
         let Some(library) = self.library.clone() else {
             return Err(CoreError::InvalidGraph(
                 "managed library is unavailable for this database".into(),
@@ -393,55 +419,23 @@ impl Database {
             ));
         }
 
-        let live_annotations_i64: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM annotations WHERE document_id = ?1 AND deleted_at IS NULL",
+        // Count both live and soft-deleted (current-session undoable) annotations
+        // as retained study data so Delete local copy never breaks Undo (#225).
+        let retained_annotations_i64: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM annotations WHERE document_id = ?1",
             [document_id],
             |row| row.get(0),
         )?;
-        let live_annotations = u64::try_from(live_annotations_i64).unwrap_or(0);
+        let retained_annotations = u64::try_from(retained_annotations_i64).unwrap_or(0);
 
         let target_path = PathBuf::from(&current.file_path);
         let other_row_references_path =
             has_other_document_referencing_path(&tx, document_id, &target_path)?;
 
-        if live_annotations == 0 {
-            let capture_paths = {
-                let mut statement = tx.prepare(
-                    "SELECT excerpt_image_path FROM annotations
-                     WHERE document_id = ?1
-                       AND deleted_at IS NOT NULL
-                       AND excerpt_image_path IS NOT NULL",
-                )?;
-                statement
-                    .query_map([document_id], |row| row.get::<_, String>(0))?
-                    .collect::<Result<Vec<_>, _>>()?
-            };
-            tx.execute(
-                "DELETE FROM annotations WHERE document_id = ?1 AND deleted_at IS NOT NULL",
-                [document_id],
-            )?;
+        let (document_deleted, updated_doc) = if retained_annotations == 0 {
             tx.execute("DELETE FROM documents WHERE id = ?1", [document_id])?;
             scrub_document_from_workspace_session(&tx, document_id)?;
-            tx.commit()?;
-
-            if let Some(store) = &self.captures {
-                for path in &capture_paths {
-                    store.remove(path);
-                }
-            }
-            let file_deleted = if other_row_references_path {
-                false
-            } else {
-                library.remove_managed_file(&target_path, &exclusive_lease)?
-            };
-
-            Ok(DeleteManagedCopyResult {
-                document_id: current.id,
-                document_deleted: true,
-                file_deleted,
-                preserved_annotations: 0,
-                document: None,
-            })
+            (true, None)
         } else {
             tx.execute(
                 "UPDATE documents
@@ -454,22 +448,46 @@ impl Database {
             )?;
             scrub_document_from_workspace_session(&tx, document_id)?;
             let updated = get_document_in_conn(&tx, document_id)?;
-            tx.commit()?;
+            (false, Some(updated))
+        };
 
-            let file_deleted = if other_row_references_path {
-                false
-            } else {
-                library.remove_managed_file(&target_path, &exclusive_lease)?
-            };
+        // Move the managed file to same-volume `sync-staging/` BEFORE committing
+        // SQLite: if moving fails (e.g. read-only `library/`), `tx` drops and
+        // rolls back untouched; if `before_commit` or `tx.commit()` fails,
+        // `staged_deletion` moves the file back to `library/`.
+        let staged_deletion = if other_row_references_path {
+            None
+        } else {
+            library.stage_managed_file_for_deletion(&target_path, &exclusive_lease)?
+        };
+        let file_deleted = staged_deletion.is_some();
 
-            Ok(DeleteManagedCopyResult {
-                document_id: current.id,
-                document_deleted: false,
-                file_deleted,
-                preserved_annotations: live_annotations,
-                document: Some(self.decorate_document(updated)),
-            })
+        if let Err(err) = before_commit() {
+            drop(tx);
+            if let Some(staged) = staged_deletion {
+                let _ = staged.rollback();
+            }
+            return Err(err);
         }
+
+        if let Err(err) = tx.commit() {
+            if let Some(staged) = staged_deletion {
+                let _ = staged.rollback();
+            }
+            return Err(err.into());
+        }
+
+        if let Some(staged) = staged_deletion {
+            staged.commit_and_purge();
+        }
+
+        Ok(DeleteManagedCopyResult {
+            document_id: current.id,
+            document_deleted,
+            file_deleted,
+            preserved_annotations: retained_annotations,
+            document: updated_doc.map(|doc| self.decorate_document(doc)),
+        })
     }
 
     /// Stores or clears a sanitized single-line metadata display title only for
@@ -7748,9 +7766,10 @@ mod tests {
                 .hidden_from_recent_at
                 .is_some()
         );
-        let restored_target = db
+        let (restored_target, was_hidden) = db
             .restore_document_to_recent_for_target(&doc.id, &file_hash, &doc.file_path)
             .unwrap();
+        assert!(was_hidden);
         assert_eq!(restored_target.hidden_from_recent_at, None);
 
         // 3. import_document (AlreadyPresent) clears hidden_from_recent_at on a hidden book.
@@ -7854,7 +7873,7 @@ mod tests {
         assert!(external_path.exists());
         assert!(db.get_document(&external_doc.id).is_ok());
 
-        // 2. Managed book with zero live annotations (and one soft-deleted annotation + bookmark):
+        // 2. Managed book with zero annotations (and a bookmark):
         //    deletes row, cascades bookmark, scrubs session, and removes disk file.
         let plain_bytes = b"plain synced book";
         let plain_tmp = dir.path().join("plain-src.txt");
@@ -7883,21 +7902,6 @@ mod tests {
             expected_file_hash: None,
         })
         .unwrap();
-        let temp_ann = db
-            .create_annotation(&CreateAnnotationInput {
-                document_id: plain_doc.id.clone(),
-                notebook_id: notebook.id.clone(),
-                anchor: txt_anchor(),
-                excerpt_text: Some("plain".to_owned()),
-                excerpt_image_png: None,
-                note: None,
-                color: "#fde047".to_owned(),
-                style: AnnotationStyle::Highlight,
-                location_label: None,
-                expected_file_hash: None,
-            })
-            .unwrap();
-        db.delete_annotation(&temp_ann.id).unwrap();
         db.save_workspace_session(&WorkspaceSession {
             open_document_ids: vec![external_doc.id.clone(), plain_doc.id.clone()],
             active_document_id: Some(plain_doc.id.clone()),
@@ -8001,6 +8005,252 @@ mod tests {
         };
         assert_eq!(restored.id, ann_doc.id);
         assert_eq!(restored.hidden_from_recent_at, None);
+    }
+
+    #[test]
+    fn delete_managed_document_copy_rolls_back_on_file_or_db_failure_225() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("atomic-delete.sqlite3")).unwrap();
+        let lib = db.managed_library().unwrap().clone();
+        let notebook = db.create_notebook("Notes").unwrap();
+
+        let seed_managed = |db: &mut Database, name: &str, bytes: &[u8]| -> (Document, PathBuf) {
+            let tmp = dir.path().join(name);
+            std::fs::write(&tmp, bytes).unwrap();
+            let hash = hash_file(&tmp).unwrap();
+            let managed = lib.target_path(DocumentFormat::Txt, &hash, "txt").unwrap();
+            std::fs::create_dir_all(managed.parent().unwrap()).unwrap();
+            std::fs::write(&managed, bytes).unwrap();
+            let ImportDocumentResult::Created(doc) = db
+                .import_document(&managed, &hash, name, DocumentFormat::Txt)
+                .unwrap()
+            else {
+                panic!("expected Created");
+            };
+            (doc, managed)
+        };
+
+        let (plain_doc, plain_managed) = seed_managed(&mut db, "plain-book", b"plain synced text");
+        let (ann_doc, ann_managed) =
+            seed_managed(&mut db, "annotated-book", b"annotated synced text");
+
+        let cursor = txt_anchor();
+        db.update_document_cursor(&plain_doc.id, &cursor, Some(0.6))
+            .unwrap();
+        db.create_bookmark(&CreateBookmarkInput {
+            document_id: plain_doc.id.clone(),
+            anchor: cursor.clone(),
+            label: Some("Saved mark".to_owned()),
+            expected_file_hash: None,
+        })
+        .unwrap();
+        db.update_document_cursor(&ann_doc.id, &cursor, Some(0.4))
+            .unwrap();
+        db.create_excerpt(&CreateExcerptInput {
+            document_id: ann_doc.id.clone(),
+            notebook_id: notebook.id.clone(),
+            anchor: cursor.clone(),
+            excerpt_text: Some("annotated".to_owned()),
+            excerpt_image_png: None,
+            color: "#fde047".to_owned(),
+            parent_node_id: None,
+            pos_x: 0.0,
+            pos_y: 0.0,
+            location_label: None,
+            expected_file_hash: None,
+        })
+        .unwrap();
+        db.save_workspace_session(&WorkspaceSession {
+            open_document_ids: vec![plain_doc.id.clone(), ann_doc.id.clone()],
+            active_document_id: Some(plain_doc.id.clone()),
+            immersive: false,
+            pane_layout: WorkspacePaneLayout::default(),
+        })
+        .unwrap();
+
+        // A. File move error (read-only library directory on Unix) leaves DB and disk intact, and retry succeeds.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let lib_dir = lib.library_dir();
+            std::fs::set_permissions(&lib_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+            let plain_err = db.delete_managed_document_copy(&plain_doc.id).unwrap_err();
+            assert_eq!(plain_err.code(), "io");
+            let ann_err = db.delete_managed_document_copy(&ann_doc.id).unwrap_err();
+            assert_eq!(ann_err.code(), "io");
+
+            std::fs::set_permissions(&lib_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            // Original documents, bookmarks, reading positions, session, and files remain intact.
+            let plain_after = db.get_document(&plain_doc.id).unwrap();
+            assert_eq!(plain_after.last_cursor_anchor, Some(cursor.clone()));
+            assert_eq!(plain_after.last_progress, Some(0.6));
+            assert_eq!(plain_after.hidden_from_recent_at, None);
+            assert_eq!(db.list_bookmarks().unwrap().len(), 1);
+            assert!(plain_managed.is_file());
+
+            let ann_after = db.get_document(&ann_doc.id).unwrap();
+            assert_eq!(ann_after.hidden_from_recent_at, None);
+            assert!(ann_managed.is_file());
+            assert_eq!(
+                db.get_workspace_session().unwrap().open_document_ids,
+                vec![plain_doc.id.clone(), ann_doc.id.clone()]
+            );
+        }
+
+        // B. Injected DB commit failure after staging rolls back the staged file to library/ and keeps DB untouched.
+        for (doc_id, managed_path) in [(&plain_doc.id, &plain_managed), (&ann_doc.id, &ann_managed)]
+        {
+            let err = db
+                .delete_managed_document_copy_with_hook(doc_id, || {
+                    // At hook time, the file has been staged out of library/.
+                    assert!(!managed_path.exists());
+                    Err(CoreError::Io(std::io::Error::other("injected commit fail")))
+                })
+                .unwrap_err();
+            assert_eq!(err.code(), "io");
+            assert!(
+                managed_path.is_file(),
+                "staged file must be moved back to library/ when commit fails"
+            );
+            let staging_entries = std::fs::read_dir(lib.staging_dir())
+                .unwrap()
+                .filter_map(Result::ok)
+                .count();
+            assert_eq!(
+                staging_entries, 0,
+                "staging directory must be clean after rollback"
+            );
+        }
+
+        // Both documents, bookmarks, reading positions, and session are still untouched.
+        let plain_before_retry = db.get_document(&plain_doc.id).unwrap();
+        assert_eq!(plain_before_retry.last_progress, Some(0.6));
+        assert_eq!(db.list_bookmarks().unwrap().len(), 1);
+        assert_eq!(
+            db.get_document(&ann_doc.id).unwrap().hidden_from_recent_at,
+            None
+        );
+
+        // C. Retrying after failure resolves succeeds and frees disk space for both copies.
+        let retry_plain = db.delete_managed_document_copy(&plain_doc.id).unwrap();
+        assert!(retry_plain.document_deleted);
+        assert!(retry_plain.file_deleted);
+        assert!(!plain_managed.exists());
+        assert!(db.list_bookmarks().unwrap().is_empty());
+
+        let retry_ann = db.delete_managed_document_copy(&ann_doc.id).unwrap();
+        assert!(!retry_ann.document_deleted);
+        assert!(retry_ann.file_deleted);
+        assert_eq!(retry_ann.preserved_annotations, 1);
+        assert!(!ann_managed.exists());
+        assert!(
+            db.get_document(&ann_doc.id)
+                .unwrap()
+                .hidden_from_recent_at
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn delete_managed_document_copy_preserves_undoable_annotations_captures_and_card_links_225() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("undo-delete.sqlite3")).unwrap();
+        let lib = db.managed_library().unwrap().clone();
+        let notebook = db.create_notebook("Notes").unwrap();
+
+        // Synced book with a capture excerpt linked to a MindMap card.
+        let bytes1 = b"synced book with capture excerpt";
+        let tmp1 = dir.path().join("book1.txt");
+        std::fs::write(&tmp1, bytes1).unwrap();
+        let hash1 = hash_file(&tmp1).unwrap();
+        let managed1 = lib.target_path(DocumentFormat::Txt, &hash1, "txt").unwrap();
+        std::fs::create_dir_all(managed1.parent().unwrap()).unwrap();
+        std::fs::write(&managed1, bytes1).unwrap();
+        let ImportDocumentResult::Created(doc1) = db
+            .import_document(&managed1, &hash1, "Synced With Undo", DocumentFormat::Txt)
+            .unwrap()
+        else {
+            panic!("expected Created");
+        };
+
+        // Second book with its own undoable deletion to verify cross-book Undo stays intact.
+        let path2 = dir.path().join("book2.txt");
+        std::fs::write(&path2, "second book content").unwrap();
+        let doc2 = db.register_document(&path2).unwrap();
+
+        let excerpt1 = db
+            .create_excerpt(&CreateExcerptInput {
+                document_id: doc1.id.clone(),
+                notebook_id: notebook.id.clone(),
+                anchor: txt_anchor(),
+                excerpt_text: Some("synced".to_owned()),
+                excerpt_image_png: Some(PNG_BASE64.to_owned()),
+                color: "#fde047".to_owned(),
+                parent_node_id: None,
+                pos_x: 0.0,
+                pos_y: 0.0,
+                location_label: None,
+                expected_file_hash: None,
+            })
+            .unwrap();
+        let capture_rel = excerpt1
+            .annotation
+            .excerpt_image_path
+            .clone()
+            .expect("capture path");
+        let capture_abs = db
+            .capture_path(&excerpt1.annotation.id)
+            .unwrap()
+            .expect("resolved capture path");
+        assert!(capture_abs.is_file());
+
+        let ann2 = db
+            .create_annotation(&CreateAnnotationInput {
+                document_id: doc2.id.clone(),
+                notebook_id: notebook.id.clone(),
+                anchor: txt_anchor(),
+                excerpt_text: Some("second".to_owned()),
+                excerpt_image_png: None,
+                note: None,
+                color: "#fde047".to_owned(),
+                style: AnnotationStyle::Highlight,
+                location_label: None,
+                expected_file_hash: None,
+            })
+            .unwrap();
+
+        // Delete the last (only) annotation on doc1 and the annotation on doc2.
+        db.delete_annotation(&excerpt1.annotation.id).unwrap();
+        db.delete_annotation(&ann2.id).unwrap();
+
+        // Deleting doc1's local copy frees the managed file but preserves the document row,
+        // soft-deleted annotation, capture PNG, and card link so Undo still works.
+        let deleted = db.delete_managed_document_copy(&doc1.id).unwrap();
+        assert!(!deleted.document_deleted);
+        assert!(deleted.file_deleted);
+        assert_eq!(deleted.preserved_annotations, 1);
+        assert!(!managed1.exists());
+        assert!(capture_abs.is_file());
+
+        // Undo restores doc1's annotation, capture PNG, and card link cleanly.
+        let restored1 = db.restore_annotation(&excerpt1.annotation.id).unwrap();
+        assert_eq!(restored1.annotation.id, excerpt1.annotation.id);
+        assert_eq!(
+            restored1.annotation.excerpt_image_path.as_deref(),
+            Some(capture_rel.as_str())
+        );
+        assert_eq!(restored1.cards.len(), 1);
+        assert_eq!(restored1.cards[0].id, excerpt1.card.id);
+        assert_eq!(
+            restored1.cards[0].annotation_ids,
+            vec![excerpt1.annotation.id]
+        );
+
+        // Second book's Undo history also remains intact.
+        let restored2 = db.restore_annotation(&ann2.id).unwrap();
+        assert_eq!(restored2.annotation.id, ann2.id);
     }
 
     #[test]

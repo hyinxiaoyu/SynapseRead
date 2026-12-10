@@ -4389,6 +4389,10 @@ async fn e2e_hidden_managed_book_restores_via_lan_reimport_225() {
     );
     assert_eq!(restore_report.books.len(), 1);
     assert!(restore_report.books[0].restored_to_recent);
+    assert_eq!(
+        restore_report.books[0].restore_to_recent,
+        Some(ComponentOutcome::Applied)
+    );
     assert!(matches!(
         restore_report.books[0].file,
         ComponentOutcome::Skipped { .. }
@@ -4467,4 +4471,294 @@ async fn e2e_hidden_managed_book_restores_via_lan_reimport_225() {
         let repaired_doc = db.get_document(&receiver_doc_id).expect("repaired doc");
         assert_eq!(repaired_doc.hidden_from_recent_at, None);
     }
+}
+
+#[tokio::test]
+async fn e2e_restore_only_races_and_retryable_failure_225() {
+    let source = PeerNode::new("source-restore-races-225");
+    let receiver = PeerNode::new("receiver-restore-races-225");
+
+    let write_and_seed = |name: &str, bytes: &[u8]| -> Document {
+        let path = source.files_dir.join(name);
+        std::fs::write(&path, bytes).expect("write source");
+        source.register(&path)
+    };
+
+    let src_delete = write_and_seed("race-delete.txt", b"Book deleted before restore write\n");
+    let src_ann_delete = write_and_seed(
+        "race-ann-delete.txt",
+        b"Annotated book file deleted before restore write\n",
+    );
+    let src_relink = write_and_seed("race-relink.txt", b"Book relinked before restore write\n");
+    let src_retry = write_and_seed("race-retry.txt", b"Book hitting transient restore error\n");
+
+    let all_src = [&src_delete, &src_ann_delete, &src_relink, &src_retry];
+    let server = RunningSource::start(
+        Arc::clone(&source.db),
+        SharePermissions {
+            positions: true,
+            bookmarks: true,
+        },
+        all_src
+            .iter()
+            .map(|doc| SnapshotBook {
+                document_id: doc.id.clone(),
+                snapshot_file_hash: doc.file_hash.clone(),
+            })
+            .collect(),
+        None,
+    );
+    let client =
+        LanClient::from_addr_for_tests(server.addr, LanClientConfig::default()).expect("client");
+    let paired = client
+        .pair(&server.code, &CancelToken::never())
+        .await
+        .expect("pair");
+
+    // Import all four books initially, add an annotation to `src_ann_delete`, then hide all four.
+    let catalog = paired
+        .catalog(&CancelToken::never())
+        .await
+        .expect("catalog");
+    let mut init_plan = plan_import(
+        &paired,
+        &receiver.db,
+        &catalog.books,
+        &OrchestratorConfig::default(),
+        &CancelToken::never(),
+        |_| {},
+    )
+    .await
+    .expect("init plan");
+    let init_decisions = init_plan.default_decisions();
+    let init_report = execute_import(
+        &paired,
+        &receiver.db,
+        &receiver.library,
+        &mut init_plan,
+        &init_decisions,
+        &OrchestratorConfig::default(),
+        &CancelToken::never(),
+        |_| {},
+        |_| {},
+    )
+    .await;
+    let doc_id_for = |hash: &str| -> String {
+        init_report
+            .books
+            .iter()
+            .find(|b| b.book_id == hash)
+            .and_then(|b| b.document_id.clone())
+            .expect("receiver doc id")
+    };
+    let rx_delete_id = doc_id_for(&src_delete.file_hash);
+    let rx_ann_delete_id = doc_id_for(&src_ann_delete.file_hash);
+    let rx_relink_id = doc_id_for(&src_relink.file_hash);
+    let rx_retry_id = doc_id_for(&src_retry.file_hash);
+
+    {
+        let mut db = receiver.db.lock().expect("lock");
+        let nb = db.create_notebook("Race Notes").expect("notebook");
+        db.create_excerpt(&synapse_core::domain::CreateExcerptInput {
+            document_id: rx_ann_delete_id.clone(),
+            notebook_id: nb.id,
+            anchor: AnchorLocation::Txt {
+                start_byte_offset: 0,
+                end_byte_offset: 9,
+                line_index: 0,
+            },
+            excerpt_text: Some("Annotated".to_owned()),
+            excerpt_image_png: None,
+            color: "#fde047".to_owned(),
+            parent_node_id: None,
+            pos_x: 0.0,
+            pos_y: 0.0,
+            location_label: None,
+            expected_file_hash: None,
+        })
+        .expect("excerpt");
+        for id in [
+            &rx_delete_id,
+            &rx_ann_delete_id,
+            &rx_relink_id,
+            &rx_retry_id,
+        ] {
+            db.hide_document_from_recent(id).expect("hide");
+        }
+    }
+
+    // Plan restore-only decisions for all four books.
+    let mut plan = plan_import(
+        &paired,
+        &receiver.db,
+        &catalog.books,
+        &OrchestratorConfig::default(),
+        &CancelToken::never(),
+        |_| {},
+    )
+    .await
+    .expect("restore plan");
+    let decisions = plan.default_decisions();
+    assert!(
+        decisions
+            .iter()
+            .all(|d| !d.import_file && d.restore_to_recent)
+    );
+
+    let relink_replacement = receiver.files_dir.join("relinked-different.txt");
+    std::fs::write(&relink_replacement, b"completely different file bytes\n").expect("write");
+
+    let db_for_hook = Arc::clone(&receiver.db);
+    let delete_hash = src_delete.file_hash.clone();
+    let ann_delete_hash = src_ann_delete.file_hash.clone();
+    let relink_hash = src_relink.file_hash.clone();
+    let retry_hash = src_retry.file_hash.clone();
+    let relink_path = relink_replacement.clone();
+
+    let fail_once = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let fail_once_hook = Arc::clone(&fail_once);
+
+    let hooks = ExecuteTestHooks {
+        before_metadata_writes: Some(Arc::new(move |book_id, doc_id| {
+            let mut db = db_for_hook.lock().expect("lock");
+            if book_id == delete_hash {
+                db.delete_managed_document_copy(doc_id)
+                    .expect("concurrent delete unannotated");
+            } else if book_id == ann_delete_hash {
+                db.delete_managed_document_copy(doc_id)
+                    .expect("concurrent delete annotated file");
+            } else if book_id == relink_hash {
+                db.relink_document(doc_id, &relink_path)
+                    .expect("concurrent relink");
+            }
+        })),
+        fail_restore_to_recent: Some(Arc::new(move |book_id| {
+            if book_id == retry_hash && fail_once_hook.swap(false, Ordering::SeqCst) {
+                Some(synapse_core::CoreError::Io(std::io::Error::other(
+                    "transient sqlite write error",
+                )))
+            } else {
+                None
+            }
+        })),
+        ..ExecuteTestHooks::default()
+    };
+
+    let bytes_before = server.file_bytes_sent.load(Ordering::SeqCst);
+    let report = execute_import_with_test_hooks(
+        &paired,
+        &receiver.db,
+        &receiver.library,
+        &mut plan,
+        &decisions,
+        &OrchestratorConfig::default(),
+        &CancelToken::never(),
+        &DefaultStageFactory,
+        &hooks,
+        |_| {},
+        |_| {},
+    )
+    .await;
+    assert_eq!(
+        server.file_bytes_sent.load(Ordering::SeqCst),
+        bytes_before,
+        "restore-only execution must transfer 0 file bytes"
+    );
+
+    let res_for = |hash: &str| {
+        report
+            .books
+            .iter()
+            .find(|b| b.book_id == hash)
+            .expect("book result")
+    };
+
+    // 1. Deleted unannotated book -> Blocked, document_id = None, state = New.
+    let del_res = res_for(&src_delete.file_hash);
+    assert!(!del_res.restored_to_recent);
+    assert_eq!(del_res.document_id, None);
+    assert_eq!(del_res.state, BookSyncState::New);
+    assert!(matches!(
+        del_res.restore_to_recent,
+        Some(ComponentOutcome::Blocked { .. })
+    ));
+
+    // 2. Deleted annotated copy -> Blocked, state = MissingFile, remains hidden in DB!
+    let ann_res = res_for(&src_ann_delete.file_hash);
+    assert!(!ann_res.restored_to_recent);
+    assert_eq!(ann_res.state, BookSyncState::MissingFile);
+    assert!(matches!(
+        ann_res.restore_to_recent,
+        Some(ComponentOutcome::Blocked { .. })
+    ));
+    assert!(
+        receiver
+            .db
+            .lock()
+            .expect("lock")
+            .get_document(&rx_ann_delete_id)
+            .expect("annotated row kept")
+            .hidden_from_recent_at
+            .is_some(),
+        "deleted annotated copy must NOT be unhid by stale restore-only import"
+    );
+
+    // 3. Relinked book -> Blocked, state = LocalFileChanged.
+    let relink_res = res_for(&src_relink.file_hash);
+    assert!(!relink_res.restored_to_recent);
+    assert_eq!(relink_res.state, BookSyncState::LocalFileChanged);
+    assert!(matches!(
+        relink_res.restore_to_recent,
+        Some(ComponentOutcome::Blocked { .. })
+    ));
+
+    // 4. Transient write failure -> Failed (retryable), and retrying succeeds with 0 file bytes.
+    let retry_res = res_for(&src_retry.file_hash);
+    assert!(!retry_res.restored_to_recent);
+    assert!(matches!(
+        retry_res.restore_to_recent,
+        Some(ComponentOutcome::Failed { .. })
+    ));
+
+    let retry_decision = vec![BookImportDecision {
+        book_id: src_retry.file_hash.clone(),
+        import_file: false,
+        restore_to_recent: true,
+        import_position: false,
+        import_bookmarks: false,
+        selected_bookmark_indices: None,
+        override_position_conflict: false,
+    }];
+    let retry_report = execute_import(
+        &paired,
+        &receiver.db,
+        &receiver.library,
+        &mut plan,
+        &retry_decision,
+        &OrchestratorConfig::default(),
+        &CancelToken::never(),
+        |_| {},
+        |_| {},
+    )
+    .await;
+    assert_eq!(
+        server.file_bytes_sent.load(Ordering::SeqCst),
+        bytes_before,
+        "retrying restore-only must transfer 0 file bytes"
+    );
+    assert!(retry_report.books[0].restored_to_recent);
+    assert_eq!(
+        retry_report.books[0].restore_to_recent,
+        Some(ComponentOutcome::Applied)
+    );
+    assert_eq!(
+        receiver
+            .db
+            .lock()
+            .expect("lock")
+            .get_document(&rx_retry_id)
+            .expect("retried doc")
+            .hidden_from_recent_at,
+        None
+    );
 }

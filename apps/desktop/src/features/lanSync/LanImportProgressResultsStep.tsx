@@ -72,13 +72,20 @@ function outcomeNeedsAttention(outcome: LanComponentOutcome): boolean {
 function resultNeedsAttention(result: LanBookImportResult): boolean {
   return (
     outcomeNeedsAttention(result.file) ||
+    (result.restoreToRecent !== undefined && outcomeNeedsAttention(result.restoreToRecent)) ||
     outcomeNeedsAttention(result.position) ||
     outcomeNeedsAttention(result.bookmarks)
   );
 }
 
 function firstResultIssueDetail(result: LanBookImportResult): string | null {
-  for (const component of [result.file, result.position, result.bookmarks]) {
+  for (const component of [
+    result.file,
+    result.restoreToRecent,
+    result.position,
+    result.bookmarks,
+  ]) {
+    if (!component) continue;
     if (component.status === 'failed') {
       return describeLanError(component.error).detail;
     }
@@ -91,6 +98,16 @@ function firstResultIssueDetail(result: LanBookImportResult): string | null {
 
 function canContinueReading(result: LanBookImportResult): boolean {
   if (result.documentId === null) return false;
+  if (result.state === 'localFileChanged') return false;
+  if (result.state === 'missingFile' && result.file.status !== 'applied') return false;
+  if (
+    result.restoreToRecent &&
+    (result.restoreToRecent.status === 'failed' ||
+      result.restoreToRecent.status === 'blocked' ||
+      result.restoreToRecent.status === 'cancelled')
+  ) {
+    return false;
+  }
   return (
     result.file.status !== 'failed' &&
     result.file.status !== 'cancelled' &&
@@ -321,6 +338,12 @@ export function LanImportResultsStep({
             result.bookId;
 
           const fileBadge = componentBadge('File', result.file);
+          const restoreBadge =
+            result.restoreToRecent &&
+            result.restoreToRecent.status !== 'applied' &&
+            result.restoreToRecent.status !== 'skipped'
+              ? componentBadge('Recent', result.restoreToRecent, 'Restored')
+              : null;
           const positionBadge = componentBadge('Position', result.position, 'Applied');
           const bookmarksBadge = componentBadge('Bookmarks', result.bookmarks);
           const issueDetail = firstResultIssueDetail(result);
@@ -362,6 +385,17 @@ export function LanImportResultsStep({
                         className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-900 dark:text-emerald-100"
                       >
                         Recent: Restored
+                      </span>
+                    )}
+                    {restoreBadge && (
+                      <span
+                        data-testid={`lan-import-restore-outcome-badge-${result.bookId}`}
+                        className={cn(
+                          'rounded-full px-2 py-0.5 text-[11px] font-medium',
+                          restoreBadge.className,
+                        )}
+                      >
+                        {restoreBadge.text}
                       </span>
                     )}
                     {fileBadge && (

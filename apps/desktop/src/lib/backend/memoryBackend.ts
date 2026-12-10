@@ -746,6 +746,10 @@ export function createMemoryBackendWithPreview({
       const liveAnnotations = [...annotations.values()].filter(
         (ann) => ann.documentId === documentId,
       ).length;
+      const undoableAnnotations = [...deletedAnnotations.values()].filter(
+        (entry) => entry.annotation.documentId === documentId,
+      ).length;
+      const retainedAnnotations = liveAnnotations + undoableAnnotations;
       const otherRowUsesPath = [...documents.values()].some(
         (doc) => doc.id !== documentId && doc.filePath === existing.filePath,
       );
@@ -770,12 +774,7 @@ export function createMemoryBackendWithPreview({
         return true;
       };
 
-      if (liveAnnotations === 0) {
-        for (const [annId, entry] of deletedAnnotations) {
-          if (entry.annotation.documentId === documentId) {
-            deletedAnnotations.delete(annId);
-          }
-        }
+      if (retainedAnnotations === 0) {
         for (const [bmId, bm] of bookmarks) {
           if (bm.documentId === documentId) {
             bookmarks.delete(bmId);
@@ -806,7 +805,7 @@ export function createMemoryBackendWithPreview({
         documentId,
         documentDeleted: false,
         fileDeleted,
-        preservedAnnotations: liveAnnotations,
+        preservedAnnotations: retainedAnnotations,
         document: updated,
       };
     },

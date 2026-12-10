@@ -1635,4 +1635,143 @@ describe('LanImportDialog', () => {
       expect(restored?.hiddenFromRecentAt).toBeNull();
     });
   });
+
+  it('surfaces blocked and retryable failed restore-only outcomes without showing Continue reading (#225)', async () => {
+    const payloadA = new TextEncoder().encode('Book A removed before restore');
+    const payloadB = new TextEncoder().encode('Book B transient restore write error');
+    const baseBackend = createMemoryBackend({
+      library: {},
+      lanPeer: {
+        books: [
+          {
+            title: 'Book A',
+            format: 'txt',
+            extension: 'txt',
+            bytes: payloadA,
+          },
+          {
+            title: 'Book B',
+            format: 'txt',
+            extension: 'txt',
+            bytes: payloadB,
+          },
+        ],
+      },
+    });
+
+    // Seed both managed books locally and hide them from Recent.
+    const seedStore = bindTestStore(baseBackend, []);
+    await seedStore.getState().initialize();
+    await seedStore.getState().connectLanImport('192.168.1.42', '123456');
+    const catalog = seedStore.getState().lanImport.catalog;
+    const bookAHash = catalog.find((b) => b.title === 'Book A')!.bookId;
+    const bookBHash = catalog.find((b) => b.title === 'Book B')!.bookId;
+    const initialPlan = await seedStore.getState().planLanImport([bookAHash, bookBHash]);
+    await seedStore.getState().executeLanImport(initialPlan!.defaultDecisions);
+    await seedStore.getState().disconnectLanImport();
+
+    const docA = seedStore.getState().documents.find((d) => d.fileHash === bookAHash)!;
+    const docB = seedStore.getState().documents.find((d) => d.fileHash === bookBHash)!;
+    await seedStore.getState().hideRecentDocument(docA.id);
+    await seedStore.getState().hideRecentDocument(docB.id);
+
+    // Intercept the first lanImportExecute so Book A is deleted right before execution (blocked)
+    // and Book B hits a retryable write error on the first attempt, then succeeds on retry.
+    let executeAttempt = 0;
+    const submittedDecisions: Array<readonly { bookId: string; restoreToRecent?: boolean }[]> = [];
+    const backend = {
+      ...baseBackend,
+      lanImportExecute: async (
+        input: Parameters<typeof baseBackend.lanImportExecute>[0],
+        onProgress: Parameters<typeof baseBackend.lanImportExecute>[1],
+      ) => {
+        executeAttempt += 1;
+        submittedDecisions.push(input.decisions);
+        if (executeAttempt === 1) {
+          await baseBackend.deleteManagedDocumentCopy(docA.id);
+          const real = await baseBackend.lanImportExecute(
+            {
+              ...input,
+              decisions: input.decisions.filter((d) => d.bookId === bookAHash),
+            },
+            onProgress,
+          );
+          return {
+            cancelled: false,
+            books: [
+              real.books[0]!,
+              {
+                bookId: bookBHash,
+                documentId: docB.id,
+                state: 'alreadyPresent' as const,
+                file: { status: 'skipped' as const },
+                position: { status: 'skipped' as const },
+                bookmarks: { status: 'skipped' as const },
+                bookmarkCounts: { inserted: 0, existing: 0, skipped: 0 },
+                restoredToRecent: false,
+                restoreToRecent: {
+                  status: 'failed' as const,
+                  error: { code: 'io', message: 'SQLite busy during restore' },
+                },
+              },
+            ],
+          };
+        }
+        return baseBackend.lanImportExecute(input, onProgress);
+      },
+    };
+
+    const store = bindTestStore(backend, []);
+    await store.getState().initialize();
+
+    render(<LanImportDialog open onClose={() => undefined} />);
+
+    fireEvent.change(screen.getByTestId('lan-import-address-input'), {
+      target: { value: '192.168.1.42' },
+    });
+    fireEvent.change(screen.getByTestId('lan-import-code-input'), {
+      target: { value: '123456' },
+    });
+    fireEvent.click(screen.getByTestId('lan-import-connect-submit'));
+
+    fireEvent.click(await screen.findByTestId(`lan-import-catalog-checkbox-${bookAHash}`));
+    fireEvent.click(screen.getByTestId(`lan-import-catalog-checkbox-${bookBHash}`));
+    fireEvent.click(screen.getByTestId('lan-import-review'));
+
+    fireEvent.click(await screen.findByTestId('lan-import-start-execute'));
+
+    // Neither book succeeded: banner shows 0 succeeded, 2 not completed, and neither offers Continue reading.
+    expect(await screen.findByTestId('lan-import-results-banner')).toHaveTextContent(
+      '0 succeeded, 2 not completed.',
+    );
+    expect(screen.getByTestId(`lan-import-restore-outcome-badge-${bookAHash}`)).toHaveTextContent(
+      'Recent: Blocked',
+    );
+    expect(screen.getByTestId(`lan-import-restore-outcome-badge-${bookBHash}`)).toHaveTextContent(
+      'Recent: Failed',
+    );
+    expect(screen.queryByTestId(`lan-import-continue-${bookAHash}`)).not.toBeInTheDocument();
+    expect(screen.queryByTestId(`lan-import-continue-${bookBHash}`)).not.toBeInTheDocument();
+    const rowB = screen
+      .getAllByTestId('lan-import-result-row')
+      .find((el) => el.getAttribute('data-book-id') === bookBHash)!;
+    expect(rowB).toHaveAttribute('data-book-status', 'attention');
+    expect(rowB).toHaveTextContent('SQLite busy during restore');
+
+    // Retry failed items retries ONLY Book B with restoreToRecent: true (not blocked Book A).
+    fireEvent.click(screen.getByTestId('lan-import-retry-failed'));
+
+    expect(await screen.findByTestId(`lan-import-restored-badge-${bookBHash}`)).toHaveTextContent(
+      'Recent: Restored',
+    );
+    expect(screen.getByTestId('lan-import-results-banner')).toHaveTextContent(
+      '1 succeeded, 1 not completed.',
+    );
+    expect(screen.getByTestId(`lan-import-continue-${bookBHash}`)).toBeInTheDocument();
+    expect(screen.queryByTestId(`lan-import-continue-${bookAHash}`)).not.toBeInTheDocument();
+    expect(screen.queryByTestId('lan-import-retry-failed')).not.toBeInTheDocument();
+    expect(submittedDecisions[1]).toEqual([
+      expect.objectContaining({ bookId: bookBHash, restoreToRecent: true }),
+    ]);
+  });
 });

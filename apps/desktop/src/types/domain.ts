@@ -1211,6 +1211,7 @@ export interface LanBookImportResult {
   bookmarks: LanComponentOutcome;
   bookmarkCounts: BookmarkExecutionSummary;
   restoredToRecent?: boolean;
+  restoreToRecent?: LanComponentOutcome;
 }
 
 export type LanImportProgress =
@@ -1578,6 +1579,9 @@ export function isLanComponentOutcome(value: unknown): value is LanComponentOutc
 export function isLanBookImportResult(value: unknown): value is LanBookImportResult {
   if (!isRecord(value)) return false;
   if (value.restoredToRecent !== undefined && typeof value.restoredToRecent !== 'boolean') {
+    return false;
+  }
+  if (value.restoreToRecent !== undefined && !isLanComponentOutcome(value.restoreToRecent)) {
     return false;
   }
   return (
