@@ -5800,20 +5800,21 @@ async fn receiver_never_downgrades_to_plaintext_code_when_hello_lacks_pake_capab
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-    // Unauthenticated `/v1/hello` responses missing either `sourceId`,
-    // `reconnectChallenge`, or both must cause the receiver to fail with
-    // `lan_protocol_incompatible` without EVER transmitting a plaintext code.
+    // Unauthenticated `/v1/hello` responses that either advertise legacy v1
+    // or claim v2 `listening` while omitting `sourceId` or `reconnectChallenge`
+    // must fail with `lan_protocol_incompatible` without EVER transmitting a
+    // plaintext pairing code.
     let cases = [
         (
-            "missing_source_id",
-            r#"{"protocol":1,"minProtocol":1,"app":"synapseread","reconnectChallenge":"nonce-only"}"#,
+            "v2_missing_source_id",
+            r#"{"protocol":2,"minProtocol":2,"app":"synapseread","sessionState":"listening","reconnectChallenge":"nonce-only"}"#,
         ),
         (
-            "missing_reconnect_challenge",
-            r#"{"protocol":1,"minProtocol":1,"app":"synapseread","sourceId":"src-only-1"}"#,
+            "v2_missing_reconnect_challenge_while_listening",
+            r#"{"protocol":2,"minProtocol":2,"app":"synapseread","sourceId":"src-only-1","sessionState":"listening"}"#,
         ),
         (
-            "missing_both_capabilities",
+            "legacy_v1_missing_both_capabilities",
             r#"{"protocol":1,"minProtocol":1,"app":"synapseread"}"#,
         ),
     ];
@@ -6062,4 +6063,389 @@ async fn pake_session_rejects_plaintext_code_and_compat_session_cannot_register_
         count_after_compat, count_before_compat,
         "ephemeral compatibility session must never write persistent pairing records"
     );
+}
+
+#[tokio::test]
+async fn v2_peer_reports_busy_locked_expired_and_recovers_after_regenerate_244() {
+    use crate::wire::HelloSessionState;
+
+    let temp = TempDir::new("v2-session-states");
+    let source_db_path = temp.path().join("source-states.db");
+    let book_path = temp.path().join("book.txt");
+    std::fs::write(&book_path, b"Session state test content.\n").expect("write book");
+    let snapshot_books = {
+        let db = Database::open(&source_db_path).expect("open source db");
+        let doc = db.register_document(&book_path).expect("register");
+        vec![SnapshotBook {
+            document_id: doc.id,
+            snapshot_file_hash: doc.file_hash,
+        }]
+    };
+
+    let t0 = 1_780_000_000_000i64;
+    let wall_clock = Arc::new(ManualWallClock::new(t0));
+    let source_db = Arc::new(Mutex::new(
+        Database::open(&source_db_path).expect("open source db"),
+    ));
+
+    // 1. Occupied (`Paired`): second v2 receiver MUST get `lan_session_busy`,
+    //    NOT `lan_protocol_incompatible`.
+    let (addr1, code1, _session1, mut handle1) = start_trusted_share_server(
+        Arc::clone(&source_db),
+        Arc::clone(&wall_clock),
+        snapshot_books.clone(),
+    )
+    .await;
+    let client_a =
+        LanClient::from_addr_for_tests(addr1, LanClientConfig::default()).expect("client a");
+    let hello_a = client_a
+        .hello(&CancelToken::never())
+        .await
+        .expect("hello a");
+    assert_eq!(hello_a.protocol, crate::http::PAKE_PROTOCOL_VERSION);
+    assert_eq!(hello_a.min_protocol, crate::http::PAKE_PROTOCOL_VERSION);
+    assert_eq!(hello_a.session_state, Some(HelloSessionState::Listening));
+    let key_a = crate::pairing::DeviceSigningKey::generate().expect("key a");
+    let (paired_a, _) = client_a
+        .pair_authenticated_from_hello(
+            &hello_a,
+            &code1,
+            "recv-busy-a",
+            &key_a,
+            &CancelToken::never(),
+        )
+        .await
+        .expect("first receiver pairs");
+
+    let client_b =
+        LanClient::from_addr_for_tests(addr1, LanClientConfig::default()).expect("client b");
+    let hello_b = client_b
+        .hello(&CancelToken::never())
+        .await
+        .expect("hello b");
+    assert_eq!(hello_b.protocol, crate::http::PAKE_PROTOCOL_VERSION);
+    assert_eq!(hello_b.min_protocol, crate::http::PAKE_PROTOCOL_VERSION);
+    assert!(hello_b.source_id.is_some());
+    assert_eq!(hello_b.session_state, Some(HelloSessionState::Paired));
+    assert!(hello_b.reconnect_challenge.is_none());
+
+    let key_b = crate::pairing::DeviceSigningKey::generate().expect("key b");
+    let busy_err = client_b
+        .pair_authenticated_from_hello(
+            &hello_b,
+            &code1,
+            "recv-busy-b",
+            &key_b,
+            &CancelToken::never(),
+        )
+        .await
+        .expect_err("second receiver must see lan_session_busy");
+    assert_eq!(busy_err.code(), "lan_session_busy");
+    assert_eq!(
+        hello_b
+            .ensure_v2_listening()
+            .expect_err("reconnect path must also report busy")
+            .code(),
+        "lan_session_busy"
+    );
+
+    paired_a
+        .session_end(&CancelToken::never())
+        .await
+        .expect("end a");
+    handle1.wait_stopped().await;
+
+    // 2. Locked (`CodeLocked`) after 5 failed attempts -> reports `lan_attempts_exceeded`,
+    //    then `regenerate_code()` restores `Listening` and pairing succeeds with new code.
+    let (addr2, code2, session2, mut handle2) = start_trusted_share_server(
+        Arc::clone(&source_db),
+        Arc::clone(&wall_clock),
+        snapshot_books.clone(),
+    )
+    .await;
+    let client2 =
+        LanClient::from_addr_for_tests(addr2, LanClientConfig::default()).expect("client2");
+    let wrong_code = if code2 == "000000" {
+        "111111"
+    } else {
+        "000000"
+    };
+    let hello2 = client2.hello(&CancelToken::never()).await.expect("hello2");
+    for attempt in 1..=5 {
+        let err = client2
+            .pair_authenticated_from_hello(
+                &hello2,
+                wrong_code,
+                "recv-lock-test",
+                &key_b,
+                &CancelToken::never(),
+            )
+            .await
+            .expect_err("wrong code fails");
+        if attempt < 5 {
+            assert_eq!(err.code(), "lan_auth_invalid");
+        } else {
+            assert_eq!(err.code(), "lan_attempts_exceeded");
+        }
+    }
+
+    let hello_locked = client2
+        .hello(&CancelToken::never())
+        .await
+        .expect("hello while locked");
+    assert_eq!(
+        hello_locked.session_state,
+        Some(HelloSessionState::CodeLocked)
+    );
+    assert!(hello_locked.reconnect_challenge.is_none());
+    let locked_err = client2
+        .pair_authenticated_from_hello(
+            &hello_locked,
+            &code2,
+            "recv-lock-test",
+            &key_b,
+            &CancelToken::never(),
+        )
+        .await
+        .expect_err("locked source must report lan_attempts_exceeded, not incompatible");
+    assert_eq!(locked_err.code(), "lan_attempts_exceeded");
+    assert_eq!(
+        hello_locked
+            .ensure_v2_listening()
+            .expect_err("reconnect path must also report locked")
+            .code(),
+        "lan_attempts_exceeded"
+    );
+
+    // Regenerate code -> fresh challenge, `Listening`, SPAKE2 pairing succeeds!
+    let regenerated = session2.regenerate_code().expect("regenerate code");
+    let hello_regen = client2
+        .hello(&CancelToken::never())
+        .await
+        .expect("hello after regenerate");
+    assert_eq!(
+        hello_regen.session_state,
+        Some(HelloSessionState::Listening)
+    );
+    assert!(hello_regen.reconnect_challenge.is_some());
+    assert_ne!(hello_regen.reconnect_challenge, hello2.reconnect_challenge);
+    let (paired_regen, _) = client2
+        .pair_authenticated_from_hello(
+            &hello_regen,
+            regenerated.expose(),
+            "recv-lock-test",
+            &key_b,
+            &CancelToken::never(),
+        )
+        .await
+        .expect("pairing succeeds after regenerate_code");
+    paired_regen
+        .session_end(&CancelToken::never())
+        .await
+        .expect("end regen");
+    handle2.wait_stopped().await;
+
+    // 3. Expired (`Off`) -> reports `lan_auth_expired`, NOT `lan_protocol_incompatible`.
+    struct StepMonotonicClock(Mutex<tokio::time::Instant>);
+    impl crate::MonotonicClock for StepMonotonicClock {
+        fn now(&self) -> tokio::time::Instant {
+            *self.0.lock().expect("clock lock")
+        }
+    }
+    let mono_clock = Arc::new(StepMonotonicClock(Mutex::new(tokio::time::Instant::now())));
+    let bound3 = bind_auto_for_tests(
+        Ipv4Addr::LOCALHOST,
+        0..=0,
+        AddressPolicy::loopback_for_tests(),
+    )
+    .expect("bind3");
+    let addr3 = bound3.local_addr;
+    let wall_clock_dyn: Arc<dyn crate::pairing::WallClock> = wall_clock.clone();
+    let store3 = Arc::new(crate::pairing::SqliteTrustedPairingStore::with_clock(
+        Arc::clone(&source_db),
+        wall_clock_dyn,
+        7,
+    ));
+    let (session3, code3) = SessionManager::new_with_pairing_store(
+        SessionConfig::default(),
+        mono_clock.clone(),
+        SharePermissions {
+            positions: true,
+            bookmarks: true,
+        },
+        snapshot_books,
+        store3,
+    )
+    .expect("session3");
+    let session3 = Arc::new(session3);
+    let api3 = Arc::new(SqliteSourceApiHandler::new(Arc::clone(&source_db)));
+    let handler3 = Arc::new(LanHttpHandler::new(
+        addr3,
+        Arc::clone(&session3),
+        api3,
+        HttpServerConfig::default(),
+    ));
+    let mut handle3 = LanListener::start(
+        bound3,
+        PeerPolicy::loopback_for_tests(),
+        Arc::new(LoopbackInterfaceProvider),
+        Arc::new(TokioMonotonicClock),
+        ListenerConfig::default(),
+        handler3,
+    );
+    session3.attach_listener(handle3.control());
+
+    // Expire the session's pairing code clock while listener socket is still open.
+    *mono_clock.0.lock().expect("clock lock") +=
+        crate::listener::DEFAULT_CODE_EXPIRY + Duration::from_secs(1);
+
+    let client3 =
+        LanClient::from_addr_for_tests(addr3, LanClientConfig::default()).expect("client3");
+    let hello_expired = client3
+        .hello(&CancelToken::never())
+        .await
+        .expect("hello while expired");
+    assert_eq!(hello_expired.session_state, Some(HelloSessionState::Off));
+    assert!(hello_expired.reconnect_challenge.is_none());
+    let expired_err = client3
+        .pair_authenticated_from_hello(
+            &hello_expired,
+            code3.expose(),
+            "recv-expired-test",
+            &key_b,
+            &CancelToken::never(),
+        )
+        .await
+        .expect_err("expired source must report lan_auth_expired, not incompatible");
+    assert_eq!(expired_err.code(), "lan_auth_expired");
+    assert_eq!(
+        hello_expired
+            .ensure_v2_listening()
+            .expect_err("reconnect path must also report expired")
+            .code(),
+        "lan_auth_expired"
+    );
+
+    handle3.stop();
+    handle3.wait_stopped().await;
+}
+
+#[tokio::test]
+async fn both_upgrade_orders_detect_v1_v2_incompatibility_before_code_submission_244() {
+    let temp = TempDir::new("upgrade-orders");
+    let source_db_path = temp.path().join("source-upgrade.db");
+    let book_path = temp.path().join("book.txt");
+    std::fs::write(&book_path, b"Upgrade order book.\n").expect("write book");
+    let snapshot_books = {
+        let db = Database::open(&source_db_path).expect("open source db");
+        let doc = db.register_document(&book_path).expect("register");
+        vec![SnapshotBook {
+            document_id: doc.id,
+            snapshot_file_hash: doc.file_hash,
+        }]
+    };
+    let t0 = 1_790_000_000_000i64;
+    let wall_clock = Arc::new(ManualWallClock::new(t0));
+    let source_db = Arc::new(Mutex::new(
+        Database::open(&source_db_path).expect("open source db"),
+    ));
+
+    // Order A: Old v1 receiver (`minProtocol > 1 || protocol < 1`) -> New v2 desktop source.
+    // The new v2 source advertises `protocol = 2, minProtocol = 2` on `GET /v1/hello`
+    // (accepting `X-SynapseRead-Protocol: 1`), so an old v1 receiver immediately detects
+    // version incompatibility BEFORE submitting any pairing code.
+    let (v2_addr, _v2_code, _v2_session, mut v2_handle) = start_trusted_share_server(
+        Arc::clone(&source_db),
+        Arc::clone(&wall_clock),
+        snapshot_books.clone(),
+    )
+    .await;
+    let client_to_v2 =
+        LanClient::from_addr_for_tests(v2_addr, LanClientConfig::default()).expect("client");
+    let v2_hello = client_to_v2
+        .hello(&CancelToken::never())
+        .await
+        .expect("v2 hello reachable over X-SynapseRead-Protocol: 1");
+    assert_eq!(v2_hello.protocol, 2);
+    assert_eq!(v2_hello.min_protocol, 2);
+    // Exact check performed by released v1 `LanClient::hello` (PROTOCOL_VERSION = 1):
+    let v1_receiver_rejects = v2_hello.min_protocol > crate::http::PROTOCOL_VERSION
+        || v2_hello.protocol < crate::http::PROTOCOL_VERSION;
+    assert!(
+        v1_receiver_rejects,
+        "old v1 receiver must reject new v2 source at /v1/hello before submitting a code"
+    );
+    v2_handle.stop();
+    v2_handle.wait_stopped().await;
+
+    // Order B: New v2 receiver -> Old v1 source (`protocol = 1, minProtocol = 1`).
+    // New v2 receiver immediately fails with `lan_protocol_incompatible` for BOTH
+    // code-based pairing and code-free reconnect without sending any pairing code.
+    let clock = Arc::new(TokioMonotonicClock);
+    let (v1_session, v1_code) = SessionManager::new(
+        SessionConfig::default(),
+        clock.clone(),
+        SharePermissions {
+            positions: true,
+            bookmarks: true,
+        },
+        snapshot_books,
+    )
+    .expect("v1 session");
+    let v1_session = Arc::new(v1_session);
+    let api = Arc::new(SqliteSourceApiHandler::new(source_db));
+    let bound = bind_auto_for_tests(
+        Ipv4Addr::LOCALHOST,
+        0..=0,
+        AddressPolicy::loopback_for_tests(),
+    )
+    .expect("bind v1");
+    let v1_addr = bound.local_addr;
+    let handler = Arc::new(LanHttpHandler::new(
+        v1_addr,
+        Arc::clone(&v1_session),
+        api,
+        HttpServerConfig::default(),
+    ));
+    let mut v1_handle = LanListener::start(
+        bound,
+        PeerPolicy::loopback_for_tests(),
+        Arc::new(LoopbackInterfaceProvider),
+        clock,
+        ListenerConfig::default(),
+        handler,
+    );
+    v1_session.attach_listener(v1_handle.control());
+
+    let client_to_v1 =
+        LanClient::from_addr_for_tests(v1_addr, LanClientConfig::default()).expect("client");
+    let v1_hello = client_to_v1
+        .hello(&CancelToken::never())
+        .await
+        .expect("v1 hello");
+    assert_eq!(v1_hello.protocol, 1);
+    assert_eq!(v1_hello.min_protocol, 1);
+
+    let key = crate::pairing::DeviceSigningKey::generate().expect("key");
+    let pair_err = client_to_v1
+        .pair_authenticated_from_hello(
+            &v1_hello,
+            v1_code.expose(),
+            "recv-v2-to-v1",
+            &key,
+            &CancelToken::never(),
+        )
+        .await
+        .expect_err("new v2 receiver must reject old v1 source");
+    assert_eq!(pair_err.code(), "lan_protocol_incompatible");
+    assert_eq!(
+        v1_hello
+            .ensure_v2_listening()
+            .expect_err("new v2 reconnect must also reject old v1 source")
+            .code(),
+        "lan_protocol_incompatible"
+    );
+
+    v1_handle.stop();
+    v1_handle.wait_stopped().await;
 }

@@ -26,8 +26,17 @@ use crate::wire::{
     PairStartResponse, ReconnectRequest,
 };
 
-/// Wire protocol version served under `/v1` (ADR 0008).
+/// HTTP `/v1` transport framing header version (`X-SynapseRead-Protocol: 1`)
+/// and legacy ephemeral compatibility protocol version.
 pub const PROTOCOL_VERSION: u32 = 1;
+/// Negotiated LAN sync protocol version for RFC 9382 SPAKE2-authenticated
+/// pairing and opt-in Ed25519 code-free reconnect (`#244`).
+///
+/// Advertised in `GET /v1/hello` as `protocol = 2, minProtocol = 2` so both
+/// upgrade orders (old v1 receiver -> new v2 source, and new v2 receiver ->
+/// old v1 source) fail cleanly with `lan_protocol_incompatible` before any
+/// pairing code is submitted.
+pub const PAKE_PROTOCOL_VERSION: u32 = 2;
 /// Required request header on every `/v1` request (DNS-rebinding defense `S-5`).
 pub const PROTOCOL_HEADER: &str = "x-synapseread-protocol";
 /// Default HTTP header read timeout (ADR 0008: 10 s).
@@ -423,15 +432,16 @@ where
 
     match route {
         Route::Hello => {
-            let (source_id, reconnect_challenge) = session.hello_metadata();
+            let meta = session.hello_metadata();
             json_response(
                 StatusCode::OK,
                 &HelloResponse {
-                    protocol: PROTOCOL_VERSION,
-                    min_protocol: PROTOCOL_VERSION,
+                    protocol: meta.protocol,
+                    min_protocol: meta.min_protocol,
                     app: "synapseread".to_owned(),
-                    source_id,
-                    reconnect_challenge,
+                    source_id: meta.source_id,
+                    session_state: meta.session_state,
+                    reconnect_challenge: meta.reconnect_challenge,
                 },
             )
         }

@@ -1446,11 +1446,9 @@ pub async fn lan_import_connect(
                 false,
             )
         } else {
-            let (Some(source_id), Some(challenge)) =
-                (hello.source_id.clone(), hello.reconnect_challenge.clone())
-            else {
-                return Err(LanError::CodeRequired.into());
-            };
+            let (source_id, challenge) = hello.ensure_v2_listening()?;
+            let source_id = source_id.to_owned();
+            let challenge = challenge.to_owned();
             let db_for_lookup = Arc::clone(&db_arc);
             let lookup_source_id = source_id.clone();
             let saved = tauri::async_runtime::spawn_blocking(move || {

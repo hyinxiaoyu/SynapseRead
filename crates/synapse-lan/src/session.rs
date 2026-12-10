@@ -12,11 +12,13 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::error::{LanError, LanResult};
+use crate::http::{PAKE_PROTOCOL_VERSION, PROTOCOL_VERSION};
 use crate::listener::{DEFAULT_CODE_EXPIRY, DEFAULT_IDLE_TIMEOUT, ListenerControl, MonotonicClock};
 use crate::pairing::{
     ClientPairingRegistration, IssuedPairing, ReconnectChallenge, TrustedPairingStore,
 };
 use crate::spake2::{Spake2PasswordScalar, Spake2ServerPending};
+use crate::wire::HelloSessionState;
 
 /// Default failed pairing attempts before the current code locks (`OD-5`).
 pub const DEFAULT_MAX_FAILED_ATTEMPTS: u32 = 5;
@@ -211,6 +213,16 @@ impl Drop for TransferGuard {
     }
 }
 
+/// Capability & live-state metadata advertised by `GET /v1/hello`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelloMetadata {
+    pub protocol: u32,
+    pub min_protocol: u32,
+    pub source_id: Option<String>,
+    pub session_state: Option<HelloSessionState>,
+    pub reconnect_challenge: Option<String>,
+}
+
 /// Result returned by [`SessionManager::start_pake_pair`] (`POST /v1/pair/start`).
 #[derive(Clone, PartialEq, Eq)]
 pub struct PakeStartOutcome {
@@ -378,25 +390,47 @@ impl SessionManager {
         Ok((manager, code))
     }
 
-    /// Returns `(source_id, reconnect_challenge)` advertised in `GET /v1/hello`
-    /// when a [`TrustedPairingStore`] is configured. `reconnect_challenge` is
-    /// included only while the session is actively `Listening`.
-    pub fn hello_metadata(&self) -> (Option<String>, Option<String>) {
+    /// Returns protocol version, device identity, live session state, and
+    /// optional `reconnect_challenge` advertised in `GET /v1/hello`.
+    ///
+    /// - PAKE-enabled sessions (`TrustedPairingStore` attached) advertise
+    ///   `protocol = 2, min_protocol = 2`, `source_id`, and `session_state`,
+    ///   including `reconnect_challenge` ONLY while `Listening`.
+    /// - Standalone ephemeral v1 sessions (no `TrustedPairingStore`) advertise
+    ///   `protocol = 1, min_protocol = 1` with no PAKE metadata.
+    pub fn hello_metadata(&self) -> HelloMetadata {
         let Some(store) = &self.pairing_store else {
-            return (None, None);
+            return HelloMetadata {
+                protocol: PROTOCOL_VERSION,
+                min_protocol: PROTOCOL_VERSION,
+                source_id: None,
+                session_state: None,
+                reconnect_challenge: None,
+            };
         };
         let source_id = store.source_id().ok();
         let now = self.clock.now();
         let mut inner = self.lock_inner();
         self.expire_if_needed(&mut inner, now);
-        let challenge = match &inner.phase {
+        let (session_state, reconnect_challenge) = match &inner.phase {
             SessionPhase::Listening {
                 reconnect_challenge,
                 ..
-            } => reconnect_challenge.as_ref().map(|c| c.expose().to_owned()),
-            _ => None,
+            } => (
+                HelloSessionState::Listening,
+                reconnect_challenge.as_ref().map(|c| c.expose().to_owned()),
+            ),
+            SessionPhase::Paired { .. } => (HelloSessionState::Paired, None),
+            SessionPhase::CodeLocked { .. } => (HelloSessionState::CodeLocked, None),
+            SessionPhase::Off => (HelloSessionState::Off, None),
         };
-        (source_id, challenge)
+        HelloMetadata {
+            protocol: PAKE_PROTOCOL_VERSION,
+            min_protocol: PAKE_PROTOCOL_VERSION,
+            source_id,
+            session_state: Some(session_state),
+            reconnect_challenge,
+        }
     }
 
     /// Attaches the running [`LanListener`] control handle so pairing,

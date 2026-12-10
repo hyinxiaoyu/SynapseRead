@@ -23,13 +23,18 @@ use tokio::sync::watch;
 
 use crate::address::{AddressPolicy, parse_lan_address};
 use crate::error::{LanError, LanResult};
-use crate::http::{ErrorResponseBody, PROTOCOL_HEADER, PROTOCOL_VERSION, is_valid_sha256_hex};
+use crate::http::{
+    ErrorResponseBody, PAKE_PROTOCOL_VERSION, PROTOCOL_HEADER, PROTOCOL_VERSION,
+    is_valid_sha256_hex,
+};
 use crate::pairing::{
     ClientPairingRegistration, DeviceSigningKey, IssuedPairing, is_valid_opaque_id,
 };
 use crate::session::SharePermissions;
 use crate::spake2::Spake2ClientState;
-use crate::wire::{IssuedPairingWire, PairStartRequest, PairStartResponse, ReconnectRequest};
+use crate::wire::{
+    HelloSessionState, IssuedPairingWire, PairStartRequest, PairStartResponse, ReconnectRequest,
+};
 
 /// Default TCP connect timeout for LAN receiver requests (ADR 0008: 5 s).
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -202,7 +207,57 @@ pub struct HelloInfo {
     #[serde(default)]
     pub source_id: Option<String>,
     #[serde(default)]
+    pub session_state: Option<HelloSessionState>,
+    #[serde(default)]
     pub reconnect_challenge: Option<String>,
+}
+
+impl HelloInfo {
+    /// Validates that the remote source supports LAN sync protocol v2
+    /// (RFC 9382 SPAKE2 pairing) and advertises a valid opaque `source_id`,
+    /// independently of whether the source is currently `Listening`, `Paired`,
+    /// `CodeLocked`, or `Off` (`#244`).
+    pub fn validate_v2_capabilities(&self) -> LanResult<&str> {
+        if self.min_protocol > PAKE_PROTOCOL_VERSION || self.protocol < PAKE_PROTOCOL_VERSION {
+            return Err(LanError::ProtocolIncompatible(format!(
+                "source device uses LAN protocol v{}..=v{}; update SynapseRead on both devices to pair with v{}",
+                self.min_protocol, self.protocol, PAKE_PROTOCOL_VERSION
+            )));
+        }
+        let Some(source_id) = self
+            .source_id
+            .as_deref()
+            .filter(|id| is_valid_opaque_id(id))
+        else {
+            return Err(LanError::ProtocolIncompatible(
+                "source device did not advertise a valid v2 sourceId; update SynapseRead on the source device".into(),
+            ));
+        };
+        Ok(source_id)
+    }
+
+    /// Validates v2 protocol capability AND checks live session availability
+    /// before code-free reconnect, returning `(source_id, challenge)` only when
+    /// the source is actively `Listening` (`#244`).
+    pub fn ensure_v2_listening(&self) -> LanResult<(&str, &str)> {
+        let source_id = self.validate_v2_capabilities()?;
+        match self.session_state {
+            Some(HelloSessionState::Paired) => return Err(LanError::SessionBusy),
+            Some(HelloSessionState::CodeLocked) => return Err(LanError::AttemptsExceeded),
+            Some(HelloSessionState::Off) => return Err(LanError::AuthExpired),
+            Some(HelloSessionState::Listening) | Some(HelloSessionState::Unknown) | None => {}
+        }
+        let Some(challenge) = self
+            .reconnect_challenge
+            .as_deref()
+            .filter(|c| !c.trim().is_empty())
+        else {
+            return Err(LanError::ProtocolIncompatible(
+                "source device is listening without a pairing challenge; update SynapseRead on the source device".into(),
+            ));
+        };
+        Ok((source_id, challenge))
+    }
 }
 
 /// A single book entry returned by `GET /v1/catalog` (ignores unknown fields,
@@ -683,10 +738,10 @@ impl LanClient {
                 info.app
             )));
         }
-        if info.min_protocol > PROTOCOL_VERSION || info.protocol < PROTOCOL_VERSION {
+        if info.min_protocol > PAKE_PROTOCOL_VERSION || info.protocol < PROTOCOL_VERSION {
             return Err(LanError::ProtocolIncompatible(format!(
-                "peer protocol range {}..={} does not support v{}",
-                info.min_protocol, info.protocol, PROTOCOL_VERSION
+                "peer protocol range {}..={} does not support v{}..=v{}",
+                info.min_protocol, info.protocol, PROTOCOL_VERSION, PAKE_PROTOCOL_VERSION
             )));
         }
 
@@ -898,12 +953,18 @@ impl LanClient {
         ))
     }
 
-    /// Pairs using RFC 9382 SPAKE2 after requiring `hello` to advertise both
-    /// `sourceId` and `reconnectChallenge`.
+    /// Pairs using RFC 9382 SPAKE2 after checking v2 protocol capabilities and
+    /// live session state from `hello` (`#244`).
     ///
-    /// Never falls back to plaintext `POST /v1/pair` when either capability
-    /// field is missing or malformed, preventing unauthenticated `/v1/hello`
-    /// downgrade attacks from exposing the 6-digit code in plaintext (`#244`).
+    /// - Protocol version/capability mismatches fail immediately with
+    ///   [`LanError::ProtocolIncompatible`] without sending any pairing code.
+    /// - When the v2 source reports a non-pairable session state (`Paired`,
+    ///   `CodeLocked`, `Off`), probes `POST /v1/pair/start` with a blinded
+    ///   SPAKE2 share (zero plaintext code) so the source authoritatively
+    ///   returns `lan_session_busy`, `lan_attempts_exceeded`, or
+    ///   `lan_auth_expired`.
+    /// - Requires a valid `reconnectChallenge` only while in pairable
+    ///   `Listening` state.
     pub async fn pair_authenticated_from_hello(
         &self,
         hello: &HelloInfo,
@@ -912,18 +973,73 @@ impl LanClient {
         signing_key: &DeviceSigningKey,
         cancel: &CancelToken,
     ) -> LanResult<(PairedClient, IssuedPairing)> {
-        let (Some(source_id), Some(challenge)) = (
-            hello
-                .source_id
-                .as_deref()
-                .filter(|id| is_valid_opaque_id(id)),
-            hello
-                .reconnect_challenge
-                .as_deref()
-                .filter(|c| !c.trim().is_empty()),
-        ) else {
+        let source_id = hello.validate_v2_capabilities()?;
+        match hello.session_state {
+            Some(
+                non_listening @ (HelloSessionState::Paired
+                | HelloSessionState::CodeLocked
+                | HelloSessionState::Off),
+            ) => {
+                // Source is a compatible v2 peer that is currently busy, locked, or expired.
+                // Issue only SPAKE2 Round 1 (`clientShare`, zero plaintext code) so the source
+                // authoritatively returns `409 lan_session_busy` / `429 lan_attempts_exceeded`
+                // / `410 lan_auth_expired`.
+                let (_, client_share) =
+                    Spake2ClientState::start(source_id, client_device_id, code)?;
+                let mut cancel = cancel.clone();
+                let start_payload = serde_json::to_vec(&PairStartRequest {
+                    client_device_id: client_device_id.to_owned(),
+                    client_share,
+                })
+                .map_err(|err| {
+                    LanError::ProtocolIncompatible(format!(
+                        "failed to encode pair/start request: {err}"
+                    ))
+                })?;
+                let (start_resp, start_sender) = self
+                    .pool
+                    .send(
+                        Method::POST,
+                        "/v1/pair/start",
+                        Bytes::from(start_payload),
+                        None,
+                        &mut cancel,
+                        false,
+                    )
+                    .await?;
+                let start_status = start_resp.status();
+                let max_bytes = self.pool.config.max_control_response_bytes;
+                let (start_headers, start_body) = read_bounded_body(
+                    start_resp,
+                    max_bytes,
+                    self.pool.config.inactivity_timeout,
+                    &mut cancel,
+                    false,
+                )
+                .await?;
+                self.pool.checkin(start_sender, &start_headers);
+                if start_status != StatusCode::OK {
+                    return Err(map_http_error(start_status, &start_body, false, true));
+                }
+                // Source transitioned back to Listening right between `/v1/hello` and
+                // `/v1/pair/start` (e.g. code regenerated); surface a retryable state error.
+                return Err(match non_listening {
+                    HelloSessionState::Paired => LanError::SessionBusy,
+                    HelloSessionState::CodeLocked => LanError::AttemptsExceeded,
+                    HelloSessionState::Off => LanError::AuthExpired,
+                    _ => LanError::AuthExpired,
+                });
+            }
+            Some(HelloSessionState::Listening) | Some(HelloSessionState::Unknown) | None => {}
+        }
+
+        let Some(challenge) = hello
+            .reconnect_challenge
+            .as_deref()
+            .filter(|c| !c.trim().is_empty())
+        else {
             return Err(LanError::ProtocolIncompatible(
-                "source device does not support SPAKE2-authenticated pairing; update SynapseRead on the source device".into(),
+                "source device is listening without a pairing challenge; update SynapseRead on the source device".into(),
             ));
         };
         let public_key_b64 = signing_key.public_key_b64();
@@ -2877,8 +2993,8 @@ mod tests {
             json_response(
                 StatusCode::OK,
                 &serde_json::json!({
-                    "protocol": 3,
-                    "minProtocol": 2,
+                    "protocol": 4,
+                    "minProtocol": 3,
                     "app": "synapseread"
                 }),
             )

@@ -39,9 +39,9 @@ pub use error::{LanError, LanResult};
 pub use http::{
     DEFAULT_BODY_READ_TIMEOUT, DEFAULT_HEADER_READ_TIMEOUT, ErrorResponseBody, HttpServerConfig,
     LanBoxBody, LanHttpHandler, LanResponse, MAX_HEADER_BYTES, MAX_POST_BODY_BYTES,
-    MAX_REQUEST_HEADERS, PROTOCOL_HEADER, PROTOCOL_VERSION, SourceApiHandler,
-    UnimplementedSourceApiHandler, empty_body, error_response, finalize_response, full_body,
-    is_valid_sha256_hex, json_response, lan_error_response, no_content_response,
+    MAX_REQUEST_HEADERS, PAKE_PROTOCOL_VERSION, PROTOCOL_HEADER, PROTOCOL_VERSION,
+    SourceApiHandler, UnimplementedSourceApiHandler, empty_body, error_response, finalize_response,
+    full_body, is_valid_sha256_hex, json_response, lan_error_response, no_content_response,
 };
 pub use listener::{
     ConnectionHandler, DEFAULT_CODE_EXPIRY, DEFAULT_IDLE_TIMEOUT, DEFAULT_INTERFACE_POLL_INTERVAL,
@@ -65,15 +65,15 @@ pub use pairing::{
 };
 pub use session::{
     AuthorizedContext, BearerToken, DEFAULT_MAX_FAILED_ATTEMPTS, DEFAULT_PER_IP_MAX_ATTEMPTS,
-    DEFAULT_PER_IP_WINDOW, PairOutcome, PairingCode, PakeStartOutcome, SessionConfig,
-    SessionManager, SessionStatus, SharePermissions, SnapshotBook, TransferGuard,
+    DEFAULT_PER_IP_WINDOW, HelloMetadata, PairOutcome, PairingCode, PakeStartOutcome,
+    SessionConfig, SessionManager, SessionStatus, SharePermissions, SnapshotBook, TransferGuard,
 };
 pub use source::SqliteSourceApiHandler;
 pub use spake2::{
     Spake2ClientConfirmation, Spake2ClientState, Spake2PasswordScalar, Spake2ServerPending,
 };
 pub use wire::{
-    BookmarksResponse, CatalogBook, CatalogResponse, HelloResponse, IssuedPairingWire, PairRequest,
-    PairResponse, PairStartRequest, PairStartResponse, PositionResponse, ReconnectRequest,
-    WireBookmark,
+    BookmarksResponse, CatalogBook, CatalogResponse, HelloResponse, HelloSessionState,
+    IssuedPairingWire, PairRequest, PairResponse, PairStartRequest, PairStartResponse,
+    PositionResponse, ReconnectRequest, WireBookmark,
 };

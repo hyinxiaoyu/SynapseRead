@@ -16,6 +16,19 @@ use synapse_core::domain::{AnchorLocation, DocumentFormat};
 pub use crate::http::ErrorResponseBody;
 use crate::session::SharePermissions;
 
+/// Session availability state reported in `GET /v1/hello` independently from
+/// protocol version/capabilities (`#244`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HelloSessionState {
+    Listening,
+    Paired,
+    CodeLocked,
+    Off,
+    #[serde(other)]
+    Unknown,
+}
+
 /// `GET /v1/hello` response payload (unauthenticated; never includes OS
 /// device/host names per `OD-9`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +39,8 @@ pub struct HelloResponse {
     pub app: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_state: Option<HelloSessionState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reconnect_challenge: Option<String>,
 }
