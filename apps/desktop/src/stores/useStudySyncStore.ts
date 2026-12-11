@@ -1400,6 +1400,62 @@ export function createStudySyncStore(backend: StudyBackend) {
     }
     const inFlightTextWindowOpens = new Map<string, InFlightTextWindowOpen>();
 
+    type TxtWindowProbeOutcome =
+      | { kind: 'windowed-ok'; status: DocumentSourceStatus }
+      | { kind: 'needs-verify' }
+      | { kind: 'superseded' };
+
+    interface PendingTxtWindowProbe {
+      filePath: string;
+      fileHash: string;
+      lockEpoch: number;
+      promise: Promise<TxtWindowProbeOutcome>;
+      settle: (outcome: TxtWindowProbeOutcome) => void;
+    }
+    const pendingTxtWindowProbes = new Map<string, PendingTxtWindowProbe>();
+
+    const registerPendingTxtWindowProbe = (
+      documentId: string,
+      filePath: string,
+      fileHash: string,
+      lockEpoch: number,
+    ): PendingTxtWindowProbe => {
+      const existing = pendingTxtWindowProbes.get(documentId);
+      if (existing) {
+        existing.settle({ kind: 'superseded' });
+      }
+      let settleFn!: (outcome: TxtWindowProbeOutcome) => void;
+      let isSettled = false;
+      const promise = new Promise<TxtWindowProbeOutcome>((resolve) => {
+        settleFn = (outcome) => {
+          if (isSettled) return;
+          isSettled = true;
+          resolve(outcome);
+        };
+      });
+      const probe: PendingTxtWindowProbe = {
+        filePath,
+        fileHash,
+        lockEpoch,
+        promise,
+        settle: settleFn,
+      };
+      pendingTxtWindowProbes.set(documentId, probe);
+      return probe;
+    };
+
+    const settlePendingTxtWindowProbe = (
+      documentId: string,
+      outcome: TxtWindowProbeOutcome,
+      expectedProbe?: PendingTxtWindowProbe,
+    ): void => {
+      const current = pendingTxtWindowProbes.get(documentId);
+      if (!current) return;
+      if (expectedProbe && current !== expectedProbe) return;
+      pendingTxtWindowProbes.delete(documentId);
+      current.settle(outcome);
+    };
+
     const isSourceVerificationBlocking = (documentId: string): boolean => {
       const verification = get().documentSourceVerifications[documentId];
       return verification !== undefined && verification.phase !== 'verified';
@@ -1413,6 +1469,43 @@ export function createStudySyncStore(backend: StudyBackend) {
       const doc = get().documents.find((candidate) => candidate.id === documentId);
       if (!doc) return null;
       const lockEpoch = getDocumentLockEpoch(documentId);
+
+      // Wait on a registered restored-TXT window probe before issuing a separate
+      // `verifyDocumentSource` call so jumps/switches that arrive before `<TxtViewer>`
+      // mounts still share the single windowed-TXT indexing pass (or coalesce onto
+      // one normal verify when the probe returns small/null/error, #218).
+      const pendingProbe = pendingTxtWindowProbes.get(documentId);
+      if (
+        pendingProbe &&
+        pendingProbe.filePath === doc.filePath &&
+        pendingProbe.fileHash === doc.fileHash &&
+        pendingProbe.lockEpoch === lockEpoch
+      ) {
+        const probeOutcome = await pendingProbe.promise;
+        if (removedDocumentIds.has(documentId) || isDocumentLocked(documentId)) return null;
+        const afterProbeDoc = get().documents.find((candidate) => candidate.id === documentId);
+        if (!afterProbeDoc) return null;
+        const sameVersionAfterProbe =
+          afterProbeDoc.filePath === doc.filePath &&
+          afterProbeDoc.fileHash === doc.fileHash &&
+          getDocumentLockEpoch(documentId) === lockEpoch;
+        if (probeOutcome.kind === 'windowed-ok') {
+          if (sameVersionAfterProbe) {
+            return probeOutcome.status;
+          }
+          // The document changed versions while waiting; fall through to verify the new version.
+        } else if (probeOutcome.kind === 'superseded') {
+          if (sameVersionAfterProbe && !get().openDocumentIds.includes(documentId)) {
+            return null;
+          }
+          if (
+            sameVersionAfterProbe &&
+            get().documentSourceVerifications[documentId]?.phase === 'verified'
+          ) {
+            return get().documentSourceStatuses[documentId] ?? null;
+          }
+        }
+      }
 
       // Prefer an active windowed-TXT indexing pass for the same document version
       // instead of starting a second full-file SHA-256 pass on switch/jump (#218).
@@ -1470,11 +1563,22 @@ export function createStudySyncStore(backend: StudyBackend) {
       }
 
       const verifySeq = nextSourceVerifySeq(documentId);
-      const isCurrent = () =>
-        !removedDocumentIds.has(documentId) &&
-        !isDocumentLocked(documentId) &&
-        getDocumentLockEpoch(documentId) === currentLockEpoch &&
-        sourceVerifySeqs.get(documentId) === verifySeq;
+      const isCurrent = () => {
+        if (
+          removedDocumentIds.has(documentId) ||
+          isDocumentLocked(documentId) ||
+          getDocumentLockEpoch(documentId) !== currentLockEpoch ||
+          sourceVerifySeqs.get(documentId) !== verifySeq
+        ) {
+          return false;
+        }
+        const liveDoc = get().documents.find((candidate) => candidate.id === documentId);
+        return (
+          liveDoc !== undefined &&
+          liveDoc.filePath === currentDoc.filePath &&
+          liveDoc.fileHash === currentDoc.fileHash
+        );
+      };
 
       const recordFailureIfUnverified = (error: unknown) => {
         if (!isCurrent()) return;
@@ -1611,19 +1715,25 @@ export function createStudySyncStore(backend: StudyBackend) {
       });
     };
 
+    type KnownDocumentVerificationOutcome =
+      { kind: 'resolved'; status: DocumentSourceStatus } | { kind: 'failed'; message: string };
+
     const applyOpenedDocuments = (
       opened: readonly StudyDocument[],
       epochsAtStart?: ReadonlyMap<string, number>,
       seqsAtStart?: ReadonlyMap<string, number>,
       recentOverlappedIds?: ReadonlySet<string>,
-      verifiedStatuses?: ReadonlyMap<string, DocumentSourceStatus>,
+      verificationOutcomes?: ReadonlyMap<string, KnownDocumentVerificationOutcome>,
       activationBatch?: DropBatchMeta,
     ): Set<string> => {
       const committedIds = new Set<string>();
+      const verifiedCommittedIds = new Set<string>();
+      const versionChangedIds = new Set<string>();
       set((state) => {
         let documents = state.documents;
         let openDocumentIds = state.openDocumentIds;
         const documentSourceStatuses = { ...state.documentSourceStatuses };
+        const documentSourceVerifications = { ...state.documentSourceVerifications };
         const relinkedNonceByDocumentId = { ...state.relinkedNonceByDocumentId };
         const unlockedOpened: StudyDocument[] = [];
         for (const document of opened) {
@@ -1653,6 +1763,9 @@ export function createStudySyncStore(backend: StudyBackend) {
             continue;
           }
           const existing = documents.find((d) => d.id === document.id);
+          const versionChanged =
+            existing !== undefined &&
+            (existing.filePath !== document.filePath || existing.fileHash !== document.fileHash);
           if (existing !== undefined && existing.filePath !== document.filePath) {
             relinkedNonceByDocumentId[document.id] =
               (relinkedNonceByDocumentId[document.id] ?? 0) + 1;
@@ -1677,12 +1790,49 @@ export function createStudySyncStore(backend: StudyBackend) {
           if (!openDocumentIds.includes(document.id)) {
             openDocumentIds = [...openDocumentIds, document.id];
           }
-          documentSourceStatuses[document.id] = verifiedStatuses?.get(document.id) ?? {
-            documentId: document.id,
-            state: 'ok',
-            currentFileHash: document.fileHash,
-            fileSizeBytes: null,
-          };
+          const outcome = verificationOutcomes?.get(document.id);
+          if (outcome?.kind === 'resolved') {
+            documentSourceStatuses[document.id] = outcome.status;
+            documentSourceVerifications[document.id] = { phase: 'verified' };
+            verifiedCommittedIds.add(document.id);
+          } else if (outcome?.kind === 'failed') {
+            // Known document verification failed: never synthesize `ok`/`verified`
+            // and never cancel an in-flight same-version verification (#218).
+            if (versionChanged) {
+              delete documentSourceStatuses[document.id];
+              versionChangedIds.add(document.id);
+            }
+            const prevVerification = documentSourceVerifications[document.id];
+            const prevStatus = documentSourceStatuses[document.id];
+            if (
+              versionChanged ||
+              prevStatus === undefined ||
+              (prevVerification !== undefined && prevVerification.phase !== 'verified')
+            ) {
+              documentSourceVerifications[document.id] = {
+                phase: 'error',
+                message: outcome.message,
+              };
+            }
+          } else if (existing === undefined) {
+            // Brand-new document freshly registered and hashed by the backend.
+            documentSourceStatuses[document.id] = {
+              documentId: document.id,
+              state: 'ok',
+              currentFileHash: document.fileHash,
+              fileSizeBytes: null,
+            };
+            documentSourceVerifications[document.id] = { phase: 'verified' };
+            verifiedCommittedIds.add(document.id);
+          } else if (versionChanged) {
+            // Known document changed version without a verification result: keep gated.
+            delete documentSourceStatuses[document.id];
+            documentSourceVerifications[document.id] = {
+              phase: 'error',
+              message: 'Could not verify source file',
+            };
+            versionChangedIds.add(document.id);
+          }
           unlockedOpened.push(document);
           committedIds.add(document.id);
         }
@@ -1703,10 +1853,6 @@ export function createStudySyncStore(backend: StudyBackend) {
             latestActivatedHtmlDropSeq = activationBatch.seq;
           }
         }
-        const documentSourceVerifications = { ...state.documentSourceVerifications };
-        for (const document of unlockedOpened) {
-          documentSourceVerifications[document.id] = { phase: 'verified' };
-        }
         return {
           documents,
           documentSourceStatuses,
@@ -1722,11 +1868,14 @@ export function createStudySyncStore(backend: StudyBackend) {
         };
       });
       for (const id of committedIds) {
-        pendingTxtLaunchVerifications.delete(id);
-        inFlightSourceVerifications.delete(id);
-        inFlightTextWindowOpens.delete(id);
         nextDocumentRefreshSeq(id);
-        nextSourceVerifySeq(id);
+        if (verifiedCommittedIds.has(id) || versionChangedIds.has(id)) {
+          pendingTxtLaunchVerifications.delete(id);
+          settlePendingTxtWindowProbe(id, { kind: 'superseded' });
+          inFlightSourceVerifications.delete(id);
+          inFlightTextWindowOpens.delete(id);
+          nextSourceVerifySeq(id);
+        }
       }
       if (committedIds.size > 0) persistSession();
       return committedIds;
@@ -1735,21 +1884,59 @@ export function createStudySyncStore(backend: StudyBackend) {
     const verifyKnownOpenedDocuments = async (
       candidates: readonly StudyDocument[],
       knownIds: ReadonlySet<string>,
-    ): Promise<Map<string, DocumentSourceStatus>> => {
+    ): Promise<Map<string, KnownDocumentVerificationOutcome>> => {
       const toVerify = candidates.filter(
         (doc) => knownIds.has(doc.id) && !isDocumentLocked(doc.id),
       );
-      const verifiedStatuses = new Map<string, DocumentSourceStatus>();
-      if (toVerify.length === 0) return verifiedStatuses;
-      const results = await Promise.all(
-        toVerify.map((doc) => backend.verifyDocumentSource(doc.id).catch(() => null)),
+      const outcomes = new Map<string, KnownDocumentVerificationOutcome>();
+      if (toVerify.length === 0) return outcomes;
+      await Promise.all(
+        toVerify.map(async (doc) => {
+          const lockEpoch = getDocumentLockEpoch(doc.id);
+          const pendingProbe = pendingTxtWindowProbes.get(doc.id);
+          if (
+            pendingProbe &&
+            pendingProbe.filePath === doc.filePath &&
+            pendingProbe.fileHash === doc.fileHash &&
+            pendingProbe.lockEpoch === lockEpoch
+          ) {
+            const probeOutcome = await pendingProbe.promise;
+            if (probeOutcome.kind === 'windowed-ok') {
+              outcomes.set(doc.id, { kind: 'resolved', status: probeOutcome.status });
+              return;
+            }
+          }
+          const existingInFlight = inFlightSourceVerifications.get(doc.id);
+          if (
+            existingInFlight &&
+            existingInFlight.filePath === doc.filePath &&
+            existingInFlight.fileHash === doc.fileHash &&
+            existingInFlight.lockEpoch === lockEpoch
+          ) {
+            const reused = await existingInFlight.promise;
+            if (reused) {
+              outcomes.set(doc.id, { kind: 'resolved', status: reused });
+              return;
+            }
+            const verification = get().documentSourceVerifications[doc.id];
+            outcomes.set(doc.id, {
+              kind: 'failed',
+              message:
+                verification?.phase === 'error'
+                  ? verification.message
+                  : 'Could not verify source file',
+            });
+            return;
+          }
+          try {
+            const status = await backend.verifyDocumentSource(doc.id);
+            outcomes.set(doc.id, { kind: 'resolved', status });
+          } catch (error) {
+            outcomes.set(doc.id, { kind: 'failed', message: describeError(error) });
+          }
+        }),
       );
-      for (const status of results) {
-        if (status) {
-          verifiedStatuses.set(status.documentId, status);
-        }
-      }
-      return verifiedStatuses;
+      return outcomes;
     };
 
     const collectRecentOverlappedIds = (
@@ -2108,6 +2295,15 @@ export function createStudySyncStore(backend: StudyBackend) {
                 const docAtStart = get().documents.find((candidate) => candidate.id === documentId);
                 const lockEpoch = getDocumentLockEpoch(documentId);
                 const seqAtStart = sourceVerifySeqs.get(documentId) ?? 0;
+                const activeProbe = pendingTxtWindowProbes.get(documentId);
+                const matchingProbe =
+                  activeProbe &&
+                  docAtStart &&
+                  activeProbe.filePath === docAtStart.filePath &&
+                  activeProbe.fileHash === docAtStart.fileHash &&
+                  activeProbe.lockEpoch === lockEpoch
+                    ? activeProbe
+                    : undefined;
 
                 const rawOpen = backend.openTextWindowSession!(documentId, encoding, signal);
                 const windowEntry: InFlightTextWindowOpen | null = docAtStart
@@ -2128,6 +2324,13 @@ export function createStudySyncStore(backend: StudyBackend) {
                 } catch (error) {
                   if (windowEntry && inFlightTextWindowOpens.get(documentId) === windowEntry) {
                     inFlightTextWindowOpens.delete(documentId);
+                  }
+                  if (matchingProbe) {
+                    settlePendingTxtWindowProbe(
+                      documentId,
+                      { kind: 'needs-verify' },
+                      matchingProbe,
+                    );
                   }
                   if (isSourceChangedError(error)) {
                     pendingTxtLaunchVerifications.delete(documentId);
@@ -2150,38 +2353,52 @@ export function createStudySyncStore(backend: StudyBackend) {
                   pendingTxtLaunchVerifications.delete(documentId);
                   // Windowed TXT already computed and verified the file's full SHA-256
                   // during its single indexing pass (#218).
-                  if (
+                  const liveDoc = get().documents.find((candidate) => candidate.id === documentId);
+                  const stillSameVersion =
                     !removedDocumentIds.has(documentId) &&
                     !isDocumentLocked(documentId) &&
                     getDocumentLockEpoch(documentId) === lockEpoch &&
-                    (sourceVerifySeqs.get(documentId) ?? 0) === seqAtStart
-                  ) {
-                    const doc = get().documents.find((candidate) => candidate.id === documentId);
-                    if (doc) {
-                      set((state) => ({
-                        documentSourceStatuses: {
-                          ...state.documentSourceStatuses,
-                          [documentId]: {
-                            documentId,
-                            state: 'ok',
-                            currentFileHash: doc.fileHash,
-                            fileSizeBytes: info.totalBytes,
-                          },
-                        },
-                        documentSourceVerifications: {
-                          ...state.documentSourceVerifications,
-                          [documentId]: { phase: 'verified' },
-                        },
-                      }));
+                    (sourceVerifySeqs.get(documentId) ?? 0) === seqAtStart &&
+                    liveDoc !== undefined &&
+                    docAtStart !== undefined &&
+                    liveDoc.filePath === docAtStart.filePath &&
+                    liveDoc.fileHash === docAtStart.fileHash;
+                  if (stillSameVersion) {
+                    const okStatus: DocumentSourceStatus = {
+                      documentId,
+                      state: 'ok',
+                      currentFileHash: liveDoc.fileHash,
+                      fileSizeBytes: info.totalBytes,
+                    };
+                    set((state) => ({
+                      documentSourceStatuses: {
+                        ...state.documentSourceStatuses,
+                        [documentId]: okStatus,
+                      },
+                      documentSourceVerifications: {
+                        ...state.documentSourceVerifications,
+                        [documentId]: { phase: 'verified' },
+                      },
+                    }));
+                    if (matchingProbe) {
+                      settlePendingTxtWindowProbe(
+                        documentId,
+                        { kind: 'windowed-ok', status: okStatus },
+                        matchingProbe,
+                      );
                     }
+                  } else if (matchingProbe) {
+                    settlePendingTxtWindowProbe(documentId, { kind: 'superseded' }, matchingProbe);
                   }
                   return info;
                 }
 
                 // Small TXT (<= streaming threshold): `openTextWindowSession` did not
-                // hash the file. If this tab is still awaiting launch verification,
-                // complete verification BEFORE returning `null` so `TxtViewer` never
-                // streams unverified replacement bytes (#218).
+                // hash the file. Release any pending probe waiters BEFORE running normal
+                // verification so all waiters coalesce onto a single verify call (#218).
+                if (matchingProbe) {
+                  settlePendingTxtWindowProbe(documentId, { kind: 'needs-verify' }, matchingProbe);
+                }
                 const needsVerification =
                   pendingTxtLaunchVerifications.delete(documentId) ||
                   isSourceVerificationBlocking(documentId);
@@ -2357,6 +2574,18 @@ export function createStudySyncStore(backend: StudyBackend) {
               mountedWorkspaceCount > 0 && backend.openTextWindowSession && doc?.format === 'txt',
             );
             initialVerifications[id] = { phase: 'pending', allowWindowedTxtBootstrap };
+            if (allowWindowedTxtBootstrap && doc) {
+              // Register pending TXT window probe BEFORE publishing `status: 'ready'`
+              // so jumps/switches that fire before `<TxtViewer>` mounts still wait
+              // for the single windowed-TXT probe/indexing pass (#218).
+              registerPendingTxtWindowProbe(
+                id,
+                doc.filePath,
+                doc.fileHash,
+                getDocumentLockEpoch(id),
+              );
+              pendingTxtLaunchVerifications.add(id);
+            }
           }
           set({
             status: 'ready',
@@ -2394,15 +2623,7 @@ export function createStudySyncStore(backend: StudyBackend) {
             const seqAtSchedule = sourceVerifySeqs.get(id) ?? 0;
             if (seqAtSchedule > 0) continue;
             if (get().documentSourceVerifications[id]?.phase === 'verified') continue;
-            const doc = documentsById.get(id);
-            if (
-              mountedWorkspaceCount > 0 &&
-              backend.openTextWindowSession &&
-              doc?.format === 'txt'
-            ) {
-              pendingTxtLaunchVerifications.add(id);
-              continue;
-            }
+            if (pendingTxtWindowProbes.has(id)) continue;
             tabsToVerify.push({ id, seqAtSchedule });
           }
           if (tabsToVerify.length > 0) {
@@ -2496,6 +2717,8 @@ export function createStudySyncStore(backend: StudyBackend) {
             }
             const applyRecentDirectly = op.isUncontested();
             if (!applyRecentDirectly) op.markOverlapIfNeeded();
+            pendingTxtLaunchVerifications.delete(documentId);
+            settlePendingTxtWindowProbe(documentId, { kind: 'superseded' });
             set((state) => ({
               documents: state.documents.map((doc) => {
                 if (doc.id !== documentId) return doc;
@@ -2601,6 +2824,7 @@ export function createStudySyncStore(backend: StudyBackend) {
                 delete nextNonces[documentId];
                 const nextSourceVerifications = { ...state.documentSourceVerifications };
                 delete nextSourceVerifications[documentId];
+                settlePendingTxtWindowProbe(documentId, { kind: 'superseded' });
                 inFlightSourceVerifications.delete(documentId);
                 inFlightTextWindowOpens.delete(documentId);
                 pendingTxtLaunchVerifications.delete(documentId);
@@ -2820,11 +3044,13 @@ export function createStudySyncStore(backend: StudyBackend) {
             if (!applyRecentDirectly) op.markOverlapIfNeeded();
             const removedId = result.removedDocumentId ?? null;
             pendingTxtLaunchVerifications.delete(documentId);
+            settlePendingTxtWindowProbe(documentId, { kind: 'superseded' });
             inFlightSourceVerifications.delete(documentId);
             inFlightTextWindowOpens.delete(documentId);
             if (removedId !== null) {
               removedDocumentIds.add(removedId);
               pendingTxtLaunchVerifications.delete(removedId);
+              settlePendingTxtWindowProbe(removedId, { kind: 'superseded' });
               inFlightSourceVerifications.delete(removedId);
               inFlightTextWindowOpens.delete(removedId);
               nextDocumentRefreshSeq(removedId);
@@ -3005,6 +3231,7 @@ export function createStudySyncStore(backend: StudyBackend) {
 
       closeDocument(documentId) {
         pendingTxtLaunchVerifications.delete(documentId);
+        settlePendingTxtWindowProbe(documentId, { kind: 'superseded' });
         inFlightSourceVerifications.delete(documentId);
         inFlightTextWindowOpens.delete(documentId);
         if (!get().openDocumentIds.includes(documentId)) return;
@@ -3053,6 +3280,13 @@ export function createStudySyncStore(backend: StudyBackend) {
           if (unregistered) return;
           unregistered = true;
           mountedWorkspaceCount = Math.max(0, mountedWorkspaceCount - 1);
+          if (mountedWorkspaceCount === 0) {
+            // Release any pending TXT probes when no workspace UI remains mounted
+            // so waiting callers fall back cleanly instead of hanging (#218).
+            for (const [docId] of [...pendingTxtWindowProbes]) {
+              settlePendingTxtWindowProbe(docId, { kind: 'needs-verify' });
+            }
+          }
         };
       },
 

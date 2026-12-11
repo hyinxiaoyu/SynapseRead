@@ -601,6 +601,16 @@ pub enum FileVersionCheck {
     Changed,
 }
 
+/// Whether this platform's safe metadata exposes both a stable file identity
+/// (to detect atomic replacements) and an unforgeable change timestamp (to
+/// detect timestamp-preserving same-length in-place overwrites) (#218).
+///
+/// Unix provides `dev`/`ino` plus kernel-maintained `ctime`; safe Rust
+/// `std::os::windows::fs::MetadataExt` does not expose `FILE_ID_INFO` or
+/// `FILE_BASIC_INFO.ChangeTime`, so non-Unix targets fall back to a full
+/// SHA-256 read on independent checks rather than risking a false cache hit.
+pub const SUPPORTS_SESSION_VERIFICATION_CACHE: bool = cfg!(unix);
+
 /// Identity and version metadata captured from the exact file handle that was
 /// hashed, used to verify before a database commit that the path still points
 /// to that unchanged file version (#214).
@@ -670,7 +680,7 @@ impl FileFingerprint {
     /// `FILE_BASIC_INFO.ChangeTime`, so non-Unix targets fall back to a full
     /// SHA-256 read rather than risking a false cache hit (#218).
     pub const fn supports_session_cache(&self) -> bool {
-        cfg!(unix)
+        SUPPORTS_SESSION_VERIFICATION_CACHE
     }
 
     pub fn is_within_racy_window(&self, now: SystemTime) -> bool {
@@ -710,10 +720,21 @@ impl HashedFile {
 }
 
 pub(crate) fn hash_open_file(file: &mut File) -> CoreResult<String> {
+    let never = AtomicBool::new(false);
+    hash_open_file_with_cancel(file, &never)
+}
+
+pub(crate) fn hash_open_file_with_cancel(
+    file: &mut File,
+    cancelled: &AtomicBool,
+) -> CoreResult<String> {
     let mut reader = BufReader::new(file);
     let mut hasher = Sha256::new();
     let mut buffer = vec![0_u8; DEFAULT_CHUNK_BYTES];
     loop {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(CoreError::StreamCancelled);
+        }
         let count = reader.read(&mut buffer)?;
         if count == 0 {
             break;

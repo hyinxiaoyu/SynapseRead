@@ -5216,10 +5216,12 @@ fn startup_grant_all_skips_pending_recovery_symlink_and_recovers_original_book_2
 
 #[test]
 fn verify_document_source_with_hasher_skips_unchanged_rehashes_and_reuses_windowed_txt_218() {
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc;
     use std::time::{Duration, SystemTime};
     use synapse_core::domain::DocumentSourceState;
-    use synapse_core::fs_reader::hash_file;
+    use synapse_core::fs_reader::{SUPPORTS_SESSION_VERIFICATION_CACHE, hash_file};
     use synapse_core::text_window::TextWindowOpenVerification;
 
     let h = Harness::new();
@@ -5237,7 +5239,8 @@ fn verify_document_source_with_hasher_skips_unchanged_rehashes_and_reuses_window
         .set_modified(old_mtime)
         .unwrap();
 
-    // 1. Repeated verifications (switches/jumps) hash an unchanged file only once per launch.
+    // 1. Repeated serial verifications skip re-hashing when the platform supports
+    //    unforgeable session caching (Unix) and fall back to full hashing otherwise (Windows).
     let hash_calls = AtomicUsize::new(0);
     for _ in 0..4 {
         let status = verify_document_source_with_hasher(h.app.handle(), &doc_id, |p| {
@@ -5247,11 +5250,12 @@ fn verify_document_source_with_hasher_skips_unchanged_rehashes_and_reuses_window
         .unwrap();
         assert_eq!(status.state, DocumentSourceState::Ok);
     }
-    assert_eq!(
-        hash_calls.load(Ordering::SeqCst),
-        1,
-        "repeated verify calls on an unchanged file must not re-read the file"
-    );
+    let after_serial = if SUPPORTS_SESSION_VERIFICATION_CACHE {
+        1
+    } else {
+        4
+    };
+    assert_eq!(hash_calls.load(Ordering::SeqCst), after_serial);
 
     // 2. Same-length in-place edit invalidates the cached fingerprint and triggers a re-hash.
     std::fs::write(&path, "line ONE of corpus\nline two of corpus\n").unwrap();
@@ -5261,10 +5265,10 @@ fn verify_document_source_with_hasher_skips_unchanged_rehashes_and_reuses_window
     })
     .unwrap();
     assert_eq!(changed.state, DocumentSourceState::Changed);
-    assert_eq!(hash_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(hash_calls.load(Ordering::SeqCst), after_serial + 1);
 
     // 3. Confirming the edit in place clears the stale cache entry; once aged, the next verify
-    //    hashes once and subsequent verifications skip hashing again.
+    //    hashes once and subsequent verifications skip hashing on cache-capable platforms.
     let relinked = h.ok(
         "relink_document",
         json!({ "documentId": doc_id, "confirmInPlace": true }),
@@ -5289,7 +5293,12 @@ fn verify_document_source_with_hasher_skips_unchanged_rehashes_and_reuses_window
     })
     .unwrap();
     assert_eq!(after_relink_repeat.state, DocumentSourceState::Ok);
-    assert_eq!(hash_calls.load(Ordering::SeqCst), 3);
+    let after_relink_expected = if SUPPORTS_SESSION_VERIFICATION_CACHE {
+        after_serial + 2
+    } else {
+        after_serial + 3
+    };
+    assert_eq!(hash_calls.load(Ordering::SeqCst), after_relink_expected);
 
     // 4. Deleting/moving the file returns Missing without calling the hasher.
     let moved_path = h.dir.path().join("moved-large-notes.txt");
@@ -5300,10 +5309,10 @@ fn verify_document_source_with_hasher_skips_unchanged_rehashes_and_reuses_window
     })
     .unwrap();
     assert_eq!(missing.state, DocumentSourceState::Missing);
-    assert_eq!(hash_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(hash_calls.load(Ordering::SeqCst), after_relink_expected);
 
     // 5. Windowed TXT open populates `AppState.source_verifications` so subsequent
-    //    `verify_document_source_with_hasher` makes zero extra hasher calls.
+    //    independent verification makes zero extra hasher calls on cache-capable platforms.
     std::fs::rename(&moved_path, &path).unwrap();
     let state = h.app.state::<AppState>();
     let doc_record = state.database().unwrap().get_document(&doc_id).unwrap();
@@ -5332,9 +5341,53 @@ fn verify_document_source_with_hasher_skips_unchanged_rehashes_and_reuses_window
     })
     .unwrap();
     assert_eq!(after_window_open.state, DocumentSourceState::Ok);
+    let after_window_expected = if SUPPORTS_SESSION_VERIFICATION_CACHE {
+        after_relink_expected
+    } else {
+        after_relink_expected + 1
+    };
+    assert_eq!(hash_calls.load(Ordering::SeqCst), after_window_expected);
+
+    // 6. Concurrent overlapping verifications on ALL platforms (including Windows) share
+    //    one in-flight hash pass.
+    let concurrent_doc = h.register("concurrent-ipc.txt", "concurrent ipc check");
+    let concurrent_id = concurrent_doc["id"].as_str().unwrap().to_owned();
+    let concurrent_calls = Arc::new(AtomicUsize::new(0));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let timeout = Duration::from_secs(5);
+
+    let app1 = h.app.handle().clone();
+    let id1 = concurrent_id.clone();
+    let calls1 = Arc::clone(&concurrent_calls);
+    let t1 = std::thread::spawn(move || {
+        verify_document_source_with_hasher(&app1, &id1, |p| {
+            calls1.fetch_add(1, Ordering::SeqCst);
+            entered_tx.send(()).unwrap();
+            release_rx.recv_timeout(timeout).unwrap();
+            hash_file(p)
+        })
+    });
+    entered_rx.recv_timeout(timeout).unwrap();
+
+    let app2 = h.app.handle().clone();
+    let id2 = concurrent_id.clone();
+    let calls2 = Arc::clone(&concurrent_calls);
+    let t2 = std::thread::spawn(move || {
+        verify_document_source_with_hasher(&app2, &id2, |p| {
+            calls2.fetch_add(1, Ordering::SeqCst);
+            hash_file(p)
+        })
+    });
+
+    std::thread::sleep(Duration::from_millis(25));
+    release_tx.send(()).unwrap();
+
+    assert_eq!(t1.join().unwrap().unwrap().state, DocumentSourceState::Ok);
+    assert_eq!(t2.join().unwrap().unwrap().state, DocumentSourceState::Ok);
     assert_eq!(
-        hash_calls.load(Ordering::SeqCst),
-        3,
-        "verify after windowed TXT open must reuse the session hash with zero extra reads"
+        concurrent_calls.load(Ordering::SeqCst),
+        1,
+        "concurrent IPC verifications must share one in-flight hash across all platforms"
     );
 }
