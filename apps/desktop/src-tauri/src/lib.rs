@@ -377,6 +377,7 @@ fn create_main_window(app: &tauri::App, smoke_active: bool) -> tauri::Result<()>
             plan.seed_state,
             plan.applied_min_target,
             plan.applied_min_inner,
+            plan.applied_min_scale,
             plan.placement.maximized,
             Instant::now(),
         );
@@ -428,6 +429,7 @@ fn create_main_window(app: &tauri::App, smoke_active: bool) -> tauri::Result<()>
                 plan.seed_state,
                 plan.applied_min_target,
                 plan.applied_min_inner,
+                plan.applied_min_scale,
                 false,
                 Instant::now(),
             );

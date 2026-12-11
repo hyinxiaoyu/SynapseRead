@@ -74,6 +74,7 @@ pub struct LaunchWindowPlan {
     pub seed_state: SavedWindowState,
     pub applied_min_target: MinSizeTarget,
     pub applied_min_inner: (u32, u32),
+    pub applied_min_scale: f64,
     #[cfg(any(not(target_os = "macos"), test))]
     pub saved: Option<SavedWindowState>,
     #[cfg(any(not(target_os = "macos"), test))]
@@ -116,9 +117,10 @@ pub enum StartupEventDecision {
     RevealWindowNow,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct PendingMinClamp {
     previous_relaxed_min: (u32, u32),
+    previous_relaxed_scale: f64,
     original_pos: (i32, i32),
     target_frame: WindowRect,
     deadline: Instant,
@@ -133,6 +135,7 @@ struct TrackerInner {
     startup_phase: StartupPhase,
     applied_min_target: MinSizeTarget,
     applied_min_inner: (u32, u32),
+    applied_min_scale: f64,
     pending_min_clamp: Option<PendingMinClamp>,
 }
 
@@ -162,6 +165,7 @@ impl WindowStateTracker {
                 },
                 applied_min_target: MinSizeTarget::Configured,
                 applied_min_inner: (constraints.min_width, constraints.min_height),
+                applied_min_scale: 1.0,
                 pending_min_clamp: None,
             }),
         }
@@ -197,6 +201,7 @@ impl WindowStateTracker {
         state: SavedWindowState,
         applied_min_target: MinSizeTarget,
         applied_min_inner: (u32, u32),
+        applied_min_scale: f64,
         await_initial_maximize: bool,
         now: Instant,
     ) {
@@ -210,6 +215,7 @@ impl WindowStateTracker {
         inner.persisted_generation = inner.generation;
         inner.applied_min_target = applied_min_target;
         inner.applied_min_inner = applied_min_inner;
+        inner.applied_min_scale = sanitize_scale(applied_min_scale);
         inner.pending_min_clamp = None;
         inner.startup_phase = if await_initial_maximize {
             StartupPhase::AwaitingInitialMaximize {
@@ -327,20 +333,27 @@ impl WindowStateTracker {
             }
         } else {
             let prev_min = inner.applied_min_inner;
-            let (effective_min, next_target) = match display_with_chrome.as_ref() {
+            let prev_scale = inner.applied_min_scale;
+            let (effective_min, next_target, next_scale) = match display_with_chrome.as_ref() {
                 Some(display) => (
                     display.effective_min_inner_size(inner.constraints),
                     MinSizeTarget::from_override(
                         display.min_inner_size_override(inner.constraints),
                     ),
+                    display.effective_size_scale(),
                 ),
-                None => (inner.applied_min_inner, inner.applied_min_target),
+                None => (
+                    inner.applied_min_inner,
+                    inner.applied_min_target,
+                    inner.applied_min_scale,
+                ),
             };
             if next_target != inner.applied_min_target {
                 inner.applied_min_target = next_target;
                 native_sync.set_min_size = Some(next_target);
             }
             inner.applied_min_inner = effective_min;
+            inner.applied_min_scale = next_scale;
 
             let (min_width, min_height) = effective_min;
             if !obs.frame.is_non_empty() {
@@ -368,22 +381,39 @@ impl WindowStateTracker {
                     obs.frame
                 }
             } else {
-                // If the window just moved from a display with a relaxed minimum
-                // onto a display with a stricter minimum (or an async move/resize
-                // from that transition is still in flight), clamp the live & saved
-                // position + size so the actual outer frame stays inside work_area.
-                let raised_from_relaxed = (prev_min.0 < min_width || prev_min.1 < min_height)
-                    && obs.frame.width >= prev_min.0
-                    && obs.frame.height >= prev_min.1;
+                // Convert the previous display's minimum into the current display's
+                // coordinate space before comparing so cross-DPI moves (e.g. 150%
+                // small screen -> 100% large screen where Tao rescales 884x501 to
+                // 589x334) are recognized as a legitimate relaxed-to-strict transition
+                // instead of being dropped as a degenerate teardown size.
+                let rescaled_prev_min = rescale_min_floor(prev_min, prev_scale, next_scale);
+                let transition_floor = (
+                    rescaled_prev_min.0.min(prev_min.0),
+                    rescaled_prev_min.1.min(prev_min.1),
+                );
+                let raised_from_relaxed = (rescaled_prev_min.0 < min_width
+                    || rescaled_prev_min.1 < min_height)
+                    && obs.frame.width >= transition_floor.0
+                    && obs.frame.height >= transition_floor.1;
                 let matching_pending_clamp = inner.pending_min_clamp.filter(|clamp| {
-                    now < clamp.deadline
-                        && obs.frame.width >= clamp.previous_relaxed_min.0
-                        && obs.frame.height >= clamp.previous_relaxed_min.1
+                    if now >= clamp.deadline {
+                        return false;
+                    }
+                    let rescaled_clamp_floor = rescale_min_floor(
+                        clamp.previous_relaxed_min,
+                        clamp.previous_relaxed_scale,
+                        next_scale,
+                    );
+                    let floor = (
+                        rescaled_clamp_floor.0.min(clamp.previous_relaxed_min.0),
+                        rescaled_clamp_floor.1.min(clamp.previous_relaxed_min.1),
+                    );
+                    obs.frame.width >= floor.0 && obs.frame.height >= floor.1
                 });
-                let previous_relaxed_min = if raised_from_relaxed {
-                    prev_min
+                let (previous_relaxed_min, previous_relaxed_scale) = if raised_from_relaxed {
+                    (rescaled_prev_min, next_scale)
                 } else if let Some(clamp) = matching_pending_clamp {
-                    clamp.previous_relaxed_min
+                    (clamp.previous_relaxed_min, clamp.previous_relaxed_scale)
                 } else {
                     return ObservationOutcome {
                         save_generation: None,
@@ -413,6 +443,7 @@ impl WindowStateTracker {
                     native_sync.clamp_frame = Some(adjusted);
                     inner.pending_min_clamp = Some(PendingMinClamp {
                         previous_relaxed_min,
+                        previous_relaxed_scale,
                         original_pos: (obs.frame.x, obs.frame.y),
                         target_frame: adjusted,
                         deadline: now + PENDING_CLAMP_TIMEOUT,
@@ -611,6 +642,9 @@ fn build_launch_plan(
     let applied_min_inner = target_display
         .map(|display| display.effective_min_inner_size(constraints))
         .unwrap_or((constraints.min_width, constraints.min_height));
+    let applied_min_scale = target_display
+        .map(DisplayInfo::effective_size_scale)
+        .unwrap_or(1.0);
     let seed_state = SavedWindowState {
         frame: placement.frame,
         maximized: placement.maximized,
@@ -624,6 +658,7 @@ fn build_launch_plan(
         seed_state,
         applied_min_target,
         applied_min_inner,
+        applied_min_scale,
         #[cfg(any(not(target_os = "macos"), test))]
         saved,
         #[cfg(any(not(target_os = "macos"), test))]
@@ -1013,6 +1048,24 @@ fn display_index_for_outer_frame(
         .or_else(|| (!displays.is_empty()).then_some(0))
 }
 
+fn rescale_min_floor(min_inner: (u32, u32), from_scale: f64, to_scale: f64) -> (u32, u32) {
+    let from = sanitize_scale(from_scale);
+    let to = sanitize_scale(to_scale);
+    if (from - to).abs() < f64::EPSILON {
+        return min_inner;
+    }
+    let ratio = to / from;
+    let width = (f64::from(min_inner.0) * ratio)
+        .floor()
+        .max(1.0)
+        .min(f64::from(u32::MAX)) as u32;
+    let height = (f64::from(min_inner.1) * ratio)
+        .floor()
+        .max(1.0)
+        .min(f64::from(u32::MAX)) as u32;
+    (width, height)
+}
+
 fn sanitize_scale(scale: f64) -> f64 {
     if scale.is_finite() && scale > 0.0 {
         scale
@@ -1344,7 +1397,7 @@ mod tests {
             display_name: display.name.clone(),
             display_bounds: Some(display.bounds),
         };
-        tracker.seed(seeded, MinSizeTarget::Configured, (960, 600), true, t0);
+        tracker.seed(seeded, MinSizeTarget::Configured, (960, 600), 1.0, true, t0);
         assert!(tracker.is_awaiting_initial_maximize());
 
         // Track simulated native window state.
@@ -1483,6 +1536,7 @@ mod tests {
             },
             MinSizeTarget::Configured,
             (960, 600),
+            1.0,
             true,
             t0,
         );
@@ -1785,6 +1839,7 @@ mod tests {
             launch_plan.seed_state,
             launch_plan.applied_min_target,
             launch_plan.applied_min_inner,
+            launch_plan.applied_min_scale,
             false,
             t0,
         );
@@ -1856,6 +1911,7 @@ mod tests {
             relaunch_large.seed_state,
             relaunch_large.applied_min_target,
             relaunch_large.applied_min_inner,
+            relaunch_large.applied_min_scale,
             false,
             t1,
         );
@@ -1954,6 +2010,7 @@ mod tests {
             },
             MinSizeTarget::Configured,
             (960, 600),
+            1.0,
             false,
             t0,
         );
@@ -2004,6 +2061,7 @@ mod tests {
             },
             MinSizeTarget::Relaxed(884, 501),
             (884, 501),
+            1.0,
             false,
             t1,
         );
@@ -2083,6 +2141,7 @@ mod tests {
             },
             MinSizeTarget::Relaxed(884, 501),
             (884, 501),
+            1.0,
             false,
             t0,
         );
@@ -2162,6 +2221,7 @@ mod tests {
             },
             MinSizeTarget::Relaxed(884, 501),
             (884, 501),
+            1.0,
             false,
             t1,
         );
@@ -2239,6 +2299,7 @@ mod tests {
             },
             MinSizeTarget::Relaxed(884, 501),
             (884, 501),
+            1.0,
             false,
             t2,
         );
@@ -2279,6 +2340,164 @@ mod tests {
             large
                 .work_area
                 .contains_rect(large.outer_frame(saved.frame))
+        );
+    }
+
+    #[test]
+    fn hidpi_small_screen_to_lodpi_large_screen_immediate_exit_restores_on_target_display() {
+        // Reproduces 150% small screen (884x501 physical) -> 100% large screen (960x600 physical):
+        // Tao rescales 884x501 proportionally to 589x334 on the 100% display. Even if the user
+        // exits immediately before the native compensation resize lands, the target display's
+        // valid clamped rect is saved to SQLite and restored on the target display on relaunch.
+        let chrome_150 = FrameChrome::new(24, 88);
+        let chrome_100 = FrameChrome::new(16, 59);
+        let small_hidpi = DisplayInfo {
+            name: Some(r"\\.\DISPLAY1".to_owned()),
+            bounds: WindowRect::new(0, 0, 908, 630),
+            work_area: WindowRect::new(0, 0, 908, 589), // max_inner = 884x501 at 150%
+            size_scale: 1.5,
+            frame_chrome: chrome_150,
+            is_primary: true,
+        };
+        let large_lodpi = DisplayInfo {
+            name: Some(r"\\.\DISPLAY2".to_owned()),
+            bounds: WindowRect::new(908, 0, 1920, 1080),
+            work_area: WindowRect::new(908, 0, 1920, 1040), // effective_min = 960x600 at 100%
+            size_scale: 1.0,
+            frame_chrome: chrome_100,
+            is_primary: false,
+        };
+        let displays = vec![small_hidpi.clone(), large_lodpi.clone()];
+
+        // Scenario A: Move/DPI-change event observes 589x334 on target screen, then immediate close.
+        let dir_a = tempfile::tempdir().unwrap();
+        let db_path_a = dir_a.path().join("synapseread.sqlite3");
+        let db_a = Database::open(&db_path_a).unwrap();
+
+        let launch_a = build_launch_plan(None, displays.clone(), CONSTRAINTS).unwrap();
+        assert_eq!(launch_a.placement.frame, WindowRect::new(0, 0, 884, 501));
+        assert_eq!(
+            launch_a.applied_min_target,
+            MinSizeTarget::Relaxed(884, 501)
+        );
+        assert_eq!(launch_a.applied_min_inner, (884, 501));
+        assert_eq!(launch_a.applied_min_scale, 1.5);
+
+        let tracker_a = WindowStateTracker::new(CONSTRAINTS, true);
+        let t0 = Instant::now();
+        tracker_a.seed(
+            launch_a.seed_state,
+            launch_a.applied_min_target,
+            launch_a.applied_min_inner,
+            launch_a.applied_min_scale,
+            false,
+            t0,
+        );
+
+        let dpi_switched = tracker_a.record_observation_with_sync(
+            ObservedWindowGeometry {
+                frame: WindowRect::new(1100, 100, 589, 334),
+                frame_chrome: chrome_100,
+                is_fullscreen: false,
+                is_minimized: false,
+                is_maximized: false,
+                display: Some(large_lodpi.clone()),
+            },
+            t0 + Duration::from_millis(30),
+        );
+        assert_eq!(
+            dpi_switched.native_sync.set_min_size,
+            Some(MinSizeTarget::Configured)
+        );
+        assert_eq!(
+            dpi_switched.native_sync.clamp_frame,
+            Some(WindowRect::new(1100, 100, 960, 600))
+        );
+        assert!(dpi_switched.save_generation.is_some());
+
+        // Immediate close before native compensation resize completes (still 589x334).
+        let _close_obs = tracker_a.record_observation_with_sync(
+            ObservedWindowGeometry {
+                frame: WindowRect::new(1100, 100, 589, 334),
+                frame_chrome: chrome_100,
+                is_fullscreen: false,
+                is_minimized: false,
+                is_maximized: false,
+                display: Some(large_lodpi.clone()),
+            },
+            t0 + Duration::from_millis(40),
+        );
+        assert!(
+            tracker_a
+                .persist_with(None, |snap| db_a.save_window_state(snap))
+                .unwrap()
+        );
+        drop(db_a);
+
+        let reopened_a = Database::open(&db_path_a).unwrap();
+        let saved_a = reopened_a.get_window_state().unwrap().unwrap();
+        let relaunch_a = build_launch_plan(Some(saved_a), displays.clone(), CONSTRAINTS).unwrap();
+        assert!(relaunch_a.placement.restored);
+        assert_eq!(relaunch_a.target_display_index, Some(1));
+        assert_eq!(
+            relaunch_a.placement.frame,
+            WindowRect::new(1100, 100, 960, 600)
+        );
+        assert!(
+            large_lodpi
+                .work_area
+                .contains_rect(relaunch_a.placement.outer_frame)
+        );
+
+        // Scenario B: Close path is the *very first* observation after DPI switched to 100%.
+        let dir_b = tempfile::tempdir().unwrap();
+        let db_path_b = dir_b.path().join("synapseread.sqlite3");
+        let db_b = Database::open(&db_path_b).unwrap();
+
+        let launch_b = build_launch_plan(None, displays.clone(), CONSTRAINTS).unwrap();
+        let tracker_b = WindowStateTracker::new(CONSTRAINTS, true);
+        let t1 = Instant::now();
+        tracker_b.seed(
+            launch_b.seed_state,
+            launch_b.applied_min_target,
+            launch_b.applied_min_inner,
+            launch_b.applied_min_scale,
+            false,
+            t1,
+        );
+        // Close observes 589x334 near the right edge of large_lodpi (right = 2828, outer_w = 976 -> x = 1852).
+        let first_close = tracker_b.record_observation_with_sync(
+            ObservedWindowGeometry {
+                frame: WindowRect::new(2200, 120, 589, 334),
+                frame_chrome: chrome_100,
+                is_fullscreen: false,
+                is_minimized: false,
+                is_maximized: false,
+                display: Some(large_lodpi.clone()),
+            },
+            t1 + Duration::from_millis(20),
+        );
+        assert!(first_close.save_generation.is_some());
+        assert!(
+            tracker_b
+                .persist_with(None, |snap| db_b.save_window_state(snap))
+                .unwrap()
+        );
+        drop(db_b);
+
+        let reopened_b = Database::open(&db_path_b).unwrap();
+        let saved_b = reopened_b.get_window_state().unwrap().unwrap();
+        let relaunch_b = build_launch_plan(Some(saved_b), displays, CONSTRAINTS).unwrap();
+        assert!(relaunch_b.placement.restored);
+        assert_eq!(relaunch_b.target_display_index, Some(1));
+        assert_eq!(
+            relaunch_b.placement.frame,
+            WindowRect::new(1852, 120, 960, 600)
+        );
+        assert!(
+            large_lodpi
+                .work_area
+                .contains_rect(relaunch_b.placement.outer_frame)
         );
     }
 
