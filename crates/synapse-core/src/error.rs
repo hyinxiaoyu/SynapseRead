@@ -67,6 +67,9 @@ pub enum CoreError {
 
     #[error("invalid LAN pairing configuration: {0}")]
     InvalidLanPairing(String),
+
+    #[error("invalid window state: {0}")]
+    InvalidWindowState(String),
 }
 
 impl CoreError {
@@ -94,6 +97,7 @@ impl CoreError {
             Self::SourceChanged(_) => "source_changed",
             Self::TextSliceLimitExceeded { .. } => "text_slice_limit_exceeded",
             Self::InvalidLanPairing(_) => "lan_pairing_invalid",
+            Self::InvalidWindowState(_) => "invalid_window_state",
         }
     }
 }
