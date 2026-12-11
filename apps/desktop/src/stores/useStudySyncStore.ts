@@ -1389,6 +1389,7 @@ export function createStudySyncStore(backend: StudyBackend) {
       fileHash: string;
       lockEpoch: number;
       promise: Promise<DocumentSourceStatus | null>;
+      failure?: { error: unknown };
     }
     const inFlightSourceVerifications = new Map<string, InFlightSourceVerification>();
 
@@ -1607,6 +1608,7 @@ export function createStudySyncStore(backend: StudyBackend) {
               try {
                 status = await backend.verifyDocumentSource(documentId);
               } catch (error) {
+                entry.failure = { error };
                 recordFailureIfUnverified(error);
                 throw error;
               }
@@ -1644,6 +1646,7 @@ export function createStudySyncStore(backend: StudyBackend) {
                 },
               }));
             } catch (error) {
+              entry.failure = { error };
               recordFailureIfUnverified(error);
               return null;
             }
@@ -1881,6 +1884,90 @@ export function createStudySyncStore(backend: StudyBackend) {
       return committedIds;
     };
 
+    /**
+     * Resolves a document's source verification status while respecting any
+     * registered restored-TXT window probe, active windowed-TXT indexing pass,
+     * or in-flight source verification for the same document version (#218).
+     *
+     * Throws on verification failure so callers preserve their exact error
+     * handling; returns `null` only when `isStale()` becomes true while waiting.
+     */
+    const verifyDocumentSourceCoalesced = async (
+      documentId: string,
+      targetDoc: StudyDocument,
+      lockEpoch: number,
+      isStale: () => boolean,
+    ): Promise<DocumentSourceStatus | null> => {
+      const matchesVersion = (entry: { filePath: string; fileHash: string; lockEpoch: number }) =>
+        entry.filePath === targetDoc.filePath &&
+        entry.fileHash === targetDoc.fileHash &&
+        entry.lockEpoch === lockEpoch;
+
+      const isSameLiveVersion = () => {
+        const liveDoc = get().documents.find((candidate) => candidate.id === documentId);
+        return (
+          liveDoc !== undefined &&
+          liveDoc.filePath === targetDoc.filePath &&
+          liveDoc.fileHash === targetDoc.fileHash &&
+          getDocumentLockEpoch(documentId) === lockEpoch
+        );
+      };
+
+      const pendingProbe = pendingTxtWindowProbes.get(documentId);
+      if (pendingProbe && matchesVersion(pendingProbe)) {
+        const probeOutcome = await pendingProbe.promise;
+        if (isStale()) return null;
+        if (probeOutcome.kind === 'windowed-ok' && isSameLiveVersion()) {
+          return probeOutcome.status;
+        }
+        if (
+          probeOutcome.kind === 'superseded' &&
+          isSameLiveVersion() &&
+          get().documentSourceVerifications[documentId]?.phase === 'verified'
+        ) {
+          const verifiedStatus = get().documentSourceStatuses[documentId];
+          if (verifiedStatus) return verifiedStatus;
+        }
+      }
+
+      if (isStale()) return null;
+      const activeWindowOpen = inFlightTextWindowOpens.get(documentId);
+      if (activeWindowOpen && matchesVersion(activeWindowOpen)) {
+        try {
+          const info = await activeWindowOpen.promise;
+          if (isStale()) return null;
+          if (info && isSameLiveVersion()) {
+            const currentStatus = get().documentSourceStatuses[documentId];
+            if (currentStatus?.state === 'ok') {
+              return currentStatus;
+            }
+          }
+        } catch {
+          if (isStale()) return null;
+          // Window open failed or was cancelled; fall through to join any
+          // verification it triggered or run a fresh verification.
+        }
+      }
+
+      if (isStale()) return null;
+      const existingInFlight = inFlightSourceVerifications.get(documentId);
+      if (existingInFlight && matchesVersion(existingInFlight)) {
+        const reused = await existingInFlight.promise;
+        if (isStale()) return null;
+        if (reused) return reused;
+        if (existingInFlight.failure) {
+          throw existingInFlight.failure.error;
+        }
+        const verification = get().documentSourceVerifications[documentId];
+        if (verification?.phase === 'error') {
+          throw new Error(verification.message);
+        }
+      }
+
+      if (isStale()) return null;
+      return backend.verifyDocumentSource(documentId);
+    };
+
     const verifyKnownOpenedDocuments = async (
       candidates: readonly StudyDocument[],
       knownIds: ReadonlySet<string>,
@@ -1893,44 +1980,19 @@ export function createStudySyncStore(backend: StudyBackend) {
       await Promise.all(
         toVerify.map(async (doc) => {
           const lockEpoch = getDocumentLockEpoch(doc.id);
-          const pendingProbe = pendingTxtWindowProbes.get(doc.id);
-          if (
-            pendingProbe &&
-            pendingProbe.filePath === doc.filePath &&
-            pendingProbe.fileHash === doc.fileHash &&
-            pendingProbe.lockEpoch === lockEpoch
-          ) {
-            const probeOutcome = await pendingProbe.promise;
-            if (probeOutcome.kind === 'windowed-ok') {
-              outcomes.set(doc.id, { kind: 'resolved', status: probeOutcome.status });
-              return;
-            }
-          }
-          const existingInFlight = inFlightSourceVerifications.get(doc.id);
-          if (
-            existingInFlight &&
-            existingInFlight.filePath === doc.filePath &&
-            existingInFlight.fileHash === doc.fileHash &&
-            existingInFlight.lockEpoch === lockEpoch
-          ) {
-            const reused = await existingInFlight.promise;
-            if (reused) {
-              outcomes.set(doc.id, { kind: 'resolved', status: reused });
-              return;
-            }
-            const verification = get().documentSourceVerifications[doc.id];
-            outcomes.set(doc.id, {
-              kind: 'failed',
-              message:
-                verification?.phase === 'error'
-                  ? verification.message
-                  : 'Could not verify source file',
-            });
-            return;
-          }
           try {
-            const status = await backend.verifyDocumentSource(doc.id);
-            outcomes.set(doc.id, { kind: 'resolved', status });
+            const status = await verifyDocumentSourceCoalesced(
+              doc.id,
+              doc,
+              lockEpoch,
+              () =>
+                removedDocumentIds.has(doc.id) ||
+                isDocumentLocked(doc.id) ||
+                getDocumentLockEpoch(doc.id) !== lockEpoch,
+            );
+            if (status) {
+              outcomes.set(doc.id, { kind: 'resolved', status });
+            }
           } catch (error) {
             outcomes.set(doc.id, { kind: 'failed', message: describeError(error) });
           }
@@ -2669,10 +2731,16 @@ export function createStudySyncStore(backend: StudyBackend) {
 
       async reopenRecentDocument(documentId) {
         if (isDocumentLocked(documentId)) return;
-        if (!get().documents.some((doc) => doc.id === documentId)) return;
+        const docAtStart = get().documents.find((doc) => doc.id === documentId);
+        if (!docAtStart) return;
         const lockEpoch = getDocumentLockEpoch(documentId);
         const refreshSeq = nextDocumentRefreshSeq(documentId);
         const op = beginRecentOp(documentId);
+        const isReopenStale = () =>
+          removedDocumentIds.has(documentId) ||
+          isDocumentLocked(documentId) ||
+          getDocumentLockEpoch(documentId) !== lockEpoch ||
+          getDocumentRefreshSeq(documentId) !== refreshSeq;
         const syncTouchedRecentFields = (touched: StudyDocument) => {
           if (!op.isUncontested()) {
             op.markOverlapIfNeeded();
@@ -2690,7 +2758,7 @@ export function createStudySyncStore(backend: StudyBackend) {
             // operation before an in-flight `touchDocumentOpened` finishes committing.
             const [touchResult, statusResult] = await Promise.allSettled([
               backend.touchDocumentOpened(documentId),
-              backend.verifyDocumentSource(documentId),
+              verifyDocumentSourceCoalesced(documentId, docAtStart, lockEpoch, isReopenStale),
             ]);
             if (touchResult.status === 'rejected') {
               throw touchResult.reason;
@@ -2707,18 +2775,17 @@ export function createStudySyncStore(backend: StudyBackend) {
             const status = statusResult.value;
             // A close-and-apply lock or newer open/drop/refresh may have occurred
             // while awaiting backend I/O, invalidating this snapshot.
-            if (
-              isDocumentLocked(documentId) ||
-              getDocumentLockEpoch(documentId) !== lockEpoch ||
-              getDocumentRefreshSeq(documentId) !== refreshSeq
-            ) {
-              recentNeedsReconcile.add(documentId);
+            if (status === null || isReopenStale()) {
+              if (!removedDocumentIds.has(documentId)) {
+                recentNeedsReconcile.add(documentId);
+              }
               return;
             }
             const applyRecentDirectly = op.isUncontested();
             if (!applyRecentDirectly) op.markOverlapIfNeeded();
             pendingTxtLaunchVerifications.delete(documentId);
             settlePendingTxtWindowProbe(documentId, { kind: 'superseded' });
+            nextSourceVerifySeq(documentId);
             set((state) => ({
               documents: state.documents.map((doc) => {
                 if (doc.id !== documentId) return doc;

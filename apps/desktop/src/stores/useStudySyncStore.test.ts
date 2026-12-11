@@ -9602,5 +9602,192 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
         }
       }
     });
+
+    it('coalesces reopenRecentDocument with restored TXT probes, small-TXT fallbacks, and index errors (#218)', async () => {
+      // 1. Restored large TXT with pending probe: `reopenRecentDocument` before `<TxtViewer>`
+      //    starts `openTextWindowSession` waits for the single indexing pass (0 verify calls).
+      {
+        const backend = createMemoryBackend({
+          largeTextThresholdBytes: 24,
+          library: {
+            '/lib/recent-huge.txt': new TextEncoder().encode(
+              'Chapter 1\nExceeds 24-byte threshold for recent reopen probe coordination.\n',
+            ),
+          },
+        });
+        const setup = createStudySyncStore(backend);
+        await setup.getState().initialize();
+        await setup.getState().openDocument();
+        const docId = setup.getState().activeDocumentId!;
+        await backend.saveWorkspaceSession({
+          openDocumentIds: [docId],
+          activeDocumentId: docId,
+          immersive: false,
+        });
+
+        const verifySpy = vi.spyOn(backend, 'verifyDocumentSource');
+        const launch = createStudySyncStore(backend);
+        const unregister = launch.getState().registerWorkspaceHost();
+        try {
+          await launch.getState().initialize();
+
+          const reopenPromise = launch.getState().reopenRecentDocument(docId);
+          await Promise.resolve();
+          await Promise.resolve();
+          expect(verifySpy).not.toHaveBeenCalled();
+
+          const info = await launch.getState().content.openTextWindowSession!(docId, null);
+          expect(info).not.toBeNull();
+          await reopenPromise;
+
+          expect(launch.getState().activeDocumentId).toBe(docId);
+          expect(launch.getState().documentSourceStatuses[docId]?.state).toBe('ok');
+          expect(launch.getState().documentSourceVerifications[docId]?.phase).toBe('verified');
+          expect(verifySpy).not.toHaveBeenCalled();
+        } finally {
+          unregister();
+        }
+      }
+
+      // 2. Restored small TXT with pending probe: `reopenRecentDocument` and viewer
+      //    small-TXT fallback coalesce onto a single `verifyDocumentSource` call.
+      {
+        const backend = createMemoryBackend({
+          largeTextThresholdBytes: 1024,
+          library: {
+            '/lib/recent-small.txt': new TextEncoder().encode('small recent note'),
+          },
+        });
+        const setup = createStudySyncStore(backend);
+        await setup.getState().initialize();
+        await setup.getState().openDocument();
+        const docId = setup.getState().activeDocumentId!;
+        await backend.saveWorkspaceSession({
+          openDocumentIds: [docId],
+          activeDocumentId: docId,
+          immersive: false,
+        });
+
+        const verifySpy = vi.spyOn(backend, 'verifyDocumentSource');
+        const launch = createStudySyncStore(backend);
+        const unregister = launch.getState().registerWorkspaceHost();
+        try {
+          await launch.getState().initialize();
+
+          const reopenPromise = launch.getState().reopenRecentDocument(docId);
+          await Promise.resolve();
+          expect(verifySpy).not.toHaveBeenCalled();
+
+          const info = await launch.getState().content.openTextWindowSession!(docId, null);
+          expect(info).toBeNull();
+          await reopenPromise;
+
+          expect(launch.getState().documentSourceStatuses[docId]?.state).toBe('ok');
+          expect(launch.getState().documentSourceVerifications[docId]?.phase).toBe('verified');
+          expect(verifySpy).toHaveBeenCalledTimes(1);
+        } finally {
+          unregister();
+        }
+      }
+
+      // 3. Restored small TXT where the coalesced fallback verification fails:
+      //    `reopenRecentDocument` surfaces the error, keeps the verification gate closed,
+      //    and does not fire a second `verifyDocumentSource` call.
+      {
+        const backend = createMemoryBackend({
+          largeTextThresholdBytes: 1024,
+          library: {
+            '/lib/recent-small-fail.txt': new TextEncoder().encode('small failing note'),
+          },
+        });
+        const setup = createStudySyncStore(backend);
+        await setup.getState().initialize();
+        await setup.getState().openDocument();
+        const docId = setup.getState().activeDocumentId!;
+        await backend.saveWorkspaceSession({
+          openDocumentIds: [docId],
+          activeDocumentId: docId,
+          immersive: false,
+        });
+
+        const verifySpy = vi
+          .spyOn(backend, 'verifyDocumentSource')
+          .mockRejectedValueOnce(new Error('disk verify failed'));
+        const launch = createStudySyncStore(backend);
+        const unregister = launch.getState().registerWorkspaceHost();
+        try {
+          await launch.getState().initialize();
+
+          const reopenPromise = launch.getState().reopenRecentDocument(docId);
+          await Promise.resolve();
+          expect(verifySpy).not.toHaveBeenCalled();
+
+          await expect(
+            launch.getState().content.openTextWindowSession!(docId, null),
+          ).rejects.toMatchObject({ code: 'stream_cancelled' });
+          await reopenPromise;
+
+          expect(launch.getState().error).toContain('disk verify failed');
+          expect(launch.getState().documentSourceVerifications[docId]).toEqual({
+            phase: 'error',
+            message: 'disk verify failed',
+          });
+          expect(verifySpy).toHaveBeenCalledTimes(1);
+        } finally {
+          unregister();
+        }
+      }
+
+      // 4. Restored large TXT replaced on disk before indexing: `openTextWindowSession`
+      //    rejects with `source_changed`, and `reopenRecentDocument` joins the single
+      //    triggered `verifyDocumentSource` call to surface `changed` recovery.
+      {
+        let onDisk = new TextEncoder().encode(
+          'Chapter 1\nOriginal bytes exceeding 24-byte threshold before replacement.\n',
+        );
+        const backend = createMemoryBackend({
+          largeTextThresholdBytes: 24,
+          library: {
+            '/lib/recent-changed.txt': async () => onDisk,
+          },
+        });
+        const setup = createStudySyncStore(backend);
+        await setup.getState().initialize();
+        await setup.getState().openDocument();
+        const docId = setup.getState().activeDocumentId!;
+        await backend.saveWorkspaceSession({
+          openDocumentIds: [docId],
+          activeDocumentId: docId,
+          immersive: false,
+        });
+
+        // Mutate the file on disk before relaunch.
+        onDisk = new TextEncoder().encode(
+          'Chapter 1\nReplaced bytes exceeding 24-byte threshold after launch.\n',
+        );
+
+        const verifySpy = vi.spyOn(backend, 'verifyDocumentSource');
+        const launch = createStudySyncStore(backend);
+        const unregister = launch.getState().registerWorkspaceHost();
+        try {
+          await launch.getState().initialize();
+
+          const reopenPromise = launch.getState().reopenRecentDocument(docId);
+          await Promise.resolve();
+          expect(verifySpy).not.toHaveBeenCalled();
+
+          await expect(
+            launch.getState().content.openTextWindowSession!(docId, null),
+          ).rejects.toMatchObject({ code: 'source_changed' });
+          await reopenPromise;
+
+          expect(launch.getState().documentSourceStatuses[docId]?.state).toBe('changed');
+          expect(launch.getState().documentSourceVerifications[docId]?.phase).toBe('verified');
+          expect(verifySpy).toHaveBeenCalledTimes(1);
+        } finally {
+          unregister();
+        }
+      }
+    });
   });
 });
