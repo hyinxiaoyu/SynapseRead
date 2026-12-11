@@ -78,6 +78,7 @@ export function StudyWorkspace() {
   const exportNotebookMarkdown = useStudySyncStore((state) => state.exportNotebookMarkdown);
   const isDraggingFile = useStudySyncStore((state) => state.isDraggingFile);
   const initialize = useStudySyncStore((state) => state.initialize);
+  const registerWorkspaceHost = useStudySyncStore((state) => state.registerWorkspaceHost);
   const dismissError = useStudySyncStore((state) => state.dismissError);
   const dismissDropFeedback = useStudySyncStore((state) => state.dismissDropFeedback);
   const dropFiles = useStudySyncStore((state) => state.dropFiles);
@@ -190,8 +191,10 @@ export function StudyWorkspace() {
   } | null>(null);
 
   useEffect(() => {
+    const unregister = registerWorkspaceHost();
     void initialize();
-  }, [initialize]);
+    return unregister;
+  }, [initialize, registerWorkspaceHost]);
 
   // Flush unsaved Inspector edits before the native window closes or quits (#117).
   useEffect(() => onBeforeClose(flushBeforeClose), [onBeforeClose]);

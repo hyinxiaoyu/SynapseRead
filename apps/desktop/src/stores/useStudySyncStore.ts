@@ -344,6 +344,12 @@ export interface StudySyncState {
   /** Waits until all in-flight `updateDocumentCursor` writes for `documentId` settle. */
   flushCursorWrites(documentId: string): Promise<void>;
   /**
+   * Registers a mounted workspace UI host (which renders `<ReaderPane>` and its
+   * viewers as soon as `status === 'ready'`) so restored TXT tabs reuse their
+   * windowed-session hash check instead of running a duplicate pass (#218).
+   */
+  registerWorkspaceHost(): () => void;
+  /**
    * Registers a mounted viewer instance for `documentId` and returns an unregister
    * callback to invoke on unmount after the viewer's own cleanup has run.
    */
@@ -982,6 +988,10 @@ export function createStudySyncStore(backend: StudyBackend) {
     const edgeDeleteOps = new Map<number, EdgeDeleteOp>();
     /** In-flight `updateDocumentCursor` writes, by document id. */
     const pendingCursorWrites = new Map<string, Set<Promise<void>>>();
+    /** Active mounted `<StudyWorkspace>` hosts so launch can coordinate TXT verification (#218). */
+    let mountedWorkspaceCount = 0;
+    /** Restored TXT tabs whose initial launch verification is deferred to `openTextWindowSession` (#218). */
+    const pendingTxtLaunchVerifications = new Set<string>();
     /** Active mounted `<Viewer>` counts, registered by sibling `<UnmountSentinel>`. */
     const mountedViewerCounts = new Map<string, number>();
     /** Waiters resolved when the last mounted viewer for a document unmounts. */
@@ -1368,6 +1378,7 @@ export function createStudySyncStore(backend: StudyBackend) {
     const checkDocumentSource = async (
       documentId: string,
     ): Promise<DocumentSourceStatus | null> => {
+      pendingTxtLaunchVerifications.delete(documentId);
       if (removedDocumentIds.has(documentId)) return null;
       if (!get().documents.some((doc) => doc.id === documentId)) return null;
       const lockEpoch = getDocumentLockEpoch(documentId);
@@ -1403,6 +1414,7 @@ export function createStudySyncStore(backend: StudyBackend) {
      * recovery view reflects the file's latest state, #214).
      */
     const reverifyDocumentSourceSilently = async (documentId: string): Promise<void> => {
+      pendingTxtLaunchVerifications.delete(documentId);
       if (removedDocumentIds.has(documentId)) return;
       if (!get().documents.some((doc) => doc.id === documentId)) return;
       const lockEpoch = getDocumentLockEpoch(documentId);
@@ -1574,6 +1586,7 @@ export function createStudySyncStore(backend: StudyBackend) {
         };
       });
       for (const id of committedIds) {
+        pendingTxtLaunchVerifications.delete(id);
         nextDocumentRefreshSeq(id);
         nextSourceVerifySeq(id);
       }
@@ -1905,6 +1918,12 @@ export function createStudySyncStore(backend: StudyBackend) {
       'code' in error &&
       (error as { code?: unknown }).code === 'source_changed';
 
+    const isStreamCancelledError = (error: unknown): boolean =>
+      typeof error === 'object' &&
+      error !== null &&
+      'code' in error &&
+      (error as { code?: unknown }).code === 'stream_cancelled';
+
     const handleTextWindowSessionError = (sessionId: string, error: unknown) => {
       if (!isSourceChangedError(error)) return;
       const docId = textWindowSessionDocumentIds.get(sessionId);
@@ -1939,13 +1958,52 @@ export function createStudySyncStore(backend: StudyBackend) {
                 encoding: string | null,
                 signal?: AbortSignal,
               ) => {
+                const lockEpoch = getDocumentLockEpoch(documentId);
+                const seqAtStart = sourceVerifySeqs.get(documentId) ?? 0;
                 try {
                   const info = await backend.openTextWindowSession!(documentId, encoding, signal);
-                  if (info) textWindowSessionDocumentIds.set(info.sessionId, documentId);
+                  if (info) {
+                    textWindowSessionDocumentIds.set(info.sessionId, documentId);
+                    pendingTxtLaunchVerifications.delete(documentId);
+                    // Windowed TXT already computed and verified the file's full SHA-256
+                    // during its single indexing pass (#218).
+                    if (
+                      !removedDocumentIds.has(documentId) &&
+                      !isDocumentLocked(documentId) &&
+                      getDocumentLockEpoch(documentId) === lockEpoch &&
+                      (sourceVerifySeqs.get(documentId) ?? 0) === seqAtStart
+                    ) {
+                      const doc = get().documents.find((candidate) => candidate.id === documentId);
+                      if (doc) {
+                        set((state) => ({
+                          documentSourceStatuses: {
+                            ...state.documentSourceStatuses,
+                            [documentId]: {
+                              documentId,
+                              state: 'ok',
+                              currentFileHash: doc.fileHash,
+                              fileSizeBytes: info.totalBytes,
+                            },
+                          },
+                        }));
+                      }
+                    }
+                  } else if (pendingTxtLaunchVerifications.delete(documentId)) {
+                    // File is within the streaming TXT threshold, so `openTextWindowSession`
+                    // did not hash it; run the deferred background verification now.
+                    void reverifyDocumentSourceSilently(documentId);
+                  }
                   return info;
                 } catch (error) {
                   if (isSourceChangedError(error)) {
+                    pendingTxtLaunchVerifications.delete(documentId);
                     void checkDocumentSource(documentId);
+                  } else if (
+                    !signal?.aborted &&
+                    !isStreamCancelledError(error) &&
+                    pendingTxtLaunchVerifications.delete(documentId)
+                  ) {
+                    void reverifyDocumentSourceSilently(documentId);
                   }
                   throw error;
                 }
@@ -2095,17 +2153,10 @@ export function createStudySyncStore(backend: StudyBackend) {
             session.activeDocumentId && openDocumentIds.includes(session.activeDocumentId)
               ? session.activeDocumentId
               : (openDocumentIds.at(-1) ?? null);
-          const verifiedStatuses = await Promise.all(
-            openDocumentIds.map((id) => backend.verifyDocumentSource(id).catch(() => null)),
-          );
-          const documentSourceStatuses: Record<string, DocumentSourceStatus> = {};
-          for (const status of verifiedStatuses) {
-            if (status) documentSourceStatuses[status.documentId] = status;
-          }
           set({
             status: 'ready',
             documents,
-            documentSourceStatuses,
+            documentSourceStatuses: {},
             openDocumentIds,
             activeDocumentId,
             immersive: session.immersive,
@@ -2123,6 +2174,44 @@ export function createStudySyncStore(backend: StudyBackend) {
             for (const drop of queued) {
               openNativeDroppedDocuments(drop.documents, drop.errors, drop.batchSeq);
             }
+          }
+          // Verify restored tabs in the background without blocking launch (#218):
+          // check the active tab first, then inactive tabs. When the workspace UI
+          // is mounted, restored TXT tabs reuse `openTextWindowSession`'s own
+          // single-pass hash check instead of hashing multi-GB files twice.
+          const orderedIds = activeDocumentId
+            ? [activeDocumentId, ...openDocumentIds.filter((id) => id !== activeDocumentId)]
+            : [...openDocumentIds];
+          const documentsById = new Map(documents.map((doc) => [doc.id, doc]));
+          const tabsToVerify: Array<{ id: string; seqAtSchedule: number }> = [];
+          for (const id of orderedIds) {
+            const seqAtSchedule = sourceVerifySeqs.get(id) ?? 0;
+            if (seqAtSchedule > 0) continue;
+            const doc = documentsById.get(id);
+            if (
+              mountedWorkspaceCount > 0 &&
+              backend.openTextWindowSession &&
+              doc?.format === 'txt'
+            ) {
+              pendingTxtLaunchVerifications.add(id);
+              continue;
+            }
+            tabsToVerify.push({ id, seqAtSchedule });
+          }
+          if (tabsToVerify.length > 0) {
+            void (async () => {
+              for (const { id, seqAtSchedule } of tabsToVerify) {
+                if (
+                  removedDocumentIds.has(id) ||
+                  isDocumentLocked(id) ||
+                  !get().openDocumentIds.includes(id) ||
+                  (sourceVerifySeqs.get(id) ?? 0) !== seqAtSchedule
+                ) {
+                  continue;
+                }
+                await reverifyDocumentSourceSilently(id);
+              }
+            })();
           }
         } catch (error) {
           set({ status: 'error', error: describeError(error) });
@@ -2681,6 +2770,7 @@ export function createStudySyncStore(backend: StudyBackend) {
       },
 
       closeDocument(documentId) {
+        pendingTxtLaunchVerifications.delete(documentId);
         if (!get().openDocumentIds.includes(documentId)) return;
         set((state) => {
           const index = state.openDocumentIds.indexOf(documentId);
@@ -2715,6 +2805,16 @@ export function createStudySyncStore(backend: StudyBackend) {
           if (!writes || writes.size === 0) return;
           await Promise.allSettled([...writes]);
         }
+      },
+
+      registerWorkspaceHost() {
+        mountedWorkspaceCount += 1;
+        let unregistered = false;
+        return () => {
+          if (unregistered) return;
+          unregistered = true;
+          mountedWorkspaceCount = Math.max(0, mountedWorkspaceCount - 1);
+        };
       },
 
       registerMountedViewer(documentId) {

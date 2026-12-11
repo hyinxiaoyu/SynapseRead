@@ -18,9 +18,11 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::db::SourceVerificationCache;
 use crate::domain::AnchorLocation;
 use crate::fs_reader::{
-    DEFAULT_CHUNK_BYTES, DecoderRegistry, SourceSpan, TextChunk, stream_text_from_offset,
+    DEFAULT_CHUNK_BYTES, DecoderRegistry, FileFingerprint, SourceSpan, TextChunk,
+    stream_text_from_offset,
 };
 use crate::text_search_unicode::{
     is_case_ignorable, is_cased, is_combining_mark, is_search_word_char, nfc_normalize,
@@ -278,6 +280,15 @@ struct IndexedTextSession {
     checkpoints: Vec<RowCheckpoint>,
 }
 
+/// Expected source hash plus session cache populated from a windowed TXT's
+/// single indexing pass so subsequent verification checks skip re-hashing (#218).
+#[derive(Debug, Clone, Copy)]
+pub struct TextWindowOpenVerification<'a> {
+    pub document_id: &'a str,
+    pub expected_file_hash: &'a str,
+    pub cache: &'a SourceVerificationCache,
+}
+
 /// Holds open sparse-indexed large TXT sessions in `AppState`.
 #[derive(Debug, Default, Clone)]
 pub struct TextWindowSessionRegistry {
@@ -320,11 +331,60 @@ impl TextWindowSessionRegistry {
         threshold_bytes: u64,
         cancelled: &AtomicBool,
     ) -> CoreResult<Option<TextWindowSessionInfo>> {
+        self.open_session_inner(
+            path,
+            requested_encoding,
+            expected_file_hash,
+            None,
+            decoders,
+            threshold_bytes,
+            cancelled,
+        )
+    }
+
+    /// Same as [`Self::open_session_with_expected_hash`], also populating
+    /// `verification.cache` with the indexed file's SHA-256 and fingerprint so
+    /// subsequent source-verification calls reuse this pass instead of hashing
+    /// the file again (#218).
+    pub fn open_session_verified(
+        &self,
+        path: &Path,
+        requested_encoding: Option<&str>,
+        verification: TextWindowOpenVerification<'_>,
+        decoders: &DecoderRegistry,
+        threshold_bytes: u64,
+        cancelled: &AtomicBool,
+    ) -> CoreResult<Option<TextWindowSessionInfo>> {
+        self.open_session_inner(
+            path,
+            requested_encoding,
+            Some(verification.expected_file_hash),
+            Some((verification.cache, verification.document_id)),
+            decoders,
+            threshold_bytes,
+            cancelled,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_session_inner(
+        &self,
+        path: &Path,
+        requested_encoding: Option<&str>,
+        expected_file_hash: Option<&str>,
+        verification_cache: Option<(&SourceVerificationCache, &str)>,
+        decoders: &DecoderRegistry,
+        threshold_bytes: u64,
+        cancelled: &AtomicBool,
+    ) -> CoreResult<Option<TextWindowSessionInfo>> {
         if cancelled.load(Ordering::Acquire) {
             return Err(CoreError::StreamCancelled);
         }
+        let hashed_at = SystemTime::now();
         let mut file = File::open(path)?;
-        let pre_version = FileVersion::from_file(&file)?;
+        let pre_meta = file.metadata().map_err(map_missing_as_source_changed)?;
+        let pre_version = FileVersion::from_metadata(&pre_meta)?;
+        let pre_fingerprint = FileFingerprint::from_metadata(&pre_meta);
         let mut head = [0_u8; 4096];
         let mut head_len = 0_usize;
         while head_len < head.len() {
@@ -352,8 +412,25 @@ impl TextWindowSessionRegistry {
             cancelled,
         )?;
         verify_session_file_unchanged(&file, path, &pre_version)?;
+        let actual_hash = format_sha256_hex(&indexed.session.content_sha256);
+        if let Some((cache, document_id)) = verification_cache
+            && let Ok(after_meta) = file.metadata()
+            && after_meta.is_file()
+            && let Ok(path_fingerprint) = FileFingerprint::from_path(path)
+        {
+            let after_fingerprint = FileFingerprint::from_metadata(&after_meta);
+            if pre_fingerprint == after_fingerprint && after_fingerprint == path_fingerprint {
+                cache.record(
+                    document_id,
+                    path,
+                    after_fingerprint,
+                    &actual_hash,
+                    hashed_at,
+                );
+            }
+        }
         if let Some(expected) = expected_file_hash
-            && format_sha256_hex(&indexed.session.content_sha256) != expected
+            && actual_hash != expected
         {
             return Err(CoreError::SourceChanged(
                 "source file hash does not match registered document".into(),
@@ -6792,5 +6869,106 @@ mod tests {
             "EOF overflow rescan cancellation must return StreamCancelled, got {eof_result:?}"
         );
         assert_eq!(eof_registry.active_count(), 0);
+    }
+
+    #[test]
+    fn open_session_verified_populates_source_verification_cache_for_ok_and_changed_218() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Duration;
+
+        use crate::db::{
+            Database, SourceVerificationCache, verify_document_file_cached_with_hasher,
+        };
+        use crate::domain::DocumentSourceState;
+        use crate::fs_reader::hash_file;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("windowed.txt");
+        let original = "Line 01 of windowed corpus\nLine 02 of windowed corpus\n";
+        std::fs::write(&path, original).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(10))
+            .unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let doc = db.register_document(&path).unwrap();
+        let registry = TextWindowSessionRegistry::new();
+        let decoders = DecoderRegistry::default();
+        let cache = SourceVerificationCache::new();
+        let never = AtomicBool::new(false);
+
+        // 1. Windowed open succeeds and populates `cache` from its single indexing pass.
+        let info = registry
+            .open_session_verified(
+                &path,
+                None,
+                TextWindowOpenVerification {
+                    document_id: &doc.id,
+                    expected_file_hash: &doc.file_hash,
+                    cache: &cache,
+                },
+                &decoders,
+                10,
+                &never,
+            )
+            .unwrap()
+            .expect("file exceeding threshold should open windowed session");
+        assert!(registry.close_session(&info.session_id));
+
+        let hash_calls = AtomicUsize::new(0);
+        let verified_ok = verify_document_file_cached_with_hasher(&doc, &cache, |p| {
+            hash_calls.fetch_add(1, Ordering::SeqCst);
+            hash_file(p)
+        })
+        .unwrap();
+        assert_eq!(verified_ok.state, DocumentSourceState::Ok);
+        assert_eq!(
+            hash_calls.load(Ordering::SeqCst),
+            0,
+            "verify after windowed open should reuse the session's hash without re-reading"
+        );
+
+        // 2. Same-length edit + windowed open fails with SourceChanged AND caches the actual
+        //    hash so the follow-up source verification doesn't scan the file a second time.
+        let edited = "Line 01 of modified corpus\nLine 02 of windowed corpus\n";
+        assert_eq!(edited.len(), original.len());
+        std::fs::write(&path, edited).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(5))
+            .unwrap();
+
+        let err = registry
+            .open_session_verified(
+                &path,
+                None,
+                TextWindowOpenVerification {
+                    document_id: &doc.id,
+                    expected_file_hash: &doc.file_hash,
+                    cache: &cache,
+                },
+                &decoders,
+                10,
+                &never,
+            )
+            .unwrap_err();
+        assert!(matches!(err, CoreError::SourceChanged(_)));
+
+        let verified_changed = verify_document_file_cached_with_hasher(&doc, &cache, |p| {
+            hash_calls.fetch_add(1, Ordering::SeqCst);
+            hash_file(p)
+        })
+        .unwrap();
+        assert_eq!(verified_changed.state, DocumentSourceState::Changed);
+        assert_eq!(
+            hash_calls.load(Ordering::SeqCst),
+            0,
+            "follow-up verify after windowed SourceChanged should reuse the indexed hash"
+        );
     }
 }

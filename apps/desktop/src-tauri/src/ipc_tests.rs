@@ -5213,3 +5213,128 @@ fn startup_grant_all_skips_pending_recovery_symlink_and_recovers_original_book_2
         0
     );
 }
+
+#[test]
+fn verify_document_source_with_hasher_skips_unchanged_rehashes_and_reuses_windowed_txt_218() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, SystemTime};
+    use synapse_core::domain::DocumentSourceState;
+    use synapse_core::fs_reader::hash_file;
+    use synapse_core::text_window::TextWindowOpenVerification;
+
+    let h = Harness::new();
+    let doc = h.register(
+        "large-notes.txt",
+        "line one of corpus\nline two of corpus\n",
+    );
+    let doc_id = doc["id"].as_str().unwrap().to_owned();
+    let path = h.dir.path().join("large-notes.txt");
+    let old_mtime = SystemTime::now() - Duration::from_secs(10);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(old_mtime)
+        .unwrap();
+
+    // 1. Repeated verifications (switches/jumps) hash an unchanged file only once per launch.
+    let hash_calls = AtomicUsize::new(0);
+    for _ in 0..4 {
+        let status = verify_document_source_with_hasher(h.app.handle(), &doc_id, |p| {
+            hash_calls.fetch_add(1, Ordering::SeqCst);
+            hash_file(p)
+        })
+        .unwrap();
+        assert_eq!(status.state, DocumentSourceState::Ok);
+    }
+    assert_eq!(
+        hash_calls.load(Ordering::SeqCst),
+        1,
+        "repeated verify calls on an unchanged file must not re-read the file"
+    );
+
+    // 2. Same-length in-place edit invalidates the cached fingerprint and triggers a re-hash.
+    std::fs::write(&path, "line ONE of corpus\nline two of corpus\n").unwrap();
+    let changed = verify_document_source_with_hasher(h.app.handle(), &doc_id, |p| {
+        hash_calls.fetch_add(1, Ordering::SeqCst);
+        hash_file(p)
+    })
+    .unwrap();
+    assert_eq!(changed.state, DocumentSourceState::Changed);
+    assert_eq!(hash_calls.load(Ordering::SeqCst), 2);
+
+    // 3. Confirming the edit in place clears the stale cache entry; once aged, the next verify
+    //    hashes once and subsequent verifications skip hashing again.
+    let relinked = h.ok(
+        "relink_document",
+        json!({ "documentId": doc_id, "confirmInPlace": true }),
+    );
+    assert_eq!(relinked["contentChanged"], true);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(10))
+        .unwrap();
+
+    let after_relink = verify_document_source_with_hasher(h.app.handle(), &doc_id, |p| {
+        hash_calls.fetch_add(1, Ordering::SeqCst);
+        hash_file(p)
+    })
+    .unwrap();
+    assert_eq!(after_relink.state, DocumentSourceState::Ok);
+    let after_relink_repeat = verify_document_source_with_hasher(h.app.handle(), &doc_id, |p| {
+        hash_calls.fetch_add(1, Ordering::SeqCst);
+        hash_file(p)
+    })
+    .unwrap();
+    assert_eq!(after_relink_repeat.state, DocumentSourceState::Ok);
+    assert_eq!(hash_calls.load(Ordering::SeqCst), 3);
+
+    // 4. Deleting/moving the file returns Missing without calling the hasher.
+    let moved_path = h.dir.path().join("moved-large-notes.txt");
+    std::fs::rename(&path, &moved_path).unwrap();
+    let missing = verify_document_source_with_hasher(h.app.handle(), &doc_id, |p| {
+        hash_calls.fetch_add(1, Ordering::SeqCst);
+        hash_file(p)
+    })
+    .unwrap();
+    assert_eq!(missing.state, DocumentSourceState::Missing);
+    assert_eq!(hash_calls.load(Ordering::SeqCst), 3);
+
+    // 5. Windowed TXT open populates `AppState.source_verifications` so subsequent
+    //    `verify_document_source_with_hasher` makes zero extra hasher calls.
+    std::fs::rename(&moved_path, &path).unwrap();
+    let state = h.app.state::<AppState>();
+    let doc_record = state.database().unwrap().get_document(&doc_id).unwrap();
+    let never = AtomicBool::new(false);
+    let info = state
+        .text_windows
+        .open_session_verified(
+            &path,
+            None,
+            TextWindowOpenVerification {
+                document_id: &doc_id,
+                expected_file_hash: &doc_record.file_hash,
+                cache: &state.source_verifications,
+            },
+            &state.decoders,
+            10,
+            &never,
+        )
+        .unwrap()
+        .expect("windowed session should open");
+    assert!(state.text_windows.close_session(&info.session_id));
+
+    let after_window_open = verify_document_source_with_hasher(h.app.handle(), &doc_id, |p| {
+        hash_calls.fetch_add(1, Ordering::SeqCst);
+        hash_file(p)
+    })
+    .unwrap();
+    assert_eq!(after_window_open.state, DocumentSourceState::Ok);
+    assert_eq!(
+        hash_calls.load(Ordering::SeqCst),
+        3,
+        "verify after windowed TXT open must reuse the session hash with zero extra reads"
+    );
+}

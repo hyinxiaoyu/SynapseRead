@@ -3794,4 +3794,60 @@ describe('StudyWorkspace', () => {
       expect(readerPage).toHaveFocus();
     });
   });
+
+  describe('non-blocking launch verification (#218)', () => {
+    it('renders restored workspace and tabs immediately while verification is in flight, then switches to recovery when changed', async () => {
+      const backend = createMemoryBackend({
+        library: {
+          '/lib/large-paper.pdf': new TextEncoder().encode('%PDF-1.4\nlarge-paper'),
+        },
+      });
+      const restoredDoc = (await backend.pickDocument())!;
+      await backend.saveWorkspaceSession({
+        openDocumentIds: [restoredDoc.id],
+        activeDocumentId: restoredDoc.id,
+        immersive: false,
+      });
+
+      let resolveVerify!: (
+        status: Awaited<ReturnType<StudyBackend['verifyDocumentSource']>>,
+      ) => void;
+      vi.spyOn(backend, 'verifyDocumentSource').mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            resolveVerify = resolve;
+          }),
+      );
+
+      const temp = createStudySyncStore(backend);
+      useStudySyncStore.setState(temp.getState(), true);
+      const unsub = temp.subscribe((next) => useStudySyncStore.setState(next, true));
+      try {
+        render(<StudyWorkspace />);
+
+        // Workspace and restored tab appear immediately without waiting for SHA-256 verification.
+        await waitFor(() => {
+          expect(document.getElementById(`reader-tab-${restoredDoc.id}`)).toBeInTheDocument();
+        });
+        expect(screen.queryByText('Loading…')).not.toBeInTheDocument();
+        expect(resolveVerify).toBeTypeOf('function');
+
+        // When background verification completes with `changed`, the tab switches to recovery.
+        act(() => {
+          resolveVerify({
+            documentId: restoredDoc.id,
+            state: 'changed',
+            currentFileHash: 'modified-hash',
+            fileSizeBytes: 1234,
+          });
+        });
+
+        await waitFor(() => {
+          expect(screen.getByTestId('source-recovery-dialog')).toBeInTheDocument();
+        });
+      } finally {
+        unsub();
+      }
+    });
+  });
 });

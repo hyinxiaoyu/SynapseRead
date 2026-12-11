@@ -16,6 +16,8 @@ use std::fs::File;
 use std::io::{BufReader, Read};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
+#[cfg(windows)]
+use std::os::windows::fs::MetadataExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -618,6 +620,10 @@ pub struct FileFingerprint {
     pub ctime: i64,
     #[cfg(unix)]
     pub ctime_nsec: i64,
+    #[cfg(windows)]
+    pub creation_time: u64,
+    #[cfg(windows)]
+    pub last_write_time: u64,
 }
 
 impl FileFingerprint {
@@ -637,6 +643,10 @@ impl FileFingerprint {
             ctime: metadata.ctime(),
             #[cfg(unix)]
             ctime_nsec: metadata.ctime_nsec(),
+            #[cfg(windows)]
+            creation_time: metadata.creation_time(),
+            #[cfg(windows)]
+            last_write_time: metadata.last_write_time(),
         }
     }
 
@@ -651,7 +661,7 @@ impl FileFingerprint {
         Ok(Self::from_metadata(&metadata))
     }
 
-    fn is_within_racy_window(&self, now: SystemTime) -> bool {
+    pub fn is_within_racy_window(&self, now: SystemTime) -> bool {
         match self.modified {
             None => true,
             Some(modified) => match now.duration_since(modified) {

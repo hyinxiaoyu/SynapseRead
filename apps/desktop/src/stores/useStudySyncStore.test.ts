@@ -8761,4 +8761,139 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
       expect(pdfStore.getState().documentSourceStatuses[paperId]?.state).toBe('ok');
     });
   });
+
+  describe('non-blocking launch verification and windowed TXT hash reuse (#218)', () => {
+    it('becomes ready without waiting for verifyDocumentSource, verifies active tab first, and applies changed/missing results', async () => {
+      const launchBackend = createMemoryBackend({
+        library: {
+          '/lib/bg.pdf': new TextEncoder().encode('%PDF-1.4\nbg'),
+          '/lib/active.pdf': new TextEncoder().encode('%PDF-1.4\nactive'),
+        },
+      });
+      const bgDoc = (await launchBackend.pickDocument())!;
+      const activeDoc = (await launchBackend.pickDocument())!;
+      await launchBackend.saveWorkspaceSession({
+        openDocumentIds: [bgDoc.id, activeDoc.id],
+        activeDocumentId: activeDoc.id,
+        immersive: false,
+      });
+
+      const verifyOrder: string[] = [];
+      const resolvers = new Map<
+        string,
+        (status: Awaited<ReturnType<StudyBackend['verifyDocumentSource']>>) => void
+      >();
+      vi.spyOn(launchBackend, 'verifyDocumentSource').mockImplementation((documentId) => {
+        verifyOrder.push(documentId);
+        return new Promise((resolve) => {
+          resolvers.set(documentId, resolve);
+        });
+      });
+
+      const launchStore = createStudySyncStore(launchBackend);
+      await launchStore.getState().initialize();
+
+      // Workspace is ready and restored tabs are present BEFORE any verify promise resolves.
+      expect(launchStore.getState().status).toBe('ready');
+      expect(launchStore.getState().openDocumentIds).toEqual([bgDoc.id, activeDoc.id]);
+      expect(launchStore.getState().activeDocumentId).toBe(activeDoc.id);
+      expect(launchStore.getState().documentSourceStatuses).toEqual({});
+
+      // Active tab is verified first before background tabs start.
+      await vi.waitFor(() => {
+        expect(verifyOrder).toEqual([activeDoc.id]);
+      });
+
+      resolvers.get(activeDoc.id)!({
+        documentId: activeDoc.id,
+        state: 'changed',
+        currentFileHash: 'edited-hash',
+        fileSizeBytes: 123,
+      });
+
+      await vi.waitFor(() => {
+        expect(launchStore.getState().documentSourceStatuses[activeDoc.id]?.state).toBe('changed');
+        expect(verifyOrder).toEqual([activeDoc.id, bgDoc.id]);
+      });
+
+      resolvers.get(bgDoc.id)!({
+        documentId: bgDoc.id,
+        state: 'missing',
+        currentFileHash: null,
+        fileSizeBytes: null,
+      });
+
+      await vi.waitFor(() => {
+        expect(launchStore.getState().documentSourceStatuses[bgDoc.id]?.state).toBe('missing');
+      });
+    });
+
+    it('reuses windowed TXT openTextWindowSession hash check at launch while still verifying small and missing TXT tabs', async () => {
+      let missingFilePresent = true;
+      const launchBackend = createMemoryBackend({
+        largeTextThresholdBytes: 24,
+        library: {
+          '/lib/huge.txt': new TextEncoder().encode(
+            'Chapter 1\nThis text exceeds the 24-byte windowed threshold.\n',
+          ),
+          '/lib/small.txt': new TextEncoder().encode('tiny note'),
+          '/lib/gone.txt': async () => {
+            if (!missingFilePresent) throw new Error('ENOENT: missing file');
+            return new TextEncoder().encode('temporary file that will be deleted before launch');
+          },
+        },
+      });
+      const hugeDoc = (await launchBackend.pickDocument())!;
+      const smallDoc = (await launchBackend.pickDocument())!;
+      const goneDoc = (await launchBackend.pickDocument())!;
+      missingFilePresent = false;
+
+      await launchBackend.saveWorkspaceSession({
+        openDocumentIds: [hugeDoc.id, smallDoc.id, goneDoc.id],
+        activeDocumentId: hugeDoc.id,
+        immersive: false,
+      });
+
+      const verifySpy = vi.spyOn(launchBackend, 'verifyDocumentSource');
+      const launchStore = createStudySyncStore(launchBackend);
+      const unregisterWorkspace = launchStore.getState().registerWorkspaceHost();
+      try {
+        await launchStore.getState().initialize();
+        expect(launchStore.getState().status).toBe('ready');
+        // Restored TXT tabs wait for `openTextWindowSession` instead of starting a duplicate hash pass.
+        expect(verifySpy).not.toHaveBeenCalled();
+
+        // 1. Windowed TXT (> threshold): `openTextWindowSession` verifies the hash in one pass.
+        const hugeSession = await launchStore.getState().content.openTextWindowSession!(
+          hugeDoc.id,
+          null,
+        );
+        expect(hugeSession).not.toBeNull();
+        expect(launchStore.getState().documentSourceStatuses[hugeDoc.id]?.state).toBe('ok');
+        expect(verifySpy).not.toHaveBeenCalledWith(hugeDoc.id);
+
+        // 2. Small TXT (<= threshold): `openTextWindowSession` returns null, triggering verification.
+        const smallSession = await launchStore.getState().content.openTextWindowSession!(
+          smallDoc.id,
+          null,
+        );
+        expect(smallSession).toBeNull();
+        await vi.waitFor(() => {
+          expect(launchStore.getState().documentSourceStatuses[smallDoc.id]?.state).toBe('ok');
+        });
+        expect(verifySpy).toHaveBeenCalledWith(smallDoc.id);
+
+        // 3. Missing TXT: `openTextWindowSession` fails and triggers verification -> `missing`.
+        await expect(
+          launchStore.getState().content.openTextWindowSession!(goneDoc.id, null),
+        ).rejects.toThrow();
+        await vi.waitFor(() => {
+          expect(launchStore.getState().documentSourceStatuses[goneDoc.id]?.state).toBe('missing');
+        });
+        expect(verifySpy).toHaveBeenCalledWith(goneDoc.id);
+      } finally {
+        unregisterWorkspace();
+      }
+    });
+  });
 });

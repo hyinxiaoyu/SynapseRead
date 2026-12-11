@@ -15,6 +15,9 @@ scripts/m4-wkwebview-perf-smoke.sh
 # Reuse an already-built perf-smoke bundle and run only the PDF case (cold + warm)
 scripts/m4-wkwebview-perf-smoke.sh --skip-build --case pdf --mode both
 
+# Measure launch with the 2.1 GiB TXT already restored as the active session tab (#218)
+scripts/m4-wkwebview-perf-smoke.sh --case txt-restored --mode both
+
 # Drop macOS disk caches before each cold run (prompts for sudo)
 scripts/m4-wkwebview-perf-smoke.sh --skip-build --case all --mode both --purge-cache
 
@@ -48,6 +51,9 @@ Reports (`.json` and `.md`) are written to `${TMPDIR:-/tmp}/synapseread-m4-perf/
 Every JSON and Markdown report records both the running bundle's embedded build provenance (`build.commit`, `build.branch`, `build.dirty`, `build.builtAtUtc`, `build.provenanceSource`, `build.reusedBuild`, `build.buildType`, target, features, version, codesign summary) and the current workspace checkout (`checkout.*`, `buildCommitMatchesCheckout`, `provenanceWarnings`), plus hardware and OS (`cpu`, `arch`, `memoryGiB`, `macosVersion`, `macosBuild`, `webkitBundleVersion`, WebKit UA/DPR), fixture metadata (filename, size, line/page count, SHA-256), query metadata, and cold/warm run flags (`runKind`, `osPageCachePurged`).
 
 - **Opening / first paint:** `performance.now()` from clicking the fixture's `[data-testid="recent-document-item"]` button until the opening marker is rendered (`txt`: virtualized rows + non-pending footer readout; `pdf`: `data-pdf-worker="worker"` verified, page `1` text layer marker present, and non-blank canvas ink painted) followed by two `requestAnimationFrame` commits.
+- **Restored-tab launch (`txt-restored`, `#218`):** Pre-seeds `workspace_session` with `m4-large-2gib.txt` open and active before launching the packaged app, then records both:
+  - **Workspace ready:** `performance.now()` (and Rust process-start `workspace-ready` checkpoint) until `#reader-tab-<documentId>` is visible (no longer `"Loading…"`) followed by two `requestAnimationFrame` commits.
+  - **First paint:** `performance.now()` (and Rust process-start `after-first-paint` checkpoint) until the opening marker and non-pending footer readout render followed by two `requestAnimationFrame` commits.
 - **Large jumps:** `performance.now()` from submitting `Go To` (`28000000` in TXT `[data-testid="go-to-input"]`; `1200` in PDF `input[aria-label="Page number"]`) until the target marker renders (plus non-blank canvas ink for PDF) followed by two `requestAnimationFrame` commits.
 - **Search timing and progress updates:** `MutationObserver` on `[data-testid="search-status"]` plus a concurrent `requestAnimationFrame` loop from setting `[data-testid="search-input"]` until completion. Both wall time from input (which includes the fixed `200 ms` `SEARCH_DEBOUNCE_MS`) and net time after debounce (`max(0, wall - 200)`) are recorded, along with:
   - `timeToFirstMatchNetMs` / `timeToFirstMatchFromInputMs`
@@ -96,3 +102,23 @@ Times below are **net after the `200 ms` debounce** (wall time from input is `+2
 
 - **High-hit PDF search bottleneck confirmed:** Scanning all `1,200` pages with `1` hit (`pdf-low-hit`) finishes in `~680 ms`, whereas matching every page (`pdf-high-hit`, `1,200` hits) takes **`~26 s`** (~38× slower), triggers **`1,196–1,199` intermediate DOM progress updates** (`~46/s`), and brings **combined peak RSS (app + attributed WebKit helpers)** to **`894–1,172 MiB`** (`793–1,077 MiB` attributed WebKit helpers peak RSS). This establishes the combined end-to-end pre-change baseline for the high-hit workload (where `PdfViewer.tsx` currently performs both per-matching-page `getPageText` refinement and unbatched `onProgress([...matches])` updates) without isolating the individual contribution of each mechanism.
 - **2.1 GiB TXT stays bounded:** Windowed TXT opening (`~3.3 s`, `33` rendered DOM rows), `Go To` line `28,000,000` (`50–51 ms`), full-file search (`~4.17 s`), and app memory (`~100 MiB` RSS / `~32–34 MiB` physical footprint) reproduce closely across runs.
+
+## Restored 2.1 GiB TXT Launch (`#218`, Before vs. After)
+
+Measured with `scripts/m4-wkwebview-perf-smoke.sh --case txt-restored --mode both` on the same machine (`Apple M4`, `24.0 GiB RAM`, `macOS 15.6.1 (24G90)`, WebKit `20621`, `release-packaged-app`, `aarch64-apple-darwin`, `features=perf-smoke`, `osPageCachePurged: false`, all runs `Window: visible`, `rafThrottledCount: 0`, `0` CSP violations, `0` runtime errors).
+
+- **Date (UTC):** `2026-12-11` (`before`: `20261211T074202Z` on `main @ b4ebb39587f4` with only the opt-in `txt-restored` harness case added; `after`: `20261211T074849Z` with `#218` non-blocking launch verification, session-scoped `SourceVerificationCache`, and windowed-TXT hash reuse)
+- **Fixture:** `m4-large-2gib.txt` (`2,255,468,586` bytes / `2,150.98 MiB`, `28,550,247` lines)
+
+| Variant | Run    | Workspace Ready (WebView / from launch) | First Paint (WebView / from launch) | App Peak RSS | Combined Peak RSS | App Peak Footprint |
+| ------- | ------ | --------------------------------------- | ----------------------------------- | ------------ | ----------------- | ------------------ |
+| Before  | `cold` | `1,550 ms` (`+1,997.9 ms`)              | `3,925 ms` (`+4,373.0 ms`)          | `90.72 MiB`  | `221.95 MiB`      | `31.17 MiB`        |
+| After   | `cold` | `196 ms` (`+688.3 ms`)                  | `2,611 ms` (`+3,104.2 ms`)          | `87.06 MiB`  | `219.33 MiB`      | `27.72 MiB`        |
+| Before  | `warm` | `1,124 ms` (`+1,253.7 ms`)              | `3,415 ms` (`+3,545.4 ms`)          | `89.94 MiB`  | `229.39 MiB`      | `29.27 MiB`        |
+| After   | `warm` | `145 ms` (`+278.7 ms`)                  | `2,362 ms` (`+2,495.6 ms`)          | `90.22 MiB`  | `231.17 MiB`      | `30.42 MiB`        |
+
+### `#218` Launch Observations
+
+- **Workspace appears immediately instead of waiting on SHA-256:** Restored-tab workspace readiness dropped from **`1,550 ms` -> `196 ms`** (`-87%` / `7.9×` faster) on cold runs and **`1,124 ms` -> `145 ms`** (`-87%` / `7.8×` faster) on warm runs (`+1,253.7 ms` -> `+278.7 ms` from process start).
+- **Single pass over the 2.1 GiB TXT:** Reusing `open_text_window_session`'s indexing SHA-256 pass eliminated the separate launch `verify_document_source` full-file hash, reducing restored first paint by **`1,314 ms`** cold (`3,925 ms` -> `2,611 ms`) and **`1,053 ms`** warm (`3,415 ms` -> `2,362 ms`).
+- **Subsequent switches and jumps skip re-hashing:** `SourceVerificationCache` records the verified file's fingerprint (`len`, timestamps, and platform file identity) for the rest of the session so repeated tab switches and source jumps avoid re-reading unchanged files while still detecting edits (including same-length in-place edits), moves, and deletions.

@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use synapse_core::CoreResult;
-use synapse_core::db::verify_document_file_with_hasher;
+use synapse_core::db::verify_document_file_cached_with_hasher;
 use synapse_core::domain::DocumentFormat;
 use synapse_core::fs_reader::hash_file;
 
@@ -300,11 +300,14 @@ pub async fn delete_managed_document_copy(
     state: State<'_, AppState>,
 ) -> IpcResult<DeleteManagedCopyResult> {
     let db_arc = state.database_arc();
+    let verifications = std::sync::Arc::clone(&state.source_verifications);
     tauri::async_runtime::spawn_blocking(move || {
         let mut db = db_arc
             .lock()
             .map_err(|_| IpcError::internal("database lock poisoned"))?;
-        Ok(db.delete_managed_document_copy(&document_id)?)
+        let deleted = db.delete_managed_document_copy(&document_id)?;
+        verifications.invalidate(&document_id);
+        Ok(deleted)
     })
     .await
     .map_err(|error| IpcError::internal(error.to_string()))?
@@ -370,7 +373,11 @@ where
     };
 
     for _ in 0..MAX_VERIFY_ATTEMPTS {
-        let result = verify_document_file_with_hasher(&snapshot, &mut hasher);
+        let result = verify_document_file_cached_with_hasher(
+            &snapshot,
+            &state.source_verifications,
+            &mut hasher,
+        );
         let current = {
             let db = state.database()?;
             let doc = db.get_document(document_id)?;

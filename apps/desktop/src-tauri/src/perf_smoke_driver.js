@@ -509,6 +509,58 @@
     };
   }
 
+  async function runTxtRestoredScenario(plan) {
+    await waitFor(
+      'restored TXT tab visible',
+      () => visibleElement(`#reader-tab-${CSS.escape(plan.documentId)}`),
+      plan.timeoutMs,
+    );
+    const workspaceReadyAt = await afterTwoFrames();
+    const workspaceReadyMs = round1(workspaceReadyAt);
+    await checkpoint('workspace-ready');
+
+    await waitFor(
+      'restored TXT first paint',
+      () => {
+        const viewer = visibleElement('[data-testid="txt-viewer"]');
+        if (!viewer) return false;
+        const rows = viewer.querySelectorAll('[data-testid="txt-scroll"] [data-index]');
+        if (rows.length === 0) return false;
+        const slider = viewer.querySelector('[role="slider"]');
+        const sliderText = slider?.getAttribute('aria-valuetext') || '';
+        if (!sliderText || sliderText.includes('…')) return false;
+        const visibleText = Array.from(rows)
+          .map((row) => row.textContent || '')
+          .join('\n');
+        return visibleText.includes(plan.firstPaintExpectText);
+      },
+      plan.timeoutMs,
+    );
+    const firstPaintAt = await afterTwoFrames();
+    const firstPaintMs = round1(firstPaintAt);
+    const renderedDomRowsAfterOpen = document.querySelectorAll(
+      '[data-testid="txt-scroll"] [data-index]',
+    ).length;
+    const sliderAfterOpen =
+      document
+        .querySelector('[data-testid="txt-viewer"] [role="slider"]')
+        ?.getAttribute('aria-valuetext') || '';
+    await checkpoint('after-first-paint');
+
+    return {
+      launch: {
+        workspaceReadyMs,
+        firstPaintMs,
+      },
+      open: {
+        firstPaintMs,
+        renderedDomRows: renderedDomRowsAfterOpen,
+        positionReadout: sliderAfterOpen,
+      },
+      searches: [],
+    };
+  }
+
   async function runPdfScenario(plan) {
     const recentBtn = await waitFor(
       'PDF recent document item',
@@ -628,6 +680,8 @@
       let metrics;
       if (plan.case === 'txt') {
         metrics = await runTxtScenario(plan);
+      } else if (plan.case === 'txt-restored') {
+        metrics = await runTxtRestoredScenario(plan);
       } else if (plan.case === 'pdf') {
         metrics = await runPdfScenario(plan);
       } else {

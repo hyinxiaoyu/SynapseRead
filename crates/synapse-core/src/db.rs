@@ -1,8 +1,10 @@
 //! SQLite persistence: migrations and every query the app runs.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
@@ -29,7 +31,8 @@ use crate::domain::{
     truncate_chars, validate_lan_pairing_retention_days,
 };
 use crate::fs_reader::{
-    FileVersionCheck, HashedFile, UTF8_LABEL, hash_file, hash_file_with_fingerprint,
+    FileFingerprint, FileVersionCheck, HashedFile, UTF8_LABEL, hash_file,
+    hash_file_with_fingerprint,
 };
 use crate::library::{
     ManagedLibrary, PublishSharedLease, validate_extension, validate_file_hash,
@@ -3584,6 +3587,175 @@ fn verify_hashed_file_metadata_in_lock(
         FileVersionCheck::NeedsOffLockContentCheck => Ok(content_reverified),
         FileVersionCheck::Changed => Err(file_changed_during_confirm_error()),
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CachedVerifiedSource {
+    file_path: PathBuf,
+    fingerprint: FileFingerprint,
+    file_hash: String,
+    hashed_at: SystemTime,
+}
+
+impl CachedVerifiedSource {
+    fn matches(&self, path: &Path, current: &FileFingerprint, now: SystemTime) -> bool {
+        if self.file_path != path || self.fingerprint != *current {
+            return false;
+        }
+        // Reject fingerprints captured inside the coarse filesystem timestamp
+        // window (both at hash start and relative to now) so a same-length
+        // in-place overwrite within one clock tick still triggers a full hash.
+        !self.fingerprint.is_within_racy_window(self.hashed_at)
+            && !current.is_within_racy_window(now)
+    }
+}
+
+/// Session-scoped cache of verified file hashes keyed by `document_id` (#218).
+///
+/// Created empty on each app launch so every opened document gets at least one
+/// full SHA-256 pass per launch, while repeated tab switches and source jumps
+/// skip re-reading unchanged files when size, modification/change timestamps,
+/// and file identity (`dev`/`ino` on Unix, creation/write timestamps on
+/// Windows) all match outside the coarse timestamp granularity window.
+#[derive(Debug, Default, Clone)]
+pub struct SourceVerificationCache {
+    entries: Arc<Mutex<HashMap<String, CachedVerifiedSource>>>,
+}
+
+impl SourceVerificationCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record(
+        &self,
+        document_id: &str,
+        file_path: &Path,
+        fingerprint: FileFingerprint,
+        file_hash: &str,
+        hashed_at: SystemTime,
+    ) {
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.insert(
+                document_id.to_owned(),
+                CachedVerifiedSource {
+                    file_path: file_path.to_path_buf(),
+                    fingerprint,
+                    file_hash: file_hash.to_owned(),
+                    hashed_at,
+                },
+            );
+        }
+    }
+
+    pub fn invalidate(&self, document_id: &str) {
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.remove(document_id);
+        }
+    }
+
+    fn get_verified_hash(
+        &self,
+        document_id: &str,
+        path: &Path,
+        current: &FileFingerprint,
+        now: SystemTime,
+    ) -> Option<String> {
+        let guard = self.entries.lock().ok()?;
+        let entry = guard.get(document_id)?;
+        entry
+            .matches(path, current, now)
+            .then(|| entry.file_hash.clone())
+    }
+}
+
+/// Checks whether `document`'s file on disk is present and matches its recorded
+/// SHA-256 `file_hash`, reusing a session-scoped [`SourceVerificationCache`]
+/// entry when `stat` metadata proves the file is unchanged (#218).
+pub fn verify_document_file_cached(
+    document: &Document,
+    cache: &SourceVerificationCache,
+) -> CoreResult<DocumentSourceStatus> {
+    verify_document_file_cached_with_hasher(document, cache, hash_file)
+}
+
+/// Same as [`verify_document_file_cached`] with an injectable file hasher for tests.
+pub fn verify_document_file_cached_with_hasher<F>(
+    document: &Document,
+    cache: &SourceVerificationCache,
+    hasher: F,
+) -> CoreResult<DocumentSourceStatus>
+where
+    F: FnOnce(&Path) -> CoreResult<String>,
+{
+    let path = Path::new(&document.file_path);
+    let before_meta = match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => meta,
+        _ => {
+            cache.invalidate(&document.id);
+            return Ok(DocumentSourceStatus {
+                document_id: document.id.clone(),
+                state: DocumentSourceState::Missing,
+                current_file_hash: None,
+                file_size_bytes: None,
+            });
+        }
+    };
+    let before_fingerprint = FileFingerprint::from_metadata(&before_meta);
+    let now = SystemTime::now();
+
+    if let Some(cached_hash) = cache.get_verified_hash(&document.id, path, &before_fingerprint, now)
+    {
+        let state = if cached_hash == document.file_hash {
+            DocumentSourceState::Ok
+        } else {
+            DocumentSourceState::Changed
+        };
+        return Ok(DocumentSourceStatus {
+            document_id: document.id.clone(),
+            state,
+            current_file_hash: Some(cached_hash),
+            file_size_bytes: Some(before_fingerprint.len),
+        });
+    }
+
+    let current_hash = hasher(path)?;
+    let after_meta = match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => meta,
+        _ => {
+            cache.invalidate(&document.id);
+            return Ok(DocumentSourceStatus {
+                document_id: document.id.clone(),
+                state: DocumentSourceState::Missing,
+                current_file_hash: None,
+                file_size_bytes: None,
+            });
+        }
+    };
+    let after_fingerprint = FileFingerprint::from_metadata(&after_meta);
+    if before_fingerprint == after_fingerprint {
+        cache.record(
+            &document.id,
+            path,
+            after_fingerprint.clone(),
+            &current_hash,
+            now,
+        );
+    } else {
+        cache.invalidate(&document.id);
+    }
+
+    let state = if current_hash == document.file_hash {
+        DocumentSourceState::Ok
+    } else {
+        DocumentSourceState::Changed
+    };
+    Ok(DocumentSourceStatus {
+        document_id: document.id.clone(),
+        state,
+        current_file_hash: Some(current_hash),
+        file_size_bytes: Some(after_fingerprint.len),
+    })
 }
 
 /// Checks whether `document`'s file on disk is present and matches its recorded
@@ -12317,5 +12489,111 @@ mod tests {
         };
         reopened.save_window_state(&updated).unwrap();
         assert_eq!(reopened.get_window_state().unwrap(), Some(updated));
+    }
+
+    #[test]
+    fn source_verification_cache_skips_unchanged_and_detects_edits_moves_and_deletes_218() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("corpus.txt");
+        std::fs::write(&path, "alpha-v1").unwrap();
+        let old_mtime = SystemTime::now() - Duration::from_secs(10);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old_mtime)
+            .unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let doc = db.register_document(&path).unwrap();
+        let cache = SourceVerificationCache::new();
+        let calls = AtomicUsize::new(0);
+        let counting_hasher = |p: &Path| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            hash_file(p)
+        };
+
+        // First verification hashes once; subsequent checks on unchanged file skip hashing.
+        for _ in 0..4 {
+            let status =
+                verify_document_file_cached_with_hasher(&doc, &cache, counting_hasher).unwrap();
+            assert_eq!(status.state, DocumentSourceState::Ok);
+            assert_eq!(
+                status.current_file_hash.as_deref(),
+                Some(doc.file_hash.as_str())
+            );
+            assert_eq!(status.file_size_bytes, Some(8));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // In-place edit preserving the exact 8-byte length invalidates cache and detects change.
+        std::fs::write(&path, "alpha-v2").unwrap();
+        let changed =
+            verify_document_file_cached_with_hasher(&doc, &cache, counting_hasher).unwrap();
+        assert_eq!(changed.state, DocumentSourceState::Changed);
+        assert_eq!(changed.file_size_bytes, Some(8));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Atomic replacement (different inode, same length) is also detected even when aged.
+        let replacement = dir.path().join("corpus.tmp");
+        std::fs::write(&replacement, "alpha-v3").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(20))
+            .unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        let replaced =
+            verify_document_file_cached_with_hasher(&doc, &cache, counting_hasher).unwrap();
+        assert_eq!(replaced.state, DocumentSourceState::Changed);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // Second check on the aged replaced file hits the cache and still reports Changed.
+        let replaced_cached =
+            verify_document_file_cached_with_hasher(&doc, &cache, counting_hasher).unwrap();
+        assert_eq!(replaced_cached.state, DocumentSourceState::Changed);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // Moving / deleting the file reports Missing without reading or hashing anything.
+        let moved = dir.path().join("corpus-moved.txt");
+        std::fs::rename(&path, &moved).unwrap();
+        let missing =
+            verify_document_file_cached_with_hasher(&doc, &cache, counting_hasher).unwrap();
+        assert_eq!(missing.state, DocumentSourceState::Missing);
+        assert_eq!(missing.current_file_hash, None);
+        assert_eq!(missing.file_size_bytes, None);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // A fresh session cache (new launch) always performs at least one full hash.
+        std::fs::rename(&moved, &path).unwrap();
+        let fresh_cache = SourceVerificationCache::new();
+        let relaunch =
+            verify_document_file_cached_with_hasher(&doc, &fresh_cache, counting_hasher).unwrap();
+        assert_eq!(relaunch.state, DocumentSourceState::Changed);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn source_verification_cache_detects_same_length_overwrite_within_racy_window_218() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fresh.txt");
+        std::fs::write(&path, "aaaa").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let doc = db.register_document(&path).unwrap();
+        let cache = SourceVerificationCache::new();
+
+        let first = verify_document_file_cached(&doc, &cache).unwrap();
+        assert_eq!(first.state, DocumentSourceState::Ok);
+
+        // Immediate same-length in-place overwrite inside the coarse filesystem timestamp tick
+        // must still be detected as Changed.
+        std::fs::write(&path, "bbbb").unwrap();
+        let second = verify_document_file_cached(&doc, &cache).unwrap();
+        assert_eq!(second.state, DocumentSourceState::Changed);
     }
 }
