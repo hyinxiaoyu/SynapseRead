@@ -27,11 +27,50 @@ const SAVE_DEBOUNCE: Duration = Duration::from_millis(300);
 const INITIAL_MAXIMIZE_TIMEOUT: Duration = Duration::from_millis(500);
 #[cfg(target_os = "macos")]
 const INITIAL_MAXIMIZE_POLL: Duration = Duration::from_millis(25);
+#[cfg(any(not(target_os = "macos"), test))]
+const MAX_CHROME_REFINEMENT_PASSES: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MinSizeTarget {
+    /// Configured logical `minWidth × minHeight` from `tauri.conf.json`.
+    Configured,
+    /// Relaxed minimum inner size (in the target display's coordinate space)
+    /// when a display's usable work area is smaller than the configured minimum.
+    Relaxed(u32, u32),
+}
+
+impl MinSizeTarget {
+    pub const fn from_override(min_override: Option<(u32, u32)>) -> Self {
+        match min_override {
+            Some((width, height)) => Self::Relaxed(width, height),
+            None => Self::Configured,
+        }
+    }
+}
+
+/// Native window constraint adjustments triggered by a display or DPI change.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NativeMinSizeSync {
+    /// Updated native minimum inner size to apply (`None` when unchanged).
+    pub set_min_size: Option<MinSizeTarget>,
+    /// When raising the minimum size above the window's current inner size
+    /// (for example moving a small-screen window onto a large display), expand
+    /// the live window to this inner size so native bounds and saved state agree.
+    pub clamp_inner_size: Option<(u32, u32)>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ObservationOutcome {
+    pub save_generation: Option<u64>,
+    pub native_sync: NativeMinSizeSync,
+}
 
 #[derive(Debug, Clone)]
 pub struct LaunchWindowPlan {
     pub placement: ResolvedWindowPlacement,
     pub seed_state: SavedWindowState,
+    pub applied_min_target: MinSizeTarget,
+    pub applied_min_inner: (u32, u32),
     #[cfg(any(not(target_os = "macos"), test))]
     pub saved: Option<SavedWindowState>,
     #[cfg(any(not(target_os = "macos"), test))]
@@ -74,6 +113,11 @@ pub enum StartupEventDecision {
     RevealWindowNow,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingMinClamp {
+    previous_relaxed_min: (u32, u32),
+}
+
 struct TrackerInner {
     enabled: bool,
     constraints: WindowConstraints,
@@ -81,6 +125,9 @@ struct TrackerInner {
     generation: u64,
     persisted_generation: u64,
     startup_phase: StartupPhase,
+    applied_min_target: MinSizeTarget,
+    applied_min_inner: (u32, u32),
+    pending_min_clamp: Option<PendingMinClamp>,
 }
 
 /// Managed Tauri state that tracks live window geometry and serializes all
@@ -107,8 +154,23 @@ impl WindowStateTracker {
                 } else {
                     StartupPhase::Ready
                 },
+                applied_min_target: MinSizeTarget::Configured,
+                applied_min_inner: (constraints.min_width, constraints.min_height),
+                pending_min_clamp: None,
             }),
         }
+    }
+
+    pub fn constraints(&self) -> WindowConstraints {
+        self.inner
+            .lock()
+            .map(|inner| inner.constraints)
+            .unwrap_or(WindowConstraints {
+                default_width: 1440,
+                default_height: 900,
+                min_width: 960,
+                min_height: 600,
+            })
     }
 
     /// Transitions from `Initializing` directly to `Ready` when no initial launch
@@ -124,7 +186,14 @@ impl WindowStateTracker {
     /// Seeds the tracker with the launch placement without marking it dirty,
     /// so launching without moving/resizing avoids redundant DB writes and does
     /// not overwrite a disconnected external display's saved frame.
-    pub fn seed(&self, state: SavedWindowState, await_initial_maximize: bool, now: Instant) {
+    pub fn seed(
+        &self,
+        state: SavedWindowState,
+        applied_min_target: MinSizeTarget,
+        applied_min_inner: (u32, u32),
+        await_initial_maximize: bool,
+        now: Instant,
+    ) {
         let Ok(mut inner) = self.inner.lock() else {
             return;
         };
@@ -133,6 +202,9 @@ impl WindowStateTracker {
         }
         inner.current = Some(state);
         inner.persisted_generation = inner.generation;
+        inner.applied_min_target = applied_min_target;
+        inner.applied_min_inner = applied_min_inner;
+        inner.pending_min_clamp = None;
         inner.startup_phase = if await_initial_maximize {
             StartupPhase::AwaitingInitialMaximize {
                 deadline: now + INITIAL_MAXIMIZE_TIMEOUT,
@@ -184,18 +256,23 @@ impl WindowStateTracker {
             .is_ok_and(|inner| inner.generation != inner.persisted_generation)
     }
 
-    /// Records a live geometry observation from a move, resize, or close event.
-    /// Returns `Some(generation)` when state changed and a debounced write should run.
-    pub fn record_observation(&self, obs: ObservedWindowGeometry, _now: Instant) -> Option<u64> {
+    /// Records a live geometry observation from a move, resize, DPI change, or
+    /// close event, keeping the native `min_inner_size` and save validation in
+    /// sync whenever the window moves across displays or scale factors.
+    pub fn record_observation_with_sync(
+        &self,
+        obs: ObservedWindowGeometry,
+        _now: Instant,
+    ) -> ObservationOutcome {
         let Ok(mut inner) = self.inner.lock() else {
-            return None;
+            return ObservationOutcome::default();
         };
         if !inner.enabled
             || obs.is_fullscreen
             || obs.is_minimized
             || !matches!(inner.startup_phase, StartupPhase::Ready)
         {
-            return None;
+            return ObservationOutcome::default();
         }
 
         let display_with_chrome = obs.display.map(|mut display| {
@@ -203,13 +280,34 @@ impl WindowStateTracker {
             display
         });
 
+        let mut native_sync = NativeMinSizeSync::default();
+        let prev_min = inner.applied_min_inner;
+        let (effective_min, next_target) = match display_with_chrome.as_ref() {
+            Some(display) => (
+                display.effective_min_inner_size(inner.constraints),
+                MinSizeTarget::from_override(display.min_inner_size_override(inner.constraints)),
+            ),
+            None => (inner.applied_min_inner, inner.applied_min_target),
+        };
+        if next_target != inner.applied_min_target {
+            inner.applied_min_target = next_target;
+            native_sync.set_min_size = Some(next_target);
+        }
+        inner.applied_min_inner = effective_min;
+
         let next = if obs.is_maximized {
-            let normal_frame = choose_normal_frame_while_maximized(
+            inner.pending_min_clamp = None;
+            let Some(normal_frame) = choose_normal_frame_while_maximized(
                 inner.current.as_ref().map(|state| state.frame),
                 display_with_chrome.as_ref(),
                 obs.frame,
                 inner.constraints,
-            )?;
+            ) else {
+                return ObservationOutcome {
+                    save_generation: None,
+                    native_sync,
+                };
+            };
             let (display_name, display_bounds) = match display_with_chrome.as_ref() {
                 Some(display) => (display.name.clone(), Some(display.bounds)),
                 None => (
@@ -230,18 +328,61 @@ impl WindowStateTracker {
                 display_bounds,
             }
         } else {
-            let (min_width, min_height) = match display_with_chrome.as_ref() {
-                Some(display) => display.effective_min_inner_size(inner.constraints),
-                None => (inner.constraints.min_width, inner.constraints.min_height),
-            };
-            if !obs.frame.is_non_empty()
-                || obs.frame.width < min_width
-                || obs.frame.height < min_height
-            {
-                return None;
+            let (min_width, min_height) = effective_min;
+            if !obs.frame.is_non_empty() {
+                return ObservationOutcome {
+                    save_generation: None,
+                    native_sync,
+                };
             }
+            let frame_to_save = if obs.frame.width >= min_width && obs.frame.height >= min_height {
+                inner.pending_min_clamp = None;
+                obs.frame
+            } else {
+                // If the window just moved from a display with a relaxed minimum
+                // onto a display with a stricter minimum (or an async resize from
+                // that transition is still in flight), clamp the live & saved size
+                // up to the new minimum instead of discarding the move.
+                let raised_from_relaxed = (prev_min.0 < min_width || prev_min.1 < min_height)
+                    && obs.frame.width >= prev_min.0
+                    && obs.frame.height >= prev_min.1;
+                let matching_pending_floor = inner.pending_min_clamp.and_then(|clamp| {
+                    (obs.frame.width >= clamp.previous_relaxed_min.0
+                        && obs.frame.height >= clamp.previous_relaxed_min.1)
+                        .then_some(clamp.previous_relaxed_min)
+                });
+                let floor_min = if raised_from_relaxed {
+                    Some(prev_min)
+                } else {
+                    matching_pending_floor
+                };
+                let Some(previous_relaxed_min) = floor_min else {
+                    return ObservationOutcome {
+                        save_generation: None,
+                        native_sync,
+                    };
+                };
+                inner.pending_min_clamp = Some(PendingMinClamp {
+                    previous_relaxed_min,
+                });
+                let clamped_w = obs.frame.width.max(min_width);
+                let clamped_h = obs.frame.height.max(min_height);
+                native_sync.clamp_inner_size = Some((clamped_w, clamped_h));
+                let mut adjusted = WindowRect::new(obs.frame.x, obs.frame.y, clamped_w, clamped_h);
+                if let Some(display) = display_with_chrome.as_ref() {
+                    let work = display.effective_work_area();
+                    let outer = display.outer_frame(adjusted);
+                    if outer.width <= work.width && outer.height <= work.height {
+                        let max_x = work.right() - i64::from(outer.width);
+                        let max_y = work.bottom() - i64::from(outer.height);
+                        adjusted.x = i64::from(adjusted.x).clamp(i64::from(work.x), max_x) as i32;
+                        adjusted.y = i64::from(adjusted.y).clamp(i64::from(work.y), max_y) as i32;
+                    }
+                }
+                adjusted
+            };
             SavedWindowState {
-                frame: obs.frame,
+                frame: frame_to_save,
                 maximized: false,
                 display_name: display_with_chrome
                     .as_ref()
@@ -251,12 +392,23 @@ impl WindowStateTracker {
         };
 
         if inner.current.as_ref() == Some(&next) {
-            return None;
+            return ObservationOutcome {
+                save_generation: None,
+                native_sync,
+            };
         }
 
         inner.current = Some(next);
         inner.generation = inner.generation.saturating_add(1);
-        Some(inner.generation)
+        ObservationOutcome {
+            save_generation: Some(inner.generation),
+            native_sync,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn record_observation(&self, obs: ObservedWindowGeometry, now: Instant) -> Option<u64> {
+        self.record_observation_with_sync(obs, now).save_generation
     }
 
     /// Single serialized persistence entry point shared by debounced background
@@ -312,8 +464,11 @@ fn choose_normal_frame_while_maximized(
     {
         if let Some(display) = display {
             let work = display.effective_work_area();
+            let (min_w, min_h) = display.effective_min_inner_size(constraints);
             let prev_outer = display.outer_frame(prev);
-            if prev_outer.width <= work.width
+            if prev.width >= min_w
+                && prev.height >= min_h
+                && prev_outer.width <= work.width
                 && prev_outer.height <= work.height
                 && prev_outer.intersect(work).is_some()
             {
@@ -358,6 +513,35 @@ pub fn plan_initial_placement<R: Runtime>(
     build_launch_plan(saved, displays, constraints)
 }
 
+/// Iteratively applies a launch plan to a hidden window and re-measures real
+/// non-client chrome on whichever display the plan currently targets until
+/// measured chrome matches the target display's plan (bounded by
+/// `MAX_CHROME_REFINEMENT_PASSES`).
+///
+/// Covers both single-monitor chrome refinement and dual-monitor fallback
+/// (secondary passes estimated chrome -> real secondary chrome overflows ->
+/// falls back to primary -> primary real chrome measured & refined -> confirmed).
+#[cfg(any(not(target_os = "macos"), test))]
+pub fn converge_hidden_window_plan<F>(
+    mut plan: LaunchWindowPlan,
+    constraints: WindowConstraints,
+    mut apply_and_measure: F,
+) -> LaunchWindowPlan
+where
+    F: FnMut(ResolvedWindowPlacement) -> FrameChrome,
+{
+    let mut measured_chrome = apply_and_measure(plan.placement);
+    for _ in 0..MAX_CHROME_REFINEMENT_PASSES {
+        let Some(refined) = refine_plan_with_measured_chrome(&plan, measured_chrome, constraints)
+        else {
+            break;
+        };
+        plan = refined;
+        measured_chrome = apply_and_measure(plan.placement);
+    }
+    plan
+}
+
 /// Re-resolves a launch plan once the actual non-client chrome on the target
 /// monitor is measured on a hidden window (handles Windows mixed-DPI chrome changes).
 #[cfg(any(not(target_os = "macos"), test))]
@@ -384,6 +568,10 @@ fn build_launch_plan(
     let placement = resolve_window_placement(saved.as_ref(), &displays, constraints)?;
     let target_display_index = display_index_for_outer_frame(placement.outer_frame, &displays);
     let target_display = target_display_index.and_then(|idx| displays.get(idx));
+    let applied_min_target = MinSizeTarget::from_override(placement.min_inner_size_override);
+    let applied_min_inner = target_display
+        .map(|display| display.effective_min_inner_size(constraints))
+        .unwrap_or((constraints.min_width, constraints.min_height));
     let seed_state = SavedWindowState {
         frame: placement.frame,
         maximized: placement.maximized,
@@ -395,6 +583,8 @@ fn build_launch_plan(
     Some(LaunchWindowPlan {
         placement,
         seed_state,
+        applied_min_target,
+        applied_min_inner,
         #[cfg(any(not(target_os = "macos"), test))]
         saved,
         #[cfg(any(not(target_os = "macos"), test))]
@@ -445,7 +635,9 @@ pub fn handle_window_geometry_event<R: Runtime>(window: &Window<R>) {
     let Some(obs) = observe_window(window) else {
         return;
     };
-    let Some(generation) = tracker.record_observation(obs, now) else {
+    let outcome = tracker.record_observation_with_sync(obs, now);
+    apply_native_min_size_sync(window, &outcome.native_sync, tracker.constraints());
+    let Some(generation) = outcome.save_generation else {
         return;
     };
     schedule_debounced_save(app.clone(), generation);
@@ -493,24 +685,57 @@ pub fn capture_and_flush<R: Runtime>(window: &Window<R>) {
         return;
     }
     let app = window.app_handle();
+    let tracker = app.state::<WindowStateTracker>();
     if let Some(obs) = observe_window(window) {
-        let _ = app
-            .state::<WindowStateTracker>()
-            .record_observation(obs, Instant::now());
+        let outcome = tracker.record_observation_with_sync(obs, Instant::now());
+        apply_native_min_size_sync(window, &outcome.native_sync, tracker.constraints());
     }
     flush_pending(app);
 }
 
 /// Captures the main window (if still open) and flushes any dirty state synchronously.
 pub fn capture_and_flush_main_window<R: Runtime>(app: &AppHandle<R>) {
-    if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL)
-        && let Some(obs) = observe_window(&window.as_ref().window())
-    {
-        let _ = app
-            .state::<WindowStateTracker>()
-            .record_observation(obs, Instant::now());
+    let tracker = app.state::<WindowStateTracker>();
+    if let Some(webview_window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        let window = webview_window.as_ref().window();
+        if let Some(obs) = observe_window(&window) {
+            let outcome = tracker.record_observation_with_sync(obs, Instant::now());
+            apply_native_min_size_sync(&window, &outcome.native_sync, tracker.constraints());
+        }
     }
     flush_pending(app);
+}
+
+fn apply_native_min_size_sync<R: Runtime>(
+    window: &Window<R>,
+    sync: &NativeMinSizeSync,
+    constraints: WindowConstraints,
+) {
+    if let Some(target) = sync.set_min_size {
+        match target {
+            MinSizeTarget::Configured => {
+                let _ = window.set_min_size(Some(tauri::LogicalSize::new(
+                    f64::from(constraints.min_width),
+                    f64::from(constraints.min_height),
+                )));
+            }
+            MinSizeTarget::Relaxed(min_w, min_h) => {
+                #[cfg(target_os = "windows")]
+                let _ = window.set_min_size(Some(PhysicalSize::new(min_w, min_h)));
+                #[cfg(not(target_os = "windows"))]
+                let _ = window.set_min_size(Some(tauri::LogicalSize::new(
+                    f64::from(min_w),
+                    f64::from(min_h),
+                )));
+            }
+        }
+    }
+    if let Some((w, h)) = sync.clamp_inner_size {
+        #[cfg(target_os = "windows")]
+        let _ = window.set_size(PhysicalSize::new(w, h));
+        #[cfg(not(target_os = "windows"))]
+        let _ = window.set_size(tauri::LogicalSize::new(f64::from(w), f64::from(h)));
+    }
 }
 
 /// Flushes any dirty in-memory window state synchronously to SQLite through
@@ -1068,7 +1293,7 @@ mod tests {
             display_name: display.name.clone(),
             display_bounds: Some(display.bounds),
         };
-        tracker.seed(seeded, true, t0);
+        tracker.seed(seeded, MinSizeTarget::Configured, (960, 600), true, t0);
         assert!(tracker.is_awaiting_initial_maximize());
 
         // Track simulated native window state.
@@ -1205,6 +1430,8 @@ mod tests {
                 display_name: display.name,
                 display_bounds: Some(display.bounds),
             },
+            MinSizeTarget::Configured,
+            (960, 600),
             true,
             t0,
         );
@@ -1325,17 +1552,16 @@ mod tests {
                 is_primary: true,
             };
             let initial_plan = build_launch_plan(saved, vec![display], CONSTRAINTS).unwrap();
-            let final_plan =
-                refine_plan_with_measured_chrome(&initial_plan, real_chrome, CONSTRAINTS)
-                    .unwrap_or(initial_plan);
-
             let mut native = SimulatedNativeWindow {
                 min_inner: (960, 600),
                 chrome: real_chrome,
                 outer_pos: (0, 0),
                 inner_size: (1440, 900),
             };
-            native.apply(final_plan.placement, CONSTRAINTS, scale);
+            let final_plan = converge_hidden_window_plan(initial_plan, CONSTRAINTS, |placement| {
+                native.apply(placement, CONSTRAINTS, scale);
+                real_chrome
+            });
 
             let actual_outer = native.actual_outer_frame();
             assert!(
@@ -1344,6 +1570,298 @@ mod tests {
             );
             assert_eq!(actual_outer, final_plan.placement.outer_frame);
         }
+    }
+
+    #[test]
+    fn dual_display_fallback_remeasures_and_refines_primary_chrome_before_showing() {
+        // Reproduces dual-display fallback:
+        // - Secondary display (1920x1040): saved inner width 1902 + estimated chrome 16 = 1918 <= 1920 (passes initially).
+        // - Measuring real chrome on secondary yields width 24 -> outer 1926 > 1920 (fails -> falls back to primary).
+        // - Primary display (1280x760): estimated chrome (16, 59) would plan inner (1264, 701),
+        //   but real chrome on primary is (22, 67) — without re-measuring primary, the actual outer
+        //   frame would overflow to 1286x768!
+        // `converge_hidden_window_plan` must re-measure on primary and refine so actual outer fits 1280x760.
+        let primary_work = WindowRect::new(0, 0, 1280, 760);
+        let secondary_work = WindowRect::new(1280, 0, 1920, 1040);
+
+        let estimated_chrome = FrameChrome::new(16, 59);
+        let real_primary_chrome = FrameChrome::new(22, 67);
+        let real_secondary_chrome = FrameChrome::new(24, 67);
+
+        let primary = DisplayInfo {
+            name: Some(r"\\.\DISPLAY1".to_owned()),
+            bounds: WindowRect::new(0, 0, 1280, 800),
+            work_area: primary_work,
+            size_scale: 1.0,
+            frame_chrome: estimated_chrome,
+            is_primary: true,
+        };
+        let secondary = DisplayInfo {
+            name: Some(r"\\.\DISPLAY2".to_owned()),
+            bounds: WindowRect::new(1280, 0, 1920, 1080),
+            work_area: secondary_work,
+            size_scale: 1.0,
+            frame_chrome: estimated_chrome,
+            is_primary: false,
+        };
+
+        let saved = SavedWindowState {
+            frame: WindowRect::new(1281, 20, 1902, 950),
+            maximized: false,
+            display_name: secondary.name.clone(),
+            display_bounds: Some(secondary.bounds),
+        };
+
+        let initial_plan =
+            build_launch_plan(Some(saved), vec![primary, secondary], CONSTRAINTS).unwrap();
+        // Initial estimate accepts the saved frame on secondary (outer 1918 <= 1920).
+        assert!(initial_plan.placement.restored);
+        assert_eq!(initial_plan.target_display_index, Some(1));
+        assert_eq!(initial_plan.placement.outer_frame.width, 1918);
+
+        // Simulated dual-monitor native window: reports real chrome of whichever monitor it sits on.
+        struct DualMonitorWindow {
+            outer_pos: (i32, i32),
+            inner_size: (u32, u32),
+            min_inner: (u32, u32),
+            primary_work: WindowRect,
+            real_primary_chrome: FrameChrome,
+            real_secondary_chrome: FrameChrome,
+            apply_count: usize,
+        }
+
+        impl DualMonitorWindow {
+            fn current_chrome(&self) -> FrameChrome {
+                if self.outer_pos.0 < self.primary_work.right() as i32 {
+                    self.real_primary_chrome
+                } else {
+                    self.real_secondary_chrome
+                }
+            }
+
+            fn apply(&mut self, placement: ResolvedWindowPlacement) {
+                self.apply_count += 1;
+                self.min_inner = placement.min_inner_size_override.unwrap_or((960, 600));
+                self.outer_pos = (placement.frame.x, placement.frame.y);
+                self.inner_size = (
+                    placement.frame.width.max(self.min_inner.0),
+                    placement.frame.height.max(self.min_inner.1),
+                );
+            }
+
+            fn actual_outer_frame(&self) -> WindowRect {
+                let chrome = self.current_chrome();
+                WindowRect::new(
+                    self.outer_pos.0,
+                    self.outer_pos.1,
+                    self.inner_size.0 + chrome.width,
+                    self.inner_size.1 + chrome.height,
+                )
+            }
+        }
+
+        let mut win = DualMonitorWindow {
+            outer_pos: (0, 0),
+            inner_size: (1440, 900),
+            min_inner: (960, 600),
+            primary_work,
+            real_primary_chrome,
+            real_secondary_chrome,
+            apply_count: 0,
+        };
+
+        let final_plan = converge_hidden_window_plan(initial_plan, CONSTRAINTS, |placement| {
+            win.apply(placement);
+            win.current_chrome()
+        });
+
+        // Pass 1 applied secondary -> Pass 2 fell back to primary (estimated) -> Pass 3 refined primary (real).
+        assert_eq!(win.apply_count, 3);
+        assert!(!final_plan.placement.restored);
+        assert_eq!(final_plan.target_display_index, Some(0));
+        assert_eq!(final_plan.displays[0].frame_chrome, real_primary_chrome);
+
+        let actual_outer = win.actual_outer_frame();
+        assert_eq!(actual_outer, WindowRect::new(0, 0, 1280, 760));
+        assert!(primary_work.contains_rect(actual_outer));
+    }
+
+    #[test]
+    fn small_screen_relaxed_min_size_syncs_on_move_to_large_screen_and_back() {
+        // Covers:
+        // 1. Launch on small display (work 900x560, chrome 16x59) -> min relaxed to (884, 501).
+        // 2. Move to large display (work 1920x1040) while still 884x501 -> native min restored to
+        //    Configured (960x600), live size clamped up to (960, 600), state saved (not dropped).
+        // 3. Immediate close (even if async resize hasn't landed yet) + reopen SQLite ->
+        //    relaunch restores on the large display at (1100, 100, 960, 600).
+        // 4. Reverse move back to small display -> native min relaxed again to (884, 501),
+        //    shrinking to (884, 501) saves cleanly and relaunches on the small display.
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("synapseread.sqlite3");
+        let db = Database::open(&db_path).unwrap();
+        let chrome = FrameChrome::new(16, 59);
+
+        let small = DisplayInfo {
+            name: Some(r"\\.\DISPLAY1".to_owned()),
+            bounds: WindowRect::new(0, 0, 900, 600),
+            work_area: WindowRect::new(0, 0, 900, 560),
+            size_scale: 1.0,
+            frame_chrome: chrome,
+            is_primary: true,
+        };
+        let large = DisplayInfo {
+            name: Some(r"\\.\DISPLAY2".to_owned()),
+            bounds: WindowRect::new(900, 0, 1920, 1080),
+            work_area: WindowRect::new(900, 0, 1920, 1040),
+            size_scale: 1.0,
+            frame_chrome: chrome,
+            is_primary: false,
+        };
+        let displays = vec![small.clone(), large.clone()];
+
+        // Step 1: Launch on small display.
+        let launch_plan = build_launch_plan(None, displays.clone(), CONSTRAINTS).unwrap();
+        assert_eq!(launch_plan.placement.frame, WindowRect::new(0, 0, 884, 501));
+        assert_eq!(
+            launch_plan.applied_min_target,
+            MinSizeTarget::Relaxed(884, 501)
+        );
+        assert_eq!(launch_plan.applied_min_inner, (884, 501));
+
+        let tracker = WindowStateTracker::new(CONSTRAINTS, true);
+        let t0 = Instant::now();
+        tracker.seed(
+            launch_plan.seed_state,
+            launch_plan.applied_min_target,
+            launch_plan.applied_min_inner,
+            false,
+            t0,
+        );
+
+        // Step 2: Drag 884x501 window onto large display at (1100, 100).
+        let move_to_large = tracker.record_observation_with_sync(
+            ObservedWindowGeometry {
+                frame: WindowRect::new(1100, 100, 884, 501),
+                frame_chrome: chrome,
+                is_fullscreen: false,
+                is_minimized: false,
+                is_maximized: false,
+                display: Some(large.clone()),
+            },
+            t0 + Duration::from_millis(50),
+        );
+        assert_eq!(
+            move_to_large.native_sync.set_min_size,
+            Some(MinSizeTarget::Configured)
+        );
+        assert_eq!(move_to_large.native_sync.clamp_inner_size, Some((960, 600)));
+        assert!(move_to_large.save_generation.is_some());
+
+        // Step 3: Immediate close even if live inner_size is still transiently 884x501 (async resize).
+        let close_obs = tracker.record_observation_with_sync(
+            ObservedWindowGeometry {
+                frame: WindowRect::new(1105, 102, 884, 501),
+                frame_chrome: chrome,
+                is_fullscreen: false,
+                is_minimized: false,
+                is_maximized: false,
+                display: Some(large.clone()),
+            },
+            t0 + Duration::from_millis(60),
+        );
+        assert!(close_obs.save_generation.is_some());
+        assert!(
+            tracker
+                .persist_with(None, |snap| db.save_window_state(snap))
+                .unwrap()
+        );
+        drop(db);
+
+        // Relaunch: restores on the LARGE display at (1105, 102, 960, 600) with Configured min!
+        let db = Database::open(&db_path).unwrap();
+        let saved_after_large = db.get_window_state().unwrap().unwrap();
+        let relaunch_large =
+            build_launch_plan(Some(saved_after_large), displays.clone(), CONSTRAINTS).unwrap();
+        assert!(relaunch_large.placement.restored);
+        assert_eq!(relaunch_large.target_display_index, Some(1));
+        assert_eq!(
+            relaunch_large.placement.frame,
+            WindowRect::new(1105, 102, 960, 600)
+        );
+        assert_eq!(relaunch_large.applied_min_target, MinSizeTarget::Configured);
+        assert!(
+            large
+                .work_area
+                .contains_rect(relaunch_large.placement.outer_frame)
+        );
+
+        // Step 4: Reverse move back to small display -> min relaxes back to (884, 501).
+        let tracker2 = WindowStateTracker::new(CONSTRAINTS, true);
+        let t1 = Instant::now();
+        tracker2.seed(
+            relaunch_large.seed_state,
+            relaunch_large.applied_min_target,
+            relaunch_large.applied_min_inner,
+            false,
+            t1,
+        );
+        let move_back_small = tracker2.record_observation_with_sync(
+            ObservedWindowGeometry {
+                frame: WindowRect::new(0, 0, 960, 600),
+                frame_chrome: chrome,
+                is_fullscreen: false,
+                is_minimized: false,
+                is_maximized: false,
+                display: Some(small.clone()),
+            },
+            t1 + Duration::from_millis(50),
+        );
+        assert_eq!(
+            move_back_small.native_sync.set_min_size,
+            Some(MinSizeTarget::Relaxed(884, 501))
+        );
+        assert_eq!(move_back_small.native_sync.clamp_inner_size, None);
+
+        // Now user shrinks the window on the small display down to (884, 501) and closes.
+        let shrink_on_small = tracker2.record_observation_with_sync(
+            ObservedWindowGeometry {
+                frame: WindowRect::new(0, 0, 884, 501),
+                frame_chrome: chrome,
+                is_fullscreen: false,
+                is_minimized: false,
+                is_maximized: false,
+                display: Some(small.clone()),
+            },
+            t1 + Duration::from_millis(100),
+        );
+        assert!(shrink_on_small.save_generation.is_some());
+        assert_eq!(shrink_on_small.native_sync.set_min_size, None);
+        assert!(
+            tracker2
+                .persist_with(None, |snap| db.save_window_state(snap))
+                .unwrap()
+        );
+        drop(db);
+
+        let db = Database::open(&db_path).unwrap();
+        let saved_after_small = db.get_window_state().unwrap().unwrap();
+        let relaunch_small =
+            build_launch_plan(Some(saved_after_small), displays, CONSTRAINTS).unwrap();
+        assert!(relaunch_small.placement.restored);
+        assert_eq!(relaunch_small.target_display_index, Some(0));
+        assert_eq!(
+            relaunch_small.placement.frame,
+            WindowRect::new(0, 0, 884, 501)
+        );
+        assert_eq!(
+            relaunch_small.applied_min_target,
+            MinSizeTarget::Relaxed(884, 501)
+        );
+        assert!(
+            small
+                .work_area
+                .contains_rect(relaunch_small.placement.outer_frame)
+        );
     }
 
     #[test]

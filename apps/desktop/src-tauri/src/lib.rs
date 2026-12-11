@@ -372,9 +372,11 @@ fn create_main_window(app: &tauri::App, smoke_active: bool) -> tauri::Result<()>
             return Ok(());
         };
         // Seed before `build()` so transitional creation/zoom events are filtered
-        // and the saved normal frame is already recorded (#219).
+        // and the saved normal frame + active min-size are already recorded (#219).
         app.state::<window_state::WindowStateTracker>().seed(
             plan.seed_state,
+            plan.applied_min_target,
+            plan.applied_min_inner,
             plan.placement.maximized,
             Instant::now(),
         );
@@ -411,23 +413,21 @@ fn create_main_window(app: &tauri::App, smoke_active: bool) -> tauri::Result<()>
         let (initial_chrome, initial_scale) = window_state::measure_window_chrome(&window);
         let launch_plan =
             window_state::plan_initial_placement(app, constraints, initial_chrome, initial_scale);
-        if let Some(mut plan) = launch_plan {
-            apply_hidden_window_geometry(&window, plan.placement, constraints);
-            // Moving onto a different-DPI monitor can change non-client chrome;
-            // re-measure and refine once while still hidden so the actual outer
-            // frame is guaranteed to fit inside the target work area.
-            let (measured_chrome, _) = window_state::measure_window_chrome(&window);
-            if let Some(refined) =
-                window_state::refine_plan_with_measured_chrome(&plan, measured_chrome, constraints)
-            {
-                plan = refined;
-                apply_hidden_window_geometry(&window, plan.placement, constraints);
-            }
+        if let Some(plan) = launch_plan {
+            // Re-measure and refine until the *final* target display's measured
+            // non-client chrome matches the plan (covering both single-display
+            // refinement and secondary -> primary fallback).
+            let plan = window_state::converge_hidden_window_plan(plan, constraints, |placement| {
+                apply_hidden_window_geometry(&window, placement, constraints);
+                window_state::measure_window_chrome(&window).0
+            });
             if plan.placement.maximized {
                 let _ = window.maximize();
             }
             app.state::<window_state::WindowStateTracker>().seed(
                 plan.seed_state,
+                plan.applied_min_target,
+                plan.applied_min_inner,
                 false,
                 Instant::now(),
             );
