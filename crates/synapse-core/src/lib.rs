@@ -13,5 +13,6 @@ pub mod fs_reader;
 pub mod library;
 mod text_search_unicode;
 pub mod text_window;
+pub mod window_state;
 
 pub use error::{CoreError, CoreResult};

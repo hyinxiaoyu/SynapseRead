@@ -35,6 +35,7 @@ use crate::library::{
     ManagedLibrary, PublishSharedLease, validate_extension, validate_file_hash,
     validated_extension_for_export,
 };
+use crate::window_state::{SavedWindowState, WindowRect};
 use crate::{CoreError, CoreResult};
 
 /// Ordered and append-only: a migration's position is its schema version.
@@ -62,6 +63,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0021_anchor_source_file_hash.sql"),
     include_str!("../migrations/0022_managed_deletion_commits.sql"),
     include_str!("../migrations/0023_lan_sync_reconnect.sql"),
+    include_str!("../migrations/0024_window_state.sql"),
 ];
 
 const CARD_TITLE_MAX_CHARS: usize = 80;
@@ -2917,6 +2919,131 @@ impl Database {
         self.get_workspace_session()
     }
 
+    // ---- Main Window Geometry (#219) -------------------------------------
+
+    /// Returns the last persisted main-window geometry, or `None` on a fresh database.
+    pub fn get_window_state(&self) -> CoreResult<Option<SavedWindowState>> {
+        let raw = self
+            .conn
+            .query_row(
+                "SELECT x, y, width, height, maximized,
+                        display_name, display_x, display_y, display_width, display_height
+                 FROM window_state WHERE id = 1",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, Option<i64>>(6)?,
+                        row.get::<_, Option<i64>>(7)?,
+                        row.get::<_, Option<i64>>(8)?,
+                        row.get::<_, Option<i64>>(9)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((x, y, width, height, maximized, display_name, dx, dy, dw, dh)) = raw else {
+            return Ok(None);
+        };
+        let (Ok(x), Ok(y), Ok(width), Ok(height)) = (
+            i32::try_from(x),
+            i32::try_from(y),
+            u32::try_from(width),
+            u32::try_from(height),
+        ) else {
+            return Ok(None);
+        };
+        if width == 0 || height == 0 {
+            return Ok(None);
+        }
+        let display_bounds = match (dx, dy, dw, dh) {
+            (Some(dx), Some(dy), Some(dw), Some(dh)) => {
+                match (
+                    i32::try_from(dx),
+                    i32::try_from(dy),
+                    u32::try_from(dw),
+                    u32::try_from(dh),
+                ) {
+                    (Ok(dx), Ok(dy), Ok(dw), Ok(dh)) if dw > 0 && dh > 0 => {
+                        Some(WindowRect::new(dx, dy, dw, dh))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        Ok(Some(SavedWindowState {
+            frame: WindowRect::new(x, y, width, height),
+            maximized: maximized != 0,
+            display_name: display_name.filter(|name| !name.is_empty()),
+            display_bounds,
+        }))
+    }
+
+    /// Persists the main window's last normal frame, maximized state, and display identity.
+    pub fn save_window_state(&self, state: &SavedWindowState) -> CoreResult<()> {
+        if !state.frame.is_non_empty() {
+            return Err(CoreError::InvalidWindowState(
+                "window width and height must be positive".to_owned(),
+            ));
+        }
+        if let Some(bounds) = state.display_bounds
+            && !bounds.is_non_empty()
+        {
+            return Err(CoreError::InvalidWindowState(
+                "display width and height must be positive".to_owned(),
+            ));
+        }
+        let display_name = state
+            .display_name
+            .as_deref()
+            .filter(|name| !name.is_empty());
+        let (dx, dy, dw, dh) = match state.display_bounds {
+            Some(bounds) => (
+                Some(i64::from(bounds.x)),
+                Some(i64::from(bounds.y)),
+                Some(i64::from(bounds.width)),
+                Some(i64::from(bounds.height)),
+            ),
+            None => (None, None, None, None),
+        };
+        self.conn.execute(
+            "INSERT INTO window_state
+                 (id, x, y, width, height, maximized,
+                  display_name, display_x, display_y, display_width, display_height, updated_at)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+             ON CONFLICT (id) DO UPDATE SET
+                 x = excluded.x,
+                 y = excluded.y,
+                 width = excluded.width,
+                 height = excluded.height,
+                 maximized = excluded.maximized,
+                 display_name = excluded.display_name,
+                 display_x = excluded.display_x,
+                 display_y = excluded.display_y,
+                 display_width = excluded.display_width,
+                 display_height = excluded.display_height,
+                 updated_at = excluded.updated_at",
+            params![
+                i64::from(state.frame.x),
+                i64::from(state.frame.y),
+                i64::from(state.frame.width),
+                i64::from(state.frame.height),
+                i64::from(state.maximized),
+                display_name,
+                dx,
+                dy,
+                dw,
+                dh,
+            ],
+        )?;
+        Ok(())
+    }
+
     // ---- LAN Sync Reconnect State (#243, #244) ---------------------------
 
     /// Returns this installation's opaque random LAN device identifier,
@@ -4947,6 +5074,23 @@ mod tests {
             (
                 "deleted_edge_snapshots",
                 &["edge_id", "snapshot_json", "deleted_at"],
+            ),
+            (
+                "window_state",
+                &[
+                    "id",
+                    "x",
+                    "y",
+                    "width",
+                    "height",
+                    "maximized",
+                    "display_name",
+                    "display_x",
+                    "display_y",
+                    "display_width",
+                    "display_height",
+                    "updated_at",
+                ],
             ),
         ];
         for (table, columns) in expected {
@@ -12119,5 +12263,59 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn window_state_round_trips_and_validates_dimensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("synapseread.sqlite3");
+
+        let saved = SavedWindowState {
+            frame: WindowRect::new(-1800, 64, 2200, 1300),
+            maximized: true,
+            display_name: Some("Monitor #200".to_owned()),
+            display_bounds: Some(WindowRect::new(-2560, 0, 2560, 1440)),
+        };
+
+        {
+            let db = Database::open(&db_path).unwrap();
+            assert_eq!(db.get_window_state().unwrap(), None);
+
+            // Rejects zero-sized window or display bounds.
+            assert!(matches!(
+                db.save_window_state(&SavedWindowState {
+                    frame: WindowRect::new(0, 0, 0, 900),
+                    maximized: false,
+                    display_name: None,
+                    display_bounds: None,
+                }),
+                Err(CoreError::InvalidWindowState(_))
+            ));
+            assert!(matches!(
+                db.save_window_state(&SavedWindowState {
+                    frame: WindowRect::new(0, 0, 1440, 900),
+                    maximized: false,
+                    display_name: Some("Monitor #1".to_owned()),
+                    display_bounds: Some(WindowRect::new(0, 0, 0, 1440)),
+                }),
+                Err(CoreError::InvalidWindowState(_))
+            ));
+
+            db.save_window_state(&saved).unwrap();
+            assert_eq!(db.get_window_state().unwrap(), Some(saved.clone()));
+        }
+
+        // Survives database reopen and supports updating to a fresh unmaximized state.
+        let reopened = Database::open(&db_path).unwrap();
+        assert_eq!(reopened.get_window_state().unwrap(), Some(saved));
+
+        let updated = SavedWindowState {
+            frame: WindowRect::new(120, 80, 1600, 1000),
+            maximized: false,
+            display_name: None,
+            display_bounds: None,
+        };
+        reopened.save_window_state(&updated).unwrap();
+        assert_eq!(reopened.get_window_state().unwrap(), Some(updated));
     }
 }

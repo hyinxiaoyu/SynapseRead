@@ -11,6 +11,9 @@ mod open_files;
 #[cfg(feature = "perf-smoke")]
 mod perf_smoke;
 mod state;
+mod window_state;
+
+use std::time::Instant;
 
 use tauri::{Builder, Manager, Runtime, Url};
 
@@ -160,6 +163,22 @@ pub fn run() {
         let (menu, menu_items) = menu::build(app)?;
         app.set_menu(menu)?;
         app.manage(menu_items);
+        let constraints = app
+            .config()
+            .app
+            .windows
+            .first()
+            .map(window_state::constraints_from_config)
+            .unwrap_or(synapse_core::window_state::WindowConstraints {
+                default_width: 1440,
+                default_height: 900,
+                min_width: 960,
+                min_height: 600,
+            });
+        app.manage(window_state::WindowStateTracker::new(
+            constraints,
+            !smoke_active,
+        ));
         create_main_window(app, smoke_active)?;
         Ok(())
     })
@@ -174,6 +193,7 @@ pub fn run() {
     })
     .on_window_event(|window, event| {
         if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            window_state::capture_and_flush(window);
             let app = window.app_handle().clone();
             // Tear down active LAN sharing and receiver imports immediately
             // so closing the last window on macOS never leaves a socket or
@@ -207,6 +227,14 @@ pub fn run() {
             let app = window.app_handle().clone();
             open_files::dispatch_paths(&app, paths.clone());
         }
+        if matches!(
+            event,
+            tauri::WindowEvent::Moved(_)
+                | tauri::WindowEvent::Resized(_)
+                | tauri::WindowEvent::ScaleFactorChanged { .. }
+        ) {
+            window_state::handle_window_geometry_event(window);
+        }
         // Full screen has no window event of its own: entering and leaving it
         // both arrive as a resize.
         #[cfg(not(target_os = "macos"))]
@@ -226,6 +254,7 @@ pub fn run() {
                 open_files::handle_os_open_paths(app_handle, open_files::urls_to_paths(&urls));
             }
             tauri::RunEvent::ExitRequested { api, code, .. } => {
+                window_state::capture_and_flush_main_window(app_handle);
                 // Always tear down active LAN sharing and receiver imports
                 // before any early return (including programmatic `code.is_some()`
                 // exits from `request_app_exit`: `R2-03`, `R3-05`, `T-10`).
@@ -247,6 +276,7 @@ pub fn run() {
                 }
             }
             tauri::RunEvent::Exit => {
+                window_state::flush_pending(app_handle);
                 app_handle.state::<AppState>().lan.shutdown_all();
             }
             _ => {}
@@ -258,6 +288,7 @@ pub fn run() {
 /// Quit menu item / `⌘Q`, since macOS `PredefinedMenuItem::quit` invokes AppKit
 /// `terminate:` directly and bypasses `RunEvent::ExitRequested`: #117).
 fn request_app_exit<R: Runtime>(app: &tauri::AppHandle<R>) {
+    window_state::capture_and_flush_main_window(app);
     app.state::<AppState>().lan.shutdown_all();
     if app.webview_windows().is_empty() {
         app.exit(0);
@@ -299,6 +330,12 @@ fn create_main_window(app: &tauri::App, smoke_active: bool) -> tauri::Result<()>
     } else {
         None
     };
+    let constraints = window_state::constraints_from_config(&config);
+    let launch_plan = if smoke_active {
+        None
+    } else {
+        window_state::plan_initial_placement(app, constraints)
+    };
     let builder = tauri::WebviewWindowBuilder::from_config(app.handle(), &config)?
         // A document link or `window.open` must not open a second webview: the
         // app's own tabs are the only way to another document.
@@ -320,7 +357,59 @@ fn create_main_window(app: &tauri::App, smoke_active: bool) -> tauri::Result<()>
         .title_bar_style(tauri::TitleBarStyle::Overlay)
         .hidden_title(true)
         .traffic_light_position(tauri::LogicalPosition::new(16.0, 22.0));
-    builder.build()?;
+
+    // Seed before `build()` so initial creation events observe the launch state
+    // and the async-maximize grace guard on maximized launches (#219).
+    if let Some(plan) = &launch_plan {
+        app.state::<window_state::WindowStateTracker>().seed(
+            plan.seed_state.clone(),
+            plan.placement.maximized,
+            Instant::now(),
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let builder = if let Some(plan) = launch_plan {
+            builder
+                .inner_size(
+                    f64::from(plan.placement.frame.width),
+                    f64::from(plan.placement.frame.height),
+                )
+                .position(
+                    f64::from(plan.placement.frame.x),
+                    f64::from(plan.placement.frame.y),
+                )
+                .maximized(plan.placement.maximized)
+        } else {
+            builder
+        };
+        builder.build()?;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        // On Windows, physical virtual-screen coordinates avoid mixed-DPI
+        // ambiguity during placement. Keep the window hidden until positioned.
+        if let Some(plan) = launch_plan {
+            let window = builder.visible(false).build()?;
+            let _ = window.set_position(tauri::PhysicalPosition::new(
+                plan.placement.frame.x,
+                plan.placement.frame.y,
+            ));
+            let _ = window.set_size(tauri::PhysicalSize::new(
+                plan.placement.frame.width,
+                plan.placement.frame.height,
+            ));
+            if plan.placement.maximized {
+                let _ = window.maximize();
+            }
+            window.show()?;
+            let _ = window.set_focus();
+        } else {
+            builder.build()?;
+        }
+    }
     Ok(())
 }
 
