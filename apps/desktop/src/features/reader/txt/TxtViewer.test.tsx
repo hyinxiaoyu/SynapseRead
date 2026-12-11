@@ -7,6 +7,7 @@ import { readMarkupDefaults } from '@/features/reader/markup/markupDefaults';
 import { PAGE_TURN_ANIMATION_ID } from '@/features/reader/paging/pageTurn';
 import { PULSE_MS } from '@/features/reader/pulse';
 import { createMemoryBackend, type MemoryFile } from '@/lib/backend/memoryBackend';
+import type { StudyBackend } from '@/lib/backend/types';
 import {
   createStudySyncStore,
   selectBookmarks,
@@ -3726,6 +3727,163 @@ describe('TxtViewer', () => {
       expect(screen.queryByText(/past the end of this file/i)).not.toBeInTheDocument();
 
       view.unmount();
+    });
+
+    it('blocks streaming replaced text and document writes until restored small-TXT launch verification settles (#218)', async () => {
+      const originalText = 'Original verified chapter content\nLine 2 original\n';
+      const replacedText = 'REPLACED UNVERIFIED CONTENT MUST NOT LEAK\n';
+
+      const runCase = async (outcome: 'ok' | 'changed' | 'missing' | 'error-then-ok') => {
+        let onDiskBytes = new TextEncoder().encode(originalText);
+        const backend = createMemoryBackend({
+          library: {
+            '/lib/small-restored.txt': async () => onDiskBytes,
+          },
+        });
+        const doc = (await backend.pickDocument())!;
+        await backend.saveWorkspaceSession({
+          openDocumentIds: [doc.id],
+          activeDocumentId: doc.id,
+          immersive: false,
+        });
+
+        if (outcome === 'changed') {
+          onDiskBytes = new TextEncoder().encode(replacedText);
+        }
+
+        const readStreamSpy = vi.spyOn(backend, 'readTextStream');
+        const cursorSpy = vi.spyOn(backend, 'updateDocumentCursor');
+        const bookmarkSpy = vi.spyOn(backend, 'createBookmark');
+
+        let resolveVerify!: (
+          status: Awaited<ReturnType<StudyBackend['verifyDocumentSource']>>,
+        ) => void;
+        let rejectVerify!: (err: unknown) => void;
+        let verifyStarted = false;
+        const verifySpy = vi.spyOn(backend, 'verifyDocumentSource').mockImplementationOnce(
+          () =>
+            new Promise((resolve, reject) => {
+              verifyStarted = true;
+              resolveVerify = resolve;
+              rejectVerify = reject;
+            }),
+        );
+
+        const store = createStudySyncStore(backend);
+        const unregisterWorkspace = store.getState().registerWorkspaceHost();
+        let view: ReturnType<typeof render> | null = null;
+        try {
+          await store.getState().initialize();
+          expect(store.getState().status).toBe('ready');
+          expect(store.getState().openDocumentIds).toEqual([doc.id]);
+          expect(store.getState().documentSourceVerifications[doc.id]?.phase).toBe('pending');
+
+          view = render(<Harness store={store} documentId={doc.id} />);
+          await waitFor(() => expect(verifyStarted).toBe(true));
+
+          // While verification is suspended, streaming content and all writes stay blocked.
+          expect(readStreamSpy).not.toHaveBeenCalled();
+          expect(screen.queryByText(/REPLACED UNVERIFIED CONTENT/)).not.toBeInTheDocument();
+          expect(screen.queryByText(/Original verified chapter/)).not.toBeInTheDocument();
+
+          store
+            .getState()
+            .reportCursor(
+              doc.id,
+              { format: 'txt', startByteOffset: 0, endByteOffset: 8, lineIndex: 0 },
+              0.25,
+            );
+          const blockedBookmark = await store
+            .getState()
+            .addBookmark(
+              doc.id,
+              { format: 'txt', startByteOffset: 0, endByteOffset: 8, lineIndex: 0 },
+              'Blocked while pending',
+            );
+          expect(blockedBookmark).toBeNull();
+          expect(cursorSpy).not.toHaveBeenCalled();
+          expect(bookmarkSpy).not.toHaveBeenCalled();
+
+          if (outcome === 'changed') {
+            act(() => {
+              resolveVerify({
+                documentId: doc.id,
+                state: 'changed',
+                currentFileHash: 'replaced-hash',
+                fileSizeBytes: replacedText.length,
+              });
+            });
+            await waitFor(() => {
+              expect(store.getState().documentSourceStatuses[doc.id]?.state).toBe('changed');
+              expect(store.getState().documentSourceVerifications[doc.id]?.phase).toBe('verified');
+            });
+            expect(readStreamSpy).not.toHaveBeenCalled();
+            expect(screen.queryByText(/REPLACED UNVERIFIED CONTENT/)).not.toBeInTheDocument();
+          } else if (outcome === 'missing') {
+            act(() => {
+              resolveVerify({
+                documentId: doc.id,
+                state: 'missing',
+                currentFileHash: null,
+                fileSizeBytes: null,
+              });
+            });
+            await waitFor(() => {
+              expect(store.getState().documentSourceStatuses[doc.id]?.state).toBe('missing');
+              expect(store.getState().documentSourceVerifications[doc.id]?.phase).toBe('verified');
+            });
+            expect(readStreamSpy).not.toHaveBeenCalled();
+          } else if (outcome === 'ok') {
+            act(() => {
+              resolveVerify({
+                documentId: doc.id,
+                state: 'ok',
+                currentFileHash: doc.fileHash,
+                fileSizeBytes: originalText.length,
+              });
+            });
+            await waitFor(() => {
+              expect(store.getState().documentSourceVerifications[doc.id]?.phase).toBe('verified');
+              expect(readStreamSpy).toHaveBeenCalledTimes(1);
+            });
+            await segmentWith('Original verified chapter content');
+            const created = await store
+              .getState()
+              .addBookmark(
+                doc.id,
+                { format: 'txt', startByteOffset: 0, endByteOffset: 8, lineIndex: 0 },
+                'Allowed after verified',
+              );
+            expect(created).not.toBeNull();
+            expect(bookmarkSpy).toHaveBeenCalledTimes(1);
+          } else {
+            act(() => {
+              rejectVerify(new Error('transient disk error'));
+            });
+            await waitFor(() => {
+              expect(store.getState().documentSourceVerifications[doc.id]).toEqual({
+                phase: 'error',
+                message: 'transient disk error',
+              });
+            });
+            expect(readStreamSpy).not.toHaveBeenCalled();
+
+            // Retry recovers cleanly and unblocks verification.
+            const retryStatus = await store.getState().verifyDocumentSource(doc.id);
+            expect(retryStatus?.state).toBe('ok');
+            expect(store.getState().documentSourceVerifications[doc.id]?.phase).toBe('verified');
+            expect(verifySpy).toHaveBeenCalledTimes(2);
+          }
+        } finally {
+          view?.unmount();
+          unregisterWorkspace();
+        }
+      };
+
+      await runCase('changed');
+      await runCase('missing');
+      await runCase('ok');
+      await runCase('error-then-ok');
     });
   });
 });

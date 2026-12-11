@@ -8895,5 +8895,159 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
         unregisterWorkspace();
       }
     });
+
+    it('coalesces overlapping launch, tab-switch, jump, and windowed-TXT verifications and allows retry after failure (#218)', async () => {
+      // 1. Overlapping launch verify + tab switch + annotation/node/bookmark jumps call
+      //    `verifyDocumentSource` only once for the same document version, and recover on retry.
+      const backend = createMemoryBackend({
+        library: {
+          '/lib/doc-a.pdf': new TextEncoder().encode('%PDF-1.4\ndoc-a'),
+          '/lib/doc-b.pdf': new TextEncoder().encode('%PDF-1.4\ndoc-b'),
+        },
+      });
+      const setupStore = createStudySyncStore(backend);
+      await setupStore.getState().initialize();
+      await setupStore.getState().openDocument();
+      const docA = setupStore.getState().activeDocumentId!;
+      await setupStore.getState().openDocument();
+      const docB = setupStore.getState().activeDocumentId!;
+      setupStore.getState().activateDocument(docA);
+
+      setupStore.getState().setSelection({
+        documentId: docA,
+        anchor: {
+          format: 'pdf',
+          pageIndex: 0,
+          rects: [{ x: 0.1, y: 0.1, width: 0.2, height: 0.05 }],
+        },
+        text: 'Excerpt A',
+        imagePng: null,
+      });
+      await setupStore.getState().excerptSelection();
+      const annotationId = setupStore.getState().annotations[0]!.id;
+      const nodeId = setupStore.getState().nodes[0]!.id;
+      const bookmark = (await setupStore.getState().addBookmark(
+        docA,
+        {
+          format: 'pdf',
+          pageIndex: 0,
+          rects: [{ x: 0.1, y: 0.2, width: 0.2, height: 0.05 }],
+        },
+        'Bookmark A',
+      ))!;
+
+      await backend.saveWorkspaceSession({
+        openDocumentIds: [docA, docB],
+        activeDocumentId: docA,
+        immersive: false,
+      });
+
+      let rejectFirstA!: (err: unknown) => void;
+      let callsForA = 0;
+      const origVerify = backend.verifyDocumentSource.bind(backend);
+      vi.spyOn(backend, 'verifyDocumentSource').mockImplementation((documentId) => {
+        if (documentId === docA) {
+          callsForA += 1;
+          if (callsForA === 1) {
+            return new Promise((_resolve, reject) => {
+              rejectFirstA = reject;
+            });
+          }
+        }
+        return origVerify(documentId);
+      });
+
+      const launchStore = createStudySyncStore(backend);
+      await launchStore.getState().initialize();
+      await vi.waitFor(() => expect(callsForA).toBe(1));
+
+      // Trigger tab switch and all three jump entry points while launch verify is still in flight.
+      launchStore.getState().activateDocument(docB);
+      launchStore.getState().activateDocument(docA);
+      launchStore.getState().jumpToAnnotation(annotationId);
+      launchStore.getState().jumpToNode(nodeId, annotationId);
+      launchStore.getState().jumpToBookmark(bookmark.id);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(callsForA).toBe(1);
+
+      // First-round failure records error state and clears in-flight slot so retry succeeds.
+      rejectFirstA(new Error('temporary read error'));
+      await vi.waitFor(() => {
+        expect(launchStore.getState().documentSourceVerifications[docA]).toEqual({
+          phase: 'error',
+          message: 'temporary read error',
+        });
+      });
+
+      const retried = await launchStore.getState().verifyDocumentSource(docA);
+      expect(retried?.state).toBe('ok');
+      expect(callsForA).toBe(2);
+      expect(launchStore.getState().documentSourceVerifications[docA]?.phase).toBe('verified');
+
+      // 2. While a windowed TXT `openTextWindowSession` is in flight, a jump/switch waits on
+      //    the indexing pass instead of firing a duplicate `verifyDocumentSource`.
+      const txtBackend = createMemoryBackend({
+        largeTextThresholdBytes: 24,
+        library: {
+          '/lib/huge-launch.txt': new TextEncoder().encode(
+            'Chapter 1\nThis text exceeds the 24-byte windowed threshold for coalescing.\n',
+          ),
+        },
+      });
+      const txtSetup = createStudySyncStore(txtBackend);
+      await txtSetup.getState().initialize();
+      await txtSetup.getState().openDocument();
+      const hugeId = txtSetup.getState().activeDocumentId!;
+      const hugeBookmark = (await txtSetup
+        .getState()
+        .addBookmark(
+          hugeId,
+          { format: 'txt', startByteOffset: 0, endByteOffset: 9, lineIndex: 0 },
+          'Start',
+        ))!;
+      await txtBackend.saveWorkspaceSession({
+        openDocumentIds: [hugeId],
+        activeDocumentId: hugeId,
+        immersive: false,
+      });
+
+      const origOpenWindow = txtBackend.openTextWindowSession!.bind(txtBackend);
+      let releaseWindowOpen!: () => void;
+      const windowGate = new Promise<void>((resolve) => {
+        releaseWindowOpen = resolve;
+      });
+      vi.spyOn(txtBackend, 'openTextWindowSession').mockImplementationOnce(
+        async (documentId, encoding, signal) => {
+          await windowGate;
+          return origOpenWindow(documentId, encoding, signal);
+        },
+      );
+      const txtVerifySpy = vi.spyOn(txtBackend, 'verifyDocumentSource');
+
+      const txtLaunch = createStudySyncStore(txtBackend);
+      const unregister = txtLaunch.getState().registerWorkspaceHost();
+      try {
+        await txtLaunch.getState().initialize();
+        const openPromise = txtLaunch.getState().content.openTextWindowSession!(hugeId, null);
+
+        // Jump while windowed TXT indexing is still in progress.
+        txtLaunch.getState().jumpToBookmark(hugeBookmark.id);
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(txtVerifySpy).not.toHaveBeenCalled();
+
+        releaseWindowOpen();
+        const info = await openPromise;
+        expect(info).not.toBeNull();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(txtLaunch.getState().documentSourceStatuses[hugeId]?.state).toBe('ok');
+        expect(txtLaunch.getState().documentSourceVerifications[hugeId]?.phase).toBe('verified');
+        expect(txtVerifySpy).not.toHaveBeenCalled();
+      } finally {
+        unregister();
+      }
+    });
   });
 });

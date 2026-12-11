@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::db::SourceVerificationCache;
-use crate::domain::AnchorLocation;
+use crate::domain::{AnchorLocation, DocumentSourceState, DocumentSourceStatus};
 use crate::fs_reader::{
     DEFAULT_CHUNK_BYTES, DecoderRegistry, FileFingerprint, SourceSpan, TextChunk,
     stream_text_from_offset,
@@ -402,6 +402,15 @@ impl TextWindowSessionRegistry {
             return Ok(None);
         }
 
+        // Register this windowed TXT indexing pass as the in-flight verification
+        // leader so concurrent tab switches or jumps wait on this single pass (#218).
+        let in_flight_guard = match (verification_cache, expected_file_hash) {
+            (Some((cache, document_id)), Some(expected)) => {
+                cache.begin_external_leader(document_id, path, expected)
+            }
+            _ => None,
+        };
+
         file.seek(SeekFrom::Start(0))?;
         let indexed = index_text_file(
             path,
@@ -423,10 +432,23 @@ impl TextWindowSessionRegistry {
                 cache.record(
                     document_id,
                     path,
-                    after_fingerprint,
+                    after_fingerprint.clone(),
                     &actual_hash,
                     hashed_at,
                 );
+                if let (Some(guard), Some(expected)) = (in_flight_guard, expected_file_hash) {
+                    let state = if actual_hash == expected {
+                        DocumentSourceState::Ok
+                    } else {
+                        DocumentSourceState::Changed
+                    };
+                    guard.complete(DocumentSourceStatus {
+                        document_id: document_id.to_owned(),
+                        state,
+                        current_file_hash: Some(actual_hash.clone()),
+                        file_size_bytes: Some(after_fingerprint.len),
+                    });
+                }
             }
         }
         if let Some(expected) = expected_file_hash
@@ -4150,15 +4172,11 @@ fn matches_after_number(tail: &str) -> bool {
             return true;
         }
     }
-    if had_ws
+    had_ws
         && (first.is_uppercase()
             || is_unicode_titlecase(first)
             || first.is_numeric()
             || matches!(first, '"' | '“' | '\'' | '‘' | '(' | '['))
-    {
-        return true;
-    }
-    false
 }
 
 fn take_ascii_letters(text: &str) -> &str {
@@ -6970,5 +6988,173 @@ mod tests {
             0,
             "follow-up verify after windowed SourceChanged should reuse the indexed hash"
         );
+    }
+
+    #[test]
+    fn open_session_verified_coalesces_concurrent_verify_and_releases_on_cancel_218() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use crate::db::{
+            Database, SourceVerificationCache, verify_document_file_cached_with_hasher,
+        };
+        use crate::domain::DocumentSourceState;
+        use crate::fs_reader::{
+            DecoderRegistry, StreamDecoder, TextDecoderService, UTF8_LABEL,
+            Utf8LossyDecoderService, Utf8OnlyDetector, hash_file,
+        };
+
+        struct BlockingDecoder {
+            entered: Mutex<Option<mpsc::Sender<()>>>,
+            release: Mutex<Option<mpsc::Receiver<()>>>,
+        }
+
+        impl TextDecoderService for BlockingDecoder {
+            fn label(&self) -> &'static str {
+                UTF8_LABEL
+            }
+
+            fn accepts(&self, label: &str) -> bool {
+                Utf8LossyDecoderService.accepts(label)
+            }
+
+            fn new_stream(&self) -> Box<dyn StreamDecoder> {
+                if let Some(tx) = self.entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+                Utf8LossyDecoderService.new_stream()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("windowed-concurrent.txt");
+        std::fs::write(&path, "Line 1 of large file\nLine 2 of large file\n").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let doc = db.register_document(&path).unwrap();
+        let timeout = Duration::from_secs(5);
+
+        // 1. Concurrent `verify_document_file_cached_with_hasher` waits for in-flight
+        //    `open_session_verified` and receives Ok with ZERO extra file reads.
+        let cache = SourceVerificationCache::new();
+        let registry = TextWindowSessionRegistry::new();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let decoders = DecoderRegistry::new(
+            vec![Box::new(BlockingDecoder {
+                entered: Mutex::new(Some(entered_tx)),
+                release: Mutex::new(Some(release_rx)),
+            })],
+            Box::new(Utf8OnlyDetector),
+        );
+
+        let reg1 = registry.clone();
+        let path1 = path.clone();
+        let doc1 = doc.clone();
+        let cache1 = cache.clone();
+        let index_thread = std::thread::spawn(move || {
+            let never = AtomicBool::new(false);
+            reg1.open_session_verified(
+                &path1,
+                None,
+                TextWindowOpenVerification {
+                    document_id: &doc1.id,
+                    expected_file_hash: &doc1.file_hash,
+                    cache: &cache1,
+                },
+                &decoders,
+                10,
+                &never,
+            )
+        });
+
+        entered_rx.recv_timeout(timeout).unwrap();
+
+        let verify_calls = Arc::new(AtomicUsize::new(0));
+        let doc2 = doc.clone();
+        let cache2 = cache.clone();
+        let verify_calls2 = Arc::clone(&verify_calls);
+        let verify_thread = std::thread::spawn(move || {
+            verify_document_file_cached_with_hasher(&doc2, &cache2, |p| {
+                verify_calls2.fetch_add(1, Ordering::SeqCst);
+                hash_file(p)
+            })
+        });
+
+        std::thread::sleep(Duration::from_millis(25));
+        release_tx.send(()).unwrap();
+
+        let session = index_thread.join().unwrap().unwrap().unwrap();
+        assert!(registry.close_session(&session.session_id));
+        let status = verify_thread.join().unwrap().unwrap();
+        assert_eq!(status.state, DocumentSourceState::Ok);
+        assert_eq!(
+            verify_calls.load(Ordering::SeqCst),
+            0,
+            "verify overlapping with in-flight windowed TXT indexing must not read the file again"
+        );
+
+        // 2. If the in-flight windowed TXT indexing is cancelled, waiting verify wakes up
+        //    and runs its own full hash cleanly.
+        let cancel_cache = SourceVerificationCache::new();
+        let cancel_registry = TextWindowSessionRegistry::new();
+        let (c_entered_tx, c_entered_rx) = mpsc::channel();
+        let (c_release_tx, c_release_rx) = mpsc::channel();
+        let cancel_decoders = DecoderRegistry::new(
+            vec![Box::new(BlockingDecoder {
+                entered: Mutex::new(Some(c_entered_tx)),
+                release: Mutex::new(Some(c_release_rx)),
+            })],
+            Box::new(Utf8OnlyDetector),
+        );
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled_worker = Arc::clone(&cancelled);
+        let reg_c = cancel_registry.clone();
+        let path_c = path.clone();
+        let doc_c = doc.clone();
+        let cache_c = cancel_cache.clone();
+        let cancelled_index = std::thread::spawn(move || {
+            reg_c.open_session_verified(
+                &path_c,
+                None,
+                TextWindowOpenVerification {
+                    document_id: &doc_c.id,
+                    expected_file_hash: &doc_c.file_hash,
+                    cache: &cache_c,
+                },
+                &cancel_decoders,
+                10,
+                &cancelled_worker,
+            )
+        });
+
+        c_entered_rx.recv_timeout(timeout).unwrap();
+
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+        let doc_f = doc.clone();
+        let cache_f = cancel_cache.clone();
+        let fallback_calls_w = Arc::clone(&fallback_calls);
+        let waiting_verify = std::thread::spawn(move || {
+            verify_document_file_cached_with_hasher(&doc_f, &cache_f, |p| {
+                fallback_calls_w.fetch_add(1, Ordering::SeqCst);
+                hash_file(p)
+            })
+        });
+
+        std::thread::sleep(Duration::from_millis(25));
+        cancelled.store(true, Ordering::Release);
+        c_release_tx.send(()).unwrap();
+
+        assert!(matches!(
+            cancelled_index.join().unwrap(),
+            Err(CoreError::StreamCancelled)
+        ));
+        let fallback_status = waiting_verify.join().unwrap().unwrap();
+        assert_eq!(fallback_status.state, DocumentSourceState::Ok);
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
     }
 }

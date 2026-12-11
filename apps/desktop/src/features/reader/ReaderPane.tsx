@@ -1596,6 +1596,9 @@ function DocumentTab({
   const sourceStatus = useStudySyncStore(
     (state) => state.documentSourceStatuses[document.id] ?? null,
   );
+  const sourceVerification = useStudySyncStore(
+    (state) => state.documentSourceVerifications[document.id],
+  );
   const relinkedNonce = useStudySyncStore(
     (state) => state.relinkedNonceByDocumentId[document.id] ?? 0,
   );
@@ -1786,6 +1789,46 @@ function DocumentTab({
         onCancelLayoutConflict={() => cancelRelinkLayoutConflict(document.id)}
         onCloseTab={onCloseTab}
       />
+    );
+  }
+
+  if (sourceVerification?.phase === 'error') {
+    return (
+      <div
+        data-testid="source-verification-error"
+        className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center text-sm"
+      >
+        <p className="font-medium text-foreground">
+          Could not verify {documentDisplayName(document)}
+        </p>
+        <p className="max-w-md text-xs text-muted-foreground">{sourceVerification.message}</p>
+        <div className="flex items-center gap-2">
+          <Button type="button" size="sm" onClick={() => void verifyDocumentSource(document.id)}>
+            Retry
+          </Button>
+          <Button type="button" size="sm" variant="outline" onClick={onCloseTab}>
+            Close tab
+          </Button>
+        </div>
+      </div>
+    );
+  }
+
+  // Gate reader content on restored tabs until source verification completes (#218).
+  // Windowed-capable TXT tabs mount `TxtViewer` early so large files start their
+  // hash-checked indexing pass immediately, while small TXT files still wait for
+  // verification before streaming text.
+  if (
+    sourceVerification?.phase === 'pending' &&
+    !(document.format === 'txt' && sourceVerification.allowWindowedTxtBootstrap)
+  ) {
+    return (
+      <div
+        data-testid="source-verification-pending"
+        className="flex h-full items-center justify-center p-6 text-sm text-muted-foreground"
+      >
+        Checking {documentDisplayName(document)}…
+      </div>
     );
   }
 

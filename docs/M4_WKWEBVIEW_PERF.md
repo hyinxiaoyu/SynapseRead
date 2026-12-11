@@ -107,18 +107,18 @@ Times below are **net after the `200 ms` debounce** (wall time from input is `+2
 
 Measured with `scripts/m4-wkwebview-perf-smoke.sh --case txt-restored --mode both` on the same machine (`Apple M4`, `24.0 GiB RAM`, `macOS 15.6.1 (24G90)`, WebKit `20621`, `release-packaged-app`, `aarch64-apple-darwin`, `features=perf-smoke`, `osPageCachePurged: false`, all runs `Window: visible`, `rafThrottledCount: 0`, `0` CSP violations, `0` runtime errors).
 
-- **Date (UTC):** `2026-12-11` (`before`: `20261211T074202Z` on `main @ b4ebb39587f4` with only the opt-in `txt-restored` harness case added; `after`: `20261211T074849Z` with `#218` non-blocking launch verification, session-scoped `SourceVerificationCache`, and windowed-TXT hash reuse)
+- **Date (UTC):** `2026-12-11` (`before`: `20261211T074202Z` on `main @ b4ebb39587f4` with only the opt-in `txt-restored` harness case added; `after`: `20261211T100026Z` with `#218` non-blocking gated launch verification, singleflight/session `SourceVerificationCache`, and windowed-TXT hash reuse)
 - **Fixture:** `m4-large-2gib.txt` (`2,255,468,586` bytes / `2,150.98 MiB`, `28,550,247` lines)
 
 | Variant | Run    | Workspace Ready (WebView / from launch) | First Paint (WebView / from launch) | App Peak RSS | Combined Peak RSS | App Peak Footprint |
 | ------- | ------ | --------------------------------------- | ----------------------------------- | ------------ | ----------------- | ------------------ |
 | Before  | `cold` | `1,550 ms` (`+1,997.9 ms`)              | `3,925 ms` (`+4,373.0 ms`)          | `90.72 MiB`  | `221.95 MiB`      | `31.17 MiB`        |
-| After   | `cold` | `196 ms` (`+688.3 ms`)                  | `2,611 ms` (`+3,104.2 ms`)          | `87.06 MiB`  | `219.33 MiB`      | `27.72 MiB`        |
+| After   | `cold` | `204 ms` (`+643.2 ms`)                  | `2,554 ms` (`+2,993.3 ms`)          | `88.31 MiB`  | `229.77 MiB`      | `28.11 MiB`        |
 | Before  | `warm` | `1,124 ms` (`+1,253.7 ms`)              | `3,415 ms` (`+3,545.4 ms`)          | `89.94 MiB`  | `229.39 MiB`      | `29.27 MiB`        |
-| After   | `warm` | `145 ms` (`+278.7 ms`)                  | `2,362 ms` (`+2,495.6 ms`)          | `90.22 MiB`  | `231.17 MiB`      | `30.42 MiB`        |
+| After   | `warm` | `155 ms` (`+303.0 ms`)                  | `2,430 ms` (`+2,578.2 ms`)          | `88.94 MiB`  | `229.62 MiB`      | `29.83 MiB`        |
 
 ### `#218` Launch Observations
 
-- **Workspace appears immediately instead of waiting on SHA-256:** Restored-tab workspace readiness dropped from **`1,550 ms` -> `196 ms`** (`-87%` / `7.9×` faster) on cold runs and **`1,124 ms` -> `145 ms`** (`-87%` / `7.8×` faster) on warm runs (`+1,253.7 ms` -> `+278.7 ms` from process start).
-- **Single pass over the 2.1 GiB TXT:** Reusing `open_text_window_session`'s indexing SHA-256 pass eliminated the separate launch `verify_document_source` full-file hash, reducing restored first paint by **`1,314 ms`** cold (`3,925 ms` -> `2,611 ms`) and **`1,053 ms`** warm (`3,415 ms` -> `2,362 ms`).
-- **Subsequent switches and jumps skip re-hashing:** `SourceVerificationCache` records the verified file's fingerprint (`len`, timestamps, and platform file identity) for the rest of the session so repeated tab switches and source jumps avoid re-reading unchanged files while still detecting edits (including same-length in-place edits), moves, and deletions.
+- **Workspace appears immediately instead of waiting on SHA-256:** Restored-tab workspace readiness dropped from **`1,550 ms` -> `204 ms`** (`-87%` / `7.6×` faster) on cold runs and **`1,124 ms` -> `155 ms`** (`-86%` / `7.3×` faster) on warm runs (`+1,253.7 ms` -> `+303.0 ms` from process start).
+- **Single pass over the 2.1 GiB TXT:** Reusing `open_text_window_session`'s indexing SHA-256 pass eliminated the separate launch `verify_document_source` full-file hash, reducing restored first paint by **`1,371 ms`** cold (`3,925 ms` -> `2,554 ms`) and **`985 ms`** warm (`3,415 ms` -> `2,430 ms`).
+- **Subsequent switches and jumps skip re-hashing:** `SourceVerificationCache` coalesces overlapping in-flight checks and records the verified file's fingerprint (`len`, timestamps, and platform file identity) on platforms with unforgeable change signals (`dev`/`ino`/`ctime` on Unix; falling back to full hashing where safe metadata lacks them) so repeated tab switches and source jumps avoid re-reading unchanged files while still detecting edits (including timestamp-preserving same-length in-place edits), moves, and deletions.
