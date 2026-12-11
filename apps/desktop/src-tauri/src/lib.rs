@@ -331,11 +331,6 @@ fn create_main_window(app: &tauri::App, smoke_active: bool) -> tauri::Result<()>
         None
     };
     let constraints = window_state::constraints_from_config(&config);
-    let launch_plan = if smoke_active {
-        None
-    } else {
-        window_state::plan_initial_placement(app, constraints)
-    };
     let builder = tauri::WebviewWindowBuilder::from_config(app.handle(), &config)?
         // A document link or `window.open` must not open a second webview: the
         // app's own tabs are the only way to another document.
@@ -350,67 +345,149 @@ fn create_main_window(app: &tauri::App, smoke_active: bool) -> tauri::Result<()>
     } else {
         builder
     };
-    #[cfg(not(feature = "perf-smoke"))]
-    let _ = smoke_active;
     #[cfg(target_os = "macos")]
     let builder = builder
         .title_bar_style(tauri::TitleBarStyle::Overlay)
         .hidden_title(true)
         .traffic_light_position(tauri::LogicalPosition::new(16.0, 22.0));
 
-    // Seed before `build()` so initial creation events observe the launch state
-    // and the async-maximize grace guard on maximized launches (#219).
-    if let Some(plan) = &launch_plan {
+    if smoke_active {
+        builder.build()?;
+        return Ok(());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        // macOS overlay title bars use `NSWindowStyleMask::FullSizeContentView`,
+        // where outer and inner frames coincide (`FrameChrome::ZERO`).
+        let launch_plan = window_state::plan_initial_placement(
+            app,
+            constraints,
+            synapse_core::window_state::FrameChrome::ZERO,
+            1.0,
+        );
+        let Some(plan) = launch_plan else {
+            app.state::<window_state::WindowStateTracker>().mark_ready();
+            builder.build()?;
+            return Ok(());
+        };
+        // Seed before `build()` so transitional creation/zoom events are filtered
+        // and the saved normal frame is already recorded (#219).
         app.state::<window_state::WindowStateTracker>().seed(
-            plan.seed_state.clone(),
+            plan.seed_state,
             plan.placement.maximized,
             Instant::now(),
         );
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        let builder = if let Some(plan) = launch_plan {
-            builder
-                .inner_size(
-                    f64::from(plan.placement.frame.width),
-                    f64::from(plan.placement.frame.height),
-                )
-                .position(
-                    f64::from(plan.placement.frame.x),
-                    f64::from(plan.placement.frame.y),
-                )
-                .maximized(plan.placement.maximized)
-        } else {
-            builder
-        };
-        builder.build()?;
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        // On Windows, physical virtual-screen coordinates avoid mixed-DPI
-        // ambiguity during placement. Keep the window hidden until positioned.
-        if let Some(plan) = launch_plan {
-            let window = builder.visible(false).build()?;
-            let _ = window.set_position(tauri::PhysicalPosition::new(
-                plan.placement.frame.x,
-                plan.placement.frame.y,
-            ));
-            let _ = window.set_size(tauri::PhysicalSize::new(
-                plan.placement.frame.width,
-                plan.placement.frame.height,
-            ));
-            if plan.placement.maximized {
-                let _ = window.maximize();
-            }
-            window.show()?;
-            let _ = window.set_focus();
+        let mut builder = builder
+            .inner_size(
+                f64::from(plan.placement.frame.width),
+                f64::from(plan.placement.frame.height),
+            )
+            .position(
+                f64::from(plan.placement.frame.x),
+                f64::from(plan.placement.frame.y),
+            );
+        if let Some((min_w, min_h)) = plan.placement.min_inner_size_override {
+            builder = builder.min_inner_size(f64::from(min_w), f64::from(min_h));
+        }
+        if plan.placement.maximized {
+            // Tao 0.37.2 calls `makeKeyAndOrderFront` before dispatching async
+            // `zoom:` on visible windows. Keep the window hidden while applying
+            // the normal frame + maximize, then reveal & focus once maximized.
+            builder.visible(false).maximized(true).build()?;
+            window_state::schedule_initial_maximize_reveal(app.handle().clone());
         } else {
             builder.build()?;
         }
     }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        // On Windows and Linux, native borders/title bars/menu bars add non-client
+        // chrome outside `inner_size`. Build hidden first (while the tracker is in
+        // `Initializing`), measure real chrome, place & refine on the target
+        // monitor, then reveal so the actual outer frame is visible from frame 1.
+        let window = builder.visible(false).build()?;
+        let (initial_chrome, initial_scale) = window_state::measure_window_chrome(&window);
+        let launch_plan =
+            window_state::plan_initial_placement(app, constraints, initial_chrome, initial_scale);
+        if let Some(mut plan) = launch_plan {
+            apply_hidden_window_geometry(&window, plan.placement, constraints);
+            // Moving onto a different-DPI monitor can change non-client chrome;
+            // re-measure and refine once while still hidden so the actual outer
+            // frame is guaranteed to fit inside the target work area.
+            let (measured_chrome, _) = window_state::measure_window_chrome(&window);
+            if let Some(refined) =
+                window_state::refine_plan_with_measured_chrome(&plan, measured_chrome, constraints)
+            {
+                plan = refined;
+                apply_hidden_window_geometry(&window, plan.placement, constraints);
+            }
+            if plan.placement.maximized {
+                let _ = window.maximize();
+            }
+            app.state::<window_state::WindowStateTracker>().seed(
+                plan.seed_state,
+                false,
+                Instant::now(),
+            );
+        } else {
+            app.state::<window_state::WindowStateTracker>().mark_ready();
+        }
+        window.show()?;
+        let _ = window.set_focus();
+    }
     Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn apply_hidden_window_geometry<R: Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    placement: synapse_core::window_state::ResolvedWindowPlacement,
+    constraints: synapse_core::window_state::WindowConstraints,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some((min_w, min_h)) = placement.min_inner_size_override {
+            let _ = window.set_min_size(Some(tauri::PhysicalSize::new(min_w, min_h)));
+        } else {
+            let _ = window.set_min_size(Some(tauri::LogicalSize::new(
+                f64::from(constraints.min_width),
+                f64::from(constraints.min_height),
+            )));
+        }
+        let _ = window.set_position(tauri::PhysicalPosition::new(
+            placement.frame.x,
+            placement.frame.y,
+        ));
+        let _ = window.set_size(tauri::PhysicalSize::new(
+            placement.frame.width,
+            placement.frame.height,
+        ));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some((min_w, min_h)) = placement.min_inner_size_override {
+            let _ = window.set_min_size(Some(tauri::LogicalSize::new(
+                f64::from(min_w),
+                f64::from(min_h),
+            )));
+        } else {
+            let _ = window.set_min_size(Some(tauri::LogicalSize::new(
+                f64::from(constraints.min_width),
+                f64::from(constraints.min_height),
+            )));
+        }
+        let _ = window.set_position(tauri::LogicalPosition::new(
+            f64::from(placement.frame.x),
+            f64::from(placement.frame.y),
+        ));
+        let _ = window.set_size(tauri::LogicalSize::new(
+            f64::from(placement.frame.width),
+            f64::from(placement.frame.height),
+        ));
+    }
 }
 
 /// Whether the main webview may follow `url`.
