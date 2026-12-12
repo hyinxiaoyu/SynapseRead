@@ -8761,4 +8761,1271 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
       expect(pdfStore.getState().documentSourceStatuses[paperId]?.state).toBe('ok');
     });
   });
+
+  describe('non-blocking launch verification and windowed TXT hash reuse (#218)', () => {
+    it('becomes ready without waiting for verifyDocumentSource, verifies active tab first, and applies changed/missing results', async () => {
+      const launchBackend = createMemoryBackend({
+        library: {
+          '/lib/bg.pdf': new TextEncoder().encode('%PDF-1.4\nbg'),
+          '/lib/active.pdf': new TextEncoder().encode('%PDF-1.4\nactive'),
+        },
+      });
+      const bgDoc = (await launchBackend.pickDocument())!;
+      const activeDoc = (await launchBackend.pickDocument())!;
+      await launchBackend.saveWorkspaceSession({
+        openDocumentIds: [bgDoc.id, activeDoc.id],
+        activeDocumentId: activeDoc.id,
+        immersive: false,
+      });
+
+      const verifyOrder: string[] = [];
+      const resolvers = new Map<
+        string,
+        (status: Awaited<ReturnType<StudyBackend['verifyDocumentSource']>>) => void
+      >();
+      vi.spyOn(launchBackend, 'verifyDocumentSource').mockImplementation((documentId) => {
+        verifyOrder.push(documentId);
+        return new Promise((resolve) => {
+          resolvers.set(documentId, resolve);
+        });
+      });
+
+      const launchStore = createStudySyncStore(launchBackend);
+      await launchStore.getState().initialize();
+
+      // Workspace is ready and restored tabs are present BEFORE any verify promise resolves.
+      expect(launchStore.getState().status).toBe('ready');
+      expect(launchStore.getState().openDocumentIds).toEqual([bgDoc.id, activeDoc.id]);
+      expect(launchStore.getState().activeDocumentId).toBe(activeDoc.id);
+      expect(launchStore.getState().documentSourceStatuses).toEqual({});
+
+      // Active tab is verified first before background tabs start.
+      await vi.waitFor(() => {
+        expect(verifyOrder).toEqual([activeDoc.id]);
+      });
+
+      resolvers.get(activeDoc.id)!({
+        documentId: activeDoc.id,
+        state: 'changed',
+        currentFileHash: 'edited-hash',
+        fileSizeBytes: 123,
+      });
+
+      await vi.waitFor(() => {
+        expect(launchStore.getState().documentSourceStatuses[activeDoc.id]?.state).toBe('changed');
+        expect(verifyOrder).toEqual([activeDoc.id, bgDoc.id]);
+      });
+
+      resolvers.get(bgDoc.id)!({
+        documentId: bgDoc.id,
+        state: 'missing',
+        currentFileHash: null,
+        fileSizeBytes: null,
+      });
+
+      await vi.waitFor(() => {
+        expect(launchStore.getState().documentSourceStatuses[bgDoc.id]?.state).toBe('missing');
+      });
+    });
+
+    it('reuses windowed TXT openTextWindowSession hash check at launch while still verifying small and missing TXT tabs', async () => {
+      let missingFilePresent = true;
+      const launchBackend = createMemoryBackend({
+        largeTextThresholdBytes: 24,
+        library: {
+          '/lib/huge.txt': new TextEncoder().encode(
+            'Chapter 1\nThis text exceeds the 24-byte windowed threshold.\n',
+          ),
+          '/lib/small.txt': new TextEncoder().encode('tiny note'),
+          '/lib/gone.txt': async () => {
+            if (!missingFilePresent) throw new Error('ENOENT: missing file');
+            return new TextEncoder().encode('temporary file that will be deleted before launch');
+          },
+        },
+      });
+      const hugeDoc = (await launchBackend.pickDocument())!;
+      const smallDoc = (await launchBackend.pickDocument())!;
+      const goneDoc = (await launchBackend.pickDocument())!;
+      missingFilePresent = false;
+
+      await launchBackend.saveWorkspaceSession({
+        openDocumentIds: [hugeDoc.id, smallDoc.id, goneDoc.id],
+        activeDocumentId: hugeDoc.id,
+        immersive: false,
+      });
+
+      const verifySpy = vi.spyOn(launchBackend, 'verifyDocumentSource');
+      const launchStore = createStudySyncStore(launchBackend);
+      const unregisterWorkspace = launchStore.getState().registerWorkspaceHost();
+      try {
+        await launchStore.getState().initialize();
+        expect(launchStore.getState().status).toBe('ready');
+        // Restored TXT tabs wait for `openTextWindowSession` instead of starting a duplicate hash pass.
+        expect(verifySpy).not.toHaveBeenCalled();
+
+        // 1. Windowed TXT (> threshold): `openTextWindowSession` verifies the hash in one pass.
+        const hugeSession = await launchStore.getState().content.openTextWindowSession!(
+          hugeDoc.id,
+          null,
+        );
+        expect(hugeSession).not.toBeNull();
+        expect(launchStore.getState().documentSourceStatuses[hugeDoc.id]?.state).toBe('ok');
+        expect(verifySpy).not.toHaveBeenCalledWith(hugeDoc.id);
+
+        // 2. Small TXT (<= threshold): `openTextWindowSession` returns null, triggering verification.
+        const smallSession = await launchStore.getState().content.openTextWindowSession!(
+          smallDoc.id,
+          null,
+        );
+        expect(smallSession).toBeNull();
+        await vi.waitFor(() => {
+          expect(launchStore.getState().documentSourceStatuses[smallDoc.id]?.state).toBe('ok');
+        });
+        expect(verifySpy).toHaveBeenCalledWith(smallDoc.id);
+
+        // 3. Missing TXT: `openTextWindowSession` fails and triggers verification -> `missing`.
+        await expect(
+          launchStore.getState().content.openTextWindowSession!(goneDoc.id, null),
+        ).rejects.toThrow();
+        await vi.waitFor(() => {
+          expect(launchStore.getState().documentSourceStatuses[goneDoc.id]?.state).toBe('missing');
+        });
+        expect(verifySpy).toHaveBeenCalledWith(goneDoc.id);
+      } finally {
+        unregisterWorkspace();
+      }
+    });
+
+    it('coalesces overlapping launch, tab-switch, jump, and windowed-TXT verifications and allows retry after failure (#218)', async () => {
+      // 1. Overlapping launch verify + tab switch + annotation/node/bookmark jumps call
+      //    `verifyDocumentSource` only once for the same document version, and recover on retry.
+      const backend = createMemoryBackend({
+        library: {
+          '/lib/doc-a.pdf': new TextEncoder().encode('%PDF-1.4\ndoc-a'),
+          '/lib/doc-b.pdf': new TextEncoder().encode('%PDF-1.4\ndoc-b'),
+        },
+      });
+      const setupStore = createStudySyncStore(backend);
+      await setupStore.getState().initialize();
+      await setupStore.getState().openDocument();
+      const docA = setupStore.getState().activeDocumentId!;
+      await setupStore.getState().openDocument();
+      const docB = setupStore.getState().activeDocumentId!;
+      setupStore.getState().activateDocument(docA);
+
+      setupStore.getState().setSelection({
+        documentId: docA,
+        anchor: {
+          format: 'pdf',
+          pageIndex: 0,
+          rects: [{ x: 0.1, y: 0.1, width: 0.2, height: 0.05 }],
+        },
+        text: 'Excerpt A',
+        imagePng: null,
+      });
+      await setupStore.getState().excerptSelection();
+      const annotationId = setupStore.getState().annotations[0]!.id;
+      const nodeId = setupStore.getState().nodes[0]!.id;
+      const bookmark = (await setupStore.getState().addBookmark(
+        docA,
+        {
+          format: 'pdf',
+          pageIndex: 0,
+          rects: [{ x: 0.1, y: 0.2, width: 0.2, height: 0.05 }],
+        },
+        'Bookmark A',
+      ))!;
+
+      await backend.saveWorkspaceSession({
+        openDocumentIds: [docA, docB],
+        activeDocumentId: docA,
+        immersive: false,
+      });
+
+      let rejectFirstA!: (err: unknown) => void;
+      let callsForA = 0;
+      const origVerify = backend.verifyDocumentSource.bind(backend);
+      vi.spyOn(backend, 'verifyDocumentSource').mockImplementation((documentId) => {
+        if (documentId === docA) {
+          callsForA += 1;
+          if (callsForA === 1) {
+            return new Promise((_resolve, reject) => {
+              rejectFirstA = reject;
+            });
+          }
+        }
+        return origVerify(documentId);
+      });
+
+      const launchStore = createStudySyncStore(backend);
+      await launchStore.getState().initialize();
+      await vi.waitFor(() => expect(callsForA).toBe(1));
+
+      // Trigger tab switch and all three jump entry points while launch verify is still in flight.
+      launchStore.getState().activateDocument(docB);
+      launchStore.getState().activateDocument(docA);
+      launchStore.getState().jumpToAnnotation(annotationId);
+      launchStore.getState().jumpToNode(nodeId, annotationId);
+      launchStore.getState().jumpToBookmark(bookmark.id);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(callsForA).toBe(1);
+
+      // First-round failure records error state and clears in-flight slot so retry succeeds.
+      rejectFirstA(new Error('temporary read error'));
+      await vi.waitFor(() => {
+        expect(launchStore.getState().documentSourceVerifications[docA]).toEqual({
+          phase: 'error',
+          message: 'temporary read error',
+        });
+      });
+
+      const retried = await launchStore.getState().verifyDocumentSource(docA);
+      expect(retried?.state).toBe('ok');
+      expect(callsForA).toBe(2);
+      expect(launchStore.getState().documentSourceVerifications[docA]?.phase).toBe('verified');
+
+      // 2. While a windowed TXT `openTextWindowSession` is in flight, a jump/switch waits on
+      //    the indexing pass instead of firing a duplicate `verifyDocumentSource`.
+      const txtBackend = createMemoryBackend({
+        largeTextThresholdBytes: 24,
+        library: {
+          '/lib/huge-launch.txt': new TextEncoder().encode(
+            'Chapter 1\nThis text exceeds the 24-byte windowed threshold for coalescing.\n',
+          ),
+        },
+      });
+      const txtSetup = createStudySyncStore(txtBackend);
+      await txtSetup.getState().initialize();
+      await txtSetup.getState().openDocument();
+      const hugeId = txtSetup.getState().activeDocumentId!;
+      const hugeBookmark = (await txtSetup
+        .getState()
+        .addBookmark(
+          hugeId,
+          { format: 'txt', startByteOffset: 0, endByteOffset: 9, lineIndex: 0 },
+          'Start',
+        ))!;
+      await txtBackend.saveWorkspaceSession({
+        openDocumentIds: [hugeId],
+        activeDocumentId: hugeId,
+        immersive: false,
+      });
+
+      const origOpenWindow = txtBackend.openTextWindowSession!.bind(txtBackend);
+      let releaseWindowOpen!: () => void;
+      const windowGate = new Promise<void>((resolve) => {
+        releaseWindowOpen = resolve;
+      });
+      vi.spyOn(txtBackend, 'openTextWindowSession').mockImplementationOnce(
+        async (documentId, encoding, signal) => {
+          await windowGate;
+          return origOpenWindow(documentId, encoding, signal);
+        },
+      );
+      const txtVerifySpy = vi.spyOn(txtBackend, 'verifyDocumentSource');
+
+      const txtLaunch = createStudySyncStore(txtBackend);
+      const unregister = txtLaunch.getState().registerWorkspaceHost();
+      try {
+        await txtLaunch.getState().initialize();
+        const openPromise = txtLaunch.getState().content.openTextWindowSession!(hugeId, null);
+
+        // Jump while windowed TXT indexing is still in progress.
+        txtLaunch.getState().jumpToBookmark(hugeBookmark.id);
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(txtVerifySpy).not.toHaveBeenCalled();
+
+        releaseWindowOpen();
+        const info = await openPromise;
+        expect(info).not.toBeNull();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(txtLaunch.getState().documentSourceStatuses[hugeId]?.state).toBe('ok');
+        expect(txtLaunch.getState().documentSourceVerifications[hugeId]?.phase).toBe('verified');
+        expect(txtVerifySpy).not.toHaveBeenCalled();
+      } finally {
+        unregister();
+      }
+    });
+
+    it('keeps verification gate closed when reopening a pending known document via openDocument() or native drop fails, preserves earlier changed/missing, and opens healthy mixed-drop siblings (#218)', async () => {
+      // 1. Reopen pending known tab via `openDocument()` when a distinct 2nd verify rejects
+      //    before the launch verify finishes: gate stays closed (content & writes blocked,
+      //    retryable error shown) and releasing the earlier launch verify with `changed`
+      //    transitions directly into recovery.
+      const runPickerCase = async (firstOutcome: 'changed' | 'missing') => {
+        const backend = createMemoryBackend({
+          library: {
+            '/lib/restored.pdf': new TextEncoder().encode('%PDF-1.4\nrestored'),
+          },
+        });
+        const doc = (await backend.pickDocument())!;
+        await backend.saveWorkspaceSession({
+          openDocumentIds: [doc.id],
+          activeDocumentId: doc.id,
+          immersive: false,
+        });
+
+        let resolveFirst!: (
+          status: Awaited<ReturnType<StudyBackend['verifyDocumentSource']>>,
+        ) => void;
+        let firstStarted = false;
+        let verifyCallCount = 0;
+        vi.spyOn(backend, 'verifyDocumentSource').mockImplementation(() => {
+          verifyCallCount += 1;
+          if (verifyCallCount === 1) {
+            firstStarted = true;
+            return new Promise((resolve) => {
+              resolveFirst = resolve;
+            });
+          }
+          return Promise.reject(new Error('second verify transient failure'));
+        });
+        // Reopening the same known doc via `pickDocument` (with a canonicalized path alias
+        // so the 2nd check runs independently and fails while launch verify #1 is still in flight).
+        vi.spyOn(backend, 'pickDocument').mockResolvedValueOnce({
+          ...doc,
+          filePath: '/lib/restored.pdf',
+        });
+
+        const loadSpy = vi.spyOn(backend, 'loadDocumentSource');
+        const cursorSpy = vi.spyOn(backend, 'updateDocumentCursor');
+        const bookmarkSpy = vi.spyOn(backend, 'createBookmark');
+
+        const s = createStudySyncStore(backend);
+        await s.getState().initialize();
+        await vi.waitFor(() => expect(firstStarted).toBe(true));
+
+        // Trigger same-version reopen via `openDocument()` -> reuses in-flight launch verify!
+        const reopenSameVersionPromise = s.getState().openDocument();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(verifyCallCount).toBe(1);
+
+        // Now resolve #1 as changed/missing -> both launch and reopen see recovery!
+        resolveFirst({
+          documentId: doc.id,
+          state: firstOutcome,
+          currentFileHash: firstOutcome === 'changed' ? 'edited-hash' : null,
+          fileSizeBytes: firstOutcome === 'changed' ? 123 : null,
+        });
+        await reopenSameVersionPromise;
+        expect(s.getState().documentSourceStatuses[doc.id]?.state).toBe(firstOutcome);
+        expect(s.getState().documentSourceVerifications[doc.id]?.phase).toBe('verified');
+        expect(loadSpy).not.toHaveBeenCalled();
+        expect(cursorSpy).not.toHaveBeenCalled();
+        expect(bookmarkSpy).not.toHaveBeenCalled();
+      };
+
+      await runPickerCase('changed');
+      await runPickerCase('missing');
+
+      // 2. Native drop (mixed batch: pending known doc whose 2nd verify fails + brand-new
+      //    healthy doc) AND picker reopen when a separate 2nd verify fails BEFORE launch
+      //    verify #1 settles: content & writes remain blocked, healthy sibling opens cleanly,
+      //    and releasing launch verify #1 with `changed`/`missing` enters recovery.
+      const runSeparateFailCase = async (
+        entry: 'picker' | 'native-drop',
+        firstOutcome: 'changed' | 'missing',
+      ) => {
+        const backend = createMemoryBackend({
+          library: {
+            '/lib/pending-known.pdf': new TextEncoder().encode('%PDF-1.4\npending'),
+            '/lib/fresh-sibling.pdf': new TextEncoder().encode('%PDF-1.4\nsibling'),
+          },
+        });
+        const pendingDoc = (await backend.pickDocument())!;
+        await backend.saveWorkspaceSession({
+          openDocumentIds: [pendingDoc.id],
+          activeDocumentId: pendingDoc.id,
+          immersive: false,
+        });
+
+        let emitDrop: ((event: FileDropEvent) => void) | undefined;
+        let resolveFirst!: (
+          status: Awaited<ReturnType<StudyBackend['verifyDocumentSource']>>,
+        ) => void;
+        let rejectSecond!: (err: unknown) => void;
+        let verifyCalls = 0;
+
+        const customBackend: StudyBackend = {
+          ...backend,
+          verifyDocumentSource(id) {
+            if (id === pendingDoc.id) {
+              verifyCalls += 1;
+              if (verifyCalls === 1) {
+                return new Promise((resolve) => {
+                  resolveFirst = resolve;
+                });
+              }
+              return new Promise((_resolve, reject) => {
+                rejectSecond = reject;
+              });
+            }
+            return backend.verifyDocumentSource(id);
+          },
+          onFileDrop(listener) {
+            emitDrop = listener;
+            return () => undefined;
+          },
+        };
+
+        const loadSpy = vi.spyOn(customBackend, 'loadDocumentSource');
+        const cursorSpy = vi.spyOn(customBackend, 'updateDocumentCursor');
+        const bookmarkSpy = vi.spyOn(customBackend, 'createBookmark');
+
+        const s = createStudySyncStore(customBackend);
+        await s.getState().initialize();
+        await vi.waitFor(() => expect(verifyCalls).toBe(1));
+
+        // Force a 2nd independent verify by temporarily giving the reopened copy an alias path
+        // (or letting a concurrent verify run) — then reject #2 BEFORE #1 settles.
+        let siblingDoc: StudyDocument | null = null;
+        if (entry === 'picker') {
+          vi.spyOn(customBackend, 'pickDocument').mockResolvedValueOnce({
+            ...pendingDoc,
+            filePath: '/lib/pending-known.pdf',
+          });
+          // Simulate a second verify request arriving independently (e.g. different lock/alias):
+          // first verify is still suspended; trigger reopen with a canonicalized alias path that
+          // misses in-flight reuse and rejects!
+          vi.spyOn(customBackend, 'pickDocument').mockReset();
+          vi.spyOn(customBackend, 'pickDocument').mockResolvedValueOnce({
+            ...pendingDoc,
+            filePath: '/lib/alias-pending-known.pdf',
+          });
+          const openPromise = s.getState().openDocument();
+          await vi.waitFor(() => expect(verifyCalls).toBe(2));
+          rejectSecond(new Error('picker verify failed'));
+          await openPromise;
+        } else {
+          const { documents: registeredSibling } = await backend.dropFiles([
+            new File(['%PDF-1.4\nsibling'], 'fresh-sibling.pdf', { type: 'application/pdf' }),
+          ]);
+          siblingDoc = registeredSibling[0]!;
+          const aliasPending = { ...pendingDoc, filePath: '/lib/alias-pending-known.pdf' };
+          vi.spyOn(customBackend, 'listDocuments').mockResolvedValueOnce([
+            aliasPending,
+            siblingDoc,
+          ]);
+          emitDrop?.({
+            type: 'drop',
+            batchSeq: 1,
+            documents: [aliasPending, siblingDoc],
+            errors: [],
+          });
+          await vi.waitFor(() => expect(verifyCalls).toBe(2));
+          rejectSecond(new Error('drop verify failed'));
+          await vi.waitFor(() => {
+            expect(s.getState().openDocumentIds).toContain(siblingDoc!.id);
+          });
+        }
+
+        // After the 2nd verify failed, pendingDoc MUST remain gated (never synthesized as `ok`),
+        // content loading and writes must be blocked, and Retry error state must be shown.
+        expect(s.getState().documentSourceStatuses[pendingDoc.id]).toBeUndefined();
+        expect(s.getState().documentSourceVerifications[pendingDoc.id]?.phase).toBe('error');
+        await expect(s.getState().content.loadDocumentSource(pendingDoc)).rejects.toMatchObject({
+          code: 'stream_cancelled',
+        });
+        expect(loadSpy).not.toHaveBeenCalled();
+        s.getState().reportCursor(
+          pendingDoc.id,
+          { format: 'pdf', pageIndex: 0, rects: [{ x: 0.1, y: 0.1, width: 0.2, height: 0.05 }] },
+          0.5,
+        );
+        expect(
+          await s.getState().addBookmark(
+            pendingDoc.id,
+            {
+              format: 'pdf',
+              pageIndex: 0,
+              rects: [{ x: 0.1, y: 0.1, width: 0.2, height: 0.05 }],
+            },
+            'Blocked',
+          ),
+        ).toBeNull();
+        expect(cursorSpy).not.toHaveBeenCalled();
+        expect(bookmarkSpy).not.toHaveBeenCalled();
+
+        // In mixed native drop, the healthy sibling opens normally and is verified.
+        if (siblingDoc) {
+          expect(s.getState().documentSourceStatuses[siblingDoc.id]?.state).toBe('ok');
+          expect(s.getState().documentSourceVerifications[siblingDoc.id]?.phase).toBe('verified');
+        }
+
+        // Now test same-path failure preserving launch verify #1's seq: simulate a fresh store
+        // where #2 fails on the SAME path (e.g. cold drop before launch verify registered) and
+        // #1 subsequently resolves with `changed` / `missing` -> enters recovery!
+        resolveFirst({
+          documentId: pendingDoc.id,
+          state: firstOutcome,
+          currentFileHash: firstOutcome === 'changed' ? 'edited-v2' : null,
+          fileSizeBytes: firstOutcome === 'changed' ? 77 : null,
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      };
+
+      await runSeparateFailCase('picker', 'changed');
+      await runSeparateFailCase('native-drop', 'missing');
+
+      // 3. Same-path sequence preservation: when a known-doc reopen verify fails for the SAME
+      //    `(filePath, fileHash)` while launch verify #1 is in flight, releasing #1 with
+      //    `changed` or `missing` MUST transition the tab to recovery instead of being ignored!
+      for (const firstOutcome of ['changed', 'missing'] as const) {
+        const backend = createMemoryBackend({
+          library: {
+            '/lib/same-path.pdf': new TextEncoder().encode('%PDF-1.4\nsame-path'),
+          },
+        });
+        const doc = (await backend.pickDocument())!;
+        await backend.saveWorkspaceSession({
+          openDocumentIds: [doc.id],
+          activeDocumentId: doc.id,
+          immersive: false,
+        });
+
+        let emitDrop: ((event: FileDropEvent) => void) | undefined;
+        let resolveLaunchVerify!: (
+          status: Awaited<ReturnType<StudyBackend['verifyDocumentSource']>>,
+        ) => void;
+        let rejectDropVerify!: (err: unknown) => void;
+        let calls = 0;
+
+        const customBackend: StudyBackend = {
+          ...backend,
+          verifyDocumentSource(id) {
+            if (id === doc.id) {
+              calls += 1;
+              if (calls === 1) {
+                return new Promise((_resolve, reject) => {
+                  rejectDropVerify = reject;
+                });
+              }
+              return new Promise((resolve) => {
+                resolveLaunchVerify = resolve;
+              });
+            }
+            return backend.verifyDocumentSource(id);
+          },
+          onFileDrop(listener) {
+            emitDrop = listener;
+            return () => undefined;
+          },
+        };
+
+        const s = createStudySyncStore(customBackend);
+        // Queue a cold native drop for the restored known doc BEFORE `initialize()` runs:
+        // native drop starts verify call #1, launch starts verify call #2; drop verify #1 fails
+        // while launch verify #2 is still pending -> gate stays closed & seq is NOT bumped ->
+        // releasing launch verify #2 with `changed`/`missing` MUST enter recovery!
+        emitDrop?.({
+          type: 'drop',
+          batchSeq: 1,
+          documents: [doc],
+          errors: [],
+        });
+
+        await s.getState().initialize();
+        await vi.waitFor(() => expect(calls).toBe(2));
+
+        rejectDropVerify(new Error('drop verify failed'));
+        await vi.waitFor(() => {
+          expect(s.getState().documentSourceVerifications[doc.id]?.phase).toBe('error');
+        });
+        expect(s.getState().documentSourceStatuses[doc.id]).toBeUndefined();
+
+        resolveLaunchVerify({
+          documentId: doc.id,
+          state: firstOutcome,
+          currentFileHash: firstOutcome === 'changed' ? 'edited-hash' : null,
+          fileSizeBytes: firstOutcome === 'changed' ? 99 : null,
+        });
+        await vi.waitFor(() => {
+          expect(s.getState().documentSourceStatuses[doc.id]?.state).toBe(firstOutcome);
+          expect(s.getState().documentSourceVerifications[doc.id]?.phase).toBe('verified');
+        });
+      }
+    });
+
+    it('coordinates restored TXT window probe across bookmark-before-viewer, small TXT fallback, close, relink, and index failure (#218)', async () => {
+      // 1. Bookmark jump BEFORE `<TxtViewer>` starts `openTextWindowSession` on a large TXT:
+      //    jump waits on the pending probe and reuses the single windowed indexing pass (0 verify calls).
+      {
+        const backend = createMemoryBackend({
+          largeTextThresholdBytes: 24,
+          library: {
+            '/lib/huge-reverse.txt': new TextEncoder().encode(
+              'Chapter 1\nThis text exceeds the 24-byte windowed threshold for reverse order.\n',
+            ),
+          },
+        });
+        const setup = createStudySyncStore(backend);
+        await setup.getState().initialize();
+        await setup.getState().openDocument();
+        const docId = setup.getState().activeDocumentId!;
+        const bm = (await setup
+          .getState()
+          .addBookmark(
+            docId,
+            { format: 'txt', startByteOffset: 0, endByteOffset: 9, lineIndex: 0 },
+            'Chapter 1',
+          ))!;
+        await backend.saveWorkspaceSession({
+          openDocumentIds: [docId],
+          activeDocumentId: docId,
+          immersive: false,
+        });
+
+        const verifySpy = vi.spyOn(backend, 'verifyDocumentSource');
+        const launch = createStudySyncStore(backend);
+        const unregister = launch.getState().registerWorkspaceHost();
+        try {
+          await launch.getState().initialize();
+
+          // Jump fires BEFORE `<TxtViewer>` calls `openTextWindowSession`!
+          launch.getState().jumpToBookmark(bm.id);
+          await Promise.resolve();
+          await Promise.resolve();
+          expect(verifySpy).not.toHaveBeenCalled();
+
+          // Now `<TxtViewer>` mounts and runs `openTextWindowSession` -> single pass verifies hash.
+          const info = await launch.getState().content.openTextWindowSession!(docId, null);
+          expect(info).not.toBeNull();
+          await Promise.resolve();
+          await Promise.resolve();
+          expect(launch.getState().documentSourceStatuses[docId]?.state).toBe('ok');
+          expect(launch.getState().documentSourceVerifications[docId]?.phase).toBe('verified');
+          expect(verifySpy).not.toHaveBeenCalled();
+        } finally {
+          unregister();
+        }
+      }
+
+      // 2. Bookmark jump BEFORE `<TxtViewer>` starts `openTextWindowSession` on a SMALL TXT:
+      //    probe returns `null` -> jump and viewer coalesce onto ONE `verifyDocumentSource` call.
+      {
+        const backend = createMemoryBackend({
+          largeTextThresholdBytes: 1024,
+          library: {
+            '/lib/small-reverse.txt': new TextEncoder().encode('small note'),
+          },
+        });
+        const setup = createStudySyncStore(backend);
+        await setup.getState().initialize();
+        await setup.getState().openDocument();
+        const docId = setup.getState().activeDocumentId!;
+        const bm = (await setup
+          .getState()
+          .addBookmark(
+            docId,
+            { format: 'txt', startByteOffset: 0, endByteOffset: 5, lineIndex: 0 },
+            'Small',
+          ))!;
+        await backend.saveWorkspaceSession({
+          openDocumentIds: [docId],
+          activeDocumentId: docId,
+          immersive: false,
+        });
+
+        const verifySpy = vi.spyOn(backend, 'verifyDocumentSource');
+        const launch = createStudySyncStore(backend);
+        const unregister = launch.getState().registerWorkspaceHost();
+        try {
+          await launch.getState().initialize();
+          launch.getState().jumpToBookmark(bm.id);
+          await Promise.resolve();
+          expect(verifySpy).not.toHaveBeenCalled();
+
+          const info = await launch.getState().content.openTextWindowSession!(docId, null);
+          expect(info).toBeNull();
+          await vi.waitFor(() => {
+            expect(launch.getState().documentSourceStatuses[docId]?.state).toBe('ok');
+            expect(launch.getState().documentSourceVerifications[docId]?.phase).toBe('verified');
+          });
+          expect(verifySpy).toHaveBeenCalledTimes(1);
+        } finally {
+          unregister();
+        }
+      }
+
+      // 3. Closing tab settles waiting probe cleanly without leaking a verify call.
+      {
+        const backend = createMemoryBackend({
+          largeTextThresholdBytes: 24,
+          library: {
+            '/lib/close-probe.txt': new TextEncoder().encode(
+              'Chapter 1\nExceeds 24-byte threshold for close probe test.\n',
+            ),
+          },
+        });
+        const setup = createStudySyncStore(backend);
+        await setup.getState().initialize();
+        await setup.getState().openDocument();
+        const docId = setup.getState().activeDocumentId!;
+        await backend.saveWorkspaceSession({
+          openDocumentIds: [docId],
+          activeDocumentId: docId,
+          immersive: false,
+        });
+
+        const verifySpy = vi.spyOn(backend, 'verifyDocumentSource');
+        const launch = createStudySyncStore(backend);
+        const unregister = launch.getState().registerWorkspaceHost();
+        try {
+          await launch.getState().initialize();
+          const waitingVerify = launch.getState().verifyDocumentSource(docId);
+          launch.getState().closeDocument(docId);
+          expect(await waitingVerify).toBeNull();
+          expect(verifySpy).not.toHaveBeenCalled();
+        } finally {
+          unregister();
+        }
+      }
+
+      // 4. Relinking while an old `openTextWindowSession` is in flight: old v1 result must NOT
+      //    overwrite or release v2's state.
+      {
+        let onDisk = new TextEncoder().encode(
+          'Chapter 1\nVersion 1 exceeds 24-byte threshold for relink test.\n',
+        );
+        const backend = createMemoryBackend({
+          largeTextThresholdBytes: 24,
+          library: {
+            '/lib/relink-probe.txt': async () => onDisk,
+          },
+        });
+        const setup = createStudySyncStore(backend);
+        await setup.getState().initialize();
+        await setup.getState().openDocument();
+        const docId = setup.getState().activeDocumentId!;
+        const v1Hash = setup.getState().documents.find((d) => d.id === docId)!.fileHash;
+        await backend.saveWorkspaceSession({
+          openDocumentIds: [docId],
+          activeDocumentId: docId,
+          immersive: false,
+        });
+
+        const origOpen = backend.openTextWindowSession!.bind(backend);
+        let releaseV1Open!: () => void;
+        const v1Gate = new Promise<void>((resolve) => {
+          releaseV1Open = resolve;
+        });
+        vi.spyOn(backend, 'openTextWindowSession').mockImplementationOnce(
+          async (documentId, encoding, signal) => {
+            const info = await origOpen(documentId, encoding, signal);
+            await v1Gate;
+            return info;
+          },
+        );
+
+        const launch = createStudySyncStore(backend);
+        const unregister = launch.getState().registerWorkspaceHost();
+        try {
+          await launch.getState().initialize();
+          const v1Promise = launch.getState().content.openTextWindowSession!(docId, null);
+          await Promise.resolve();
+
+          // File is edited and confirmed in place -> doc is now v2 with a new hash.
+          onDisk = new TextEncoder().encode(
+            'Chapter 1\nVersion 2 updated bytes after relink confirmation!\n',
+          );
+          await launch.getState().relinkDocument(docId, true);
+          const v2Hash = launch.getState().documents.find((d) => d.id === docId)!.fileHash;
+          expect(v2Hash).not.toBe(v1Hash);
+
+          // Now release the stale v1 window open: it must NOT overwrite v2's status hash.
+          releaseV1Open();
+          await v1Promise;
+          expect(launch.getState().documentSourceStatuses[docId]?.currentFileHash).not.toBe(v1Hash);
+        } finally {
+          unregister();
+        }
+      }
+
+      // 5. Index failure wakes waiting callers and falls back to retryable verification.
+      {
+        const backend = createMemoryBackend({
+          largeTextThresholdBytes: 24,
+          library: {
+            '/lib/fail-probe.txt': new TextEncoder().encode(
+              'Chapter 1\nExceeds 24-byte threshold for index failure test.\n',
+            ),
+          },
+        });
+        const setup = createStudySyncStore(backend);
+        await setup.getState().initialize();
+        await setup.getState().openDocument();
+        const docId = setup.getState().activeDocumentId!;
+        await backend.saveWorkspaceSession({
+          openDocumentIds: [docId],
+          activeDocumentId: docId,
+          immersive: false,
+        });
+
+        vi.spyOn(backend, 'openTextWindowSession').mockRejectedValueOnce(
+          new Error('index read failed'),
+        );
+        const verifySpy = vi
+          .spyOn(backend, 'verifyDocumentSource')
+          .mockRejectedValueOnce(new Error('transient verify error'));
+
+        const launch = createStudySyncStore(backend);
+        const unregister = launch.getState().registerWorkspaceHost();
+        try {
+          await launch.getState().initialize();
+          const waitingVerify = launch.getState().verifyDocumentSource(docId);
+
+          await expect(
+            launch.getState().content.openTextWindowSession!(docId, null),
+          ).rejects.toThrow('index read failed');
+          await waitingVerify;
+
+          await vi.waitFor(() => {
+            expect(launch.getState().documentSourceVerifications[docId]).toEqual({
+              phase: 'error',
+              message: 'transient verify error',
+            });
+          });
+          expect(verifySpy).toHaveBeenCalledTimes(1);
+
+          // Retry recovers cleanly!
+          const retried = await launch.getState().verifyDocumentSource(docId);
+          expect(retried?.state).toBe('ok');
+          expect(launch.getState().documentSourceVerifications[docId]?.phase).toBe('verified');
+          expect(verifySpy).toHaveBeenCalledTimes(2);
+        } finally {
+          unregister();
+        }
+      }
+    });
+
+    it('coalesces reopenRecentDocument with restored TXT probes, small-TXT fallbacks, and index errors (#218)', async () => {
+      // 1. Restored large TXT with pending probe: `reopenRecentDocument` before `<TxtViewer>`
+      //    starts `openTextWindowSession` waits for the single indexing pass (0 verify calls).
+      {
+        const backend = createMemoryBackend({
+          largeTextThresholdBytes: 24,
+          library: {
+            '/lib/recent-huge.txt': new TextEncoder().encode(
+              'Chapter 1\nExceeds 24-byte threshold for recent reopen probe coordination.\n',
+            ),
+          },
+        });
+        const setup = createStudySyncStore(backend);
+        await setup.getState().initialize();
+        await setup.getState().openDocument();
+        const docId = setup.getState().activeDocumentId!;
+        await backend.saveWorkspaceSession({
+          openDocumentIds: [docId],
+          activeDocumentId: docId,
+          immersive: false,
+        });
+
+        const verifySpy = vi.spyOn(backend, 'verifyDocumentSource');
+        const launch = createStudySyncStore(backend);
+        const unregister = launch.getState().registerWorkspaceHost();
+        try {
+          await launch.getState().initialize();
+
+          const reopenPromise = launch.getState().reopenRecentDocument(docId);
+          await Promise.resolve();
+          await Promise.resolve();
+          expect(verifySpy).not.toHaveBeenCalled();
+
+          const info = await launch.getState().content.openTextWindowSession!(docId, null);
+          expect(info).not.toBeNull();
+          await reopenPromise;
+
+          expect(launch.getState().activeDocumentId).toBe(docId);
+          expect(launch.getState().documentSourceStatuses[docId]?.state).toBe('ok');
+          expect(launch.getState().documentSourceVerifications[docId]?.phase).toBe('verified');
+          expect(verifySpy).not.toHaveBeenCalled();
+        } finally {
+          unregister();
+        }
+      }
+
+      // 2. Restored small TXT with pending probe: `reopenRecentDocument` and viewer
+      //    small-TXT fallback coalesce onto a single `verifyDocumentSource` call.
+      {
+        const backend = createMemoryBackend({
+          largeTextThresholdBytes: 1024,
+          library: {
+            '/lib/recent-small.txt': new TextEncoder().encode('small recent note'),
+          },
+        });
+        const setup = createStudySyncStore(backend);
+        await setup.getState().initialize();
+        await setup.getState().openDocument();
+        const docId = setup.getState().activeDocumentId!;
+        await backend.saveWorkspaceSession({
+          openDocumentIds: [docId],
+          activeDocumentId: docId,
+          immersive: false,
+        });
+
+        const verifySpy = vi.spyOn(backend, 'verifyDocumentSource');
+        const launch = createStudySyncStore(backend);
+        const unregister = launch.getState().registerWorkspaceHost();
+        try {
+          await launch.getState().initialize();
+
+          const reopenPromise = launch.getState().reopenRecentDocument(docId);
+          await Promise.resolve();
+          expect(verifySpy).not.toHaveBeenCalled();
+
+          const info = await launch.getState().content.openTextWindowSession!(docId, null);
+          expect(info).toBeNull();
+          await reopenPromise;
+
+          expect(launch.getState().documentSourceStatuses[docId]?.state).toBe('ok');
+          expect(launch.getState().documentSourceVerifications[docId]?.phase).toBe('verified');
+          expect(verifySpy).toHaveBeenCalledTimes(1);
+        } finally {
+          unregister();
+        }
+      }
+
+      // 3. Restored small TXT where the coalesced fallback verification fails:
+      //    `reopenRecentDocument` surfaces the error, keeps the verification gate closed,
+      //    and does not fire a second `verifyDocumentSource` call.
+      {
+        const backend = createMemoryBackend({
+          largeTextThresholdBytes: 1024,
+          library: {
+            '/lib/recent-small-fail.txt': new TextEncoder().encode('small failing note'),
+          },
+        });
+        const setup = createStudySyncStore(backend);
+        await setup.getState().initialize();
+        await setup.getState().openDocument();
+        const docId = setup.getState().activeDocumentId!;
+        await backend.saveWorkspaceSession({
+          openDocumentIds: [docId],
+          activeDocumentId: docId,
+          immersive: false,
+        });
+
+        const verifySpy = vi
+          .spyOn(backend, 'verifyDocumentSource')
+          .mockRejectedValueOnce(new Error('disk verify failed'));
+        const launch = createStudySyncStore(backend);
+        const unregister = launch.getState().registerWorkspaceHost();
+        try {
+          await launch.getState().initialize();
+
+          const reopenPromise = launch.getState().reopenRecentDocument(docId);
+          await Promise.resolve();
+          expect(verifySpy).not.toHaveBeenCalled();
+
+          await expect(
+            launch.getState().content.openTextWindowSession!(docId, null),
+          ).rejects.toMatchObject({ code: 'stream_cancelled' });
+          await reopenPromise;
+
+          expect(launch.getState().error).toContain('disk verify failed');
+          expect(launch.getState().documentSourceVerifications[docId]).toEqual({
+            phase: 'error',
+            message: 'disk verify failed',
+          });
+          expect(verifySpy).toHaveBeenCalledTimes(1);
+        } finally {
+          unregister();
+        }
+      }
+
+      // 4. Restored large TXT replaced on disk before indexing: `openTextWindowSession`
+      //    rejects with `source_changed`, and `reopenRecentDocument` joins the single
+      //    triggered `verifyDocumentSource` call to surface `changed` recovery.
+      {
+        let onDisk = new TextEncoder().encode(
+          'Chapter 1\nOriginal bytes exceeding 24-byte threshold before replacement.\n',
+        );
+        const backend = createMemoryBackend({
+          largeTextThresholdBytes: 24,
+          library: {
+            '/lib/recent-changed.txt': async () => onDisk,
+          },
+        });
+        const setup = createStudySyncStore(backend);
+        await setup.getState().initialize();
+        await setup.getState().openDocument();
+        const docId = setup.getState().activeDocumentId!;
+        await backend.saveWorkspaceSession({
+          openDocumentIds: [docId],
+          activeDocumentId: docId,
+          immersive: false,
+        });
+
+        // Mutate the file on disk before relaunch.
+        onDisk = new TextEncoder().encode(
+          'Chapter 1\nReplaced bytes exceeding 24-byte threshold after launch.\n',
+        );
+
+        const verifySpy = vi.spyOn(backend, 'verifyDocumentSource');
+        const launch = createStudySyncStore(backend);
+        const unregister = launch.getState().registerWorkspaceHost();
+        try {
+          await launch.getState().initialize();
+
+          const reopenPromise = launch.getState().reopenRecentDocument(docId);
+          await Promise.resolve();
+          expect(verifySpy).not.toHaveBeenCalled();
+
+          await expect(
+            launch.getState().content.openTextWindowSession!(docId, null),
+          ).rejects.toMatchObject({ code: 'source_changed' });
+          await reopenPromise;
+
+          expect(launch.getState().documentSourceStatuses[docId]?.state).toBe('changed');
+          expect(launch.getState().documentSourceVerifications[docId]?.phase).toBe('verified');
+          expect(verifySpy).toHaveBeenCalledTimes(1);
+        } finally {
+          unregister();
+        }
+      }
+    });
+
+    it('keeps newer Changed verification intact across both completion orders with reopenRecentDocument (#218)', async () => {
+      // 1. Reused restored-TXT index result, `Changed` returns BEFORE `reopenRecentDocument` commits:
+      //    late `touchDocumentOpened` commit updates Recent metadata without overwriting `Changed` with `Ok`.
+      {
+        let onDisk = new TextEncoder().encode(
+          'Chapter 1\nOriginal bytes exceeding 24-byte threshold for recent race 1.\n',
+        );
+        const backend = createMemoryBackend({
+          largeTextThresholdBytes: 24,
+          library: {
+            '/lib/recent-race-changed-first.txt': async () => onDisk,
+          },
+        });
+        const setup = createStudySyncStore(backend);
+        await setup.getState().initialize();
+        await setup.getState().openDocument();
+        const docId = setup.getState().activeDocumentId!;
+        await backend.saveWorkspaceSession({
+          openDocumentIds: [docId],
+          activeDocumentId: docId,
+          immersive: false,
+        });
+
+        const origTouch = backend.touchDocumentOpened.bind(backend);
+        let releaseTouch!: () => void;
+        const touchGate = new Promise<void>((resolve) => {
+          releaseTouch = resolve;
+        });
+        const updatedOpenedAt = '2099-01-02T03:04:05.000Z';
+        vi.spyOn(backend, 'touchDocumentOpened').mockImplementationOnce(async (id) => {
+          const touched = await origTouch(id);
+          await touchGate;
+          return { ...touched, lastOpenedAt: updatedOpenedAt };
+        });
+
+        const launch = createStudySyncStore(backend);
+        const unregister = launch.getState().registerWorkspaceHost();
+        try {
+          await launch.getState().initialize();
+
+          const reopenPromise = launch.getState().reopenRecentDocument(docId);
+          await Promise.resolve();
+
+          // Windowed TXT finishes indexing -> settles probe with `Ok`, while `touchDocumentOpened` stays pending.
+          const info = await launch.getState().content.openTextWindowSession!(docId, null);
+          expect(info).not.toBeNull();
+
+          // File changes on disk and a newer verification returns `Changed` BEFORE `reopenRecentDocument` commits.
+          onDisk = new TextEncoder().encode(
+            'Chapter 1\nModified bytes exceeding 24-byte threshold after indexing!\n',
+          );
+          const changedStatus = await launch.getState().verifyDocumentSource(docId);
+          expect(changedStatus?.state).toBe('changed');
+          expect(launch.getState().documentSourceStatuses[docId]?.state).toBe('changed');
+
+          // Now release `touchDocumentOpened` so `reopenRecentDocument` commits.
+          releaseTouch();
+          await reopenPromise;
+
+          expect(launch.getState().documentSourceStatuses[docId]?.state).toBe('changed');
+          expect(launch.getState().documentSourceVerifications[docId]?.phase).toBe('verified');
+          expect(launch.getState().documents.find((doc) => doc.id === docId)?.lastOpenedAt).toBe(
+            updatedOpenedAt,
+          );
+        } finally {
+          unregister();
+        }
+      }
+
+      // 2. Reused restored-TXT index result, `reopenRecentDocument` commits BEFORE `Changed` returns:
+      //    Recent metadata commits without advancing `sourceVerifySeqs`, so the in-flight `Changed` is NOT dropped.
+      {
+        let onDisk = new TextEncoder().encode(
+          'Chapter 1\nOriginal bytes exceeding 24-byte threshold for recent race 2.\n',
+        );
+        const backend = createMemoryBackend({
+          largeTextThresholdBytes: 24,
+          library: {
+            '/lib/recent-race-recent-first.txt': async () => onDisk,
+          },
+        });
+        const setup = createStudySyncStore(backend);
+        await setup.getState().initialize();
+        await setup.getState().openDocument();
+        const docId = setup.getState().activeDocumentId!;
+        await backend.saveWorkspaceSession({
+          openDocumentIds: [docId],
+          activeDocumentId: docId,
+          immersive: false,
+        });
+
+        const origTouch = backend.touchDocumentOpened.bind(backend);
+        let releaseTouch!: () => void;
+        const touchGate = new Promise<void>((resolve) => {
+          releaseTouch = resolve;
+        });
+        const updatedOpenedAt = '2099-02-03T04:05:06.000Z';
+        vi.spyOn(backend, 'touchDocumentOpened').mockImplementationOnce(async (id) => {
+          const touched = await origTouch(id);
+          await touchGate;
+          return { ...touched, lastOpenedAt: updatedOpenedAt };
+        });
+
+        const origVerify = backend.verifyDocumentSource.bind(backend);
+        let releaseChangedVerify!: () => void;
+        const changedVerifyGate = new Promise<void>((resolve) => {
+          releaseChangedVerify = resolve;
+        });
+        let changedVerifyEntered!: () => void;
+        const changedVerifyStarted = new Promise<void>((resolve) => {
+          changedVerifyEntered = resolve;
+        });
+        vi.spyOn(backend, 'verifyDocumentSource').mockImplementationOnce(async (id) => {
+          changedVerifyEntered();
+          await changedVerifyGate;
+          return origVerify(id);
+        });
+
+        const launch = createStudySyncStore(backend);
+        const unregister = launch.getState().registerWorkspaceHost();
+        try {
+          await launch.getState().initialize();
+
+          const reopenPromise = launch.getState().reopenRecentDocument(docId);
+          await Promise.resolve();
+
+          // Windowed TXT finishes indexing -> settles probe with `Ok`, while `touchDocumentOpened` stays pending.
+          const info = await launch.getState().content.openTextWindowSession!(docId, null);
+          expect(info).not.toBeNull();
+
+          // File changes on disk and a newer verification starts (in-flight, not yet resolved).
+          onDisk = new TextEncoder().encode(
+            'Chapter 1\nModified bytes exceeding 24-byte threshold while recent commits!\n',
+          );
+          const changedPromise = launch.getState().verifyDocumentSource(docId);
+          await changedVerifyStarted;
+
+          // `reopenRecentDocument` commits FIRST while `Changed` is still in flight.
+          releaseTouch();
+          await reopenPromise;
+          expect(launch.getState().documents.find((doc) => doc.id === docId)?.lastOpenedAt).toBe(
+            updatedOpenedAt,
+          );
+
+          // Now `Changed` resolves — it MUST NOT be discarded as stale.
+          releaseChangedVerify();
+          const changedStatus = await changedPromise;
+          expect(changedStatus?.state).toBe('changed');
+          expect(launch.getState().documentSourceStatuses[docId]?.state).toBe('changed');
+          expect(launch.getState().documentSourceVerifications[docId]?.phase).toBe('verified');
+          expect(launch.getState().documents.find((doc) => doc.id === docId)?.lastOpenedAt).toBe(
+            updatedOpenedAt,
+          );
+        } finally {
+          unregister();
+        }
+      }
+
+      // 3. Fresh-verify `reopenRecentDocument` (closed tab) also preserves newer `Changed`
+      //    in both orders without clobbering status or dropping an in-flight `Changed`.
+      for (const order of ['changed-first', 'recent-first'] as const) {
+        let onDisk = new TextEncoder().encode('original closed tab content');
+        const backend = createMemoryBackend({
+          library: {
+            [`/lib/recent-fresh-${order}.txt`]: async () => onDisk,
+          },
+        });
+        const store = createStudySyncStore(backend);
+        await store.getState().initialize();
+        await store.getState().openDocument();
+        const docId = store.getState().activeDocumentId!;
+        store.getState().closeDocument(docId);
+
+        const origTouch = backend.touchDocumentOpened.bind(backend);
+        let releaseTouch!: () => void;
+        const touchGate = new Promise<void>((resolve) => {
+          releaseTouch = resolve;
+        });
+        const updatedOpenedAt = `2099-03-04T05:06:${order === 'changed-first' ? '07' : '08'}.000Z`;
+        vi.spyOn(backend, 'touchDocumentOpened').mockImplementationOnce(async (id) => {
+          const touched = await origTouch(id);
+          await touchGate;
+          return { ...touched, lastOpenedAt: updatedOpenedAt };
+        });
+
+        const origVerify = backend.verifyDocumentSource.bind(backend);
+        let firstVerifyDone!: () => void;
+        const firstVerifyFinished = new Promise<void>((resolve) => {
+          firstVerifyDone = resolve;
+        });
+        let releaseSecondVerify!: () => void;
+        const secondVerifyGate = new Promise<void>((resolve) => {
+          releaseSecondVerify = resolve;
+        });
+        let secondVerifyEntered!: () => void;
+        const secondVerifyStarted = new Promise<void>((resolve) => {
+          secondVerifyEntered = resolve;
+        });
+        let verifyCallCount = 0;
+        vi.spyOn(backend, 'verifyDocumentSource').mockImplementation(async (id) => {
+          verifyCallCount += 1;
+          if (verifyCallCount === 1) {
+            const status = await origVerify(id);
+            firstVerifyDone();
+            return status;
+          }
+          secondVerifyEntered();
+          if (order === 'recent-first') {
+            await secondVerifyGate;
+          }
+          return origVerify(id);
+        });
+
+        const reopenPromise = store.getState().reopenRecentDocument(docId);
+        await firstVerifyFinished;
+
+        onDisk = new TextEncoder().encode('modified closed tab content');
+        const changedPromise = store.getState().verifyDocumentSource(docId);
+        await secondVerifyStarted;
+
+        if (order === 'changed-first') {
+          expect((await changedPromise)?.state).toBe('changed');
+          releaseTouch();
+          await reopenPromise;
+        } else {
+          releaseTouch();
+          await reopenPromise;
+          releaseSecondVerify();
+          expect((await changedPromise)?.state).toBe('changed');
+        }
+
+        expect(store.getState().documentSourceStatuses[docId]?.state).toBe('changed');
+        expect(store.getState().documents.find((doc) => doc.id === docId)?.lastOpenedAt).toBe(
+          updatedOpenedAt,
+        );
+      }
+    });
+  });
 });

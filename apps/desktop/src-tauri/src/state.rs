@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use synapse_core::CoreResult;
-use synapse_core::db::Database;
+use synapse_core::db::{Database, SourceVerificationCache};
 use synapse_core::fs_reader::{DecoderRegistry, StreamCancellationRegistry};
 use synapse_core::text_window::TextWindowSessionRegistry;
 
@@ -18,6 +18,8 @@ pub struct AppState {
     pub streams: Arc<StreamCancellationRegistry>,
     /// Sparse-indexed sessions for multi-GB TXT files.
     pub text_windows: Arc<TextWindowSessionRegistry>,
+    /// Session-scoped source hash cache so unchanged files skip redundant SHA-256 reads (#218).
+    pub source_verifications: Arc<SourceVerificationCache>,
     /// Rust-owned LAN sync sharing/import runtime state (ADR 0008).
     pub lan: Arc<LanState>,
     /// Native-picked replacement paths awaiting an explicit duplicate PDF layout choice (#214).
@@ -35,6 +37,7 @@ impl AppState {
             decoders: Arc::new(DecoderRegistry::default()),
             streams: Arc::new(StreamCancellationRegistry::default()),
             text_windows: Arc::new(TextWindowSessionRegistry::default()),
+            source_verifications: Arc::new(SourceVerificationCache::default()),
             lan: Arc::new(lan),
             pending_relink_paths: Mutex::new(HashMap::new()),
         })

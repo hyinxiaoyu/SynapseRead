@@ -6,7 +6,8 @@ use synapse_core::CoreError;
 use synapse_core::fs_reader::{TextChunk, stream_text_file_with_cancel};
 use synapse_core::text_window::{
     DEFAULT_MAX_SEARCH_MATCHES, LARGE_TEXT_THRESHOLD_BYTES, ResolvedTextPosition,
-    TextWindowSearchOptions, TextWindowSearchResult, TextWindowSessionInfo, TextWindowSlice,
+    TextWindowOpenVerification, TextWindowSearchOptions, TextWindowSearchResult,
+    TextWindowSessionInfo, TextWindowSlice,
 };
 use tauri::State;
 use tauri::ipc::Channel;
@@ -63,6 +64,7 @@ pub async fn open_text_window_session(
 ) -> IpcResult<Option<TextWindowSessionInfo>> {
     let decoders = Arc::clone(&state.decoders);
     let sessions = Arc::clone(&state.text_windows);
+    let verifications = Arc::clone(&state.source_verifications);
     let ticket = state.streams.register(stream_id.as_deref());
     let (path, expected_hash) = {
         let db = state.database()?;
@@ -71,10 +73,14 @@ pub async fn open_text_window_session(
         (path, doc.file_hash)
     };
     let info = tauri::async_runtime::spawn_blocking(move || {
-        sessions.open_session_with_expected_hash(
+        sessions.open_session_verified(
             &path,
             encoding.as_deref(),
-            Some(&expected_hash),
+            TextWindowOpenVerification {
+                document_id: &document_id,
+                expected_file_hash: &expected_hash,
+                cache: &verifications,
+            },
             &decoders,
             LARGE_TEXT_THRESHOLD_BYTES,
             ticket.flag(),

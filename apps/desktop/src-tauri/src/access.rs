@@ -228,6 +228,14 @@ where
             RelinkCommitOutcome::Completed(result) => {
                 let result = *result;
                 if result.layout_conflict.is_none() {
+                    app.state::<AppState>()
+                        .source_verifications
+                        .invalidate(document_id);
+                    if let Some(removed_id) = result.removed_document_id.as_deref() {
+                        app.state::<AppState>()
+                            .source_verifications
+                            .invalidate(removed_id);
+                    }
                     grant_documents(app, std::slice::from_ref(&result.document))?;
                 }
                 return Ok(result);
@@ -334,6 +342,14 @@ where
                 RelinkCommitOutcome::Completed(result) => {
                     let result = *result;
                     if result.layout_conflict.is_none() {
+                        app.state::<AppState>()
+                            .source_verifications
+                            .invalidate(document_id);
+                        if let Some(removed_id) = result.removed_document_id.as_deref() {
+                            app.state::<AppState>()
+                                .source_verifications
+                                .invalidate(removed_id);
+                        }
                         grant_documents(app, std::slice::from_ref(&result.document))?;
                     }
                     return Ok(result);

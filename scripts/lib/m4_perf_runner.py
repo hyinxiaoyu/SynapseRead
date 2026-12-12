@@ -391,9 +391,10 @@ def build_smoke_config(
     report_path: Path,
     timeout_ms: int,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    entry = manifest.get(case)
+    manifest_key = "txt" if case == "txt-restored" else case
+    entry = manifest.get(manifest_key)
     if not isinstance(entry, dict):
-        raise ValueError(f"Fixture manifest is missing '{case}' entry")
+        raise ValueError(f"Fixture manifest is missing '{manifest_key}' entry")
 
     fixture_path = fixtures_dir / str(entry["filename"])
     if not fixture_path.is_file():
@@ -413,17 +414,17 @@ def build_smoke_config(
             }
         )
 
-    if case == "txt":
+    if case in ("txt", "txt-restored"):
         config = {
             "dataDir": str(data_dir),
             "reportPath": str(report_path),
-            "case": "txt",
+            "case": case,
             "fixturePath": str(fixture_path),
             "fixtureSha256": entry.get("sha256"),
             "firstPaintExpectText": entry["firstLineExpectText"],
             "jumpTarget": str(entry["jumpLine"]),
             "jumpExpectText": entry["jumpExpectText"],
-            "queries": queries_cfg,
+            "queries": [] if case == "txt-restored" else queries_cfg,
             "timeoutMs": timeout_ms,
         }
         fixture_meta = {
@@ -717,12 +718,21 @@ def render_markdown_summary(bundle: dict[str, Any]) -> str:
         metrics = driver.get("metrics") or {}
         open_m = metrics.get("open") or {}
         jump_m = metrics.get("jump") or {}
+        launch_m = metrics.get("launch") or {}
         fixture_desc = (
             f"{fixture['filename']} ({bytes_to_mib(fixture['sizeBytes'])} MiB, {fixture['lineCount']:,} lines)"
-            if run["case"] == "txt"
+            if run["case"] in ("txt", "txt-restored")
             else f"{fixture['filename']} ({bytes_to_mib(fixture['sizeBytes'])} MiB, {fixture['pageCount']:,} pages)"
         )
-        open_ms = f"{open_m.get('firstPaintMs')} ms" if "firstPaintMs" in open_m else "n/a"
+        if "workspaceReadyMs" in launch_m and "firstPaintMs" in launch_m:
+            open_ms = (
+                f"ready {launch_m['workspaceReadyMs']} ms / "
+                f"paint {launch_m['firstPaintMs']} ms"
+            )
+        elif "firstPaintMs" in open_m:
+            open_ms = f"{open_m.get('firstPaintMs')} ms"
+        else:
+            open_ms = "n/a"
         jump_ms = (
             f"{jump_m.get('jumpMs')} ms (-> {jump_m.get('target')})"
             if "jumpMs" in jump_m
@@ -794,7 +804,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--target", required=True)
     parser.add_argument("--fixtures-dir", type=Path)
     parser.add_argument("--out-dir", type=Path)
-    parser.add_argument("--case", choices=("all", "txt", "pdf"), default="all")
+    parser.add_argument("--case", choices=("all", "txt", "txt-restored", "pdf"), default="all")
     parser.add_argument("--mode", choices=("cold", "warm", "both"), default="both")
     parser.add_argument("--purge-cache", action="store_true")
     parser.add_argument("--reused-build", action="store_true")

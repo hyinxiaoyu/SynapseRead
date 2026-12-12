@@ -133,13 +133,13 @@ pub fn load_config_from_path(path: &Path) -> Result<PerfSmokeConfig, String> {
 }
 
 fn validate_config(config: &PerfSmokeConfig) -> Result<(), String> {
-    if config.case != "txt" && config.case != "pdf" {
+    if config.case != "txt" && config.case != "txt-restored" && config.case != "pdf" {
         return Err(format!(
-            "unsupported perf-smoke case '{}'; expected 'txt' or 'pdf'",
+            "unsupported perf-smoke case '{}'; expected 'txt', 'txt-restored', or 'pdf'",
             config.case
         ));
     }
-    if config.queries.is_empty() {
+    if config.case != "txt-restored" && config.queries.is_empty() {
         return Err("perf-smoke config must include at least one query".to_string());
     }
     if let Some(hash) = &config.fixture_sha256
@@ -183,6 +183,14 @@ pub fn prepare_state<R: Runtime>(
         let db = state.database().map_err(|error| error.to_string())?;
         db.touch_document_opened(&document.id)
             .map_err(|error| error.to_string())?;
+        if config.case == "txt-restored" {
+            db.save_workspace_session(&synapse_core::domain::WorkspaceSession {
+                open_document_ids: vec![document.id.clone()],
+                active_document_id: Some(document.id.clone()),
+                ..synapse_core::domain::WorkspaceSession::default()
+            })
+            .map_err(|error| error.to_string())?;
+        }
     }
 
     let registration_ms = round1(start.elapsed().as_secs_f64() * 1000.0);
@@ -372,6 +380,24 @@ mod tests {
         )
         .unwrap();
         assert!(load_config_from_path(&bad_hash).is_err());
+
+        let restored_path = dir.path().join("txt-restored.json");
+        let restored_json = serde_json::json!({
+            "dataDir": dir.path().join("data"),
+            "reportPath": dir.path().join("out/report.json"),
+            "case": "txt-restored",
+            "fixturePath": dir.path().join("m4-large-2gib.txt"),
+            "fixtureSha256": "b".repeat(64),
+            "firstPaintExpectText": "M4_TXT_FIRST_LINE",
+            "jumpTarget": "28000000",
+            "jumpExpectText": "M4_TXT_JUMP",
+            "queries": []
+        })
+        .to_string();
+        std::fs::write(&restored_path, restored_json).unwrap();
+        let restored = load_config_from_path(&restored_path).unwrap();
+        assert_eq!(restored.case, "txt-restored");
+        assert!(restored.queries.is_empty());
     }
 
     #[test]

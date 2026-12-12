@@ -1,8 +1,11 @@
 //! SQLite persistence: migrations and every query the app runs.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::SystemTime;
 
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
@@ -28,8 +31,11 @@ use crate::domain::{
     WorkspaceSession, opaque_device_label, sanitize_import_title, sanitize_single_line,
     truncate_chars, validate_lan_pairing_retention_days,
 };
+#[cfg(test)]
+use crate::fs_reader::SUPPORTS_SESSION_VERIFICATION_CACHE;
 use crate::fs_reader::{
-    FileVersionCheck, HashedFile, UTF8_LABEL, hash_file, hash_file_with_fingerprint,
+    FileFingerprint, FileVersionCheck, HashedFile, UTF8_LABEL, hash_file,
+    hash_file_with_fingerprint, hash_open_file_with_cancel,
 };
 use crate::library::{
     ManagedLibrary, PublishSharedLease, validate_extension, validate_file_hash,
@@ -3584,6 +3590,758 @@ fn verify_hashed_file_metadata_in_lock(
         FileVersionCheck::NeedsOffLockContentCheck => Ok(content_reverified),
         FileVersionCheck::Changed => Err(file_changed_during_confirm_error()),
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CachedVerifiedSource {
+    file_path: PathBuf,
+    fingerprint: FileFingerprint,
+    file_hash: String,
+    hashed_at: SystemTime,
+}
+
+impl CachedVerifiedSource {
+    fn matches(
+        &self,
+        path: &Path,
+        current: &FileFingerprint,
+        now: SystemTime,
+        allow_session_cache: bool,
+    ) -> bool {
+        if !allow_session_cache
+            || !self.fingerprint.supports_session_cache()
+            || !current.supports_session_cache()
+        {
+            return false;
+        }
+        if self.file_path != path || self.fingerprint != *current {
+            return false;
+        }
+        // Reject fingerprints captured inside the coarse filesystem timestamp
+        // window (both at hash start and relative to now) so a same-length
+        // in-place overwrite within one clock tick still triggers a full hash.
+        !self.fingerprint.is_within_racy_window(self.hashed_at)
+            && !current.is_within_racy_window(now)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct InFlightKey {
+    document_id: String,
+    file_path: PathBuf,
+    expected_file_hash: String,
+}
+
+#[derive(Debug, Clone)]
+enum InFlightOutcome {
+    Pending,
+    Completed(DocumentSourceStatus),
+    SupersededBy(Arc<InFlightSlot>),
+    Retry,
+}
+
+enum PublishOutcome {
+    Published,
+    Superseded(Arc<InFlightSlot>),
+    AlreadySettled,
+}
+
+enum LeaderPublish {
+    Done(DocumentSourceStatus),
+    RetryOuter,
+}
+
+enum LeaderFailure {
+    ReturnErr(CoreError),
+    Done(DocumentSourceStatus),
+    RetryOuter,
+}
+
+#[derive(Debug)]
+struct InFlightSlot {
+    state: Mutex<InFlightOutcome>,
+    ready: Condvar,
+    is_index: bool,
+    superseded: AtomicBool,
+}
+
+impl InFlightSlot {
+    fn new(is_index: bool) -> Self {
+        Self {
+            state: Mutex::new(InFlightOutcome::Pending),
+            ready: Condvar::new(),
+            is_index,
+            superseded: AtomicBool::new(false),
+        }
+    }
+
+    fn try_complete_with<F>(&self, status: DocumentSourceStatus, on_publish: F) -> PublishOutcome
+    where
+        F: FnOnce(),
+    {
+        let Ok(mut guard) = self.state.lock() else {
+            return PublishOutcome::AlreadySettled;
+        };
+        match &*guard {
+            InFlightOutcome::Pending => {
+                on_publish();
+                *guard = InFlightOutcome::Completed(status);
+                self.ready.notify_all();
+                PublishOutcome::Published
+            }
+            InFlightOutcome::SupersededBy(replacement) => {
+                PublishOutcome::Superseded(Arc::clone(replacement))
+            }
+            InFlightOutcome::Completed(_) | InFlightOutcome::Retry => {
+                PublishOutcome::AlreadySettled
+            }
+        }
+    }
+
+    fn try_supersede(&self, replacement: Arc<InFlightSlot>) -> bool {
+        let Ok(mut guard) = self.state.lock() else {
+            return false;
+        };
+        if matches!(*guard, InFlightOutcome::Pending) {
+            self.superseded.store(true, Ordering::Release);
+            *guard = InFlightOutcome::SupersededBy(replacement);
+            self.ready.notify_all();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn try_fail_to_retry_with<F>(&self, on_fail: F) -> PublishOutcome
+    where
+        F: FnOnce(),
+    {
+        let Ok(mut guard) = self.state.lock() else {
+            return PublishOutcome::AlreadySettled;
+        };
+        match &*guard {
+            InFlightOutcome::Pending => {
+                on_fail();
+                *guard = InFlightOutcome::Retry;
+                self.ready.notify_all();
+                PublishOutcome::Published
+            }
+            InFlightOutcome::SupersededBy(replacement) => {
+                PublishOutcome::Superseded(Arc::clone(replacement))
+            }
+            InFlightOutcome::Completed(_) | InFlightOutcome::Retry => {
+                PublishOutcome::AlreadySettled
+            }
+        }
+    }
+
+    fn wait(&self) -> Option<DocumentSourceStatus> {
+        let mut next_slot: Option<Arc<InFlightSlot>> = None;
+        for _ in 0..8 {
+            let slot: &InFlightSlot = match next_slot.as_deref() {
+                Some(inner) => inner,
+                None => self,
+            };
+            let outcome = {
+                let guard = slot.state.lock().ok()?;
+                let settled = slot
+                    .ready
+                    .wait_while(guard, |outcome| matches!(outcome, InFlightOutcome::Pending))
+                    .ok()?;
+                settled.clone()
+            };
+            match outcome {
+                InFlightOutcome::Completed(status) => return Some(status),
+                InFlightOutcome::SupersededBy(replacement) => {
+                    next_slot = Some(replacement);
+                }
+                InFlightOutcome::Pending | InFlightOutcome::Retry => return None,
+            }
+        }
+        None
+    }
+}
+
+enum InFlightRole {
+    Leader(SourceVerificationFlight),
+    Follower(Arc<InFlightSlot>),
+}
+
+/// RAII guard for an active singleflight source-verification or windowed-TXT
+/// indexing pass (#218).
+///
+/// Calling [`Self::complete`] delivers the verified status to all waiting
+/// callers for the same `(document_id, file_path, expected_file_hash)`.
+/// Dropping without completing (on error, cancellation, or panic) releases the
+/// slot and wakes waiters to retry cleanly.
+pub(crate) struct SourceVerificationFlight {
+    cache: SourceVerificationCache,
+    key: InFlightKey,
+    slot: Arc<InFlightSlot>,
+    completed: bool,
+}
+
+impl SourceVerificationFlight {
+    pub(crate) fn complete(self, status: DocumentSourceStatus) {
+        let _ = self.try_complete_with(status, || {});
+    }
+
+    fn try_complete_with<F>(mut self, status: DocumentSourceStatus, on_publish: F) -> PublishOutcome
+    where
+        F: FnOnce(),
+    {
+        self.completed = true;
+        let outcome = self.slot.try_complete_with(status, on_publish);
+        if matches!(outcome, PublishOutcome::Published) {
+            self.cache.remove_in_flight_slot(&self.key, &self.slot);
+        }
+        outcome
+    }
+
+    fn publish_or_follow<F>(self, status: DocumentSourceStatus, on_publish: F) -> LeaderPublish
+    where
+        F: FnOnce(),
+    {
+        match self.try_complete_with(status.clone(), on_publish) {
+            PublishOutcome::Published => LeaderPublish::Done(status),
+            PublishOutcome::Superseded(replacement) => match replacement.wait() {
+                Some(replacement_status) => LeaderPublish::Done(replacement_status),
+                None => LeaderPublish::RetryOuter,
+            },
+            PublishOutcome::AlreadySettled => LeaderPublish::RetryOuter,
+        }
+    }
+
+    fn fail_or_follow<F>(mut self, err: CoreError, on_fail: F) -> LeaderFailure
+    where
+        F: FnOnce(),
+    {
+        self.completed = true;
+        let outcome = self.slot.try_fail_to_retry_with(on_fail);
+        if matches!(outcome, PublishOutcome::Published) {
+            self.cache.remove_in_flight_slot(&self.key, &self.slot);
+        }
+        match outcome {
+            PublishOutcome::Published => LeaderFailure::ReturnErr(err),
+            PublishOutcome::Superseded(replacement) => match replacement.wait() {
+                Some(replacement_status) => LeaderFailure::Done(replacement_status),
+                None => LeaderFailure::RetryOuter,
+            },
+            PublishOutcome::AlreadySettled => LeaderFailure::RetryOuter,
+        }
+    }
+
+    fn superseded_flag(&self) -> &AtomicBool {
+        &self.slot.superseded
+    }
+
+    fn is_superseded(&self) -> bool {
+        self.slot.superseded.load(Ordering::Acquire)
+    }
+
+    /// Waits for the superseding indexing pass (if any) without mutating the
+    /// already-transitioned slot on drop.
+    fn wait_if_superseded(mut self) -> Option<DocumentSourceStatus> {
+        self.completed = true;
+        self.cache.remove_in_flight_slot(&self.key, &self.slot);
+        self.slot.wait()
+    }
+}
+
+impl Drop for SourceVerificationFlight {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.cache.remove_in_flight_slot(&self.key, &self.slot);
+            let _ = self.slot.try_fail_to_retry_with(|| {});
+        }
+    }
+}
+
+/// Session-scoped cache and singleflight coordinator of verified file hashes
+/// keyed by `document_id` (#218).
+///
+/// Created empty on each app launch so every opened document gets at least one
+/// full SHA-256 pass per launch, while overlapping launch/switch/jump checks
+/// coalesce onto one in-flight pass and repeated checks skip re-reading
+/// unchanged files when platform metadata provides both stable file identity
+/// and an unforgeable change timestamp outside the coarse timestamp window.
+#[derive(Debug, Clone)]
+pub struct SourceVerificationCache {
+    entries: Arc<Mutex<HashMap<String, CachedVerifiedSource>>>,
+    in_flight: Arc<Mutex<HashMap<InFlightKey, Arc<InFlightSlot>>>>,
+    allow_session_cache: bool,
+}
+
+impl Default for SourceVerificationCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SourceVerificationCache {
+    pub fn new() -> Self {
+        Self {
+            entries: Arc::new(Mutex::new(HashMap::new())),
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
+            allow_session_cache: true,
+        }
+    }
+
+    #[cfg(test)]
+    fn new_without_session_cache() -> Self {
+        Self {
+            entries: Arc::new(Mutex::new(HashMap::new())),
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
+            allow_session_cache: false,
+        }
+    }
+
+    pub fn record(
+        &self,
+        document_id: &str,
+        file_path: &Path,
+        fingerprint: FileFingerprint,
+        file_hash: &str,
+        hashed_at: SystemTime,
+    ) {
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.insert(
+                document_id.to_owned(),
+                CachedVerifiedSource {
+                    file_path: file_path.to_path_buf(),
+                    fingerprint,
+                    file_hash: file_hash.to_owned(),
+                    hashed_at,
+                },
+            );
+        }
+    }
+
+    pub fn invalidate(&self, document_id: &str) {
+        self.invalidate_entries_only(document_id);
+        if let Ok(mut guard) = self.in_flight.lock() {
+            guard.retain(|key, _| key.document_id != document_id);
+        }
+    }
+
+    fn invalidate_entries_only(&self, document_id: &str) {
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.remove(document_id);
+        }
+    }
+
+    fn remove_in_flight_slot(&self, key: &InFlightKey, slot: &Arc<InFlightSlot>) {
+        if let Ok(mut guard) = self.in_flight.lock()
+            && guard.get(key).is_some_and(|cur| Arc::ptr_eq(cur, slot))
+        {
+            guard.remove(key);
+        }
+    }
+
+    fn join_or_start(&self, key: InFlightKey) -> InFlightRole {
+        if let Ok(mut guard) = self.in_flight.lock() {
+            if let Some(existing) = guard.get(&key) {
+                return InFlightRole::Follower(Arc::clone(existing));
+            }
+            let slot = Arc::new(InFlightSlot::new(false));
+            guard.insert(key.clone(), Arc::clone(&slot));
+            return InFlightRole::Leader(SourceVerificationFlight {
+                cache: self.clone(),
+                key,
+                slot,
+                completed: false,
+            });
+        }
+        InFlightRole::Leader(SourceVerificationFlight {
+            cache: self.clone(),
+            key,
+            slot: Arc::new(InFlightSlot::new(false)),
+            completed: false,
+        })
+    }
+
+    /// Registers an external windowed-TXT indexing pass as the in-flight leader
+    /// for `(document_id, file_path, expected_file_hash)`.
+    ///
+    /// If an ordinary verification pass is already in flight for the exact same
+    /// version, this takes over leadership, signals the ordinary pass to abort
+    /// its redundant read, and wakes any waiters so they coalesce onto the
+    /// single indexing pass (#218).
+    pub(crate) fn takeover_or_begin_external_leader(
+        &self,
+        document_id: &str,
+        file_path: &Path,
+        expected_file_hash: &str,
+    ) -> Option<SourceVerificationFlight> {
+        let key = InFlightKey {
+            document_id: document_id.to_owned(),
+            file_path: file_path.to_path_buf(),
+            expected_file_hash: expected_file_hash.to_owned(),
+        };
+        let mut guard = self.in_flight.lock().ok()?;
+        let slot = Arc::new(InFlightSlot::new(true));
+        if let Some(existing) = guard.get(&key) {
+            if existing.is_index {
+                return None;
+            }
+            // Atomically claim publication rights on the existing slot if it is
+            // still `Pending`; if it already settled, leave its outcome intact.
+            let _ = existing.try_supersede(Arc::clone(&slot));
+        }
+        guard.insert(key.clone(), Arc::clone(&slot));
+        Some(SourceVerificationFlight {
+            cache: self.clone(),
+            key,
+            slot,
+            completed: false,
+        })
+    }
+
+    fn get_verified_hash(
+        &self,
+        document_id: &str,
+        path: &Path,
+        current: &FileFingerprint,
+        now: SystemTime,
+    ) -> Option<String> {
+        let guard = self.entries.lock().ok()?;
+        let entry = guard.get(document_id)?;
+        entry
+            .matches(path, current, now, self.allow_session_cache)
+            .then(|| entry.file_hash.clone())
+    }
+}
+
+fn missing_document_source_status(document_id: &str) -> DocumentSourceStatus {
+    DocumentSourceStatus {
+        document_id: document_id.to_owned(),
+        state: DocumentSourceState::Missing,
+        current_file_hash: None,
+        file_size_bytes: None,
+    }
+}
+
+fn build_document_source_status(
+    document_id: &str,
+    expected_file_hash: &str,
+    current_hash: String,
+    file_size_bytes: u64,
+) -> DocumentSourceStatus {
+    let state = if current_hash == expected_file_hash {
+        DocumentSourceState::Ok
+    } else {
+        DocumentSourceState::Changed
+    };
+    DocumentSourceStatus {
+        document_id: document_id.to_owned(),
+        state,
+        current_file_hash: Some(current_hash),
+        file_size_bytes: Some(file_size_bytes),
+    }
+}
+
+fn is_missing_path_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
+}
+
+enum StatFingerprintOutcome {
+    Present(FileFingerprint),
+    Missing,
+}
+
+fn stat_path_fingerprint(path: &Path) -> CoreResult<StatFingerprintOutcome> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(StatFingerprintOutcome::Present(
+            FileFingerprint::from_metadata(&meta),
+        )),
+        Ok(_) => Ok(StatFingerprintOutcome::Missing),
+        Err(err) if is_missing_path_error(&err) => Ok(StatFingerprintOutcome::Missing),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Checks whether `document`'s file on disk is present and matches its recorded
+/// SHA-256 `file_hash`, reusing a session-scoped [`SourceVerificationCache`]
+/// entry when platform metadata proves the file is unchanged and coalescing
+/// concurrent checks onto one same-handle pass (#218).
+pub fn verify_document_file_cached(
+    document: &Document,
+    cache: &SourceVerificationCache,
+) -> CoreResult<DocumentSourceStatus> {
+    verify_document_file_cached_impl(document, cache, |file, _path, superseded| {
+        hash_open_file_with_cancel(file, superseded)
+    })
+}
+
+/// Same as [`verify_document_file_cached`] with an injectable file hasher for tests.
+pub fn verify_document_file_cached_with_hasher<F>(
+    document: &Document,
+    cache: &SourceVerificationCache,
+    mut hasher: F,
+) -> CoreResult<DocumentSourceStatus>
+where
+    F: FnMut(&Path) -> CoreResult<String>,
+{
+    verify_document_file_cached_impl(document, cache, |_file, path, _superseded| hasher(path))
+}
+
+#[cfg(test)]
+pub(crate) fn verify_document_file_cached_with_cancel_hasher<F>(
+    document: &Document,
+    cache: &SourceVerificationCache,
+    mut hasher: F,
+) -> CoreResult<DocumentSourceStatus>
+where
+    F: FnMut(&mut std::fs::File, &Path, &AtomicBool) -> CoreResult<String>,
+{
+    verify_document_file_cached_impl(document, cache, |file, path, superseded| {
+        hasher(file, path, superseded)
+    })
+}
+
+fn verify_document_file_cached_impl<F>(
+    document: &Document,
+    cache: &SourceVerificationCache,
+    mut hash_fn: F,
+) -> CoreResult<DocumentSourceStatus>
+where
+    F: FnMut(&mut std::fs::File, &Path, &AtomicBool) -> CoreResult<String>,
+{
+    const MAX_HASH_ATTEMPTS: usize = 4;
+    const MAX_FOLLOWER_RETRIES: usize = 6;
+
+    let path = Path::new(&document.file_path);
+    let key = InFlightKey {
+        document_id: document.id.clone(),
+        file_path: path.to_path_buf(),
+        expected_file_hash: document.file_hash.clone(),
+    };
+
+    'outer: for _ in 0..MAX_FOLLOWER_RETRIES {
+        let quick_fingerprint = match stat_path_fingerprint(path)? {
+            StatFingerprintOutcome::Present(fp) => fp,
+            StatFingerprintOutcome::Missing => {
+                cache.invalidate(&document.id);
+                return Ok(missing_document_source_status(&document.id));
+            }
+        };
+        let now = SystemTime::now();
+        if let Some(cached_hash) =
+            cache.get_verified_hash(&document.id, path, &quick_fingerprint, now)
+        {
+            return Ok(build_document_source_status(
+                &document.id,
+                &document.file_hash,
+                cached_hash,
+                quick_fingerprint.len,
+            ));
+        }
+
+        let leader = match cache.join_or_start(key.clone()) {
+            InFlightRole::Leader(flight) => flight,
+            InFlightRole::Follower(slot) => {
+                if let Some(status) = slot.wait() {
+                    return Ok(status);
+                }
+                continue;
+            }
+        };
+
+        // Re-check cache once as leader in case the previous leader just populated it.
+        match stat_path_fingerprint(path) {
+            Ok(StatFingerprintOutcome::Present(fp)) => {
+                if let Some(cached_hash) =
+                    cache.get_verified_hash(&document.id, path, &fp, SystemTime::now())
+                {
+                    let status = build_document_source_status(
+                        &document.id,
+                        &document.file_hash,
+                        cached_hash,
+                        fp.len,
+                    );
+                    match leader.publish_or_follow(status, || {}) {
+                        LeaderPublish::Done(resolved) => return Ok(resolved),
+                        LeaderPublish::RetryOuter => continue 'outer,
+                    }
+                }
+            }
+            Ok(StatFingerprintOutcome::Missing) => {}
+            Err(err) => match leader.fail_or_follow(err, || {}) {
+                LeaderFailure::ReturnErr(err) => return Err(err),
+                LeaderFailure::Done(resolved) => return Ok(resolved),
+                LeaderFailure::RetryOuter => continue 'outer,
+            },
+        }
+
+        // Bounded same-handle verification loop so digest, size, and fingerprint
+        // always describe one stable file version (#218).
+        for _ in 0..MAX_HASH_ATTEMPTS {
+            if leader.is_superseded() {
+                if let Some(status) = leader.wait_if_superseded() {
+                    return Ok(status);
+                }
+                continue 'outer;
+            }
+            let hashed_at = SystemTime::now();
+            let mut file = match std::fs::File::open(path) {
+                Ok(file) => file,
+                Err(err) if is_missing_path_error(&err) => {
+                    let status = missing_document_source_status(&document.id);
+                    match leader.publish_or_follow(status, || {
+                        cache.invalidate_entries_only(&document.id);
+                    }) {
+                        LeaderPublish::Done(resolved) => return Ok(resolved),
+                        LeaderPublish::RetryOuter => continue 'outer,
+                    }
+                }
+                Err(err) => match leader.fail_or_follow(err.into(), || {}) {
+                    LeaderFailure::ReturnErr(err) => return Err(err),
+                    LeaderFailure::Done(resolved) => return Ok(resolved),
+                    LeaderFailure::RetryOuter => continue 'outer,
+                },
+            };
+            let before_meta = match file.metadata() {
+                Ok(meta) if meta.is_file() => meta,
+                Ok(_) => {
+                    let status = missing_document_source_status(&document.id);
+                    match leader.publish_or_follow(status, || {
+                        cache.invalidate_entries_only(&document.id);
+                    }) {
+                        LeaderPublish::Done(resolved) => return Ok(resolved),
+                        LeaderPublish::RetryOuter => continue 'outer,
+                    }
+                }
+                Err(err) if is_missing_path_error(&err) => {
+                    let status = missing_document_source_status(&document.id);
+                    match leader.publish_or_follow(status, || {
+                        cache.invalidate_entries_only(&document.id);
+                    }) {
+                        LeaderPublish::Done(resolved) => return Ok(resolved),
+                        LeaderPublish::RetryOuter => continue 'outer,
+                    }
+                }
+                Err(err) => match leader.fail_or_follow(err.into(), || {}) {
+                    LeaderFailure::ReturnErr(err) => return Err(err),
+                    LeaderFailure::Done(resolved) => return Ok(resolved),
+                    LeaderFailure::RetryOuter => continue 'outer,
+                },
+            };
+            let before_fd = FileFingerprint::from_metadata(&before_meta);
+            let before_path = match stat_path_fingerprint(path) {
+                Ok(StatFingerprintOutcome::Present(fp)) => fp,
+                Ok(StatFingerprintOutcome::Missing) => {
+                    let status = missing_document_source_status(&document.id);
+                    match leader.publish_or_follow(status, || {
+                        cache.invalidate_entries_only(&document.id);
+                    }) {
+                        LeaderPublish::Done(resolved) => return Ok(resolved),
+                        LeaderPublish::RetryOuter => continue 'outer,
+                    }
+                }
+                Err(err) => match leader.fail_or_follow(err, || {}) {
+                    LeaderFailure::ReturnErr(err) => return Err(err),
+                    LeaderFailure::Done(resolved) => return Ok(resolved),
+                    LeaderFailure::RetryOuter => continue 'outer,
+                },
+            };
+            if before_fd != before_path {
+                if !leader.is_superseded() {
+                    cache.invalidate_entries_only(&document.id);
+                }
+                continue;
+            }
+
+            let current_hash = match hash_fn(&mut file, path, leader.superseded_flag()) {
+                Ok(hash) => hash,
+                Err(CoreError::Io(err)) if is_missing_path_error(&err) => {
+                    let status = missing_document_source_status(&document.id);
+                    match leader.publish_or_follow(status, || {
+                        cache.invalidate_entries_only(&document.id);
+                    }) {
+                        LeaderPublish::Done(resolved) => return Ok(resolved),
+                        LeaderPublish::RetryOuter => continue 'outer,
+                    }
+                }
+                Err(err) => match leader.fail_or_follow(err, || {}) {
+                    LeaderFailure::ReturnErr(err) => return Err(err),
+                    LeaderFailure::Done(resolved) => return Ok(resolved),
+                    LeaderFailure::RetryOuter => continue 'outer,
+                },
+            };
+
+            let after_fd = match file.metadata() {
+                Ok(meta) if meta.is_file() => FileFingerprint::from_metadata(&meta),
+                _ => {
+                    if !leader.is_superseded() {
+                        cache.invalidate_entries_only(&document.id);
+                    }
+                    continue;
+                }
+            };
+            let after_path = match stat_path_fingerprint(path) {
+                Ok(StatFingerprintOutcome::Present(fp)) => fp,
+                Ok(StatFingerprintOutcome::Missing) => {
+                    let status = missing_document_source_status(&document.id);
+                    match leader.publish_or_follow(status, || {
+                        cache.invalidate_entries_only(&document.id);
+                    }) {
+                        LeaderPublish::Done(resolved) => return Ok(resolved),
+                        LeaderPublish::RetryOuter => continue 'outer,
+                    }
+                }
+                Err(err) => match leader.fail_or_follow(err, || {}) {
+                    LeaderFailure::ReturnErr(err) => return Err(err),
+                    LeaderFailure::Done(resolved) => return Ok(resolved),
+                    LeaderFailure::RetryOuter => continue 'outer,
+                },
+            };
+
+            if before_fd == after_fd && after_fd == after_path {
+                let status = build_document_source_status(
+                    &document.id,
+                    &document.file_hash,
+                    current_hash.clone(),
+                    after_fd.len,
+                );
+                match leader.publish_or_follow(status, || {
+                    cache.record(
+                        &document.id,
+                        path,
+                        after_fd.clone(),
+                        &current_hash,
+                        hashed_at,
+                    );
+                }) {
+                    LeaderPublish::Done(resolved) => return Ok(resolved),
+                    LeaderPublish::RetryOuter => continue 'outer,
+                }
+            }
+
+            if !leader.is_superseded() {
+                cache.invalidate_entries_only(&document.id);
+            }
+        }
+
+        match leader.fail_or_follow(
+            CoreError::InvalidGraph(
+                "the file changed on disk while verifying — please try again".to_owned(),
+            ),
+            || {
+                cache.invalidate_entries_only(&document.id);
+            },
+        ) {
+            LeaderFailure::ReturnErr(err) => return Err(err),
+            LeaderFailure::Done(resolved) => return Ok(resolved),
+            LeaderFailure::RetryOuter => continue 'outer,
+        }
+    }
+
+    Err(CoreError::InvalidGraph(
+        "source verification was interrupted repeatedly — please try again".to_owned(),
+    ))
 }
 
 /// Checks whether `document`'s file on disk is present and matches its recorded
@@ -12317,5 +13075,733 @@ mod tests {
         };
         reopened.save_window_state(&updated).unwrap();
         assert_eq!(reopened.get_window_state().unwrap(), Some(updated));
+    }
+
+    #[test]
+    fn source_verification_cache_skips_unchanged_and_detects_edits_moves_and_deletes_218() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("corpus.txt");
+        std::fs::write(&path, "alpha-v1").unwrap();
+        let old_mtime = SystemTime::now() - Duration::from_secs(10);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old_mtime)
+            .unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let doc = db.register_document(&path).unwrap();
+        let cache = SourceVerificationCache::new();
+        let calls = AtomicUsize::new(0);
+        let counting_hasher = |p: &Path| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            hash_file(p)
+        };
+
+        // First verification hashes once; subsequent checks skip hashing only when the
+        // platform provides unforgeable identity + change metadata (Unix) and fall back
+        // to full hashing otherwise (Windows).
+        for _ in 0..4 {
+            let status =
+                verify_document_file_cached_with_hasher(&doc, &cache, counting_hasher).unwrap();
+            assert_eq!(status.state, DocumentSourceState::Ok);
+            assert_eq!(
+                status.current_file_hash.as_deref(),
+                Some(doc.file_hash.as_str())
+            );
+            assert_eq!(status.file_size_bytes, Some(8));
+        }
+        let expected_after_initial = if SUPPORTS_SESSION_VERIFICATION_CACHE {
+            1
+        } else {
+            4
+        };
+        assert_eq!(calls.load(Ordering::SeqCst), expected_after_initial);
+
+        // In-place edit preserving the exact 8-byte length invalidates cache and detects change.
+        std::fs::write(&path, "alpha-v2").unwrap();
+        let changed =
+            verify_document_file_cached_with_hasher(&doc, &cache, counting_hasher).unwrap();
+        assert_eq!(changed.state, DocumentSourceState::Changed);
+        assert_eq!(changed.file_size_bytes, Some(8));
+        assert_eq!(calls.load(Ordering::SeqCst), expected_after_initial + 1);
+
+        // Atomic replacement (different inode, same length) is also detected even when aged.
+        let replacement = dir.path().join("corpus.tmp");
+        std::fs::write(&replacement, "alpha-v3").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(20))
+            .unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        let replaced =
+            verify_document_file_cached_with_hasher(&doc, &cache, counting_hasher).unwrap();
+        assert_eq!(replaced.state, DocumentSourceState::Changed);
+        assert_eq!(calls.load(Ordering::SeqCst), expected_after_initial + 2);
+
+        // Second check on the aged replaced file hits cache on Unix and re-reads on fallback platforms.
+        let replaced_cached =
+            verify_document_file_cached_with_hasher(&doc, &cache, counting_hasher).unwrap();
+        assert_eq!(replaced_cached.state, DocumentSourceState::Changed);
+        let expected_after_repeat = if SUPPORTS_SESSION_VERIFICATION_CACHE {
+            expected_after_initial + 2
+        } else {
+            expected_after_initial + 3
+        };
+        assert_eq!(calls.load(Ordering::SeqCst), expected_after_repeat);
+
+        // Moving / deleting the file reports Missing without reading or hashing anything.
+        let moved = dir.path().join("corpus-moved.txt");
+        std::fs::rename(&path, &moved).unwrap();
+        let missing =
+            verify_document_file_cached_with_hasher(&doc, &cache, counting_hasher).unwrap();
+        assert_eq!(missing.state, DocumentSourceState::Missing);
+        assert_eq!(missing.current_file_hash, None);
+        assert_eq!(missing.file_size_bytes, None);
+        assert_eq!(calls.load(Ordering::SeqCst), expected_after_repeat);
+
+        // A fresh session cache (new launch) always performs at least one full hash.
+        std::fs::rename(&moved, &path).unwrap();
+        let fresh_cache = SourceVerificationCache::new();
+        let relaunch =
+            verify_document_file_cached_with_hasher(&doc, &fresh_cache, counting_hasher).unwrap();
+        assert_eq!(relaunch.state, DocumentSourceState::Changed);
+        assert_eq!(calls.load(Ordering::SeqCst), expected_after_repeat + 1);
+    }
+
+    #[test]
+    fn source_verification_cache_detects_same_length_overwrite_within_racy_window_218() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fresh.txt");
+        std::fs::write(&path, "aaaa").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let doc = db.register_document(&path).unwrap();
+        let cache = SourceVerificationCache::new();
+
+        let first = verify_document_file_cached(&doc, &cache).unwrap();
+        assert_eq!(first.state, DocumentSourceState::Ok);
+
+        // Immediate same-length in-place overwrite inside the coarse filesystem timestamp tick
+        // must still be detected as Changed.
+        std::fs::write(&path, "bbbb").unwrap();
+        let second = verify_document_file_cached(&doc, &cache).unwrap();
+        assert_eq!(second.state, DocumentSourceState::Changed);
+    }
+
+    #[test]
+    fn verify_document_file_retries_consistent_version_when_file_mutates_mid_read_218() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mutable.txt");
+        let v1 = "v1-old";
+        std::fs::write(&path, v1).unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let doc = db.register_document(&path).unwrap();
+
+        // 1. In-place overwrite after reading old content, before returning hash -> must NOT
+        //    return stale Ok + old hash + new size; retries and returns consistent Changed.
+        let v2 = "v2-updated-content";
+        let v2_hash = {
+            let tmp = dir.path().join("v2-hash.tmp");
+            std::fs::write(&tmp, v2).unwrap();
+            hash_file(&tmp).unwrap()
+        };
+        let cache = SourceVerificationCache::new();
+        let overwrite_calls = AtomicUsize::new(0);
+        let status = verify_document_file_cached_with_hasher(&doc, &cache, |p| {
+            let attempt = overwrite_calls.fetch_add(1, Ordering::SeqCst);
+            let digest = hash_file(p)?;
+            if attempt == 0 {
+                std::fs::write(p, v2).unwrap();
+            }
+            Ok(digest)
+        })
+        .unwrap();
+        assert_eq!(overwrite_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(status.state, DocumentSourceState::Changed);
+        assert_eq!(status.current_file_hash.as_deref(), Some(v2_hash.as_str()));
+        assert_eq!(status.file_size_bytes, Some(v2.len() as u64));
+
+        // 2. Atomic replacement mid-read -> retries and returns consistent replacement state.
+        std::fs::write(&path, v1).unwrap();
+        let v3 = "v3-atomic";
+        let v3_hash = {
+            let tmp = dir.path().join("v3-hash.tmp");
+            std::fs::write(&tmp, v3).unwrap();
+            hash_file(&tmp).unwrap()
+        };
+        let atomic_cache = SourceVerificationCache::new();
+        let atomic_calls = AtomicUsize::new(0);
+        let atomic_status = verify_document_file_cached_with_hasher(&doc, &atomic_cache, |p| {
+            let attempt = atomic_calls.fetch_add(1, Ordering::SeqCst);
+            let digest = hash_file(p)?;
+            if attempt == 0 {
+                let staged = dir.path().join("staged-v3.tmp");
+                std::fs::write(&staged, v3).unwrap();
+                std::fs::rename(&staged, p).unwrap();
+            }
+            Ok(digest)
+        })
+        .unwrap();
+        assert_eq!(atomic_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(atomic_status.state, DocumentSourceState::Changed);
+        assert_eq!(
+            atomic_status.current_file_hash.as_deref(),
+            Some(v3_hash.as_str())
+        );
+        assert_eq!(atomic_status.file_size_bytes, Some(v3.len() as u64));
+
+        // 3. Deletion mid-read -> returns Missing with None hash and None size.
+        std::fs::write(&path, v1).unwrap();
+        let delete_cache = SourceVerificationCache::new();
+        let deleted_status = verify_document_file_cached_with_hasher(&doc, &delete_cache, |p| {
+            let digest = hash_file(p)?;
+            std::fs::remove_file(p).unwrap();
+            Ok(digest)
+        })
+        .unwrap();
+        assert_eq!(deleted_status.state, DocumentSourceState::Missing);
+        assert_eq!(deleted_status.current_file_hash, None);
+        assert_eq!(deleted_status.file_size_bytes, None);
+
+        // 4. Continuous mutation across all bounded attempts -> returns a retryable error.
+        std::fs::write(&path, v1).unwrap();
+        let spin_cache = SourceVerificationCache::new();
+        let spin_calls = AtomicUsize::new(0);
+        let err = verify_document_file_cached_with_hasher(&doc, &spin_cache, |p| {
+            let n = spin_calls.fetch_add(1, Ordering::SeqCst);
+            let digest = hash_file(p)?;
+            std::fs::write(p, format!("mutating-version-{n}-{}", "x".repeat(n + 1))).unwrap();
+            Ok(digest)
+        })
+        .unwrap_err();
+        assert!(matches!(err, CoreError::InvalidGraph(_)));
+        assert_eq!(spin_calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn source_verification_cache_detects_timestamp_preserving_edit_and_fallback_without_cache_signals_218()
+     {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preserve-mtime.txt");
+        let old_mtime = SystemTime::now() - Duration::from_secs(30);
+        std::fs::write(&path, "aaaa-1111").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old_mtime)
+            .unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let doc = db.register_document(&path).unwrap();
+
+        // 1. Default cache (Unix checks dev/ino + ctime; non-Unix falls back to full hash):
+        //    timestamp-preserving same-length in-place overwrite AND atomic replacement
+        //    must both be detected as Changed.
+        let cache = SourceVerificationCache::new();
+        let calls = AtomicUsize::new(0);
+        let first = verify_document_file_cached_with_hasher(&doc, &cache, |p| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            hash_file(p)
+        })
+        .unwrap();
+        assert_eq!(first.state, DocumentSourceState::Ok);
+
+        // In-place same-length overwrite that restores the exact original mtime.
+        std::fs::write(&path, "bbbb-2222").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old_mtime)
+            .unwrap();
+        let after_inplace = verify_document_file_cached_with_hasher(&doc, &cache, |p| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            hash_file(p)
+        })
+        .unwrap();
+        assert_eq!(after_inplace.state, DocumentSourceState::Changed);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Atomic replacement with same length and original mtime.
+        let staged = dir.path().join("replacement.tmp");
+        std::fs::write(&staged, "cccc-3333").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&staged)
+            .unwrap()
+            .set_modified(old_mtime)
+            .unwrap();
+        std::fs::rename(&staged, &path).unwrap();
+        let after_replace = verify_document_file_cached_with_hasher(&doc, &cache, |p| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            hash_file(p)
+        })
+        .unwrap();
+        assert_eq!(after_replace.state, DocumentSourceState::Changed);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // 2. Platform fallback path (when safe metadata lacks file ID + unforgeable change time,
+        //    such as Windows): re-reads on every independent check and detects both
+        //    timestamp-preserving same-length edits and atomic replacements.
+        std::fs::write(&path, "aaaa-1111").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old_mtime)
+            .unwrap();
+        let fallback_cache = SourceVerificationCache::new_without_session_cache();
+        let fallback_calls = AtomicUsize::new(0);
+        for _ in 0..2 {
+            let fb = verify_document_file_cached_with_hasher(&doc, &fallback_cache, |p| {
+                fallback_calls.fetch_add(1, Ordering::SeqCst);
+                hash_file(p)
+            })
+            .unwrap();
+            assert_eq!(fb.state, DocumentSourceState::Ok);
+        }
+        assert_eq!(
+            fallback_calls.load(Ordering::SeqCst),
+            2,
+            "fallback without trustworthy change signals must re-hash independent checks"
+        );
+
+        std::fs::write(&path, "dddd-4444").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old_mtime)
+            .unwrap();
+        let fb_inplace = verify_document_file_cached_with_hasher(&doc, &fallback_cache, |p| {
+            fallback_calls.fetch_add(1, Ordering::SeqCst);
+            hash_file(p)
+        })
+        .unwrap();
+        assert_eq!(fb_inplace.state, DocumentSourceState::Changed);
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 3);
+
+        let fb_staged = dir.path().join("fb-replacement.tmp");
+        std::fs::write(&fb_staged, "eeee-5555").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&fb_staged)
+            .unwrap()
+            .set_modified(old_mtime)
+            .unwrap();
+        std::fs::rename(&fb_staged, &path).unwrap();
+        let fb_replace = verify_document_file_cached_with_hasher(&doc, &fallback_cache, |p| {
+            fallback_calls.fetch_add(1, Ordering::SeqCst);
+            hash_file(p)
+        })
+        .unwrap();
+        assert_eq!(fb_replace.state, DocumentSourceState::Changed);
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn verify_document_file_coalesces_concurrent_verifications_and_retries_after_failure_218() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("concurrent.txt");
+        std::fs::write(&path, "shared corpus content").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let doc = db.register_document(&path).unwrap();
+        let timeout = Duration::from_secs(5);
+
+        // 1. Overlapping verifications on cold cache coalesce into exactly one full-file hash.
+        let cache = SourceVerificationCache::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let doc1 = doc.clone();
+        let cache1 = cache.clone();
+        let calls1 = Arc::clone(&calls);
+        let t1 = std::thread::spawn(move || {
+            verify_document_file_cached_with_hasher(&doc1, &cache1, |p| {
+                calls1.fetch_add(1, Ordering::SeqCst);
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(timeout).unwrap();
+                hash_file(p)
+            })
+        });
+
+        entered_rx.recv_timeout(timeout).unwrap();
+
+        let doc2 = doc.clone();
+        let cache2 = cache.clone();
+        let calls2 = Arc::clone(&calls);
+        let t2 = std::thread::spawn(move || {
+            verify_document_file_cached_with_hasher(&doc2, &cache2, |p| {
+                calls2.fetch_add(1, Ordering::SeqCst);
+                hash_file(p)
+            })
+        });
+
+        // Give follower thread a moment to join the in-flight slot before releasing leader.
+        std::thread::sleep(Duration::from_millis(25));
+        release_tx.send(()).unwrap();
+
+        let s1 = t1.join().unwrap().unwrap();
+        let s2 = t2.join().unwrap().unwrap();
+        assert_eq!(s1.state, DocumentSourceState::Ok);
+        assert_eq!(s2.state, DocumentSourceState::Ok);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "overlapping cold-cache verifications must coalesce into a single full-file read"
+        );
+
+        // 2. If the leader fails, waiting followers wake up and retry cleanly without deadlocking.
+        let retry_cache = SourceVerificationCache::new();
+        let retry_calls = Arc::new(AtomicUsize::new(0));
+        let (err_entered_tx, err_entered_rx) = mpsc::channel();
+        let (err_release_tx, err_release_rx) = mpsc::channel();
+
+        let doc_a = doc.clone();
+        let cache_a = retry_cache.clone();
+        let calls_a = Arc::clone(&retry_calls);
+        let leader = std::thread::spawn(move || {
+            verify_document_file_cached_with_hasher(&doc_a, &cache_a, |_p| {
+                calls_a.fetch_add(1, Ordering::SeqCst);
+                err_entered_tx.send(()).unwrap();
+                err_release_rx.recv_timeout(timeout).unwrap();
+                Err(CoreError::InvalidGraph("transient read failure".into()))
+            })
+        });
+
+        err_entered_rx.recv_timeout(timeout).unwrap();
+
+        let doc_b = doc.clone();
+        let cache_b = retry_cache.clone();
+        let calls_b = Arc::clone(&retry_calls);
+        let follower = std::thread::spawn(move || {
+            verify_document_file_cached_with_hasher(&doc_b, &cache_b, |p| {
+                calls_b.fetch_add(1, Ordering::SeqCst);
+                hash_file(p)
+            })
+        });
+
+        std::thread::sleep(Duration::from_millis(25));
+        err_release_tx.send(()).unwrap();
+
+        assert!(leader.join().unwrap().is_err());
+        let recovered = follower.join().unwrap().unwrap();
+        assert_eq!(recovered.state, DocumentSourceState::Ok);
+        assert_eq!(retry_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn verify_document_file_atomic_takeover_prevents_old_task_from_publishing_after_read_218() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("takeover-race.txt");
+        std::fs::write(&path, "initial takeover corpus bytes").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let doc = db.register_document(&path).unwrap();
+        let timeout = Duration::from_secs(5);
+
+        // 1. Takeover completes normally after the old hash already finished reading
+        //    but before publishing: old task must NOT publish `Ok`, and must wait for
+        //    and return the superseding indexing pass's status.
+        {
+            let cache = SourceVerificationCache::new();
+            let (read_done_tx, read_done_rx) = mpsc::channel();
+            let (release_old_tx, release_old_rx) = mpsc::channel();
+            let (old_done_tx, old_done_rx) = mpsc::channel();
+
+            let doc_old = doc.clone();
+            let cache_old = cache.clone();
+            let old_handle = std::thread::spawn(move || {
+                let res = verify_document_file_cached_with_cancel_hasher(
+                    &doc_old,
+                    &cache_old,
+                    |file, _p, superseded| {
+                        let digest = hash_open_file_with_cancel(file, superseded)?;
+                        // Barrier: file read is completely finished, result not yet published.
+                        read_done_tx.send(()).unwrap();
+                        release_old_rx.recv_timeout(timeout).unwrap();
+                        Ok(digest)
+                    },
+                );
+                let _ = old_done_tx.send(res);
+            });
+
+            read_done_rx.recv_timeout(timeout).unwrap();
+
+            // Windowed-TXT indexing takes over leadership while old hash is poised to publish.
+            let index_flight = cache
+                .takeover_or_begin_external_leader(&doc.id, &path, &doc.file_hash)
+                .expect("indexing must take over ordinary in-flight slot");
+
+            release_old_tx.send(()).unwrap();
+
+            // Old task lost publication rights and must stay blocked until indexing completes.
+            assert!(
+                matches!(
+                    old_done_rx.recv_timeout(Duration::from_millis(80)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ),
+                "superseded old task must not publish Ok before the superseding indexing pass finishes"
+            );
+
+            let superseded_status = DocumentSourceStatus {
+                document_id: doc.id.clone(),
+                state: DocumentSourceState::Changed,
+                current_file_hash: Some("replacement-index-hash".to_owned()),
+                file_size_bytes: Some(99),
+            };
+            index_flight.complete(superseded_status.clone());
+
+            let old_result = old_done_rx.recv_timeout(timeout).unwrap().unwrap();
+            old_handle.join().unwrap();
+            assert_eq!(old_result, superseded_status);
+        }
+
+        // 2. Takeover is cancelled after the old hash already finished reading:
+        //    old task must NOT publish `Ok` before cancellation, must not pollute
+        //    the session cache, and must re-enter bounded retry to observe current bytes.
+        {
+            let cache = SourceVerificationCache::new();
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let (read_done_tx, read_done_rx) = mpsc::channel();
+            let (release_old_tx, release_old_rx) = mpsc::channel();
+            let (old_done_tx, old_done_rx) = mpsc::channel();
+
+            let doc_old = doc.clone();
+            let cache_old = cache.clone();
+            let attempts_old = Arc::clone(&attempts);
+            let old_handle = std::thread::spawn(move || {
+                let res = verify_document_file_cached_with_cancel_hasher(
+                    &doc_old,
+                    &cache_old,
+                    |file, _p, superseded| {
+                        let attempt = attempts_old.fetch_add(1, Ordering::SeqCst) + 1;
+                        let digest = hash_open_file_with_cancel(file, superseded)?;
+                        if attempt == 1 {
+                            read_done_tx.send(()).unwrap();
+                            release_old_rx.recv_timeout(timeout).unwrap();
+                        }
+                        Ok(digest)
+                    },
+                );
+                let _ = old_done_tx.send(res);
+            });
+
+            read_done_rx.recv_timeout(timeout).unwrap();
+
+            let index_flight = cache
+                .takeover_or_begin_external_leader(&doc.id, &path, &doc.file_hash)
+                .expect("indexing must take over ordinary in-flight slot");
+
+            release_old_tx.send(()).unwrap();
+
+            // Old task must remain blocked waiting on the superseding index pass.
+            assert!(
+                matches!(
+                    old_done_rx.recv_timeout(Duration::from_millis(80)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ),
+                "superseded old task must not publish Ok before the superseding indexing pass cancels"
+            );
+
+            // Mutate file on disk and cancel the indexing pass (drop guard without completing).
+            let updated_bytes = b"updated bytes after cancelled indexing takeover";
+            std::fs::write(&path, updated_bytes).unwrap();
+            let expected_new_hash = hash_file(&path).unwrap();
+            drop(index_flight);
+
+            let old_result = old_done_rx.recv_timeout(timeout).unwrap().unwrap();
+            old_handle.join().unwrap();
+            assert_eq!(attempts.load(Ordering::SeqCst), 2);
+            assert_eq!(old_result.state, DocumentSourceState::Changed);
+            assert_eq!(
+                old_result.current_file_hash.as_deref(),
+                Some(expected_new_hash.as_str())
+            );
+            assert_eq!(old_result.file_size_bytes, Some(updated_bytes.len() as u64));
+        }
+    }
+
+    #[test]
+    fn verify_document_file_atomic_takeover_handles_io_errors_218() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("takeover-io-error.txt");
+        let bytes = b"initial takeover io-error corpus bytes";
+        std::fs::write(&path, bytes).unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let doc = db.register_document(&path).unwrap();
+        let timeout = Duration::from_secs(5);
+
+        // 1. Indexing takes over before old hash returns an ordinary I/O error;
+        //    indexing succeeds -> original caller receives indexing's result, not Err.
+        {
+            let cache = SourceVerificationCache::new();
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_old_tx, release_old_rx) = mpsc::channel();
+            let (old_done_tx, old_done_rx) = mpsc::channel();
+
+            let doc_old = doc.clone();
+            let cache_old = cache.clone();
+            let old_handle = std::thread::spawn(move || {
+                let res = verify_document_file_cached_with_cancel_hasher(
+                    &doc_old,
+                    &cache_old,
+                    |_file, _p, _superseded| {
+                        entered_tx.send(()).unwrap();
+                        release_old_rx.recv_timeout(timeout).unwrap();
+                        Err(CoreError::Io(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "simulated ordinary read error",
+                        )))
+                    },
+                );
+                let _ = old_done_tx.send(res);
+            });
+
+            entered_rx.recv_timeout(timeout).unwrap();
+
+            let index_flight = cache
+                .takeover_or_begin_external_leader(&doc.id, &path, &doc.file_hash)
+                .expect("indexing must take over ordinary in-flight slot");
+
+            release_old_tx.send(()).unwrap();
+
+            // Superseded caller must NOT receive Err while the superseding indexing pass is still running.
+            assert!(
+                matches!(
+                    old_done_rx.recv_timeout(Duration::from_millis(80)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ),
+                "superseded verification must wait on indexing instead of returning an early I/O error"
+            );
+
+            let indexed_status = DocumentSourceStatus {
+                document_id: doc.id.clone(),
+                state: DocumentSourceState::Ok,
+                current_file_hash: Some(doc.file_hash.clone()),
+                file_size_bytes: Some(bytes.len() as u64),
+            };
+            index_flight.complete(indexed_status.clone());
+
+            let old_result = old_done_rx.recv_timeout(timeout).unwrap().unwrap();
+            old_handle.join().unwrap();
+            assert_eq!(old_result, indexed_status);
+        }
+
+        // 2. Indexing takes over before old hash returns an ordinary I/O error;
+        //    indexing cancels -> original caller enters bounded retry and succeeds.
+        {
+            let cache = SourceVerificationCache::new();
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_old_tx, release_old_rx) = mpsc::channel();
+            let (old_done_tx, old_done_rx) = mpsc::channel();
+
+            let doc_old = doc.clone();
+            let cache_old = cache.clone();
+            let attempts_old = Arc::clone(&attempts);
+            let old_handle = std::thread::spawn(move || {
+                let res = verify_document_file_cached_with_cancel_hasher(
+                    &doc_old,
+                    &cache_old,
+                    |file, _p, superseded| {
+                        let attempt = attempts_old.fetch_add(1, Ordering::SeqCst) + 1;
+                        if attempt == 1 {
+                            entered_tx.send(()).unwrap();
+                            release_old_rx.recv_timeout(timeout).unwrap();
+                            return Err(CoreError::Io(std::io::Error::other(
+                                "simulated transient read error before cancel",
+                            )));
+                        }
+                        hash_open_file_with_cancel(file, superseded)
+                    },
+                );
+                let _ = old_done_tx.send(res);
+            });
+
+            entered_rx.recv_timeout(timeout).unwrap();
+
+            let index_flight = cache
+                .takeover_or_begin_external_leader(&doc.id, &path, &doc.file_hash)
+                .expect("indexing must take over ordinary in-flight slot");
+
+            release_old_tx.send(()).unwrap();
+
+            assert!(
+                matches!(
+                    old_done_rx.recv_timeout(Duration::from_millis(80)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ),
+                "superseded verification must wait until indexing cancels before retrying"
+            );
+
+            drop(index_flight);
+
+            let old_result = old_done_rx.recv_timeout(timeout).unwrap().unwrap();
+            old_handle.join().unwrap();
+            assert_eq!(attempts.load(Ordering::SeqCst), 2);
+            assert_eq!(old_result.state, DocumentSourceState::Ok);
+            assert_eq!(
+                old_result.current_file_hash.as_deref(),
+                Some(doc.file_hash.as_str())
+            );
+            assert_eq!(old_result.file_size_bytes, Some(bytes.len() as u64));
+        }
+
+        // 3. Without takeover, an ordinary I/O error is returned directly to the caller
+        //    and the slot is released so subsequent verifications succeed.
+        {
+            let cache = SourceVerificationCache::new();
+            let err = verify_document_file_cached_with_cancel_hasher(
+                &doc,
+                &cache,
+                |_file, _p, _superseded| {
+                    Err(CoreError::Io(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "simulated permission denied",
+                    )))
+                },
+            )
+            .expect_err("unsuperseded I/O error must propagate");
+            match err {
+                CoreError::Io(io_err) => {
+                    assert_eq!(io_err.kind(), std::io::ErrorKind::PermissionDenied);
+                    assert_eq!(io_err.to_string(), "simulated permission denied");
+                }
+                other => panic!("expected CoreError::Io, got {other:?}"),
+            }
+
+            let recovered = verify_document_file_cached(&doc, &cache).unwrap();
+            assert_eq!(recovered.state, DocumentSourceState::Ok);
+        }
     }
 }

@@ -14,7 +14,7 @@ large jump, targeted search, and high-hit PDF search checks inside WKWebView,
 sample peak memory, and write JSON + Markdown reports.
 
 Options:
-  --case <all|txt|pdf>       Fixture case(s) to measure (default: all)
+  --case <all|txt|txt-restored|pdf>  Fixture case(s) to measure (default: all)
   --mode <cold|warm|both>    Cache mode(s) to run (default: both)
   --purge-cache              Run `sudo purge` before each cold run to drop macOS disk caches
   --target <triple>          Rust target triple (default: host macOS triple, e.g. aarch64-apple-darwin)
@@ -144,9 +144,9 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$CASE" in
-  all|txt|pdf) ;;
+  all|txt|txt-restored|pdf) ;;
   *)
-    echo "Error: --case must be all, txt, or pdf (got '$CASE')." >&2
+    echo "Error: --case must be all, txt, txt-restored, or pdf (got '$CASE')." >&2
     exit 1
     ;;
 esac
@@ -192,7 +192,11 @@ if [[ -z "$APP_PATH" ]]; then
 fi
 
 # 1. Generate large fixtures on demand (never inside Git).
-FIXTURE_ARGS=(--out "$FIXTURES_DIR" --only "$CASE")
+FIXTURE_ONLY="$CASE"
+if [[ "$FIXTURE_ONLY" == "txt-restored" ]]; then
+  FIXTURE_ONLY="txt"
+fi
+FIXTURE_ARGS=(--out "$FIXTURES_DIR" --only "$FIXTURE_ONLY")
 if [[ -n "$TXT_BYTES" ]]; then
   FIXTURE_ARGS+=(--txt-bytes "$TXT_BYTES")
 fi

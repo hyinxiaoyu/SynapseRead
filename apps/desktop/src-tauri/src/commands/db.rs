@@ -1,10 +1,12 @@
 //! Persistence commands. Each one is a thin adapter over `synapse_core::db`.
 
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use synapse_core::CoreResult;
-use synapse_core::db::verify_document_file_with_hasher;
+use synapse_core::db::verify_document_file_cached;
+#[cfg(test)]
+use synapse_core::db::verify_document_file_cached_with_hasher;
 use synapse_core::domain::DocumentFormat;
-use synapse_core::fs_reader::hash_file;
 
 use synapse_core::domain::{
     AnchorLocation, Annotation, AnnotationPatch, Bookmark, CardPatch, CreateAnnotationInput,
@@ -300,11 +302,14 @@ pub async fn delete_managed_document_copy(
     state: State<'_, AppState>,
 ) -> IpcResult<DeleteManagedCopyResult> {
     let db_arc = state.database_arc();
+    let verifications = std::sync::Arc::clone(&state.source_verifications);
     tauri::async_runtime::spawn_blocking(move || {
         let mut db = db_arc
             .lock()
             .map_err(|_| IpcError::internal("database lock poisoned"))?;
-        Ok(db.delete_managed_document_copy(&document_id)?)
+        let deleted = db.delete_managed_document_copy(&document_id)?;
+        verifications.invalidate(&document_id);
+        Ok(deleted)
     })
     .await
     .map_err(|error| IpcError::internal(error.to_string()))?
@@ -338,19 +343,22 @@ pub fn save_workspace_session(
 }
 
 /// Reads the document record under a brief lock, verifies `fs::metadata` and
-/// `hash_file` outside the database lock so large files do not stall other
+/// file content outside the database lock so large files do not stall other
 /// commands, then rechecks the database row under a brief lock before returning.
 /// If a concurrent relink changed `file_path` or `file_hash` while hashing was
 /// in flight, verification retries against the updated record instead of
 /// returning a stale status.
-pub(crate) fn verify_document_source_with_hasher<R, F>(
+fn verify_document_source_with_runner<R, F>(
     app: &impl Manager<R>,
     document_id: &str,
-    mut hasher: F,
+    mut run: F,
 ) -> IpcResult<DocumentSourceStatus>
 where
     R: Runtime,
-    F: FnMut(&Path) -> CoreResult<String>,
+    F: FnMut(
+        &synapse_core::domain::Document,
+        &synapse_core::db::SourceVerificationCache,
+    ) -> synapse_core::CoreResult<DocumentSourceStatus>,
 {
     const MAX_VERIFY_ATTEMPTS: usize = 8;
 
@@ -370,7 +378,7 @@ where
     };
 
     for _ in 0..MAX_VERIFY_ATTEMPTS {
-        let result = verify_document_file_with_hasher(&snapshot, &mut hasher);
+        let result = run(&snapshot, &state.source_verifications);
         let current = {
             let db = state.database()?;
             let doc = db.get_document(document_id)?;
@@ -395,13 +403,28 @@ where
     )))
 }
 
+#[cfg(test)]
+pub(crate) fn verify_document_source_with_hasher<R, F>(
+    app: &impl Manager<R>,
+    document_id: &str,
+    mut hasher: F,
+) -> IpcResult<DocumentSourceStatus>
+where
+    R: Runtime,
+    F: FnMut(&Path) -> CoreResult<String>,
+{
+    verify_document_source_with_runner(app, document_id, |snapshot, cache| {
+        verify_document_file_cached_with_hasher(snapshot, cache, &mut hasher)
+    })
+}
+
 #[tauri::command]
 pub async fn verify_document_source(
     document_id: String,
     app: AppHandle<impl Runtime>,
 ) -> IpcResult<DocumentSourceStatus> {
     tauri::async_runtime::spawn_blocking(move || {
-        verify_document_source_with_hasher(&app, &document_id, hash_file)
+        verify_document_source_with_runner(&app, &document_id, verify_document_file_cached)
     })
     .await
     .map_err(|error| IpcError::internal(error.to_string()))?

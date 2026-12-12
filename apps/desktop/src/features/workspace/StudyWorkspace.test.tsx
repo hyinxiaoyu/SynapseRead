@@ -3794,4 +3794,132 @@ describe('StudyWorkspace', () => {
       expect(readerPage).toHaveFocus();
     });
   });
+
+  describe('non-blocking launch verification (#218)', () => {
+    it('renders restored workspace and tabs immediately while gating content and writes until verification settles, with retry on error', async () => {
+      const runCase = async (outcome: 'ok' | 'changed' | 'missing' | 'error-then-ok') => {
+        const backend = createMemoryBackend({
+          library: {
+            '/lib/large-paper.pdf': new TextEncoder().encode('%PDF-1.4\nlarge-paper'),
+          },
+        });
+        const restoredDoc = (await backend.pickDocument())!;
+        await backend.saveWorkspaceSession({
+          openDocumentIds: [restoredDoc.id],
+          activeDocumentId: restoredDoc.id,
+          immersive: false,
+        });
+
+        const cursorSpy = vi.spyOn(backend, 'updateDocumentCursor');
+        const bookmarkSpy = vi.spyOn(backend, 'createBookmark');
+
+        let resolveVerify!: (
+          status: Awaited<ReturnType<StudyBackend['verifyDocumentSource']>>,
+        ) => void;
+        let rejectVerify!: (err: unknown) => void;
+        vi.spyOn(backend, 'verifyDocumentSource').mockImplementationOnce(
+          () =>
+            new Promise((resolve, reject) => {
+              resolveVerify = resolve;
+              rejectVerify = reject;
+            }),
+        );
+
+        const temp = createStudySyncStore(backend);
+        useStudySyncStore.setState(temp.getState(), true);
+        const unsub = temp.subscribe((next) => useStudySyncStore.setState(next, true));
+        const view = render(<StudyWorkspace />);
+        try {
+          // Workspace and restored tab appear immediately without waiting for SHA-256 verification.
+          await waitFor(() => {
+            expect(document.getElementById(`reader-tab-${restoredDoc.id}`)).toBeInTheDocument();
+          });
+          expect(screen.queryByText('Loading…')).not.toBeInTheDocument();
+          expect(screen.getByTestId('source-verification-pending')).toBeInTheDocument();
+          expect(screen.queryByTestId('fake-reader-page')).not.toBeInTheDocument();
+          expect(resolveVerify).toBeTypeOf('function');
+
+          // Document writes stay blocked until verification succeeds.
+          temp.getState().reportCursor(restoredDoc.id, SAMPLE_ANCHOR.pdf, 0.5);
+          const blockedBookmark = await temp
+            .getState()
+            .addBookmark(restoredDoc.id, SAMPLE_ANCHOR.pdf, 'Blocked');
+          expect(blockedBookmark).toBeNull();
+          expect(cursorSpy).not.toHaveBeenCalled();
+          expect(bookmarkSpy).not.toHaveBeenCalled();
+
+          if (outcome === 'changed') {
+            act(() => {
+              resolveVerify({
+                documentId: restoredDoc.id,
+                state: 'changed',
+                currentFileHash: 'modified-hash',
+                fileSizeBytes: 1234,
+              });
+            });
+            await waitFor(() => {
+              expect(screen.getByTestId('source-recovery-dialog')).toBeInTheDocument();
+            });
+            expect(screen.queryByTestId('fake-reader-page')).not.toBeInTheDocument();
+          } else if (outcome === 'missing') {
+            act(() => {
+              resolveVerify({
+                documentId: restoredDoc.id,
+                state: 'missing',
+                currentFileHash: null,
+                fileSizeBytes: null,
+              });
+            });
+            await waitFor(() => {
+              expect(screen.getByTestId('source-recovery-dialog')).toBeInTheDocument();
+            });
+            expect(screen.queryByTestId('fake-reader-page')).not.toBeInTheDocument();
+          } else if (outcome === 'ok') {
+            act(() => {
+              resolveVerify({
+                documentId: restoredDoc.id,
+                state: 'ok',
+                currentFileHash: restoredDoc.fileHash,
+                fileSizeBytes: 20,
+              });
+            });
+            await waitFor(() => {
+              expect(screen.getByTestId('fake-reader-page')).toBeInTheDocument();
+            });
+            const allowedBookmark = await temp
+              .getState()
+              .addBookmark(restoredDoc.id, SAMPLE_ANCHOR.pdf, 'Allowed');
+            expect(allowedBookmark).not.toBeNull();
+            expect(bookmarkSpy).toHaveBeenCalledTimes(1);
+          } else {
+            act(() => {
+              rejectVerify(new Error('permission denied'));
+            });
+            await waitFor(() => {
+              expect(screen.getByTestId('source-verification-error')).toBeInTheDocument();
+            });
+            expect(screen.queryByTestId('fake-reader-page')).not.toBeInTheDocument();
+
+            // Clicking Retry re-runs verification and opens the viewer on success.
+            fireEvent.click(
+              within(screen.getByTestId('source-verification-error')).getByRole('button', {
+                name: 'Retry',
+              }),
+            );
+            await waitFor(() => {
+              expect(screen.getByTestId('fake-reader-page')).toBeInTheDocument();
+            });
+          }
+        } finally {
+          view.unmount();
+          unsub();
+        }
+      };
+
+      await runCase('ok');
+      await runCase('changed');
+      await runCase('missing');
+      await runCase('error-then-ok');
+    });
+  });
 });
