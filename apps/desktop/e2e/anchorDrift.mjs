@@ -49,7 +49,8 @@ export async function anchorDriftFlow(page, server) {
     if (
       relative.endsWith('.pdf') &&
       !relative.includes('footnotes') &&
-      !relative.includes('labels')
+      !relative.includes('labels') &&
+      !relative.includes('protected')
     ) {
       return pdfBytes;
     }

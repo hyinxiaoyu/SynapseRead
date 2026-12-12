@@ -1352,6 +1352,7 @@ function SourceRecoveryDialog({
   onCloseTab: () => void;
 }) {
   const isMissing = status.state === 'missing';
+  const isOk = status.state === 'ok';
   const displayTitle = documentDisplayName(document);
   const recordCounts = formatRecoveryRecordCounts(
     annotations.length,
@@ -1379,16 +1380,20 @@ function SourceRecoveryDialog({
         <h3 className="font-semibold text-foreground">
           {isMissing
             ? `${displayTitle} could not be found at its original location`
-            : `${displayTitle} has changed on disk`}
+            : isOk
+              ? `Relink ${displayTitle}`
+              : `${displayTitle} has changed on disk`}
         </h3>
         <p className="text-xs text-muted-foreground">
           {isMissing
             ? recordCounts
               ? `The file was moved, renamed, or deleted. Relink file… lets you locate it again — your ${recordCounts} are kept safely.`
               : 'The file was moved, renamed, or deleted. Relink file… lets you locate it again.'
-            : recordCounts
-              ? `This file changed after you made ${recordCounts} here. Use updated file keeps everything and checks each highlight and bookmark against the new text — any that no longer match are marked for review instead of painted on different text. Relink file… lets you choose the original file or another copy.`
-              : 'This file changed since you last opened it. Use updated file opens the new version, or choose Relink file… to pick another copy.'}
+            : isOk
+              ? 'Choose which saved PDF layout to keep before completing the relink.'
+              : recordCounts
+                ? `This file changed after you made ${recordCounts} here. Use updated file keeps everything and checks each highlight and bookmark against the new text — any that no longer match are marked for review instead of painted on different text. Relink file… lets you choose the original file or another copy.`
+                : 'This file changed since you last opened it. Use updated file opens the new version, or choose Relink file… to pick another copy.'}
         </p>
         <p className="font-mono text-[11px] break-all text-muted-foreground">
           Path: {document.filePath}
@@ -1760,18 +1765,27 @@ function DocumentTab({
   const onSourceInvalidated = useCallback(() => {
     void verifyDocumentSource(document.id);
   }, [verifyDocumentSource, document.id]);
+  const onRelinkFile = useCallback(() => {
+    void relinkDocument(document.id, false);
+  }, [relinkDocument, document.id]);
 
-  if (sourceStatus && sourceStatus.state !== 'ok') {
+  if ((sourceStatus && sourceStatus.state !== 'ok') || pendingLayoutConflict) {
+    const recoveryStatus = sourceStatus ?? {
+      documentId: document.id,
+      state: 'ok' as const,
+      currentFileHash: document.fileHash,
+      fileSizeBytes: null,
+    };
     return (
       <SourceRecoveryDialog
         document={document}
-        status={sourceStatus}
+        status={recoveryStatus}
         annotations={documentAnnotations}
         bookmarksCount={bookmarks.length}
         linkedCardsCount={documentLinkedCardsCount}
         pendingLayoutConflict={pendingLayoutConflict}
         isRelinking={isRelinking}
-        onRelinkFile={() => void relinkDocument(document.id, false)}
+        onRelinkFile={onRelinkFile}
         onConfirmChangedInPlace={() => void relinkDocument(document.id, true)}
         onResolveLayoutConflict={(choice) => {
           if (!pendingLayoutConflict || isRelinking) return;
@@ -1883,6 +1897,9 @@ function DocumentTab({
         onAnchorVerificationChange={reportAnchorVerification}
         onReanchorAnnotation={reanchorAnnotation}
         onSourceInvalidated={onSourceInvalidated}
+        onCloseTab={onCloseTab}
+        onRelinkFile={onRelinkFile}
+        isRelinking={isRelinking}
       />
       <UnmountSentinel key={`sentinel:${document.id}:${relinkedNonce}`} documentId={document.id} />
     </ReaderPopoverSlotProvider>

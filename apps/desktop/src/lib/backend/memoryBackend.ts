@@ -33,6 +33,7 @@ import samplePdfUrl from '../../../../../fixtures/documents/sample.pdf?url&no-in
 import sampleUnevenEpubUrl from '../../../../../fixtures/documents/sample-uneven.epub?url&no-inline';
 import sampleFootnotesEpubUrl from '../../../../../fixtures/documents/sample-footnotes.epub?url&no-inline';
 import sampleFootnotesPdfUrl from '../../../../../fixtures/documents/sample-footnotes.pdf?url&no-inline';
+import sampleProtectedPdfUrl from '../../../../../fixtures/documents/sample-protected.pdf?url&no-inline';
 import sampleChaptersTxtUrl from '../../../../../fixtures/documents/sample-chapters.txt?url&no-inline';
 import sampleTxtUrl from '../../../../../fixtures/documents/sample.txt?url&no-inline';
 
@@ -184,6 +185,8 @@ const PREVIEW_LIBRARY: Record<string, MemoryFile> = {
   '/preview/sample-code.epub': fetchBytes(sampleCodeEpubUrl),
   // Two chapters sharing a single XHTML file via `#fragment` TOC entries (#125).
   '/preview/sample-shared-xhtml.epub': fetchBytes(sampleSharedXhtmlEpubUrl),
+  // Password-protected PDF ("synapse-secret") for the in-tab unlock prompt (#201).
+  '/preview/sample-protected.pdf': fetchBytes(sampleProtectedPdfUrl),
 };
 
 export interface MemoryBackendOptions {
