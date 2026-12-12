@@ -9789,5 +9789,243 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
         }
       }
     });
+
+    it('keeps newer Changed verification intact across both completion orders with reopenRecentDocument (#218)', async () => {
+      // 1. Reused restored-TXT index result, `Changed` returns BEFORE `reopenRecentDocument` commits:
+      //    late `touchDocumentOpened` commit updates Recent metadata without overwriting `Changed` with `Ok`.
+      {
+        let onDisk = new TextEncoder().encode(
+          'Chapter 1\nOriginal bytes exceeding 24-byte threshold for recent race 1.\n',
+        );
+        const backend = createMemoryBackend({
+          largeTextThresholdBytes: 24,
+          library: {
+            '/lib/recent-race-changed-first.txt': async () => onDisk,
+          },
+        });
+        const setup = createStudySyncStore(backend);
+        await setup.getState().initialize();
+        await setup.getState().openDocument();
+        const docId = setup.getState().activeDocumentId!;
+        await backend.saveWorkspaceSession({
+          openDocumentIds: [docId],
+          activeDocumentId: docId,
+          immersive: false,
+        });
+
+        const origTouch = backend.touchDocumentOpened.bind(backend);
+        let releaseTouch!: () => void;
+        const touchGate = new Promise<void>((resolve) => {
+          releaseTouch = resolve;
+        });
+        const updatedOpenedAt = '2099-01-02T03:04:05.000Z';
+        vi.spyOn(backend, 'touchDocumentOpened').mockImplementationOnce(async (id) => {
+          const touched = await origTouch(id);
+          await touchGate;
+          return { ...touched, lastOpenedAt: updatedOpenedAt };
+        });
+
+        const launch = createStudySyncStore(backend);
+        const unregister = launch.getState().registerWorkspaceHost();
+        try {
+          await launch.getState().initialize();
+
+          const reopenPromise = launch.getState().reopenRecentDocument(docId);
+          await Promise.resolve();
+
+          // Windowed TXT finishes indexing -> settles probe with `Ok`, while `touchDocumentOpened` stays pending.
+          const info = await launch.getState().content.openTextWindowSession!(docId, null);
+          expect(info).not.toBeNull();
+
+          // File changes on disk and a newer verification returns `Changed` BEFORE `reopenRecentDocument` commits.
+          onDisk = new TextEncoder().encode(
+            'Chapter 1\nModified bytes exceeding 24-byte threshold after indexing!\n',
+          );
+          const changedStatus = await launch.getState().verifyDocumentSource(docId);
+          expect(changedStatus?.state).toBe('changed');
+          expect(launch.getState().documentSourceStatuses[docId]?.state).toBe('changed');
+
+          // Now release `touchDocumentOpened` so `reopenRecentDocument` commits.
+          releaseTouch();
+          await reopenPromise;
+
+          expect(launch.getState().documentSourceStatuses[docId]?.state).toBe('changed');
+          expect(launch.getState().documentSourceVerifications[docId]?.phase).toBe('verified');
+          expect(launch.getState().documents.find((doc) => doc.id === docId)?.lastOpenedAt).toBe(
+            updatedOpenedAt,
+          );
+        } finally {
+          unregister();
+        }
+      }
+
+      // 2. Reused restored-TXT index result, `reopenRecentDocument` commits BEFORE `Changed` returns:
+      //    Recent metadata commits without advancing `sourceVerifySeqs`, so the in-flight `Changed` is NOT dropped.
+      {
+        let onDisk = new TextEncoder().encode(
+          'Chapter 1\nOriginal bytes exceeding 24-byte threshold for recent race 2.\n',
+        );
+        const backend = createMemoryBackend({
+          largeTextThresholdBytes: 24,
+          library: {
+            '/lib/recent-race-recent-first.txt': async () => onDisk,
+          },
+        });
+        const setup = createStudySyncStore(backend);
+        await setup.getState().initialize();
+        await setup.getState().openDocument();
+        const docId = setup.getState().activeDocumentId!;
+        await backend.saveWorkspaceSession({
+          openDocumentIds: [docId],
+          activeDocumentId: docId,
+          immersive: false,
+        });
+
+        const origTouch = backend.touchDocumentOpened.bind(backend);
+        let releaseTouch!: () => void;
+        const touchGate = new Promise<void>((resolve) => {
+          releaseTouch = resolve;
+        });
+        const updatedOpenedAt = '2099-02-03T04:05:06.000Z';
+        vi.spyOn(backend, 'touchDocumentOpened').mockImplementationOnce(async (id) => {
+          const touched = await origTouch(id);
+          await touchGate;
+          return { ...touched, lastOpenedAt: updatedOpenedAt };
+        });
+
+        const origVerify = backend.verifyDocumentSource.bind(backend);
+        let releaseChangedVerify!: () => void;
+        const changedVerifyGate = new Promise<void>((resolve) => {
+          releaseChangedVerify = resolve;
+        });
+        let changedVerifyEntered!: () => void;
+        const changedVerifyStarted = new Promise<void>((resolve) => {
+          changedVerifyEntered = resolve;
+        });
+        vi.spyOn(backend, 'verifyDocumentSource').mockImplementationOnce(async (id) => {
+          changedVerifyEntered();
+          await changedVerifyGate;
+          return origVerify(id);
+        });
+
+        const launch = createStudySyncStore(backend);
+        const unregister = launch.getState().registerWorkspaceHost();
+        try {
+          await launch.getState().initialize();
+
+          const reopenPromise = launch.getState().reopenRecentDocument(docId);
+          await Promise.resolve();
+
+          // Windowed TXT finishes indexing -> settles probe with `Ok`, while `touchDocumentOpened` stays pending.
+          const info = await launch.getState().content.openTextWindowSession!(docId, null);
+          expect(info).not.toBeNull();
+
+          // File changes on disk and a newer verification starts (in-flight, not yet resolved).
+          onDisk = new TextEncoder().encode(
+            'Chapter 1\nModified bytes exceeding 24-byte threshold while recent commits!\n',
+          );
+          const changedPromise = launch.getState().verifyDocumentSource(docId);
+          await changedVerifyStarted;
+
+          // `reopenRecentDocument` commits FIRST while `Changed` is still in flight.
+          releaseTouch();
+          await reopenPromise;
+          expect(launch.getState().documents.find((doc) => doc.id === docId)?.lastOpenedAt).toBe(
+            updatedOpenedAt,
+          );
+
+          // Now `Changed` resolves — it MUST NOT be discarded as stale.
+          releaseChangedVerify();
+          const changedStatus = await changedPromise;
+          expect(changedStatus?.state).toBe('changed');
+          expect(launch.getState().documentSourceStatuses[docId]?.state).toBe('changed');
+          expect(launch.getState().documentSourceVerifications[docId]?.phase).toBe('verified');
+          expect(launch.getState().documents.find((doc) => doc.id === docId)?.lastOpenedAt).toBe(
+            updatedOpenedAt,
+          );
+        } finally {
+          unregister();
+        }
+      }
+
+      // 3. Fresh-verify `reopenRecentDocument` (closed tab) also preserves newer `Changed`
+      //    in both orders without clobbering status or dropping an in-flight `Changed`.
+      for (const order of ['changed-first', 'recent-first'] as const) {
+        let onDisk = new TextEncoder().encode('original closed tab content');
+        const backend = createMemoryBackend({
+          library: {
+            [`/lib/recent-fresh-${order}.txt`]: async () => onDisk,
+          },
+        });
+        const store = createStudySyncStore(backend);
+        await store.getState().initialize();
+        await store.getState().openDocument();
+        const docId = store.getState().activeDocumentId!;
+        store.getState().closeDocument(docId);
+
+        const origTouch = backend.touchDocumentOpened.bind(backend);
+        let releaseTouch!: () => void;
+        const touchGate = new Promise<void>((resolve) => {
+          releaseTouch = resolve;
+        });
+        const updatedOpenedAt = `2099-03-04T05:06:${order === 'changed-first' ? '07' : '08'}.000Z`;
+        vi.spyOn(backend, 'touchDocumentOpened').mockImplementationOnce(async (id) => {
+          const touched = await origTouch(id);
+          await touchGate;
+          return { ...touched, lastOpenedAt: updatedOpenedAt };
+        });
+
+        const origVerify = backend.verifyDocumentSource.bind(backend);
+        let firstVerifyDone!: () => void;
+        const firstVerifyFinished = new Promise<void>((resolve) => {
+          firstVerifyDone = resolve;
+        });
+        let releaseSecondVerify!: () => void;
+        const secondVerifyGate = new Promise<void>((resolve) => {
+          releaseSecondVerify = resolve;
+        });
+        let secondVerifyEntered!: () => void;
+        const secondVerifyStarted = new Promise<void>((resolve) => {
+          secondVerifyEntered = resolve;
+        });
+        let verifyCallCount = 0;
+        vi.spyOn(backend, 'verifyDocumentSource').mockImplementation(async (id) => {
+          verifyCallCount += 1;
+          if (verifyCallCount === 1) {
+            const status = await origVerify(id);
+            firstVerifyDone();
+            return status;
+          }
+          secondVerifyEntered();
+          if (order === 'recent-first') {
+            await secondVerifyGate;
+          }
+          return origVerify(id);
+        });
+
+        const reopenPromise = store.getState().reopenRecentDocument(docId);
+        await firstVerifyFinished;
+
+        onDisk = new TextEncoder().encode('modified closed tab content');
+        const changedPromise = store.getState().verifyDocumentSource(docId);
+        await secondVerifyStarted;
+
+        if (order === 'changed-first') {
+          expect((await changedPromise)?.state).toBe('changed');
+          releaseTouch();
+          await reopenPromise;
+        } else {
+          releaseTouch();
+          await reopenPromise;
+          releaseSecondVerify();
+          expect((await changedPromise)?.state).toBe('changed');
+        }
+
+        expect(store.getState().documentSourceStatuses[docId]?.state).toBe('changed');
+        expect(store.getState().documents.find((doc) => doc.id === docId)?.lastOpenedAt).toBe(
+          updatedOpenedAt,
+        );
+      }
+    });
   });
 });

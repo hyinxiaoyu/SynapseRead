@@ -1719,7 +1719,13 @@ export function createStudySyncStore(backend: StudyBackend) {
     };
 
     type KnownDocumentVerificationOutcome =
-      { kind: 'resolved'; status: DocumentSourceStatus } | { kind: 'failed'; message: string };
+      | { kind: 'resolved'; status: DocumentSourceStatus; reused: boolean }
+      | { kind: 'failed'; message: string };
+
+    type CoalescedSourceVerification =
+      | { kind: 'reused'; status: DocumentSourceStatus }
+      | { kind: 'fresh'; status: DocumentSourceStatus; verifySeq: number | null }
+      | { kind: 'stale' };
 
     const applyOpenedDocuments = (
       opened: readonly StudyDocument[],
@@ -1795,9 +1801,11 @@ export function createStudySyncStore(backend: StudyBackend) {
           }
           const outcome = verificationOutcomes?.get(document.id);
           if (outcome?.kind === 'resolved') {
-            documentSourceStatuses[document.id] = outcome.status;
-            documentSourceVerifications[document.id] = { phase: 'verified' };
-            verifiedCommittedIds.add(document.id);
+            if (!outcome.reused || documentSourceStatuses[document.id] === undefined) {
+              documentSourceStatuses[document.id] = outcome.status;
+              documentSourceVerifications[document.id] = { phase: 'verified' };
+              verifiedCommittedIds.add(document.id);
+            }
           } else if (outcome?.kind === 'failed') {
             // Known document verification failed: never synthesize `ok`/`verified`
             // and never cancel an in-flight same-version verification (#218).
@@ -1889,15 +1897,21 @@ export function createStudySyncStore(backend: StudyBackend) {
      * registered restored-TXT window probe, active windowed-TXT indexing pass,
      * or in-flight source verification for the same document version (#218).
      *
+     * Distinguishes `reused` results (already published by their owning pass
+     * under its own verification sequence) from `fresh` backend calls so
+     * callers such as `reopenRecentDocument` never clobber a newer status or
+     * advance `sourceVerifySeqs` when committing Recent metadata later.
+     *
      * Throws on verification failure so callers preserve their exact error
-     * handling; returns `null` only when `isStale()` becomes true while waiting.
+     * handling; returns `{ kind: 'stale' }` when `isStale()` becomes true.
      */
     const verifyDocumentSourceCoalesced = async (
       documentId: string,
       targetDoc: StudyDocument,
       lockEpoch: number,
       isStale: () => boolean,
-    ): Promise<DocumentSourceStatus | null> => {
+      options?: { reserveVerifySeq?: boolean },
+    ): Promise<CoalescedSourceVerification> => {
       const matchesVersion = (entry: { filePath: string; fileHash: string; lockEpoch: number }) =>
         entry.filePath === targetDoc.filePath &&
         entry.fileHash === targetDoc.fileHash &&
@@ -1916,9 +1930,9 @@ export function createStudySyncStore(backend: StudyBackend) {
       const pendingProbe = pendingTxtWindowProbes.get(documentId);
       if (pendingProbe && matchesVersion(pendingProbe)) {
         const probeOutcome = await pendingProbe.promise;
-        if (isStale()) return null;
+        if (isStale()) return { kind: 'stale' };
         if (probeOutcome.kind === 'windowed-ok' && isSameLiveVersion()) {
-          return probeOutcome.status;
+          return { kind: 'reused', status: probeOutcome.status };
         }
         if (
           probeOutcome.kind === 'superseded' &&
@@ -1926,35 +1940,35 @@ export function createStudySyncStore(backend: StudyBackend) {
           get().documentSourceVerifications[documentId]?.phase === 'verified'
         ) {
           const verifiedStatus = get().documentSourceStatuses[documentId];
-          if (verifiedStatus) return verifiedStatus;
+          if (verifiedStatus) return { kind: 'reused', status: verifiedStatus };
         }
       }
 
-      if (isStale()) return null;
+      if (isStale()) return { kind: 'stale' };
       const activeWindowOpen = inFlightTextWindowOpens.get(documentId);
       if (activeWindowOpen && matchesVersion(activeWindowOpen)) {
         try {
           const info = await activeWindowOpen.promise;
-          if (isStale()) return null;
+          if (isStale()) return { kind: 'stale' };
           if (info && isSameLiveVersion()) {
             const currentStatus = get().documentSourceStatuses[documentId];
             if (currentStatus?.state === 'ok') {
-              return currentStatus;
+              return { kind: 'reused', status: currentStatus };
             }
           }
         } catch {
-          if (isStale()) return null;
+          if (isStale()) return { kind: 'stale' };
           // Window open failed or was cancelled; fall through to join any
           // verification it triggered or run a fresh verification.
         }
       }
 
-      if (isStale()) return null;
+      if (isStale()) return { kind: 'stale' };
       const existingInFlight = inFlightSourceVerifications.get(documentId);
       if (existingInFlight && matchesVersion(existingInFlight)) {
         const reused = await existingInFlight.promise;
-        if (isStale()) return null;
-        if (reused) return reused;
+        if (isStale()) return { kind: 'stale' };
+        if (reused) return { kind: 'reused', status: reused };
         if (existingInFlight.failure) {
           throw existingInFlight.failure.error;
         }
@@ -1964,8 +1978,11 @@ export function createStudySyncStore(backend: StudyBackend) {
         }
       }
 
-      if (isStale()) return null;
-      return backend.verifyDocumentSource(documentId);
+      if (isStale()) return { kind: 'stale' };
+      const verifySeq = options?.reserveVerifySeq ? nextSourceVerifySeq(documentId) : null;
+      const status = await backend.verifyDocumentSource(documentId);
+      if (isStale()) return { kind: 'stale' };
+      return { kind: 'fresh', status, verifySeq };
     };
 
     const verifyKnownOpenedDocuments = async (
@@ -1981,7 +1998,7 @@ export function createStudySyncStore(backend: StudyBackend) {
         toVerify.map(async (doc) => {
           const lockEpoch = getDocumentLockEpoch(doc.id);
           try {
-            const status = await verifyDocumentSourceCoalesced(
+            const result = await verifyDocumentSourceCoalesced(
               doc.id,
               doc,
               lockEpoch,
@@ -1990,8 +2007,10 @@ export function createStudySyncStore(backend: StudyBackend) {
                 isDocumentLocked(doc.id) ||
                 getDocumentLockEpoch(doc.id) !== lockEpoch,
             );
-            if (status) {
-              outcomes.set(doc.id, { kind: 'resolved', status });
+            if (result.kind === 'reused') {
+              outcomes.set(doc.id, { kind: 'resolved', status: result.status, reused: true });
+            } else if (result.kind === 'fresh') {
+              outcomes.set(doc.id, { kind: 'resolved', status: result.status, reused: false });
             }
           } catch (error) {
             outcomes.set(doc.id, { kind: 'failed', message: describeError(error) });
@@ -2758,7 +2777,9 @@ export function createStudySyncStore(backend: StudyBackend) {
             // operation before an in-flight `touchDocumentOpened` finishes committing.
             const [touchResult, statusResult] = await Promise.allSettled([
               backend.touchDocumentOpened(documentId),
-              verifyDocumentSourceCoalesced(documentId, docAtStart, lockEpoch, isReopenStale),
+              verifyDocumentSourceCoalesced(documentId, docAtStart, lockEpoch, isReopenStale, {
+                reserveVerifySeq: true,
+              }),
             ]);
             if (touchResult.status === 'rejected') {
               throw touchResult.reason;
@@ -2772,10 +2793,10 @@ export function createStudySyncStore(backend: StudyBackend) {
               }
               throw statusResult.reason;
             }
-            const status = statusResult.value;
+            const verification = statusResult.value;
             // A close-and-apply lock or newer open/drop/refresh may have occurred
             // while awaiting backend I/O, invalidating this snapshot.
-            if (status === null || isReopenStale()) {
+            if (verification.kind === 'stale' || isReopenStale()) {
               if (!removedDocumentIds.has(documentId)) {
                 recentNeedsReconcile.add(documentId);
               }
@@ -2783,22 +2804,36 @@ export function createStudySyncStore(backend: StudyBackend) {
             }
             const applyRecentDirectly = op.isUncontested();
             if (!applyRecentDirectly) op.markOverlapIfNeeded();
-            pendingTxtLaunchVerifications.delete(documentId);
-            settlePendingTxtWindowProbe(documentId, { kind: 'superseded' });
-            nextSourceVerifySeq(documentId);
+            // Separate Recent metadata/tab activation from source-verification publishing (#218):
+            // - Reused results were already published by their owning indexing/verify pass.
+            // - Fresh results publish only if no newer verification advanced `sourceVerifySeqs`
+            //   while `touchDocumentOpened` was still in flight, and never advance the sequence
+            //   again at commit time (which would drop a newer in-flight `Changed` result).
+            const shouldPublishStatus =
+              verification.kind === 'fresh' &&
+              verification.verifySeq !== null &&
+              sourceVerifySeqs.get(documentId) === verification.verifySeq;
+            if (shouldPublishStatus) {
+              pendingTxtLaunchVerifications.delete(documentId);
+              settlePendingTxtWindowProbe(documentId, { kind: 'superseded' });
+            }
             set((state) => ({
               documents: state.documents.map((doc) => {
                 if (doc.id !== documentId) return doc;
                 return applyRecentDirectly ? { ...doc, ...pickRecentFields(touched) } : doc;
               }),
-              documentSourceStatuses: {
-                ...state.documentSourceStatuses,
-                [documentId]: status,
-              },
-              documentSourceVerifications: {
-                ...state.documentSourceVerifications,
-                [documentId]: { phase: 'verified' },
-              },
+              ...(shouldPublishStatus
+                ? {
+                    documentSourceStatuses: {
+                      ...state.documentSourceStatuses,
+                      [documentId]: verification.status,
+                    },
+                    documentSourceVerifications: {
+                      ...state.documentSourceVerifications,
+                      [documentId]: { phase: 'verified' },
+                    },
+                  }
+                : {}),
               openDocumentIds: state.openDocumentIds.includes(documentId)
                 ? state.openDocumentIds
                 : [...state.openDocumentIds, documentId],

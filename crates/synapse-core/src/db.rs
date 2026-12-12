@@ -3640,6 +3640,17 @@ enum InFlightOutcome {
     Retry,
 }
 
+enum PublishOutcome {
+    Published,
+    Superseded(Arc<InFlightSlot>),
+    AlreadySettled,
+}
+
+enum LeaderPublish {
+    Done(DocumentSourceStatus),
+    RetryOuter,
+}
+
 #[derive(Debug)]
 struct InFlightSlot {
     state: Mutex<InFlightOutcome>,
@@ -3658,9 +3669,48 @@ impl InFlightSlot {
         }
     }
 
-    fn finish(&self, outcome: InFlightOutcome) {
-        if let Ok(mut guard) = self.state.lock() {
-            *guard = outcome;
+    fn try_complete_with<F>(&self, status: DocumentSourceStatus, on_publish: F) -> PublishOutcome
+    where
+        F: FnOnce(),
+    {
+        let Ok(mut guard) = self.state.lock() else {
+            return PublishOutcome::AlreadySettled;
+        };
+        match &*guard {
+            InFlightOutcome::Pending => {
+                on_publish();
+                *guard = InFlightOutcome::Completed(status);
+                self.ready.notify_all();
+                PublishOutcome::Published
+            }
+            InFlightOutcome::SupersededBy(replacement) => {
+                PublishOutcome::Superseded(Arc::clone(replacement))
+            }
+            InFlightOutcome::Completed(_) | InFlightOutcome::Retry => {
+                PublishOutcome::AlreadySettled
+            }
+        }
+    }
+
+    fn try_supersede(&self, replacement: Arc<InFlightSlot>) -> bool {
+        let Ok(mut guard) = self.state.lock() else {
+            return false;
+        };
+        if matches!(*guard, InFlightOutcome::Pending) {
+            self.superseded.store(true, Ordering::Release);
+            *guard = InFlightOutcome::SupersededBy(replacement);
+            self.ready.notify_all();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn try_fail_to_retry(&self) {
+        if let Ok(mut guard) = self.state.lock()
+            && matches!(*guard, InFlightOutcome::Pending)
+        {
+            *guard = InFlightOutcome::Retry;
             self.ready.notify_all();
         }
     }
@@ -3712,10 +3762,34 @@ pub(crate) struct SourceVerificationFlight {
 }
 
 impl SourceVerificationFlight {
-    pub(crate) fn complete(mut self, status: DocumentSourceStatus) {
+    pub(crate) fn complete(self, status: DocumentSourceStatus) {
+        let _ = self.try_complete_with(status, || {});
+    }
+
+    fn try_complete_with<F>(mut self, status: DocumentSourceStatus, on_publish: F) -> PublishOutcome
+    where
+        F: FnOnce(),
+    {
         self.completed = true;
-        self.cache.remove_in_flight_slot(&self.key, &self.slot);
-        self.slot.finish(InFlightOutcome::Completed(status));
+        let outcome = self.slot.try_complete_with(status, on_publish);
+        if matches!(outcome, PublishOutcome::Published) {
+            self.cache.remove_in_flight_slot(&self.key, &self.slot);
+        }
+        outcome
+    }
+
+    fn publish_or_follow<F>(self, status: DocumentSourceStatus, on_publish: F) -> LeaderPublish
+    where
+        F: FnOnce(),
+    {
+        match self.try_complete_with(status.clone(), on_publish) {
+            PublishOutcome::Published => LeaderPublish::Done(status),
+            PublishOutcome::Superseded(replacement) => match replacement.wait() {
+                Some(replacement_status) => LeaderPublish::Done(replacement_status),
+                None => LeaderPublish::RetryOuter,
+            },
+            PublishOutcome::AlreadySettled => LeaderPublish::RetryOuter,
+        }
     }
 
     fn superseded_flag(&self) -> &AtomicBool {
@@ -3739,9 +3813,7 @@ impl Drop for SourceVerificationFlight {
     fn drop(&mut self) {
         if !self.completed {
             self.cache.remove_in_flight_slot(&self.key, &self.slot);
-            if !self.is_superseded() {
-                self.slot.finish(InFlightOutcome::Retry);
-            }
+            self.slot.try_fail_to_retry();
         }
     }
 }
@@ -3873,8 +3945,9 @@ impl SourceVerificationCache {
             if existing.is_index {
                 return None;
             }
-            existing.superseded.store(true, Ordering::Release);
-            existing.finish(InFlightOutcome::SupersededBy(Arc::clone(&slot)));
+            // Atomically claim publication rights on the existing slot if it is
+            // still `Pending`; if it already settled, leave its outcome intact.
+            let _ = existing.try_supersede(Arc::clone(&slot));
         }
         guard.insert(key.clone(), Arc::clone(&slot));
         Some(SourceVerificationFlight {
@@ -4049,8 +4122,10 @@ where
                 cached_hash,
                 fp.len,
             );
-            leader.complete(status.clone());
-            return Ok(status);
+            match leader.publish_or_follow(status, || {}) {
+                LeaderPublish::Done(resolved) => return Ok(resolved),
+                LeaderPublish::RetryOuter => continue 'outer,
+            }
         }
 
         // Bounded same-handle verification loop so digest, size, and fingerprint
@@ -4066,26 +4141,35 @@ where
             let mut file = match std::fs::File::open(path) {
                 Ok(file) => file,
                 Err(err) if is_missing_path_error(&err) => {
-                    cache.invalidate_entries_only(&document.id);
                     let status = missing_document_source_status(&document.id);
-                    leader.complete(status.clone());
-                    return Ok(status);
+                    match leader.publish_or_follow(status, || {
+                        cache.invalidate_entries_only(&document.id);
+                    }) {
+                        LeaderPublish::Done(resolved) => return Ok(resolved),
+                        LeaderPublish::RetryOuter => continue 'outer,
+                    }
                 }
                 Err(err) => return Err(err.into()),
             };
             let before_meta = match file.metadata() {
                 Ok(meta) if meta.is_file() => meta,
                 Ok(_) => {
-                    cache.invalidate_entries_only(&document.id);
                     let status = missing_document_source_status(&document.id);
-                    leader.complete(status.clone());
-                    return Ok(status);
+                    match leader.publish_or_follow(status, || {
+                        cache.invalidate_entries_only(&document.id);
+                    }) {
+                        LeaderPublish::Done(resolved) => return Ok(resolved),
+                        LeaderPublish::RetryOuter => continue 'outer,
+                    }
                 }
                 Err(err) if is_missing_path_error(&err) => {
-                    cache.invalidate_entries_only(&document.id);
                     let status = missing_document_source_status(&document.id);
-                    leader.complete(status.clone());
-                    return Ok(status);
+                    match leader.publish_or_follow(status, || {
+                        cache.invalidate_entries_only(&document.id);
+                    }) {
+                        LeaderPublish::Done(resolved) => return Ok(resolved),
+                        LeaderPublish::RetryOuter => continue 'outer,
+                    }
                 }
                 Err(err) => return Err(err.into()),
             };
@@ -4093,14 +4177,19 @@ where
             let before_path = match stat_path_fingerprint(path)? {
                 StatFingerprintOutcome::Present(fp) => fp,
                 StatFingerprintOutcome::Missing => {
-                    cache.invalidate_entries_only(&document.id);
                     let status = missing_document_source_status(&document.id);
-                    leader.complete(status.clone());
-                    return Ok(status);
+                    match leader.publish_or_follow(status, || {
+                        cache.invalidate_entries_only(&document.id);
+                    }) {
+                        LeaderPublish::Done(resolved) => return Ok(resolved),
+                        LeaderPublish::RetryOuter => continue 'outer,
+                    }
                 }
             };
             if before_fd != before_path {
-                cache.invalidate_entries_only(&document.id);
+                if !leader.is_superseded() {
+                    cache.invalidate_entries_only(&document.id);
+                }
                 continue;
             }
 
@@ -4113,10 +4202,13 @@ where
                     continue 'outer;
                 }
                 Err(CoreError::Io(err)) if is_missing_path_error(&err) => {
-                    cache.invalidate_entries_only(&document.id);
                     let status = missing_document_source_status(&document.id);
-                    leader.complete(status.clone());
-                    return Ok(status);
+                    match leader.publish_or_follow(status, || {
+                        cache.invalidate_entries_only(&document.id);
+                    }) {
+                        LeaderPublish::Done(resolved) => return Ok(resolved),
+                        LeaderPublish::RetryOuter => continue 'outer,
+                    }
                 }
                 Err(err) => return Err(err),
             };
@@ -4124,41 +4216,57 @@ where
             let after_fd = match file.metadata() {
                 Ok(meta) if meta.is_file() => FileFingerprint::from_metadata(&meta),
                 _ => {
-                    cache.invalidate_entries_only(&document.id);
+                    if !leader.is_superseded() {
+                        cache.invalidate_entries_only(&document.id);
+                    }
                     continue;
                 }
             };
             let after_path = match stat_path_fingerprint(path)? {
                 StatFingerprintOutcome::Present(fp) => fp,
                 StatFingerprintOutcome::Missing => {
-                    cache.invalidate_entries_only(&document.id);
                     let status = missing_document_source_status(&document.id);
-                    leader.complete(status.clone());
-                    return Ok(status);
+                    match leader.publish_or_follow(status, || {
+                        cache.invalidate_entries_only(&document.id);
+                    }) {
+                        LeaderPublish::Done(resolved) => return Ok(resolved),
+                        LeaderPublish::RetryOuter => continue 'outer,
+                    }
                 }
             };
 
             if before_fd == after_fd && after_fd == after_path {
-                cache.record(
-                    &document.id,
-                    path,
-                    after_fd.clone(),
-                    &current_hash,
-                    hashed_at,
-                );
                 let status = build_document_source_status(
                     &document.id,
                     &document.file_hash,
-                    current_hash,
+                    current_hash.clone(),
                     after_fd.len,
                 );
-                leader.complete(status.clone());
-                return Ok(status);
+                match leader.publish_or_follow(status, || {
+                    cache.record(
+                        &document.id,
+                        path,
+                        after_fd.clone(),
+                        &current_hash,
+                        hashed_at,
+                    );
+                }) {
+                    LeaderPublish::Done(resolved) => return Ok(resolved),
+                    LeaderPublish::RetryOuter => continue 'outer,
+                }
             }
 
-            cache.invalidate_entries_only(&document.id);
+            if !leader.is_superseded() {
+                cache.invalidate_entries_only(&document.id);
+            }
         }
 
+        if leader.is_superseded() {
+            if let Some(status) = leader.wait_if_superseded() {
+                return Ok(status);
+            }
+            continue 'outer;
+        }
         cache.invalidate_entries_only(&document.id);
         return Err(CoreError::InvalidGraph(
             "the file changed on disk while verifying — please try again".to_owned(),
@@ -13334,5 +13442,141 @@ mod tests {
         let recovered = follower.join().unwrap().unwrap();
         assert_eq!(recovered.state, DocumentSourceState::Ok);
         assert_eq!(retry_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn verify_document_file_atomic_takeover_prevents_old_task_from_publishing_after_read_218() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("takeover-race.txt");
+        std::fs::write(&path, "initial takeover corpus bytes").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let doc = db.register_document(&path).unwrap();
+        let timeout = Duration::from_secs(5);
+
+        // 1. Takeover completes normally after the old hash already finished reading
+        //    but before publishing: old task must NOT publish `Ok`, and must wait for
+        //    and return the superseding indexing pass's status.
+        {
+            let cache = SourceVerificationCache::new();
+            let (read_done_tx, read_done_rx) = mpsc::channel();
+            let (release_old_tx, release_old_rx) = mpsc::channel();
+            let (old_done_tx, old_done_rx) = mpsc::channel();
+
+            let doc_old = doc.clone();
+            let cache_old = cache.clone();
+            let old_handle = std::thread::spawn(move || {
+                let res = verify_document_file_cached_with_cancel_hasher(
+                    &doc_old,
+                    &cache_old,
+                    |file, _p, superseded| {
+                        let digest = hash_open_file_with_cancel(file, superseded)?;
+                        // Barrier: file read is completely finished, result not yet published.
+                        read_done_tx.send(()).unwrap();
+                        release_old_rx.recv_timeout(timeout).unwrap();
+                        Ok(digest)
+                    },
+                );
+                let _ = old_done_tx.send(res);
+            });
+
+            read_done_rx.recv_timeout(timeout).unwrap();
+
+            // Windowed-TXT indexing takes over leadership while old hash is poised to publish.
+            let index_flight = cache
+                .takeover_or_begin_external_leader(&doc.id, &path, &doc.file_hash)
+                .expect("indexing must take over ordinary in-flight slot");
+
+            release_old_tx.send(()).unwrap();
+
+            // Old task lost publication rights and must stay blocked until indexing completes.
+            assert!(
+                matches!(
+                    old_done_rx.recv_timeout(Duration::from_millis(80)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ),
+                "superseded old task must not publish Ok before the superseding indexing pass finishes"
+            );
+
+            let superseded_status = DocumentSourceStatus {
+                document_id: doc.id.clone(),
+                state: DocumentSourceState::Changed,
+                current_file_hash: Some("replacement-index-hash".to_owned()),
+                file_size_bytes: Some(99),
+            };
+            index_flight.complete(superseded_status.clone());
+
+            let old_result = old_done_rx.recv_timeout(timeout).unwrap().unwrap();
+            old_handle.join().unwrap();
+            assert_eq!(old_result, superseded_status);
+        }
+
+        // 2. Takeover is cancelled after the old hash already finished reading:
+        //    old task must NOT publish `Ok` before cancellation, must not pollute
+        //    the session cache, and must re-enter bounded retry to observe current bytes.
+        {
+            let cache = SourceVerificationCache::new();
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let (read_done_tx, read_done_rx) = mpsc::channel();
+            let (release_old_tx, release_old_rx) = mpsc::channel();
+            let (old_done_tx, old_done_rx) = mpsc::channel();
+
+            let doc_old = doc.clone();
+            let cache_old = cache.clone();
+            let attempts_old = Arc::clone(&attempts);
+            let old_handle = std::thread::spawn(move || {
+                let res = verify_document_file_cached_with_cancel_hasher(
+                    &doc_old,
+                    &cache_old,
+                    |file, _p, superseded| {
+                        let attempt = attempts_old.fetch_add(1, Ordering::SeqCst) + 1;
+                        let digest = hash_open_file_with_cancel(file, superseded)?;
+                        if attempt == 1 {
+                            read_done_tx.send(()).unwrap();
+                            release_old_rx.recv_timeout(timeout).unwrap();
+                        }
+                        Ok(digest)
+                    },
+                );
+                let _ = old_done_tx.send(res);
+            });
+
+            read_done_rx.recv_timeout(timeout).unwrap();
+
+            let index_flight = cache
+                .takeover_or_begin_external_leader(&doc.id, &path, &doc.file_hash)
+                .expect("indexing must take over ordinary in-flight slot");
+
+            release_old_tx.send(()).unwrap();
+
+            // Old task must remain blocked waiting on the superseding index pass.
+            assert!(
+                matches!(
+                    old_done_rx.recv_timeout(Duration::from_millis(80)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ),
+                "superseded old task must not publish Ok before the superseding indexing pass cancels"
+            );
+
+            // Mutate file on disk and cancel the indexing pass (drop guard without completing).
+            let updated_bytes = b"updated bytes after cancelled indexing takeover";
+            std::fs::write(&path, updated_bytes).unwrap();
+            let expected_new_hash = hash_file(&path).unwrap();
+            drop(index_flight);
+
+            let old_result = old_done_rx.recv_timeout(timeout).unwrap().unwrap();
+            old_handle.join().unwrap();
+            assert_eq!(attempts.load(Ordering::SeqCst), 2);
+            assert_eq!(old_result.state, DocumentSourceState::Changed);
+            assert_eq!(
+                old_result.current_file_hash.as_deref(),
+                Some(expected_new_hash.as_str())
+            );
+            assert_eq!(old_result.file_size_bytes, Some(updated_bytes.len() as u64));
+        }
     }
 }
