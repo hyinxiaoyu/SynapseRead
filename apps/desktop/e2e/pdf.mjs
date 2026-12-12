@@ -2973,6 +2973,98 @@ async function verifyRealWorkerCancelAndErrorClassification() {
         }
       }
 
+      // Stalled Terminate handshake: dropping the worker's Terminate message must still
+      // force-terminate the real worker once after the teardown timeout, settling abort
+      // with AbortError and preserving an already-received HTTP 403 ResponseException.
+      const origPostMessage = Worker.prototype.postMessage;
+      const origTerminate = Worker.prototype.terminate;
+      const terminateCounts = new WeakMap();
+      const createdWorkers = [];
+      Worker.prototype.postMessage = function (message, ...rest) {
+        if (message && typeof message === 'object' && message.action === 'Terminate') {
+          return;
+        }
+        return origPostMessage.call(this, message, ...rest);
+      };
+      Worker.prototype.terminate = function () {
+        if (!terminateCounts.has(this)) createdWorkers.push(this);
+        terminateCounts.set(this, (terminateCounts.get(this) ?? 0) + 1);
+        return origTerminate.call(this);
+      };
+      try {
+        // 1. Abort while waiting for password when Terminate never receives an ack.
+        {
+          const beforeCount = createdWorkers.length;
+          const controller = new AbortController();
+          let resolvePrompt;
+          const prompted = new Promise((r) => { resolvePrompt = r; });
+          const openPromise = openPdfDocument(
+            { kind: 'bytes', bytes: protectedBytes },
+            {
+              signal: controller.signal,
+              onPassword: (_submit, reason) => resolvePrompt(reason),
+            },
+          );
+          await prompted;
+          controller.abort();
+          await expectAbortWithin(openPromise, 'stalled Terminate abort', 1500);
+          const terminatedWorkers = createdWorkers.slice(beforeCount);
+          if (
+            terminatedWorkers.length !== 1 ||
+            terminateCounts.get(terminatedWorkers[0]) !== 1
+          ) {
+            throw new Error(
+              'stalled Terminate abort: expected worker to terminate exactly once, got ' +
+                JSON.stringify(terminatedWorkers.map((w) => terminateCounts.get(w))),
+            );
+          }
+        }
+
+        // 2. HTTP 403 when Terminate never receives an ack must preserve the 403 exception.
+        {
+          const beforeCount = createdWorkers.length;
+          const url = new URL('/__e2e/report.pdf', location.href).href;
+          const outcome = await Promise.race([
+            openPdfDocument({ kind: 'url', url }).then(
+              (handle) => {
+                handle.destroy();
+                return { kind: 'resolved' };
+              },
+              (err) => ({
+                kind: 'rejected',
+                name: err?.name ?? null,
+                status: err?.status ?? null,
+                message: err?.message ?? String(err),
+              }),
+            ),
+            new Promise((resolve) => setTimeout(() => resolve({ kind: 'timeout' }), 1500)),
+          ]);
+          if (
+            outcome.kind !== 'rejected' ||
+            outcome.name !== 'ResponseException' ||
+            outcome.status !== 403
+          ) {
+            throw new Error(
+              'stalled Terminate 403: expected ResponseException(403), got ' +
+                JSON.stringify(outcome),
+            );
+          }
+          const terminatedWorkers = createdWorkers.slice(beforeCount);
+          if (
+            terminatedWorkers.length !== 1 ||
+            terminateCounts.get(terminatedWorkers[0]) !== 1
+          ) {
+            throw new Error(
+              'stalled Terminate 403: expected worker to terminate exactly once, got ' +
+                JSON.stringify(terminatedWorkers.map((w) => terminateCounts.get(w))),
+            );
+          }
+        }
+      } finally {
+        Worker.prototype.postMessage = origPostMessage;
+        Worker.prototype.terminate = origTerminate;
+      }
+
       return { forbiddenKinds };
     })()`);
 

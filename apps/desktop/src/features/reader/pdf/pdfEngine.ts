@@ -424,6 +424,12 @@ export interface OpenPdfDocumentOptions {
 }
 
 const PDF_RANGE_CHUNK_BYTES = 64 * 1024;
+/**
+ * Maximum wait for `task.destroy()`'s `Terminate` handshake before forcefully
+ * terminating the external worker so an unresponsive worker never stalls abort
+ * or error settlement.
+ */
+export const PDF_TEARDOWN_TIMEOUT_MS = 250;
 
 function createAbortError(): DOMException {
   return new DOMException('PDF open aborted', 'AbortError');
@@ -464,14 +470,21 @@ export async function openPdfDocument(
   }
 
   const worker = new PDFWorker();
+  let workerDestroyed = false;
+  const destroyWorkerOnce = () => {
+    if (workerDestroyed) return;
+    workerDestroyed = true;
+    worker.destroy();
+  };
+
   try {
     await awaitWithAbort(worker.promise, signal);
   } catch (error) {
-    worker.destroy();
+    destroyWorkerOnce();
     throw error;
   }
   if (signal?.aborted) {
-    worker.destroy();
+    destroyWorkerOnce();
     throw createAbortError();
   }
 
@@ -493,18 +506,28 @@ export async function openPdfDocument(
 
   // External workers are not owned by `task`, so `task.destroy()` must finish its
   // `Terminate` round-trip and cancel any active network streams before we terminate
-  // the worker thread itself.
+  // the worker thread itself. Bound that wait so an unresponsive worker is still
+  // terminated once and never blocks abort or error settlement.
   let teardownPromise: Promise<void> | null = null;
   const destroyResources = (): Promise<void> => {
     if (!teardownPromise) {
-      teardownPromise = Promise.resolve()
-        .then(() => task.destroy())
-        .catch(() => {
-          // Best-effort teardown; always terminate the external worker below.
-        })
-        .finally(() => {
-          worker.destroy();
-        });
+      teardownPromise = new Promise<void>((resolve) => {
+        let finished = false;
+        const complete = () => {
+          if (finished) return;
+          finished = true;
+          clearTimeout(timer);
+          destroyWorkerOnce();
+          resolve();
+        };
+        const timer = setTimeout(complete, PDF_TEARDOWN_TIMEOUT_MS);
+        Promise.resolve()
+          .then(() => task.destroy())
+          .catch(() => {
+            // Best-effort teardown; always terminate the external worker below.
+          })
+          .finally(complete);
+      });
     }
     return teardownPromise;
   };
