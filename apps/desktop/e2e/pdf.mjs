@@ -34,7 +34,7 @@ const closeActiveTab = `document.querySelector('[role="tab"][aria-selected="true
  */
 const openPdf = async (page) => {
   await page.openUntil(`${visibleScroller} && ${titleIs('sample')}`, 'the PDF');
-  for (const other of ['sample-labels', 'sample-footnotes']) {
+  for (const other of ['sample-labels', 'sample-footnotes', 'sample-protected']) {
     await page.evaluate(closeTab(other));
     await page.waitFor(
       `!document.querySelector('[aria-label="Close ${other}"]')`,
@@ -1395,7 +1395,8 @@ export async function pdfRotatedNavigationFlow(page, server) {
     if (
       relative.endsWith('.pdf') &&
       !relative.includes('footnotes') &&
-      !relative.includes('labels')
+      !relative.includes('labels') &&
+      !relative.includes('protected')
     ) {
       return mixedPdf;
     }
@@ -1412,7 +1413,7 @@ export async function pdfRotatedNavigationFlow(page, server) {
       `${viewer}?.checkVisibility({ visibilityProperty: true })`,
       'updated PDF viewer',
     );
-    for (const other of ['sample-labels', 'sample-footnotes']) {
+    for (const other of ['sample-labels', 'sample-footnotes', 'sample-protected']) {
       await page.evaluate(closeTab(other));
       await page.waitFor(
         `!document.querySelector('[aria-label="Close ${other}"]')`,
@@ -1502,7 +1503,8 @@ export async function pdfRotatedNavigationFlow(page, server) {
     if (
       relative.endsWith('.pdf') &&
       !relative.includes('footnotes') &&
-      !relative.includes('labels')
+      !relative.includes('labels') &&
+      !relative.includes('protected')
     ) {
       return continuousWidePdf;
     }
@@ -1581,7 +1583,8 @@ export async function pdfAnnotationsAndNoTextFlow(page, server) {
       if (
         relative.endsWith('.pdf') &&
         !relative.includes('footnotes') &&
-        !relative.includes('labels')
+        !relative.includes('labels') &&
+        !relative.includes('protected')
       ) {
         return bytes;
       }
@@ -1598,7 +1601,7 @@ export async function pdfAnnotationsAndNoTextFlow(page, server) {
       `${viewer}?.checkVisibility({ visibilityProperty: true })`,
       'updated PDF viewer',
     );
-    for (const other of ['sample-labels', 'sample-footnotes']) {
+    for (const other of ['sample-labels', 'sample-footnotes', 'sample-protected']) {
       await page.evaluate(closeTab(other));
       await page.waitFor(
         `!document.querySelector('[aria-label="Close ${other}"]')`,
@@ -2484,4 +2487,276 @@ export async function pdfAnnotationsAndNoTextFlow(page, server) {
     statusIs('No matches · 5 pages have no text'),
     'mixed 6-page PDF zero-match status mentioning 5 pages without text',
   );
+}
+
+/**
+ * End-to-end verification for #201:
+ * 1. Opening a password-protected PDF prompts in-tab; wrong password reports error and
+ *    keeps the form; right password opens in a real pdf.js worker.
+ * 2. Highlights, notes, rectangle captures, excerpts, search, and Jump to source all work
+ *    on the decrypted PDF.
+ * 3. The password is never saved; closing and reopening (including via Jump to source)
+ *    asks for the password again and completes the jump once unlocked.
+ * 4. Invalid / corrupted PDFs explain the problem in plain language with secondary
+ *    technical details, Relink file…, and Close tab.
+ */
+export async function pdfProtectedFlow(page, server) {
+  const viewer = `[...document.querySelectorAll('[data-testid="pdf-viewer"]')].find((e) => e.checkVisibility({ visibilityProperty: true }))`;
+  const prompt = `[...document.querySelectorAll('[data-testid="pdf-password-prompt"]')].find((e) => e.checkVisibility({ visibilityProperty: true }))`;
+
+  await page.clickButton('Show MindMap');
+  await page.clickButton('Show inspector');
+
+  // Open the password-protected fixture.
+  await page.openUntil(
+    `${prompt} && ${titleIs('sample-protected')}`,
+    'password prompt for sample-protected.pdf',
+  );
+  // Close any other tabs opened while cycling the preview library.
+  await page.evaluate(`(() => {
+    for (const button of document.querySelectorAll('[role="tab"] ~ button[aria-label^="Close "]')) {
+      const tab = button.previousElementSibling;
+      if (tab?.getAttribute('aria-selected') !== 'true') button.click();
+    }
+  })()`);
+  await page.waitFor(
+    `document.querySelectorAll('[role="tab"]').length === 1`,
+    'only protected tab open',
+  );
+
+  const promptState = await page.evaluate(`(() => {
+    const root = ${prompt};
+    const submit = root?.querySelector('[data-testid="pdf-password-submit"]');
+    const closeBtn = root?.querySelector('[data-testid="pdf-password-close-tab"]');
+    return {
+      text: root?.textContent ?? '',
+      submitDisabled: submit?.disabled ?? null,
+      hasCloseTab: Boolean(closeBtn),
+    };
+  })()`);
+  assert(
+    promptState.text.includes('sample-protected is protected') &&
+      promptState.text.includes('Enter its password to open it.'),
+    `unexpected password prompt copy: ${JSON.stringify(promptState)}`,
+  );
+  assert(
+    promptState.submitDisabled === true,
+    'Open button must start disabled while password is empty',
+  );
+  assert(promptState.hasCloseTab, 'password prompt must offer Close tab');
+  await page.assertContrast('[data-testid="pdf-password-prompt"]', 'PDF password prompt');
+
+  // Wrong password stays on the prompt and explains the mistake.
+  await page.setInputValue('[data-testid="pdf-password-input"]', 'wrong-password');
+  await page.evaluate(`${prompt}.querySelector('[data-testid="pdf-password-input"]').focus()`);
+  await page.press('Enter');
+  await page.waitFor(
+    `${prompt}?.querySelector('[data-testid="pdf-password-error"]')?.textContent.includes('Incorrect password')`,
+    'incorrect password feedback',
+  );
+  assert(
+    !(await page.evaluate(`Boolean(${viewer})`)),
+    'wrong password must not open the PDF viewer',
+  );
+
+  // Correct password unlocks the document in a real pdf.js worker.
+  await page.setInputValue('[data-testid="pdf-password-input"]', 'synapse-secret');
+  await page.evaluate(`${prompt}.querySelector('[data-testid="pdf-password-submit"]').click()`);
+  await page.waitFor(
+    `${viewer}?.checkVisibility({ visibilityProperty: true })`,
+    'unlocked PDF viewer',
+  );
+  const worker = await page.evaluate(`${viewer}.dataset.pdfWorker`);
+  assert(worker === 'worker', `protected PDF must decrypt in a real worker, got: ${worker}`);
+  await page.waitFor(
+    `[...document.querySelectorAll(${JSON.stringify(TEXT)})].some((e) => e.textContent.includes('Unlocked passage on the first page.'))`,
+    'decrypted page 1 text layer',
+  );
+  await page.waitFor(`${inkOn(0)} > 100`, 'decrypted page 1 canvas ink');
+  await page.waitFor(
+    `document.querySelector('[data-testid="unified-toolbar"] [data-testid="reader-toolbar-title"]')?.textContent === 'Protected Course Reader'`,
+    'decrypted PDF metadata title in toolbar',
+  );
+
+  // Highlight + note on page 1.
+  await page.selectText(TEXT, 'Unlocked passage');
+  await page.clickButton('Yellow highlight');
+  const highlightPoint = await page.waitFor(
+    `(() => {
+      const el = document.querySelector('[data-page-index="0"] [data-annotation-id]');
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    })()`,
+    'highlight painted on decrypted page 1',
+  );
+  await page.click(highlightPoint);
+  await page.waitFor(
+    `document.querySelector('[data-testid="selection-popover"]')?.dataset.popoverMode === 'edit'`,
+    'edit popover for decrypted highlight',
+  );
+  await page.clickButton('Add Note');
+  await page.setInputValue('[data-testid="popover-note-input"]', 'Decrypted margin note');
+  await page.clickButton('Save Note');
+  await page.waitFor(
+    `document.querySelector('[data-page-index="0"] [data-note-marker]')`,
+    'note marker painted on decrypted page 1',
+  );
+  await page.evaluate(
+    `document.querySelector('[data-testid="selection-popover"] [data-popover-control]')?.focus()`,
+  );
+  await page.press('Escape');
+  await page.waitFor(
+    `!document.querySelector('[data-testid="selection-popover"]')`,
+    'note popover closed',
+  );
+
+  // Text excerpt to MindMap on page 1.
+  await page.selectText(TEXT, 'Highlights and excerpts work');
+  await page.waitFor(excerptEnabled, 'excerpt button enabled on decrypted PDF');
+  await page.clickButton('Excerpt to MindMap');
+  await page.waitFor(
+    `document.querySelector('[aria-label^="Jump to source of Highlights and excerpts work"]')`,
+    'MindMap card for decrypted text excerpt',
+  );
+
+  // Search jumps to page 2, and rectangle capture works on page 2's green box.
+  await page.setInputValue('[data-testid="search-input"]', 'target sentence');
+  await page.waitFor(statusIs('1 of 1'), 'search match on decrypted page 2');
+  await page.waitFor(
+    `[...document.querySelectorAll('[data-page-index="1"] .textLayer span')].some((e) => e.textContent.includes('target sentence'))`,
+    'decrypted page 2 text layer',
+  );
+  await page.leaveSearch();
+
+  await page.waitFor(`${inkOn(1)} > 1000`, 'decrypted page 2 green box');
+  await page.clickButton('Capture area');
+  const captureCoords = await page.waitFor(
+    `(() => {
+      const surface = document.querySelector('[data-page-index="1"] [data-testid="pdf-capture-surface"]');
+      if (!surface) return null;
+      const r = surface.getBoundingClientRect();
+      // Box spans x 140..340 and y 420..560 on a 612 x 792 page from bottom.
+      return {
+        from: { x: r.left + r.width * (160 / 612), y: r.top + r.height * ((792 - 540) / 792) },
+        to: { x: r.left + r.width * (320 / 612), y: r.top + r.height * ((792 - 440) / 792) },
+      };
+    })()`,
+    'capture surface on decrypted page 2',
+  );
+  await page.drag(captureCoords.from, captureCoords.to);
+  await page.waitFor(
+    `document.querySelector('[data-testid="pdf-capture-box"]')`,
+    'capture box on page 2',
+  );
+  await page.waitFor(excerptEnabled, 'capture enables Excerpt to MindMap');
+  await page.clickButton('Excerpt to MindMap');
+  await page.waitFor(
+    `document.querySelector('img[alt="Captured area"]')`,
+    'capture thumbnail in inspector for decrypted PDF',
+  );
+
+  // Jump to source on the page-1 text card scrolls back to page 1.
+  await page.evaluate(
+    `document.querySelector('[aria-label^="Jump to source of Highlights and excerpts work"]').click()`,
+  );
+  await page.waitFor(
+    `document.querySelector('[data-testid="unified-toolbar"] input[aria-label="Page number"]')?.value === '1'`,
+    'Jump to source back to page 1 of decrypted PDF',
+  );
+
+  // Password must never appear in browser storage.
+  const leakedToStorage = await page.evaluate(`(() => {
+    const dumps = [
+      ...Object.entries(localStorage),
+      ...Object.entries(sessionStorage),
+    ].map(([k, v]) => k + '=' + v).join('\\n');
+    return dumps.includes('synapse-secret');
+  })()`);
+  assert(!leakedToStorage, 'PDF password must never be stored in localStorage or sessionStorage');
+
+  // Closing the tab and reopening via Jump to source asks for the password again,
+  // then completes the pending jump once unlocked.
+  await page.evaluate(closeActiveTab);
+  await page.waitFor(`!${viewer}`, 'protected PDF tab to close');
+  await page.evaluate(
+    `document.querySelector('[aria-label^="Jump to source of Highlights and excerpts work"]').click()`,
+  );
+  await page.waitFor(
+    `${prompt}?.checkVisibility({ visibilityProperty: true })`,
+    'password prompt again on reopen',
+  );
+  await page.setInputValue('[data-testid="pdf-password-input"]', 'synapse-secret');
+  await page.evaluate(`${prompt}.querySelector('[data-testid="pdf-password-submit"]').click()`);
+  await page.waitFor(
+    `${viewer}?.checkVisibility({ visibilityProperty: true })`,
+    're-unlocked PDF viewer',
+  );
+  await page.waitFor(
+    `document.querySelectorAll('[data-page-index="0"] [data-annotation-id]').length >= 2`,
+    'restored highlights on re-unlocked PDF',
+  );
+
+  // Close protected tab, then verify plain-language error view for an invalid PDF.
+  await page.evaluate(closeActiveTab);
+  await page.waitFor(`!${viewer}`, 'protected PDF tab to close before invalid PDF test');
+
+  server.clearAssetOverrides();
+  server.addAssetOverride((relative) => {
+    if (
+      relative.endsWith('.pdf') &&
+      !relative.includes('footnotes') &&
+      !relative.includes('labels') &&
+      !relative.includes('protected')
+    ) {
+      return Buffer.from('%PDF-1.7\nnot a valid pdf body', 'utf8');
+    }
+    return null;
+  });
+
+  const errorScreen = `[...document.querySelectorAll('[data-testid="pdf-open-error"]')].find((e) => e.checkVisibility({ visibilityProperty: true }))`;
+  // sample.pdf was already opened once while cycling to sample-protected.pdf, so overriding its
+  // bytes triggers source recovery first; confirming "Use updated file" opens the corrupted bytes.
+  await page.openUntil(
+    `document.querySelector('[data-testid="source-recovery-dialog"]')?.checkVisibility({ visibilityProperty: true })`,
+    'changed-file recovery dialog for corrupted sample.pdf',
+  );
+  await page.clickButton('Use updated file');
+  await page.waitFor(
+    `${errorScreen} && ${titleIs('sample')}`,
+    'plain-language invalid PDF error screen',
+  );
+  const errorState = await page.evaluate(`(() => {
+    const root = ${errorScreen};
+    const details = root?.querySelector('[data-testid="pdf-error-details"]');
+    return {
+      text: root?.textContent ?? '',
+      kind: root?.dataset.errorKind ?? null,
+      detailsOpen: details?.open ?? null,
+      detailsText: details?.textContent ?? '',
+      hasRelink: Boolean(root?.querySelector('[data-testid="pdf-error-relink-button"]')),
+      hasCloseTab: Boolean(root?.querySelector('[data-testid="pdf-error-close-tab"]')),
+    };
+  })()`);
+  assert(errorState.kind === 'invalid-pdf', `expected invalid-pdf kind, got ${errorState.kind}`);
+  assert(
+    errorState.text.includes('Could not open sample') &&
+      errorState.text.includes('This file isn’t a readable PDF. It may be damaged or incomplete.'),
+    `unexpected invalid PDF error text: ${JSON.stringify(errorState)}`,
+  );
+  assert(
+    errorState.detailsOpen === false && errorState.detailsText.includes('Invalid PDF structure.'),
+    `technical detail should be collapsed secondary info: ${JSON.stringify(errorState)}`,
+  );
+  assert(
+    errorState.hasRelink && errorState.hasCloseTab,
+    'invalid PDF error should offer Relink file… and Close tab',
+  );
+  await page.assertContrast('[data-testid="pdf-open-error"]', 'PDF open error screen');
+
+  // Close tab button on the error screen closes the tab cleanly.
+  await page.evaluate(
+    `${errorScreen}.querySelector('[data-testid="pdf-error-close-tab"]').click()`,
+  );
+  await page.waitFor(`!${errorScreen}`, 'invalid PDF tab to close via Close tab button');
 }

@@ -119,7 +119,7 @@ import { useBackChip } from '@/features/reader/progress/useBackChip';
 import type { FooterReadouts } from '@/features/reader/progress/useFooterReadout';
 import { useJumpHistory, useSearchTrip } from '@/features/reader/useJumpHistory';
 import { useMarkupToolbar, useReaderCommands } from '@/features/reader/useReaderCommands';
-import { cn, describeError } from '@/lib/utils';
+import { cn } from '@/lib/utils';
 import {
   DEFAULT_READING_PREFERENCES,
   type AnchorVerificationStatus,
@@ -152,7 +152,10 @@ import {
   type PdfOutlineItem,
   type PdfPageAnnotations,
   type PdfPageText,
+  type PdfPasswordReason,
 } from './pdfEngine';
+import { describePdfOpenError, type PdfOpenErrorInfo } from './pdfOpenError';
+import { PdfOpenErrorView, PdfPasswordPrompt } from './PdfOpenScreens';
 import {
   EmbeddedAnnotationPopover,
   type EmbeddedAnnotationTarget,
@@ -4799,57 +4802,142 @@ function PdfPages({
 
 const EMPTY_HIGHLIGHTS: readonly ReaderHighlight[] = [];
 
+type PdfOpenState =
+  | { status: 'loading'; documentId: string; sourceFileHash: string }
+  | {
+      status: 'password';
+      documentId: string;
+      sourceFileHash: string;
+      reason: PdfPasswordReason;
+      submitPassword: (password: string) => void;
+      attemptSeq: number;
+    }
+  | { status: 'ready'; documentId: string; engine: PdfDocumentHandle; sourceFileHash: string }
+  | { status: 'error'; documentId: string; sourceFileHash: string; error: PdfOpenErrorInfo };
+
 /** PDF reader: canvas and text layer from pdf.js, virtualized by page. */
-export function PdfViewer({ content, onDocumentTitle, ...props }: DocumentViewerProps<'pdf'>) {
+export function PdfViewer({
+  content,
+  onDocumentTitle,
+  onCloseTab,
+  onRelinkFile,
+  isRelinking,
+  ...props
+}: DocumentViewerProps<'pdf'>) {
   const { document } = props;
   const displayTitle = documentDisplayName(document);
   const onDocumentTitleRef = useRef(onDocumentTitle);
   useEffect(() => {
     onDocumentTitleRef.current = onDocumentTitle;
   });
-  const [opened, setOpened] = useState<{
-    engine: PdfDocumentHandle | null;
-    sourceFileHash: string;
-    error: string | null;
-  }>({ engine: null, sourceFileHash: document.fileHash, error: null });
+  const [opened, setOpened] = useState<PdfOpenState>({
+    status: 'loading',
+    documentId: document.id,
+    sourceFileHash: document.fileHash,
+  });
 
   useEffect(() => {
-    let cancelled = false;
+    const controller = new AbortController();
     let engine: PdfDocumentHandle | null = null;
+    const documentId = document.id;
     const sourceFileHash = document.fileHash;
     content
       .loadDocumentSource(document)
-      .then(openPdfDocument)
+      .then((source) => {
+        if (controller.signal.aborted) return null;
+        return openPdfDocument(source, {
+          signal: controller.signal,
+          onPassword: (submitPassword, reason) => {
+            if (controller.signal.aborted) return;
+            setOpened((previous) => ({
+              status: 'password',
+              documentId,
+              sourceFileHash,
+              reason,
+              submitPassword,
+              attemptSeq:
+                previous.status === 'password' && previous.documentId === documentId
+                  ? previous.attemptSeq + 1
+                  : 1,
+            }));
+          },
+        });
+      })
       .then((handle) => {
-        if (cancelled) handle.destroy();
-        else {
-          engine = handle;
-          setOpened({ engine: handle, sourceFileHash, error: null });
-          void handle.getMetadataTitle?.().then((title) => {
-            if (!cancelled && title) onDocumentTitleRef.current?.(title, sourceFileHash);
-          });
+        if (!handle) return;
+        if (controller.signal.aborted) {
+          handle.destroy();
+          return;
         }
+        engine = handle;
+        setOpened({ status: 'ready', documentId, engine: handle, sourceFileHash });
+        void handle.getMetadataTitle?.().then((title) => {
+          if (!controller.signal.aborted && title) {
+            onDocumentTitleRef.current?.(title, sourceFileHash);
+          }
+        });
       })
       .catch((error: unknown) => {
-        if (!cancelled) setOpened({ engine: null, sourceFileHash, error: describeError(error) });
+        if (controller.signal.aborted) return;
+        setOpened({
+          status: 'error',
+          documentId,
+          sourceFileHash,
+          error: describePdfOpenError(error),
+        });
       });
     return () => {
-      cancelled = true;
+      controller.abort();
       engine?.destroy();
     };
     // Only the file matters: `document` changes each time the cursor is reported.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [content, document.id]);
 
-  if (opened.error) {
+  const currentOpened =
+    opened.documentId === document.id
+      ? opened
+      : ({
+          status: 'loading',
+          documentId: document.id,
+          sourceFileHash: document.fileHash,
+        } as const);
+
+  if (currentOpened.status === 'password') {
     return (
-      <div role="alert" className="p-6 text-sm text-destructive">
-        Could not open {displayTitle}: {opened.error}
-      </div>
+      <PdfPasswordPrompt
+        documentId={document.id}
+        documentStem={document.title}
+        displayTitle={displayTitle}
+        isActive={props.isActive}
+        reason={currentOpened.reason}
+        attemptSeq={currentOpened.attemptSeq}
+        onSubmitPassword={currentOpened.submitPassword}
+        onCloseTab={onCloseTab}
+      />
     );
   }
-  if (!opened.engine) {
+  if (currentOpened.status === 'error') {
+    return (
+      <PdfOpenErrorView
+        documentStem={document.title}
+        displayTitle={displayTitle}
+        isActive={props.isActive}
+        error={currentOpened.error}
+        isRelinking={isRelinking}
+        onRelinkFile={onRelinkFile}
+        onCloseTab={onCloseTab}
+      />
+    );
+  }
+  if (currentOpened.status !== 'ready') {
     return <div className="p-6 text-sm text-muted-foreground">Opening {displayTitle}…</div>;
   }
-  return <PdfPages engine={opened.engine} sourceFileHash={opened.sourceFileHash} {...props} />;
+  return (
+    <PdfPages
+      engine={currentOpened.engine}
+      sourceFileHash={currentOpened.sourceFileHash}
+      {...props}
+    />
+  );
 }

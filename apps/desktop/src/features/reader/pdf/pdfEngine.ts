@@ -1,6 +1,7 @@
 import {
   getDocument,
   GlobalWorkerOptions,
+  PasswordResponses,
   PDFWorker,
   TextLayer,
   type PDFDocumentProxy,
@@ -410,11 +411,47 @@ function cancellableOnPage(
   };
 }
 
+export type PdfPasswordReason = 'need-password' | 'incorrect-password';
+
+export interface OpenPdfDocumentOptions {
+  /**
+   * Called when pdf.js needs a password to decrypt the document.
+   * Invoke `submitPassword` with the entered password to retry in the same worker.
+   */
+  onPassword?: (submitPassword: (password: string) => void, reason: PdfPasswordReason) => void;
+  /** Aborts opening (including while waiting for a password) and destroys the worker. */
+  signal?: AbortSignal;
+}
+
 const PDF_RANGE_CHUNK_BYTES = 64 * 1024;
 
-export async function openPdfDocument(source: DocumentSource): Promise<PdfDocumentHandle> {
+export async function openPdfDocument(
+  source: DocumentSource,
+  options?: OpenPdfDocumentOptions,
+): Promise<PdfDocumentHandle> {
+  const signal = options?.signal;
+  if (signal?.aborted) {
+    throw new DOMException('PDF open aborted', 'AbortError');
+  }
+
   const worker = new PDFWorker();
-  await worker.promise;
+  const abortWorker = () => {
+    worker.destroy();
+  };
+  signal?.addEventListener('abort', abortWorker, { once: true });
+  try {
+    await worker.promise;
+  } catch (error) {
+    signal?.removeEventListener('abort', abortWorker);
+    worker.destroy();
+    throw error;
+  }
+  signal?.removeEventListener('abort', abortWorker);
+  if (signal?.aborted) {
+    worker.destroy();
+    throw new DOMException('PDF open aborted', 'AbortError');
+  }
+
   // pdf.js falls back silently and the page still renders, so nothing else would show this.
   const usesRealWorker = worker.port instanceof Worker;
   if (!usesRealWorker) console.error('pdf.js could not start its worker');
@@ -430,7 +467,43 @@ export async function openPdfDocument(source: DocumentSource): Promise<PdfDocume
     wasmUrl: assetUrl('wasm'),
     iccUrl: assetUrl('iccs'),
   });
-  const pdf = await task.promise;
+
+  if (options?.onPassword) {
+    const handlePassword = options.onPassword;
+    task.onPassword = (updatePassword: (password: string) => void, reason: number) => {
+      if (signal?.aborted || task.destroyed) return;
+      let submitted = false;
+      const mappedReason: PdfPasswordReason =
+        reason === PasswordResponses.INCORRECT_PASSWORD ? 'incorrect-password' : 'need-password';
+      handlePassword((password: string) => {
+        if (submitted || signal?.aborted || task.destroyed) return;
+        submitted = true;
+        updatePassword(password);
+      }, mappedReason);
+    };
+  }
+
+  const abortTask = () => {
+    void task.destroy().catch(() => {});
+    worker.destroy();
+  };
+  signal?.addEventListener('abort', abortTask, { once: true });
+
+  let pdf: PDFDocumentProxy;
+  try {
+    pdf = await task.promise;
+  } catch (error) {
+    signal?.removeEventListener('abort', abortTask);
+    void task.destroy().catch(() => {});
+    worker.destroy();
+    throw error;
+  }
+  signal?.removeEventListener('abort', abortTask);
+  if (signal?.aborted) {
+    void task.destroy().catch(() => {});
+    worker.destroy();
+    throw new DOMException('PDF open aborted', 'AbortError');
+  }
   const pageTextCache = new Map<number, Promise<PdfPageText>>();
   const pageAnnotationsCache = new Map<number, Promise<PdfPageAnnotations>>();
   const pageSizeCache = new Map<number, Promise<PageSize>>();
@@ -697,7 +770,7 @@ export async function openPdfDocument(source: DocumentSource): Promise<PdfDocume
       pageTextCache.clear();
       pageAnnotationsCache.clear();
       pageSizeCache.clear();
-      void task.destroy();
+      void task.destroy().catch(() => {});
       worker.destroy();
     },
   };

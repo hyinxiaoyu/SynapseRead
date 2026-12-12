@@ -868,6 +868,12 @@ export interface DocumentViewerProps<F extends DocumentFormat = DocumentFormat> 
    * mid-session so source recovery can run immediately.
    */
   onSourceInvalidated?: () => void;
+  /** Closes the tab displaying this document. */
+  onCloseTab?: () => void;
+  /** Prompts the user to pick another file on disk for this document. */
+  onRelinkFile?: () => void;
+  /** True while a relink operation is in flight for this document. */
+  isRelinking?: boolean;
 }
 
 const isFiniteNumber = (value: unknown): value is number =>

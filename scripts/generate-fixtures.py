@@ -4,6 +4,7 @@
 Hand-written so the fixtures stay tiny and their exact contents are known to tests.
 """
 
+import hashlib
 import struct
 import zipfile
 import zlib
@@ -156,7 +157,7 @@ def build_footnotes_pdf():
     return serialize_pdf(objects)
 
 
-def serialize_pdf(objects):
+def serialize_pdf(objects, extra_trailer=b""):
     out = bytearray(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n")
     offsets = {}
     for number in sorted(objects):
@@ -166,8 +167,135 @@ def serialize_pdf(objects):
     out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
     for number in sorted(objects):
         out += b"%010d 00000 n \n" % offsets[number]
-    out += b"trailer\n<</Size %d/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, xref)
+    out += (
+        b"trailer\n<</Size %d/Root 1 0 R%s>>\nstartxref\n%d\n%%%%EOF\n"
+        % (len(objects) + 1, extra_trailer, xref)
+    )
     return bytes(out)
+
+
+PDF_PASSWORD_PADDING = bytes([
+    0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41,
+    0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08,
+    0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80,
+    0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A,
+])
+
+
+def _rc4(key, data):
+    s = list(range(256))
+    j = 0
+    for i in range(256):
+        j = (j + s[i] + key[i % len(key)]) & 0xFF
+        s[i], s[j] = s[j], s[i]
+    i = 0
+    j = 0
+    out = bytearray(len(data))
+    for idx, byte in enumerate(data):
+        i = (i + 1) & 0xFF
+        j = (j + s[i]) & 0xFF
+        s[i], s[j] = s[j], s[i]
+        out[idx] = byte ^ s[(s[i] + s[j]) & 0xFF]
+    return bytes(out)
+
+
+def _pad_pdf_password(password):
+    return (password.encode("latin-1") + PDF_PASSWORD_PADDING)[:32]
+
+
+def _encrypt_pdf_object(file_key, obj_num, data):
+    obj_key = hashlib.md5(file_key + struct.pack("<I", obj_num)[:3] + b"\x00\x00").digest()[:16]
+    return _rc4(obj_key, data)
+
+
+def build_protected_pdf(user_password="synapse-secret", owner_password="synapse-owner"):
+    """Small RC4-128 password-protected PDF fixture (#201).
+
+    Uses Standard Security Handler V=2, R=3 (PDF 1.4+) so pdf.js requires a password
+    and decrypts it cleanly in its worker with no external generator dependencies.
+    """
+    file_id = hashlib.md5(b"synapseread-protected-pdf-fixture-v1").digest()
+    permissions = -4  # All user permissions allowed; only opening requires the password.
+
+    # Algorithm 3.3 (O value)
+    owner_hash = hashlib.md5(_pad_pdf_password(owner_password)).digest()
+    for _ in range(50):
+        owner_hash = hashlib.md5(owner_hash).digest()
+    owner_key = owner_hash[:16]
+    o_value = _rc4(owner_key, _pad_pdf_password(user_password))
+    for i in range(1, 20):
+        o_value = _rc4(bytes(b ^ i for b in owner_key), o_value)
+
+    # Algorithm 3.2 (16-byte file encryption key)
+    key_hash = hashlib.md5(
+        _pad_pdf_password(user_password)
+        + o_value
+        + struct.pack("<i", permissions)
+        + file_id
+    ).digest()
+    for _ in range(50):
+        key_hash = hashlib.md5(key_hash[:16]).digest()
+    file_key = key_hash[:16]
+
+    # Algorithm 3.5 (U value)
+    u_seed = hashlib.md5(PDF_PASSWORD_PADDING + file_id).digest()
+    u_value = _rc4(file_key, u_seed)
+    for i in range(1, 20):
+        u_value = _rc4(bytes(b ^ i for b in file_key), u_value)
+    u_value += b"\x00" * 16
+
+    pages = [
+        (612, 792, text_page([
+            "Protected Course Reader",
+            "",
+            "Unlocked passage on the first page.",
+            "Highlights and excerpts work after decryption.",
+        ])),
+        (612, 792, "0.1 0.5 0.3 rg\n140 420 200 140 re\nf\n"
+                   + text_page([
+                       "Second protected page",
+                       "Protected target sentence for search and jump.",
+                   ])),
+    ]
+
+    objects = {}
+    objects[1] = b"<</Type/Catalog/Pages 2 0 R>>"
+    objects[3] = b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>"
+    kids = []
+    next_id = 4
+    for width, height, content in pages:
+        page_id, content_id = next_id, next_id + 1
+        next_id += 2
+        kids.append(f"{page_id} 0 R")
+        objects[page_id] = (
+            f"<</Type/Page/Parent 2 0 R/MediaBox[0 0 {width} {height}]"
+            f"/Resources<</Font<</F1 3 0 R>>>>/Contents {content_id} 0 R>>"
+        ).encode()
+        encrypted_stream = _encrypt_pdf_object(file_key, content_id, content.encode("latin-1"))
+        objects[content_id] = (
+            b"<</Length %d>>\nstream\n%s\nendstream" % (len(encrypted_stream), encrypted_stream)
+        )
+    objects[2] = f"<</Type/Pages/Kids[{' '.join(kids)}]/Count {len(pages)}>>".encode()
+
+    info_id = next_id
+    next_id += 1
+    encrypted_title = _encrypt_pdf_object(file_key, info_id, b"Protected Course Reader")
+    objects[info_id] = b"<</Title<%s>>>" % encrypted_title.hex().upper().encode()
+
+    encrypt_id = next_id
+    objects[encrypt_id] = (
+        b"<</Filter/Standard/V 2/R 3/Length 128/P %d/O<%s>/U<%s>>>"
+        % (permissions, o_value.hex().upper().encode(), u_value.hex().upper().encode())
+    )
+
+    id_hex = file_id.hex().upper().encode()
+    extra_trailer = b"/Info %d 0 R/Encrypt %d 0 R/ID[<%s><%s>]" % (
+        info_id,
+        encrypt_id,
+        id_hex,
+        id_hex,
+    )
+    return serialize_pdf(objects, extra_trailer=extra_trailer)
 
 
 def tiny_png():
@@ -421,6 +549,7 @@ def main():
     build_epub()
     build_uneven_epub()
     (OUT / "sample-footnotes.pdf").write_bytes(build_footnotes_pdf())
+    (OUT / "sample-protected.pdf").write_bytes(build_protected_pdf())
     build_footnotes_epub()
     build_shared_xhtml_epub()
 

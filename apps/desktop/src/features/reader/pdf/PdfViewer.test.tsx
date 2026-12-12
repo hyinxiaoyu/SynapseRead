@@ -25,7 +25,12 @@ import {
   type ReadingPreferences,
 } from '@/types/domain';
 
-import type { PdfOutlineItem, PdfPageAnnotations, PdfPageText } from './pdfEngine';
+import type {
+  OpenPdfDocumentOptions,
+  PdfOutlineItem,
+  PdfPageAnnotations,
+  PdfPageText,
+} from './pdfEngine';
 import { getBoundedLru, MAX_CACHED_TEXT_PAGES, setBoundedLru } from './pdfGeometry';
 import { PdfViewer } from './PdfViewer';
 import { WHEEL_ZOOM_IDLE_MS } from './usePinchZoom';
@@ -58,6 +63,12 @@ const engineState = vi.hoisted(() => ({
   overridePageSizes: new Map<number, { width: number; height: number }>(),
   /** Page indices whose text reads throw, to verify unreadable pages stay unknown (#216). */
   failingSearchPages: new Set<number>(),
+  /** When set, mocked `openPdfDocument` prompts via `onPassword` until this password is given (#201). */
+  requiredPassword: null as string | null,
+  /** When set, mocked `openPdfDocument` rejects with this error (#201). */
+  openError: null as unknown,
+  /** Count of aborted `openPdfDocument` calls (#201). */
+  abortedOpens: 0,
 }));
 
 function withDefaultCharRects(runs: PdfPageText['runs']): PdfPageText['runs'] {
@@ -81,8 +92,49 @@ const PNG = 'iVBORw0KGgoAAAA';
 
 vi.mock('./pdfEngine', () => ({
   cropCanvasToPng: vi.fn(() => PNG),
-  openPdfDocument: vi.fn(async () => {
+  openPdfDocument: vi.fn(async (_source: unknown, options?: OpenPdfDocumentOptions) => {
     engineState.opened += 1;
+    if (engineState.openError !== null) {
+      throw engineState.openError;
+    }
+    if (engineState.requiredPassword !== null) {
+      const expectedPassword = engineState.requiredPassword;
+      const signal = options?.signal;
+      await new Promise<void>((resolve, reject) => {
+        if (signal?.aborted) {
+          engineState.abortedOpens += 1;
+          reject(new DOMException('PDF open aborted', 'AbortError'));
+          return;
+        }
+        const onAbort = () => {
+          engineState.abortedOpens += 1;
+          reject(new DOMException('PDF open aborted', 'AbortError'));
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+        const ask = (reason: 'need-password' | 'incorrect-password') => {
+          if (signal?.aborted) return;
+          if (!options?.onPassword) {
+            signal?.removeEventListener('abort', onAbort);
+            const err = new Error(
+              reason === 'incorrect-password' ? 'Incorrect Password' : 'No password given',
+            );
+            err.name = 'PasswordException';
+            reject(err);
+            return;
+          }
+          options.onPassword((submitted) => {
+            if (signal?.aborted) return;
+            if (submitted === expectedPassword) {
+              signal?.removeEventListener('abort', onAbort);
+              resolve();
+            } else {
+              ask('incorrect-password');
+            }
+          }, reason);
+        };
+        ask('need-password');
+      });
+    }
     const done = () => ({ promise: Promise.resolve(), cancel() {} });
     return {
       get pageCount() {
@@ -224,6 +276,9 @@ function Harness({
   preferences,
   onPreferencesChange,
   onDocumentTitle,
+  onCloseTab,
+  onRelinkFile,
+  isRelinking,
 }: {
   store: Store;
   documentId: string;
@@ -232,6 +287,9 @@ function Harness({
   preferences?: ReadingPreferences;
   onPreferencesChange?: (patch: Partial<ReadingPreferences>) => void;
   onDocumentTitle?: (title: string, sourceFileHash: string) => void;
+  onCloseTab?: () => void;
+  onRelinkFile?: () => void;
+  isRelinking?: boolean;
 }) {
   const state = store();
   const document = state.documents.find((candidate) => candidate.id === documentId);
@@ -286,6 +344,9 @@ function Harness({
         state.reanchorAnnotation(annotationId, anchor, locationLabel, expectedFileHash, excerptText)
       }
       {...(onDocumentTitle ? { onDocumentTitle } : {})}
+      {...(onCloseTab ? { onCloseTab } : {})}
+      {...(onRelinkFile ? { onRelinkFile } : {})}
+      {...(isRelinking !== undefined ? { isRelinking } : {})}
     />
   );
 }
@@ -354,6 +415,9 @@ describe('PdfViewer', () => {
     engineState.overridePageText = new Map();
     engineState.overridePageSizes = new Map();
     engineState.failingSearchPages = new Set();
+    engineState.requiredPassword = null;
+    engineState.openError = null;
+    engineState.abortedOpens = 0;
     engineState.outline = [
       {
         id: 'outline-0',
@@ -5141,5 +5205,142 @@ describe('PdfViewer', () => {
     expect(
       within(popover).getByTestId('pdf-embedded-annotation-popover-contents'),
     ).toHaveTextContent('Comment on fully linked page');
+  });
+
+  it('asks for a password in-tab, retries on wrong password, opens on the right one, and asks again when reopened (#201)', async () => {
+    engineState.requiredPassword = 'course-password';
+    engineState.metadataTitle = 'Protected Course Reader';
+    const onDocumentTitle = vi.fn();
+    const onCloseTab = vi.fn();
+
+    const { backend, store, documentId } = await setup();
+    const firstRender = render(
+      <Harness
+        store={store}
+        documentId={documentId}
+        onDocumentTitle={onDocumentTitle}
+        onCloseTab={onCloseTab}
+      />,
+    );
+
+    const prompt = await screen.findByTestId('pdf-password-prompt');
+    expect(prompt).toHaveTextContent('book is protected');
+    expect(prompt).toHaveTextContent('Enter its password to open it.');
+    expect(screen.getByTestId('reader-toolbar-title')).toHaveTextContent('book');
+    const input = screen.getByTestId('pdf-password-input') as HTMLInputElement;
+    const submit = screen.getByTestId('pdf-password-submit') as HTMLButtonElement;
+    expect(submit).toBeDisabled();
+    expect(screen.getByTestId('pdf-password-close-tab')).toBeInTheDocument();
+
+    // Show/hide toggle switches input visibility without losing the typed password.
+    fireEvent.change(input, { target: { value: 'wrong-pass' } });
+    expect(submit).not.toBeDisabled();
+    const toggle = screen.getByRole('button', { name: 'Show password' });
+    expect(input.type).toBe('password');
+    fireEvent.click(toggle);
+    expect(input.type).toBe('text');
+    fireEvent.click(screen.getByRole('button', { name: 'Hide password' }));
+    expect(input.type).toBe('password');
+
+    // Wrong password keeps the form open and reports the mistake.
+    fireEvent.click(submit);
+    const errorAlert = await screen.findByTestId('pdf-password-error');
+    expect(errorAlert).toHaveTextContent('Incorrect password. Try again.');
+    expect(screen.queryByTestId('pdf-viewer')).toBeNull();
+    expect(input).toHaveAttribute('aria-invalid', 'true');
+
+    // Correct password unlocks the document and reports its metadata title.
+    fireEvent.change(input, { target: { value: 'course-password' } });
+    fireEvent.click(submit);
+    await screen.findByTestId('pdf-viewer');
+    expect(screen.queryByTestId('pdf-password-prompt')).toBeNull();
+    await waitFor(() =>
+      expect(onDocumentTitle).toHaveBeenCalledWith('Protected Course Reader', expect.any(String)),
+    );
+
+    // Password is never persisted to backend state or browser storage.
+    const [session, documents] = await Promise.all([
+      backend.getWorkspaceSession(),
+      backend.listDocuments(),
+    ]);
+    expect(JSON.stringify({ session, documents })).not.toContain('course-password');
+    firstRender.unmount();
+
+    // Restoring / reopening in a fresh store asks for the password again.
+    const restoredStore = await reopen(backend);
+    render(
+      <Harness
+        store={restoredStore}
+        documentId={restoredStore.getState().activeDocumentId as string}
+        onCloseTab={onCloseTab}
+      />,
+    );
+    expect(await screen.findByTestId('pdf-password-prompt')).toBeInTheDocument();
+  });
+
+  it('closes cleanly and aborts the in-flight PDF open when Close tab is clicked on the password prompt (#201)', async () => {
+    engineState.requiredPassword = 'course-password';
+    const onCloseTab = vi.fn();
+
+    const { store, documentId } = await setup();
+    const view = render(<Harness store={store} documentId={documentId} onCloseTab={onCloseTab} />);
+
+    await screen.findByTestId('pdf-password-prompt');
+    fireEvent.click(screen.getByTestId('pdf-password-close-tab'));
+    expect(onCloseTab).toHaveBeenCalledTimes(1);
+
+    view.unmount();
+    expect(engineState.abortedOpens).toBe(1);
+  });
+
+  it('explains invalid PDF and unknown open errors in plain words with Close tab and Relink file where applicable (#201)', async () => {
+    const invalidErr = new Error('Invalid PDF structure.');
+    invalidErr.name = 'InvalidPDFException';
+    engineState.openError = invalidErr;
+    const onCloseTab = vi.fn();
+    const onRelinkFile = vi.fn();
+
+    const first = await setup();
+    const view1 = render(
+      <Harness
+        store={first.store}
+        documentId={first.documentId}
+        onCloseTab={onCloseTab}
+        onRelinkFile={onRelinkFile}
+      />,
+    );
+
+    const errorView = await screen.findByTestId('pdf-open-error');
+    expect(errorView).toHaveTextContent('Could not open book');
+    expect(errorView).toHaveTextContent(
+      'This file isn’t a readable PDF. It may be damaged or incomplete.',
+    );
+    const details = screen.getByTestId('pdf-error-details') as HTMLDetailsElement;
+    expect(details.open).toBe(false);
+    expect(details).toHaveTextContent('Invalid PDF structure.');
+
+    fireEvent.click(screen.getByTestId('pdf-error-relink-button'));
+    expect(onRelinkFile).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByTestId('pdf-error-close-tab'));
+    expect(onCloseTab).toHaveBeenCalledTimes(1);
+    view1.unmount();
+
+    // Non-file error hides Relink file… while still offering Close tab and secondary technical details.
+    engineState.openError = new Error('Worker crashed');
+    const second = await setup();
+    const view2 = render(
+      <Harness
+        store={second.store}
+        documentId={second.documentId}
+        onCloseTab={onCloseTab}
+        onRelinkFile={onRelinkFile}
+      />,
+    );
+    const unknownView = await screen.findByTestId('pdf-open-error');
+    expect(unknownView).toHaveTextContent('SynapseRead couldn’t open this PDF.');
+    expect(screen.queryByTestId('pdf-error-relink-button')).toBeNull();
+    expect(screen.getByTestId('pdf-error-close-tab')).toBeInTheDocument();
+    expect(screen.getByTestId('pdf-error-details')).toHaveTextContent('Worker crashed');
+    view2.unmount();
   });
 });
