@@ -425,35 +425,58 @@ export interface OpenPdfDocumentOptions {
 
 const PDF_RANGE_CHUNK_BYTES = 64 * 1024;
 
+function createAbortError(): DOMException {
+  return new DOMException('PDF open aborted', 'AbortError');
+}
+
+function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.reject(createAbortError());
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      promise.catch(() => {});
+      reject(createAbortError());
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 export async function openPdfDocument(
   source: DocumentSource,
   options?: OpenPdfDocumentOptions,
 ): Promise<PdfDocumentHandle> {
   const signal = options?.signal;
   if (signal?.aborted) {
-    throw new DOMException('PDF open aborted', 'AbortError');
+    throw createAbortError();
   }
 
   const worker = new PDFWorker();
-  const abortWorker = () => {
-    worker.destroy();
-  };
-  signal?.addEventListener('abort', abortWorker, { once: true });
   try {
-    await worker.promise;
+    await awaitWithAbort(worker.promise, signal);
   } catch (error) {
-    signal?.removeEventListener('abort', abortWorker);
     worker.destroy();
     throw error;
   }
-  signal?.removeEventListener('abort', abortWorker);
   if (signal?.aborted) {
     worker.destroy();
-    throw new DOMException('PDF open aborted', 'AbortError');
+    throw createAbortError();
   }
 
   // pdf.js falls back silently and the page still renders, so nothing else would show this.
-  const usesRealWorker = worker.port instanceof Worker;
+  const usesRealWorker = typeof Worker !== 'undefined' && worker.port instanceof Worker;
   if (!usesRealWorker) console.error('pdf.js could not start its worker');
 
   const task = getDocument({
@@ -468,42 +491,84 @@ export async function openPdfDocument(
     iccUrl: assetUrl('iccs'),
   });
 
+  // External workers are not owned by `task`, so `task.destroy()` must finish its
+  // `Terminate` round-trip and cancel any active network streams before we terminate
+  // the worker thread itself.
+  let teardownPromise: Promise<void> | null = null;
+  const destroyResources = (): Promise<void> => {
+    if (!teardownPromise) {
+      teardownPromise = Promise.resolve()
+        .then(() => task.destroy())
+        .catch(() => {
+          // Best-effort teardown; always terminate the external worker below.
+        })
+        .finally(() => {
+          worker.destroy();
+        });
+    }
+    return teardownPromise;
+  };
+
   if (options?.onPassword) {
     const handlePassword = options.onPassword;
-    task.onPassword = (updatePassword: (password: string) => void, reason: number) => {
-      if (signal?.aborted || task.destroyed) return;
+    task.onPassword = (updatePassword: (password: string | Error) => void, reason: number) => {
+      if (signal?.aborted || task.destroyed) {
+        // Reject pdf.js's pending PasswordRequest so the worker unblocks and handles `Terminate`.
+        updatePassword(createAbortError());
+        return;
+      }
       let submitted = false;
       const mappedReason: PdfPasswordReason =
         reason === PasswordResponses.INCORRECT_PASSWORD ? 'incorrect-password' : 'need-password';
       handlePassword((password: string) => {
-        if (submitted || signal?.aborted || task.destroyed) return;
+        if (submitted) return;
         submitted = true;
+        if (signal?.aborted || task.destroyed) {
+          updatePassword(createAbortError());
+          return;
+        }
         updatePassword(password);
       }, mappedReason);
     };
   }
 
-  const abortTask = () => {
-    void task.destroy().catch(() => {});
-    worker.destroy();
-  };
-  signal?.addEventListener('abort', abortTask, { once: true });
-
-  let pdf: PDFDocumentProxy;
-  try {
-    pdf = await task.promise;
-  } catch (error) {
-    signal?.removeEventListener('abort', abortTask);
-    void task.destroy().catch(() => {});
-    worker.destroy();
-    throw error;
-  }
-  signal?.removeEventListener('abort', abortTask);
-  if (signal?.aborted) {
-    void task.destroy().catch(() => {});
-    worker.destroy();
-    throw new DOMException('PDF open aborted', 'AbortError');
-  }
+  const pdf = await new Promise<PDFDocumentProxy>((resolve, reject) => {
+    let settled = false;
+    const finish = (settle: () => void) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
+      settle();
+    };
+    const onAbort = () => {
+      void destroyResources().finally(() => {
+        finish(() => reject(createAbortError()));
+      });
+    };
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
+    task.promise.then(
+      (doc) => {
+        if (signal?.aborted) {
+          onAbort();
+          return;
+        }
+        finish(() => resolve(doc));
+      },
+      (error: unknown) => {
+        if (signal?.aborted) {
+          onAbort();
+          return;
+        }
+        void destroyResources().finally(() => {
+          finish(() => reject(error));
+        });
+      },
+    );
+  });
   const pageTextCache = new Map<number, Promise<PdfPageText>>();
   const pageAnnotationsCache = new Map<number, Promise<PdfPageAnnotations>>();
   const pageSizeCache = new Map<number, Promise<PageSize>>();
@@ -770,8 +835,7 @@ export async function openPdfDocument(
       pageTextCache.clear();
       pageAnnotationsCache.clear();
       pageSizeCache.clear();
-      void task.destroy().catch(() => {});
-      worker.destroy();
+      void destroyResources();
     },
   };
 }

@@ -1,5 +1,9 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { createServer as createViteServer } from 'vite';
+
 import { assertCardKeysStayInReader } from './cardKeys.mjs';
-import { assert } from './harness.mjs';
+import { assert, launchPage } from './harness.mjs';
 import { notesInPlaceFlow, unsavedNoteClickAwayFlow } from './notes.mjs';
 
 const TEXT = '.textLayer span';
@@ -2546,6 +2550,24 @@ export async function pdfProtectedFlow(page, server) {
   assert(promptState.hasCloseTab, 'password prompt must offer Close tab');
   await page.assertContrast('[data-testid="pdf-password-prompt"]', 'PDF password prompt');
 
+  // Closing the tab directly from the password prompt closes cleanly, and reopening asks again.
+  await page.evaluate(`${prompt}.querySelector('[data-testid="pdf-password-close-tab"]').click()`);
+  await page.waitFor(`!${prompt}`, 'password prompt tab to close via Close tab button');
+  await page.openUntil(
+    `${prompt} && ${titleIs('sample-protected')}`,
+    'password prompt again after closing protected tab before unlocking',
+  );
+  await page.evaluate(`(() => {
+    for (const button of document.querySelectorAll('[role="tab"] ~ button[aria-label^="Close "]')) {
+      const tab = button.previousElementSibling;
+      if (tab?.getAttribute('aria-selected') !== 'true') button.click();
+    }
+  })()`);
+  await page.waitFor(
+    `document.querySelectorAll('[role="tab"]').length === 1`,
+    'only reopened protected tab open',
+  );
+
   // Wrong password stays on the prompt and explains the mistake.
   await page.setInputValue('[data-testid="pdf-password-input"]', 'wrong-password');
   await page.evaluate(`${prompt}.querySelector('[data-testid="pdf-password-input"]').focus()`);
@@ -2759,4 +2781,226 @@ export async function pdfProtectedFlow(page, server) {
     `${errorScreen}.querySelector('[data-testid="pdf-error-close-tab"]').click()`,
   );
   await page.waitFor(`!${errorScreen}`, 'invalid PDF tab to close via Close tab button');
+
+  // Real-worker regression tests for openPdfDocument() abort settlement, fetch cancellation,
+  // and structured ResponseException classification regardless of filename (#201).
+  await verifyRealWorkerCancelAndErrorClassification();
+}
+
+async function verifyRealWorkerCancelAndErrorClassification() {
+  const protectedBytes = readFileSync(
+    resolve(import.meta.dirname, '../../../fixtures/documents/sample-protected.pdf'),
+  );
+  const openSlowResponses = new Set();
+  let slowRequestAborted = false;
+
+  const viteServer = await createViteServer({
+    root: resolve(import.meta.dirname, '..'),
+    configFile: resolve(import.meta.dirname, '../vite.config.ts'),
+    logLevel: 'silent',
+    server: { host: '127.0.0.1', port: 0, strictPort: false, hmr: false },
+    plugins: [
+      {
+        name: 'e2e-pdf-engine-regression',
+        configureServer(srv) {
+          srv.middlewares.use((req, res, next) => {
+            const pathname = (req.url ?? '').split('?')[0];
+            if (pathname === '/__e2e/protected.pdf') {
+              res.setHeader('Content-Type', 'application/pdf');
+              res.setHeader('Cache-Control', 'no-store');
+              res.end(protectedBytes);
+              return;
+            }
+            if (pathname === '/__e2e/slow.pdf') {
+              openSlowResponses.add(res);
+              req.on('close', () => {
+                if (!res.writableEnded) slowRequestAborted = true;
+                openSlowResponses.delete(res);
+              });
+              // Leave headers pending until pdf.js cancels its fetch AbortController.
+              return;
+            }
+            if (
+              pathname === '/__e2e/report.pdf' ||
+              pathname === '/__e2e/encrypted-report.pdf' ||
+              pathname === '/__e2e/corruption-report.pdf'
+            ) {
+              res.statusCode = 403;
+              res.setHeader('Content-Type', 'text/plain');
+              res.end('Forbidden');
+              return;
+            }
+            next();
+          });
+        },
+      },
+    ],
+  });
+
+  let launched = null;
+  try {
+    await viteServer.listen();
+    const address = viteServer.httpServer?.address();
+    assert(
+      address && typeof address === 'object',
+      'expected Vite test server to bind an ephemeral port',
+    );
+    const baseUrl = `http://127.0.0.1:${address.port}/`;
+    launched = await launchPage(baseUrl);
+    const { page } = launched;
+
+    const results = await page.evaluate(`(async () => {
+      const { openPdfDocument } = await import('/src/features/reader/pdf/pdfEngine.ts');
+      const { describePdfOpenError } = await import('/src/features/reader/pdf/pdfOpenError.ts');
+
+      const protectedUrl = new URL('/__e2e/protected.pdf', location.href).href;
+      const slowUrl = new URL('/__e2e/slow.pdf', location.href).href;
+      const protectedBytes = new Uint8Array(await (await fetch(protectedUrl)).arrayBuffer());
+
+      const expectAbortWithin = async (promise, label, timeoutMs = 500) => {
+        const outcome = await Promise.race([
+          promise.then(
+            () => ({ kind: 'resolved' }),
+            (err) => ({ kind: 'rejected', name: err?.name ?? null, message: String(err) }),
+          ),
+          new Promise((resolve) => setTimeout(() => resolve({ kind: 'timeout' }), timeoutMs)),
+        ]);
+        if (outcome.kind !== 'rejected' || outcome.name !== 'AbortError') {
+          throw new Error(label + ': expected AbortError within ' + timeoutMs + 'ms, got ' + JSON.stringify(outcome));
+        }
+      };
+
+      const verifyReopenPromptsAndUnlocks = async (source, label) => {
+        const reasons = [];
+        const handle = await openPdfDocument(source, {
+          onPassword: (submit, reason) => {
+            reasons.push(reason);
+            if (reason === 'need-password') submit('synapse-secret');
+          },
+        });
+        const info = { usesRealWorker: handle.usesRealWorker, pageCount: handle.pageCount, reasons };
+        handle.destroy();
+        if (!info.usesRealWorker || info.pageCount !== 2 || info.reasons[0] !== 'need-password') {
+          throw new Error(label + ': unexpected reopen result ' + JSON.stringify(info));
+        }
+        return info;
+      };
+
+      // Timing 1: Abort while waiting for the first password prompt.
+      {
+        const controller = new AbortController();
+        let resolvePrompt;
+        const prompted = new Promise((r) => { resolvePrompt = r; });
+        const openPromise = openPdfDocument(
+          { kind: 'bytes', bytes: protectedBytes },
+          {
+            signal: controller.signal,
+            onPassword: (_submit, reason) => resolvePrompt(reason),
+          },
+        );
+        const reason = await prompted;
+        if (reason !== 'need-password') throw new Error('timing 1 expected need-password, got ' + reason);
+        controller.abort();
+        await expectAbortWithin(openPromise, 'timing 1 (abort during first password prompt)');
+        await verifyReopenPromptsAndUnlocks({ kind: 'bytes', bytes: protectedBytes }, 'timing 1 reopen');
+      }
+
+      // Timing 2: Submit password (both right and wrong) and abort immediately.
+      for (const candidatePassword of ['synapse-secret', 'wrong-password']) {
+        const controller = new AbortController();
+        let resolveSubmit;
+        const ready = new Promise((r) => { resolveSubmit = r; });
+        const openPromise = openPdfDocument(
+          { kind: 'bytes', bytes: protectedBytes },
+          {
+            signal: controller.signal,
+            onPassword: (submit) => resolveSubmit(submit),
+          },
+        );
+        const submit = await ready;
+        submit(candidatePassword);
+        controller.abort();
+        await expectAbortWithin(
+          openPromise,
+          'timing 2 (abort immediately after submitting ' + candidatePassword + ')',
+        );
+        await verifyReopenPromptsAndUnlocks({ kind: 'bytes', bytes: protectedBytes }, 'timing 2 reopen');
+      }
+
+      // Timing 3: Abort while URL fetch() is still in flight; verify fetch AbortSignal aborts.
+      const originalFetch = window.fetch.bind(window);
+      let capturedSignal = null;
+      let resolveFetchStarted;
+      const fetchStarted = new Promise((r) => { resolveFetchStarted = r; });
+      window.fetch = (input, init) => {
+        const reqUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (reqUrl.includes('/__e2e/slow.pdf')) {
+          capturedSignal = init?.signal ?? (input instanceof Request ? input.signal : null);
+          resolveFetchStarted();
+        }
+        return originalFetch(input, init);
+      };
+      try {
+        const controller = new AbortController();
+        const openPromise = openPdfDocument({ kind: 'url', url: slowUrl }, { signal: controller.signal });
+        await fetchStarted;
+        if (!capturedSignal) throw new Error('timing 3: expected pdf.js fetch() to pass an AbortSignal');
+        if (capturedSignal.aborted) throw new Error('timing 3: fetch signal was already aborted before cancel');
+        controller.abort();
+        await expectAbortWithin(openPromise, 'timing 3 (abort during in-flight URL fetch)');
+        if (!capturedSignal.aborted) {
+          throw new Error('timing 3: underlying fetch AbortSignal was not aborted after close');
+        }
+      } finally {
+        window.fetch = originalFetch;
+      }
+      await verifyReopenPromptsAndUnlocks({ kind: 'url', url: protectedUrl }, 'timing 3 URL reopen');
+
+      // Structured HTTP 403 ResponseException classification must ignore filename keywords.
+      const forbiddenKinds = {};
+      for (const name of ['report.pdf', 'encrypted-report.pdf', 'corruption-report.pdf']) {
+        const url = new URL('/__e2e/' + name, location.href).href;
+        try {
+          const handle = await openPdfDocument({ kind: 'url', url });
+          handle.destroy();
+          throw new Error('expected 403 error for ' + name);
+        } catch (err) {
+          forbiddenKinds[name] = {
+            errorName: err?.name ?? null,
+            status: err?.status ?? null,
+            classified: describePdfOpenError(err),
+          };
+        }
+      }
+
+      return { forbiddenKinds };
+    })()`);
+
+    assert(
+      slowRequestAborted,
+      'expected stalled /__e2e/slow.pdf server request to be aborted when PDF open cancelled',
+    );
+    for (const name of ['report.pdf', 'encrypted-report.pdf', 'corruption-report.pdf']) {
+      const entry = results.forbiddenKinds[name];
+      assert(
+        entry?.errorName === 'ResponseException' &&
+          entry?.status === 403 &&
+          entry?.classified?.kind === 'unreadable-file' &&
+          entry?.classified?.canRelink === true &&
+          entry?.classified?.technicalDetail?.includes(name),
+        `expected 403 ${name} to classify as unreadable-file with raw detail preserved, got ${JSON.stringify(entry)}`,
+      );
+    }
+  } finally {
+    for (const res of openSlowResponses) {
+      try {
+        res.destroy();
+      } catch {
+        // Ignore already-closed test responses.
+      }
+    }
+    openSlowResponses.clear();
+    if (launched) await launched.close();
+    await viteServer.close();
+  }
 }
