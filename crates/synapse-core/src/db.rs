@@ -3651,6 +3651,12 @@ enum LeaderPublish {
     RetryOuter,
 }
 
+enum LeaderFailure {
+    ReturnErr(CoreError),
+    Done(DocumentSourceStatus),
+    RetryOuter,
+}
+
 #[derive(Debug)]
 struct InFlightSlot {
     state: Mutex<InFlightOutcome>,
@@ -3706,12 +3712,26 @@ impl InFlightSlot {
         }
     }
 
-    fn try_fail_to_retry(&self) {
-        if let Ok(mut guard) = self.state.lock()
-            && matches!(*guard, InFlightOutcome::Pending)
-        {
-            *guard = InFlightOutcome::Retry;
-            self.ready.notify_all();
+    fn try_fail_to_retry_with<F>(&self, on_fail: F) -> PublishOutcome
+    where
+        F: FnOnce(),
+    {
+        let Ok(mut guard) = self.state.lock() else {
+            return PublishOutcome::AlreadySettled;
+        };
+        match &*guard {
+            InFlightOutcome::Pending => {
+                on_fail();
+                *guard = InFlightOutcome::Retry;
+                self.ready.notify_all();
+                PublishOutcome::Published
+            }
+            InFlightOutcome::SupersededBy(replacement) => {
+                PublishOutcome::Superseded(Arc::clone(replacement))
+            }
+            InFlightOutcome::Completed(_) | InFlightOutcome::Retry => {
+                PublishOutcome::AlreadySettled
+            }
         }
     }
 
@@ -3792,6 +3812,25 @@ impl SourceVerificationFlight {
         }
     }
 
+    fn fail_or_follow<F>(mut self, err: CoreError, on_fail: F) -> LeaderFailure
+    where
+        F: FnOnce(),
+    {
+        self.completed = true;
+        let outcome = self.slot.try_fail_to_retry_with(on_fail);
+        if matches!(outcome, PublishOutcome::Published) {
+            self.cache.remove_in_flight_slot(&self.key, &self.slot);
+        }
+        match outcome {
+            PublishOutcome::Published => LeaderFailure::ReturnErr(err),
+            PublishOutcome::Superseded(replacement) => match replacement.wait() {
+                Some(replacement_status) => LeaderFailure::Done(replacement_status),
+                None => LeaderFailure::RetryOuter,
+            },
+            PublishOutcome::AlreadySettled => LeaderFailure::RetryOuter,
+        }
+    }
+
     fn superseded_flag(&self) -> &AtomicBool {
         &self.slot.superseded
     }
@@ -3813,7 +3852,7 @@ impl Drop for SourceVerificationFlight {
     fn drop(&mut self) {
         if !self.completed {
             self.cache.remove_in_flight_slot(&self.key, &self.slot);
-            self.slot.try_fail_to_retry();
+            let _ = self.slot.try_fail_to_retry_with(|| {});
         }
     }
 }
@@ -4112,20 +4151,29 @@ where
         };
 
         // Re-check cache once as leader in case the previous leader just populated it.
-        if let StatFingerprintOutcome::Present(fp) = stat_path_fingerprint(path)?
-            && let Some(cached_hash) =
-                cache.get_verified_hash(&document.id, path, &fp, SystemTime::now())
-        {
-            let status = build_document_source_status(
-                &document.id,
-                &document.file_hash,
-                cached_hash,
-                fp.len,
-            );
-            match leader.publish_or_follow(status, || {}) {
-                LeaderPublish::Done(resolved) => return Ok(resolved),
-                LeaderPublish::RetryOuter => continue 'outer,
+        match stat_path_fingerprint(path) {
+            Ok(StatFingerprintOutcome::Present(fp)) => {
+                if let Some(cached_hash) =
+                    cache.get_verified_hash(&document.id, path, &fp, SystemTime::now())
+                {
+                    let status = build_document_source_status(
+                        &document.id,
+                        &document.file_hash,
+                        cached_hash,
+                        fp.len,
+                    );
+                    match leader.publish_or_follow(status, || {}) {
+                        LeaderPublish::Done(resolved) => return Ok(resolved),
+                        LeaderPublish::RetryOuter => continue 'outer,
+                    }
+                }
             }
+            Ok(StatFingerprintOutcome::Missing) => {}
+            Err(err) => match leader.fail_or_follow(err, || {}) {
+                LeaderFailure::ReturnErr(err) => return Err(err),
+                LeaderFailure::Done(resolved) => return Ok(resolved),
+                LeaderFailure::RetryOuter => continue 'outer,
+            },
         }
 
         // Bounded same-handle verification loop so digest, size, and fingerprint
@@ -4149,7 +4197,11 @@ where
                         LeaderPublish::RetryOuter => continue 'outer,
                     }
                 }
-                Err(err) => return Err(err.into()),
+                Err(err) => match leader.fail_or_follow(err.into(), || {}) {
+                    LeaderFailure::ReturnErr(err) => return Err(err),
+                    LeaderFailure::Done(resolved) => return Ok(resolved),
+                    LeaderFailure::RetryOuter => continue 'outer,
+                },
             };
             let before_meta = match file.metadata() {
                 Ok(meta) if meta.is_file() => meta,
@@ -4171,12 +4223,16 @@ where
                         LeaderPublish::RetryOuter => continue 'outer,
                     }
                 }
-                Err(err) => return Err(err.into()),
+                Err(err) => match leader.fail_or_follow(err.into(), || {}) {
+                    LeaderFailure::ReturnErr(err) => return Err(err),
+                    LeaderFailure::Done(resolved) => return Ok(resolved),
+                    LeaderFailure::RetryOuter => continue 'outer,
+                },
             };
             let before_fd = FileFingerprint::from_metadata(&before_meta);
-            let before_path = match stat_path_fingerprint(path)? {
-                StatFingerprintOutcome::Present(fp) => fp,
-                StatFingerprintOutcome::Missing => {
+            let before_path = match stat_path_fingerprint(path) {
+                Ok(StatFingerprintOutcome::Present(fp)) => fp,
+                Ok(StatFingerprintOutcome::Missing) => {
                     let status = missing_document_source_status(&document.id);
                     match leader.publish_or_follow(status, || {
                         cache.invalidate_entries_only(&document.id);
@@ -4185,6 +4241,11 @@ where
                         LeaderPublish::RetryOuter => continue 'outer,
                     }
                 }
+                Err(err) => match leader.fail_or_follow(err, || {}) {
+                    LeaderFailure::ReturnErr(err) => return Err(err),
+                    LeaderFailure::Done(resolved) => return Ok(resolved),
+                    LeaderFailure::RetryOuter => continue 'outer,
+                },
             };
             if before_fd != before_path {
                 if !leader.is_superseded() {
@@ -4195,12 +4256,6 @@ where
 
             let current_hash = match hash_fn(&mut file, path, leader.superseded_flag()) {
                 Ok(hash) => hash,
-                Err(CoreError::StreamCancelled) if leader.is_superseded() => {
-                    if let Some(status) = leader.wait_if_superseded() {
-                        return Ok(status);
-                    }
-                    continue 'outer;
-                }
                 Err(CoreError::Io(err)) if is_missing_path_error(&err) => {
                     let status = missing_document_source_status(&document.id);
                     match leader.publish_or_follow(status, || {
@@ -4210,7 +4265,11 @@ where
                         LeaderPublish::RetryOuter => continue 'outer,
                     }
                 }
-                Err(err) => return Err(err),
+                Err(err) => match leader.fail_or_follow(err, || {}) {
+                    LeaderFailure::ReturnErr(err) => return Err(err),
+                    LeaderFailure::Done(resolved) => return Ok(resolved),
+                    LeaderFailure::RetryOuter => continue 'outer,
+                },
             };
 
             let after_fd = match file.metadata() {
@@ -4222,9 +4281,9 @@ where
                     continue;
                 }
             };
-            let after_path = match stat_path_fingerprint(path)? {
-                StatFingerprintOutcome::Present(fp) => fp,
-                StatFingerprintOutcome::Missing => {
+            let after_path = match stat_path_fingerprint(path) {
+                Ok(StatFingerprintOutcome::Present(fp)) => fp,
+                Ok(StatFingerprintOutcome::Missing) => {
                     let status = missing_document_source_status(&document.id);
                     match leader.publish_or_follow(status, || {
                         cache.invalidate_entries_only(&document.id);
@@ -4233,6 +4292,11 @@ where
                         LeaderPublish::RetryOuter => continue 'outer,
                     }
                 }
+                Err(err) => match leader.fail_or_follow(err, || {}) {
+                    LeaderFailure::ReturnErr(err) => return Err(err),
+                    LeaderFailure::Done(resolved) => return Ok(resolved),
+                    LeaderFailure::RetryOuter => continue 'outer,
+                },
             };
 
             if before_fd == after_fd && after_fd == after_path {
@@ -4261,16 +4325,18 @@ where
             }
         }
 
-        if leader.is_superseded() {
-            if let Some(status) = leader.wait_if_superseded() {
-                return Ok(status);
-            }
-            continue 'outer;
+        match leader.fail_or_follow(
+            CoreError::InvalidGraph(
+                "the file changed on disk while verifying — please try again".to_owned(),
+            ),
+            || {
+                cache.invalidate_entries_only(&document.id);
+            },
+        ) {
+            LeaderFailure::ReturnErr(err) => return Err(err),
+            LeaderFailure::Done(resolved) => return Ok(resolved),
+            LeaderFailure::RetryOuter => continue 'outer,
         }
-        cache.invalidate_entries_only(&document.id);
-        return Err(CoreError::InvalidGraph(
-            "the file changed on disk while verifying — please try again".to_owned(),
-        ));
     }
 
     Err(CoreError::InvalidGraph(
@@ -13577,6 +13643,165 @@ mod tests {
                 Some(expected_new_hash.as_str())
             );
             assert_eq!(old_result.file_size_bytes, Some(updated_bytes.len() as u64));
+        }
+    }
+
+    #[test]
+    fn verify_document_file_atomic_takeover_handles_io_errors_218() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("takeover-io-error.txt");
+        let bytes = b"initial takeover io-error corpus bytes";
+        std::fs::write(&path, bytes).unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let doc = db.register_document(&path).unwrap();
+        let timeout = Duration::from_secs(5);
+
+        // 1. Indexing takes over before old hash returns an ordinary I/O error;
+        //    indexing succeeds -> original caller receives indexing's result, not Err.
+        {
+            let cache = SourceVerificationCache::new();
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_old_tx, release_old_rx) = mpsc::channel();
+            let (old_done_tx, old_done_rx) = mpsc::channel();
+
+            let doc_old = doc.clone();
+            let cache_old = cache.clone();
+            let old_handle = std::thread::spawn(move || {
+                let res = verify_document_file_cached_with_cancel_hasher(
+                    &doc_old,
+                    &cache_old,
+                    |_file, _p, _superseded| {
+                        entered_tx.send(()).unwrap();
+                        release_old_rx.recv_timeout(timeout).unwrap();
+                        Err(CoreError::Io(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "simulated ordinary read error",
+                        )))
+                    },
+                );
+                let _ = old_done_tx.send(res);
+            });
+
+            entered_rx.recv_timeout(timeout).unwrap();
+
+            let index_flight = cache
+                .takeover_or_begin_external_leader(&doc.id, &path, &doc.file_hash)
+                .expect("indexing must take over ordinary in-flight slot");
+
+            release_old_tx.send(()).unwrap();
+
+            // Superseded caller must NOT receive Err while the superseding indexing pass is still running.
+            assert!(
+                matches!(
+                    old_done_rx.recv_timeout(Duration::from_millis(80)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ),
+                "superseded verification must wait on indexing instead of returning an early I/O error"
+            );
+
+            let indexed_status = DocumentSourceStatus {
+                document_id: doc.id.clone(),
+                state: DocumentSourceState::Ok,
+                current_file_hash: Some(doc.file_hash.clone()),
+                file_size_bytes: Some(bytes.len() as u64),
+            };
+            index_flight.complete(indexed_status.clone());
+
+            let old_result = old_done_rx.recv_timeout(timeout).unwrap().unwrap();
+            old_handle.join().unwrap();
+            assert_eq!(old_result, indexed_status);
+        }
+
+        // 2. Indexing takes over before old hash returns an ordinary I/O error;
+        //    indexing cancels -> original caller enters bounded retry and succeeds.
+        {
+            let cache = SourceVerificationCache::new();
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_old_tx, release_old_rx) = mpsc::channel();
+            let (old_done_tx, old_done_rx) = mpsc::channel();
+
+            let doc_old = doc.clone();
+            let cache_old = cache.clone();
+            let attempts_old = Arc::clone(&attempts);
+            let old_handle = std::thread::spawn(move || {
+                let res = verify_document_file_cached_with_cancel_hasher(
+                    &doc_old,
+                    &cache_old,
+                    |file, _p, superseded| {
+                        let attempt = attempts_old.fetch_add(1, Ordering::SeqCst) + 1;
+                        if attempt == 1 {
+                            entered_tx.send(()).unwrap();
+                            release_old_rx.recv_timeout(timeout).unwrap();
+                            return Err(CoreError::Io(std::io::Error::other(
+                                "simulated transient read error before cancel",
+                            )));
+                        }
+                        hash_open_file_with_cancel(file, superseded)
+                    },
+                );
+                let _ = old_done_tx.send(res);
+            });
+
+            entered_rx.recv_timeout(timeout).unwrap();
+
+            let index_flight = cache
+                .takeover_or_begin_external_leader(&doc.id, &path, &doc.file_hash)
+                .expect("indexing must take over ordinary in-flight slot");
+
+            release_old_tx.send(()).unwrap();
+
+            assert!(
+                matches!(
+                    old_done_rx.recv_timeout(Duration::from_millis(80)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ),
+                "superseded verification must wait until indexing cancels before retrying"
+            );
+
+            drop(index_flight);
+
+            let old_result = old_done_rx.recv_timeout(timeout).unwrap().unwrap();
+            old_handle.join().unwrap();
+            assert_eq!(attempts.load(Ordering::SeqCst), 2);
+            assert_eq!(old_result.state, DocumentSourceState::Ok);
+            assert_eq!(
+                old_result.current_file_hash.as_deref(),
+                Some(doc.file_hash.as_str())
+            );
+            assert_eq!(old_result.file_size_bytes, Some(bytes.len() as u64));
+        }
+
+        // 3. Without takeover, an ordinary I/O error is returned directly to the caller
+        //    and the slot is released so subsequent verifications succeed.
+        {
+            let cache = SourceVerificationCache::new();
+            let err = verify_document_file_cached_with_cancel_hasher(
+                &doc,
+                &cache,
+                |_file, _p, _superseded| {
+                    Err(CoreError::Io(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "simulated permission denied",
+                    )))
+                },
+            )
+            .expect_err("unsuperseded I/O error must propagate");
+            match err {
+                CoreError::Io(io_err) => {
+                    assert_eq!(io_err.kind(), std::io::ErrorKind::PermissionDenied);
+                    assert_eq!(io_err.to_string(), "simulated permission denied");
+                }
+                other => panic!("expected CoreError::Io, got {other:?}"),
+            }
+
+            let recovered = verify_document_file_cached(&doc, &cache).unwrap();
+            assert_eq!(recovered.state, DocumentSourceState::Ok);
         }
     }
 }
