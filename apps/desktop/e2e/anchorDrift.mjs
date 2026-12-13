@@ -1,4 +1,5 @@
 import { assert } from './harness.mjs';
+import { dropBinaryFile } from './pagingHelpers.mjs';
 
 const SEGMENT = '[data-testid="txt-scroll"] [data-unit]';
 const visibleTxtViewer = `[...document.querySelectorAll('[data-testid="txt-viewer"]')].find((e) => e.checkVisibility({ visibilityProperty: true }))`;
@@ -427,5 +428,129 @@ export async function anchorDriftFlow(page, server) {
   await page.waitFor(
     `${visibleTxtViewer}?.querySelector('[data-testid="anchor-review-notice"]')?.checkVisibility({ visibilityProperty: true })`,
     'anchor review notice to run after reopening via Open and confirming (#214)',
+  );
+
+  // 8. Issue #234: dropping two different PDFs under one filename (`paper.pdf`)
+  //    lets the reader choose "Open as a new document", leaving the old document
+  //    and its highlight/bookmark/card untouched in Recent (relinkable as missing),
+  //    while subsequent opens and edits of `paper.pdf` resolve to the new document.
+  const paperABytes = buildHelveticaPdf(['Alpha original paper passage']);
+  const paperBBytes = buildHelveticaPdf(['Beta unrelated paper content']);
+  const paperBEditedBytes = buildHelveticaPdf(['Beta revised second edition']);
+
+  await dropBinaryFile(page, paperABytes.toString('base64'), 'paper.pdf', 'application/pdf');
+  await page.waitFor(
+    `[...${visiblePdfViewer}?.querySelectorAll('.textLayer span') ?? []].some((e) => e.textContent.includes('Alpha original paper passage'))`,
+    'first dropped paper.pdf (Paper A) to render',
+  );
+  await page.selectText('[data-testid="pdf-viewer"] .textLayer span', 'Alpha original');
+  await page.clickButton('Yellow highlight');
+  await page.waitFor(
+    `${visiblePdfViewer}?.querySelectorAll('[data-annotation-id]:not([data-annotation-id^="__"])').length === 1`,
+    'Paper A highlight to paint',
+  );
+  await page.clickButton('Bookmark current location');
+  await page.showSidebarTab('Bookmarks');
+  await page.waitFor(
+    `${visiblePdfViewer}?.querySelectorAll('[data-testid="bookmark-item"]').length === 1`,
+    'Paper A bookmark to appear',
+  );
+
+  // Drop unrelated Paper B under the exact same name `paper.pdf`.
+  await dropBinaryFile(page, paperBBytes.toString('base64'), 'paper.pdf', 'application/pdf');
+  await page.waitFor(
+    `document.querySelector('[data-testid="source-recovery-dialog"]')?.checkVisibility({ visibilityProperty: true })`,
+    'source recovery dialog after dropping unrelated paper.pdf',
+  );
+  const samePathRecoveryText = await page.evaluate(
+    `document.querySelector('[data-testid="source-recovery-dialog"]').textContent`,
+  );
+  assert(
+    samePathRecoveryText.includes('has changed on disk') &&
+      samePathRecoveryText.includes('1 highlight') &&
+      samePathRecoveryText.includes('1 bookmark') &&
+      samePathRecoveryText.includes('Open as a new document'),
+    `same-path recovery dialog must offer Open as a new document and list saved records: ${samePathRecoveryText}`,
+  );
+  await page.assertContrast(
+    '[data-testid="source-recovery-dialog"]',
+    'Source recovery dialog with Open as a new document action',
+  );
+
+  await page.clickButton('Open as a new document');
+  await page.waitFor(
+    `[...${visiblePdfViewer}?.querySelectorAll('.textLayer span') ?? []].some((e) => e.textContent.includes('Beta unrelated paper content'))`,
+    'Paper B to render as a new document',
+  );
+  const paperBHighlights = await page.evaluate(
+    `${visiblePdfViewer}.querySelectorAll('[data-annotation-id]:not([data-annotation-id^="__"])').length`,
+  );
+  assert(paperBHighlights === 0, `new document must have 0 highlights, got ${paperBHighlights}`);
+  await page.showSidebarTab('Bookmarks');
+  const paperBBookmarks = await page.evaluate(
+    `${visiblePdfViewer}.querySelectorAll('[data-testid="bookmark-item"]').length`,
+  );
+  assert(paperBBookmarks === 0, `new document must have 0 bookmarks, got ${paperBBookmarks}`);
+
+  // Dropping Paper B again (unchanged) resolves directly to Paper B (no recovery dialog).
+  await dropBinaryFile(page, paperBBytes.toString('base64'), 'paper.pdf', 'application/pdf');
+  await page.waitFor(
+    `!document.querySelector('[data-testid="source-recovery-dialog"]') && [...${visiblePdfViewer}?.querySelectorAll('.textLayer span') ?? []].some((e) => e.textContent.includes('Beta unrelated paper content'))`,
+    're-dropping unchanged Paper B resolves to Paper B without recovery dialog',
+  );
+
+  // Dropping an edited Paper B under `paper.pdf` resolves to Paper B (0 saved records),
+  // NOT to Paper A (which had 1 highlight and 1 bookmark).
+  await dropBinaryFile(page, paperBEditedBytes.toString('base64'), 'paper.pdf', 'application/pdf');
+  await page.waitFor(
+    `document.querySelector('[data-testid="source-recovery-dialog"]')?.checkVisibility({ visibilityProperty: true })`,
+    'source recovery dialog for edited Paper B',
+  );
+  const editedPaperBRecovery = await page.evaluate(
+    `document.querySelector('[data-testid="source-recovery-dialog"]').textContent`,
+  );
+  assert(
+    !editedPaperBRecovery.includes('1 highlight') && !editedPaperBRecovery.includes('1 bookmark'),
+    `edited paper.pdf must resolve to Paper B (not Paper A): ${editedPaperBRecovery}`,
+  );
+  await page.clickButton('Use updated file');
+  await page.waitFor(
+    `[...${visiblePdfViewer}?.querySelectorAll('.textLayer span') ?? []].some((e) => e.textContent.includes('Beta revised second edition'))`,
+    'edited Paper B to render after Use updated file',
+  );
+
+  // Paper A stays in Recent with its records intact and opens as missing with Relink file…
+  await page.evaluate(`document.querySelector('[data-testid="recent-documents-toggle"]').click()`);
+  await page.waitFor(
+    `document.querySelector('[data-testid="recent-documents-menu"]')?.checkVisibility({ visibilityProperty: true })`,
+    'Recent documents menu to open',
+  );
+  const paperRecentItems = await page.evaluate(
+    `[...document.querySelectorAll('[data-testid="recent-document-item"]')].filter((el) => el.textContent?.includes('paper')).length`,
+  );
+  assert(
+    paperRecentItems >= 2,
+    `both Paper A and Paper B must appear in Recent, found ${paperRecentItems}`,
+  );
+  // Click the older Paper A entry (second `paper` item, since Paper B was opened more recently).
+  await page.evaluate(`(() => {
+    const items = [...document.querySelectorAll('[data-testid="recent-document-item"]')]
+      .filter((el) => el.textContent?.includes('paper'));
+    const target = items[items.length - 1];
+    target?.click();
+  })()`);
+  await page.waitFor(
+    `document.querySelector('[data-testid="source-recovery-dialog"][data-source-state="missing"]')?.checkVisibility({ visibilityProperty: true })`,
+    'detached Paper A to open on missing recovery dialog with Relink file',
+  );
+  const detachedPaperAText = await page.evaluate(
+    `document.querySelector('[data-testid="source-recovery-dialog"]').textContent`,
+  );
+  assert(
+    detachedPaperAText.includes('could not be found at its original location') &&
+      detachedPaperAText.includes('1 highlight') &&
+      detachedPaperAText.includes('1 bookmark') &&
+      !detachedPaperAText.includes('Open as a new document'),
+    `detached Paper A recovery dialog must show missing with preserved records: ${detachedPaperAText}`,
   );
 }

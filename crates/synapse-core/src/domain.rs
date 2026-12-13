@@ -248,6 +248,11 @@ pub struct Document {
     /// cleared back to `None` when the file is opened again.
     #[serde(default)]
     pub hidden_from_recent_at: Option<String>,
+    /// Set when the user opens a different file at this path as a new document,
+    /// releasing this document's claim on `file_path` until relinked, reopened
+    /// by content hash, or repaired (#234).
+    #[serde(default)]
+    pub path_detached_at: Option<String>,
     /// Optional metadata title reported by the reader (EPUB `dc:title`,
     /// PDF `Info.Title`), keeping the filename stem in `title` untouched.
     #[serde(default)]
@@ -381,6 +386,19 @@ pub struct RelinkDocumentResult {
     /// The PDF layout committed for `document` when resolving a layout conflict (#214).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_pdf_layout: Option<PdfLayout>,
+}
+
+/// Result of opening a different file at an existing document's path as a
+/// separate document, detaching the old document from that path (#234).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OpenAsNewDocumentResult {
+    pub document: Document,
+    pub detached_document: Document,
+    /// Any additional documents previously claiming the same path that were
+    /// also detached in the same transaction (#234).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_detached_document_ids: Vec<String>,
 }
 
 /// A single dropped path that could not be opened (#130).

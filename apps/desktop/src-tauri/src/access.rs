@@ -9,12 +9,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use synapse_core::CoreResult;
 use synapse_core::db::{
-    RelinkCommitOutcome, canonicalize_if_symlink, hash_document_for_registration,
-    hash_document_for_relink_with_fingerprint,
+    OpenAsNewCommitOutcome, RelinkCommitOutcome, canonicalize_if_symlink,
+    hash_document_for_registration, hash_document_for_relink_with_fingerprint,
 };
 use synapse_core::domain::{
     Document, DocumentFormat, DroppedDocumentError, DroppedDocumentsPayload,
-    DuplicatePdfLayoutResolution, RelinkDocumentResult,
+    DuplicatePdfLayoutResolution, OpenAsNewDocumentResult, RelinkDocumentResult,
 };
 use synapse_core::fs_reader::{HashedFile, hash_file_with_fingerprint};
 use tauri::{Manager, Runtime};
@@ -65,6 +65,9 @@ pub fn grant_all<R: Runtime>(app: &impl Manager<R>, state: &AppState) -> IpcResu
         .list_documents()?
         .into_iter()
         .filter(|doc| {
+            if doc.path_detached_at.is_some() {
+                return false;
+            }
             let stored = Path::new(&doc.file_path);
             let Some(library) = managed_library else {
                 return true;
@@ -373,6 +376,92 @@ where
 
     Err(IpcError::internal(format!(
         "document {document_id} path changed repeatedly during in-place confirmation"
+    )))
+}
+
+/// Registers the changed file at `document_id`'s path as a separate document,
+/// detaching `document_id` from that path in one transaction and granting
+/// asset-protocol access to the new document (#234).
+pub fn open_as_new_document_and_grant<R: Runtime>(
+    app: &impl Manager<R>,
+    document_id: &str,
+) -> IpcResult<OpenAsNewDocumentResult> {
+    open_as_new_document_and_grant_with_hashers(
+        app,
+        document_id,
+        hash_file_with_fingerprint,
+        hash_file_with_fingerprint,
+    )
+}
+
+pub(crate) fn open_as_new_document_and_grant_with_hashers<R, F1, F2>(
+    app: &impl Manager<R>,
+    document_id: &str,
+    mut hash_initial: F1,
+    mut hash_reverify: F2,
+) -> IpcResult<OpenAsNewDocumentResult>
+where
+    R: Runtime,
+    F1: FnMut(&Path) -> CoreResult<HashedFile>,
+    F2: FnMut(&Path) -> CoreResult<HashedFile>,
+{
+    const MAX_CONFIRM_ATTEMPTS: usize = 8;
+
+    for _ in 0..MAX_CONFIRM_ATTEMPTS {
+        let snapshot = app
+            .state::<AppState>()
+            .database()?
+            .get_document(document_id)?;
+        if snapshot.path_detached_at.is_some() {
+            return Err(synapse_core::CoreError::InvalidGraph(
+                "this document is no longer linked to its previous path — choose Relink file… to locate it"
+                    .to_owned(),
+            )
+            .into());
+        }
+        let path = PathBuf::from(&snapshot.file_path);
+        let hashed = hash_initial(&path)?;
+        let mut content_reverified = false;
+        for _ in 0..2 {
+            let outcome = app
+                .state::<AppState>()
+                .database()?
+                .open_as_new_document_with_hashed_file(
+                    document_id,
+                    &path,
+                    &hashed,
+                    content_reverified,
+                )?;
+            match outcome {
+                OpenAsNewCommitOutcome::Completed(result) => {
+                    let result = *result;
+                    let cache = &app.state::<AppState>().source_verifications;
+                    cache.invalidate(document_id);
+                    cache.invalidate(&result.document.id);
+                    for extra_id in &result.additional_detached_document_ids {
+                        cache.invalidate(extra_id);
+                    }
+                    grant_documents(app, std::slice::from_ref(&result.document))?;
+                    return Ok(result);
+                }
+                OpenAsNewCommitOutcome::PathChanged => break,
+                OpenAsNewCommitOutcome::NeedsOffLockContentVerification => {
+                    let reverified = hash_reverify(&path)?;
+                    if reverified != hashed {
+                        return Err(synapse_core::CoreError::InvalidGraph(
+                            "the file changed on disk while confirming — please verify and try again"
+                                .to_owned(),
+                        )
+                        .into());
+                    }
+                    content_reverified = true;
+                }
+            }
+        }
+    }
+
+    Err(IpcError::internal(format!(
+        "document {document_id} path changed repeatedly while opening as a new document"
     )))
 }
 

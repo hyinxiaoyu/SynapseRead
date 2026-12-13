@@ -1,0 +1,22 @@
+-- Detach a document from its previously registered file path when the user
+-- opens a different file at that path as a new document (issue #234).
+-- Applied exactly once by `db::migrate`, tracked through `PRAGMA user_version` (version 25).
+-- Released migrations are immutable: change the schema by adding a new file.
+--
+-- `path_detached_at` is an RFC 3339 UTC timestamp set when the user chooses
+-- "Open as a new document" from the changed-file recovery screen. While set:
+-- - Registration path-matching ignores this row so later opens and edits at the
+--   same path resolve to the new document.
+-- - Source verification reports `missing` so the old document stays in Recent
+--   with its study records intact and can be relinked once its original file is
+--   found.
+-- Relinking, reopening the original bytes (hash match), or LAN repair clears it
+-- back to NULL.
+--
+-- Backup and rollback limits:
+-- - Forward-only migration: advancing `PRAGMA user_version` to 25 adds one nullable
+--   column to `documents` without touching existing rows.
+-- - Rollback: there is no automatic down-migration. An older binary does not select
+--   the column, so it ignores the detached state, or restore a pre-upgrade backup.
+
+ALTER TABLE documents ADD COLUMN path_detached_at TEXT;

@@ -39,6 +39,7 @@ import type {
   NodeLayoutPatch,
   NoteCard,
   NotebookGraph,
+  OpenAsNewDocumentResult,
   PdfLayout,
   PlanProgress,
   ReadingPreferences,
@@ -139,6 +140,12 @@ export interface StudyBackend extends DocumentContentReader {
     confirmInPlace?: boolean,
     duplicateLayoutResolution?: DuplicatePdfLayoutResolution,
   ): Promise<RelinkDocumentResult | null>;
+  /**
+   * Registers the current changed file at `documentId`'s path as a separate
+   * document and detaches `documentId` from that path without altering its
+   * study records (#234).
+   */
+  openAsNewDocument(documentId: string): Promise<OpenAsNewDocumentResult>;
   getWorkspaceSession(): Promise<WorkspaceSession>;
   saveWorkspaceSession(session: WorkspaceSession): Promise<WorkspaceSession>;
 

@@ -532,7 +532,7 @@ function createMemoryLanAdapterInner(
       if (localByHash.format !== peer.format) {
         return { state: 'formatMismatch', localDoc: localByHash };
       }
-      if (!(localByHash.filePath in host.files)) {
+      if (localByHash.pathDetachedAt || !(localByHash.filePath in host.files)) {
         return {
           state: peer.fileAvailable ? 'missingFile' : 'sourceUnavailable',
           localDoc: localByHash,
@@ -1389,6 +1389,7 @@ function createMemoryLanAdapterInner(
                   const repaired: StudyDocument = {
                     ...targetDoc,
                     filePath: destPath,
+                    pathDetachedAt: null,
                     hiddenFromRecentAt: null,
                     isManagedCopy: destPath.startsWith('/library/'),
                   };
@@ -1411,6 +1412,7 @@ function createMemoryLanAdapterInner(
                     createdAt: host.monotonicNow(),
                     lastOpenedAt: null,
                     hiddenFromRecentAt: null,
+                    pathDetachedAt: null,
                     displayTitle: null,
                     isManagedCopy: true,
                   };
@@ -1466,7 +1468,7 @@ function createMemoryLanAdapterInner(
               targetAbortRef.current = abort;
               return { ok: false, abort };
             }
-            if (!(liveDoc.filePath in host.files)) {
+            if (liveDoc.pathDetachedAt || !(liveDoc.filePath in host.files)) {
               planned.summary.state = 'missingFile';
               planned.summary.needsFileDownload = true;
               const abort: MetadataTargetAbort = {

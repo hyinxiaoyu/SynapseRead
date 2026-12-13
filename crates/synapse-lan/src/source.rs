@@ -338,7 +338,9 @@ impl SourceApiHandler for SqliteSourceApiHandler {
                             .map_err(|_| EndpointError::Internal("database unavailable"))?;
                         match db_guard.get_document(&snapshot.document_id) {
                             Ok(doc) => {
-                                if doc.file_hash != snapshot.snapshot_file_hash {
+                                if doc.file_hash != snapshot.snapshot_file_hash
+                                    || doc.path_detached_at.is_some()
+                                {
                                     return Err(LanError::SourceChanged(
                                         "document was relinked during the sharing session".into(),
                                     )

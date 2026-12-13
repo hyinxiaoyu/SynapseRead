@@ -67,6 +67,7 @@ macro_rules! build_invoke_handler {
             commands::db::save_workspace_session,
             commands::db::verify_document_source,
             commands::db::relink_document,
+            commands::db::open_as_new_document,
             commands::db::export_notebook_markdown,
             commands::fs_reader::read_text_stream,
             commands::fs_reader::cancel_text_stream,

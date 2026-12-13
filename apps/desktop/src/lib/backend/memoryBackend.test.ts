@@ -2456,4 +2456,127 @@ describe('memory backend card delete and restore', () => {
     expect(restored2.annotation.id).toBe(excerpt2.annotation.id);
     expect(restored2.cards.map((c) => c.id)).toContain(excerpt2.card.id);
   });
+
+  it('supports both "Open as a new document" and "Use updated file" for unrelated files at the same path (#234)', async () => {
+    const bytesA = new TextEncoder().encode('%PDF-1.4\nPaper A original');
+    const bytesB = new TextEncoder().encode('%PDF-1.4\nPaper B completely different');
+    const bytesBV2 = new TextEncoder().encode('%PDF-1.4\nPaper B edited in place');
+    const bytesAV2 = new TextEncoder().encode('%PDF-1.4\nPaper A edited in place');
+    let currentArchiveBytes = bytesA;
+
+    const backend = createMemoryBackend({
+      library: {
+        '/archive/paper-a.pdf': async () => currentArchiveBytes,
+      },
+    });
+    const nb = await backend.createNotebook('Study');
+
+    // 1. Drop Paper A as `paper.pdf` and add a highlight, card, and bookmark.
+    const dropA = await backend.dropFiles([
+      new File([bytesA], 'paper.pdf', { type: 'application/pdf' }),
+    ]);
+    expect(dropA.errors).toEqual([]);
+    const docA = dropA.documents[0]!;
+    const pdfAnchor = {
+      format: 'pdf' as const,
+      pageIndex: 0,
+      rects: [{ x: 0.1, y: 0.1, width: 0.2, height: 0.05 }],
+    };
+    const excerptA = await backend.createExcerpt({
+      documentId: docA.id,
+      notebookId: nb.id,
+      anchor: pdfAnchor,
+      excerptText: 'Paper A quote',
+      excerptImagePng: null,
+      color: '#fde047',
+      parentNodeId: null,
+      posX: 0,
+      posY: 0,
+    });
+    const bookmarkA = await backend.createBookmark({
+      documentId: docA.id,
+      anchor: pdfAnchor,
+      label: 'Page 1',
+    });
+
+    // 2. Drop unrelated Paper B under the same name `paper.pdf`:
+    //    registration returns `docA` with its original hash so verification reports `changed`.
+    const dropB = await backend.dropFiles([
+      new File([bytesB], 'paper.pdf', { type: 'application/pdf' }),
+    ]);
+    expect(dropB.documents[0]?.id).toBe(docA.id);
+    expect(dropB.documents[0]?.fileHash).toBe(docA.fileHash);
+    expect((await backend.verifyDocumentSource(docA.id)).state).toBe('changed');
+
+    // 3. Choose "Open as a new document": detaches `docA` and registers separate `docB`.
+    const opened = await backend.openAsNewDocument(docA.id);
+    const docB = opened.document;
+    expect(docB.id).not.toBe(docA.id);
+    expect(docB.filePath).toBe(docA.filePath);
+    expect(docB.pathDetachedAt).toBeNull();
+    expect(opened.detachedDocument.id).toBe(docA.id);
+    expect(opened.detachedDocument.pathDetachedAt).toBeTruthy();
+
+    // Old document's records are untouched; new document has none.
+    const graphAfterNew = await backend.loadNotebookGraph(nb.id);
+    expect(graphAfterNew.annotations).toHaveLength(1);
+    expect(graphAfterNew.annotations[0]?.id).toBe(excerptA.annotation.id);
+    expect(graphAfterNew.annotations[0]?.documentId).toBe(docA.id);
+    expect(graphAfterNew.cards).toHaveLength(1);
+    expect(graphAfterNew.cards[0]?.id).toBe(excerptA.card.id);
+    expect(await backend.listBookmarks()).toEqual([bookmarkA]);
+
+    // Detached `docA` verifies as `missing`, cannot confirm in place, and refuses to stream new bytes.
+    expect((await backend.verifyDocumentSource(docA.id)).state).toBe('missing');
+    expect((await backend.verifyDocumentSource(docB.id)).state).toBe('ok');
+    await expect(backend.relinkDocument(docA.id, true)).rejects.toMatchObject({
+      code: 'invalid_graph',
+    });
+    await expect(backend.openAsNewDocument(docA.id)).rejects.toMatchObject({
+      code: 'invalid_graph',
+    });
+    await expect(backend.loadDocumentSource(opened.detachedDocument)).rejects.toMatchObject({
+      code: 'io',
+    });
+
+    // 4. Subsequent drops at `paper.pdf` (unchanged OR edited later) resolve to `docB`, not `docA`.
+    const dropBAgain = await backend.dropFiles([
+      new File([bytesB], 'paper.pdf', { type: 'application/pdf' }),
+    ]);
+    expect(dropBAgain.documents[0]?.id).toBe(docB.id);
+
+    const dropBEdited = await backend.dropFiles([
+      new File([bytesBV2], 'paper.pdf', { type: 'application/pdf' }),
+    ]);
+    expect(dropBEdited.documents[0]?.id).toBe(docB.id);
+    expect(dropBEdited.documents[0]?.fileHash).toBe(docB.fileHash);
+    expect((await backend.verifyDocumentSource(docB.id)).state).toBe('changed');
+
+    // Choice 2 ("Use updated file") updates `docB` in place.
+    const confirmedB = (await backend.relinkDocument(docB.id, true))!;
+    expect(confirmedB.document.id).toBe(docB.id);
+    expect(confirmedB.contentChanged).toBe(true);
+    expect((await backend.verifyDocumentSource(docB.id)).state).toBe('ok');
+
+    // 5. Old document stays in listDocuments and can be relinked to its original file `/archive/paper-a.pdf`.
+    expect(await backend.listDocuments()).toHaveLength(2);
+    const relinkedA = (await backend.relinkDocument(docA.id, false))!;
+    expect(relinkedA.document.id).toBe(docA.id);
+    expect(relinkedA.contentChanged).toBe(false);
+    expect(relinkedA.document.pathDetachedAt).toBeNull();
+    expect(relinkedA.document.filePath).toBe('/archive/paper-a.pdf');
+    expect((await backend.verifyDocumentSource(docA.id)).state).toBe('ok');
+
+    // Editing `/archive/paper-a.pdf` in place and choosing "Use updated file" preserves all records (#214).
+    currentArchiveBytes = bytesAV2;
+    expect((await backend.verifyDocumentSource(docA.id)).state).toBe('changed');
+    const updatedA = (await backend.relinkDocument(docA.id, true))!;
+    expect(updatedA.document.id).toBe(docA.id);
+    expect(updatedA.contentChanged).toBe(true);
+    expect((await backend.loadNotebookGraph(nb.id)).annotations[0]?.id).toBe(
+      excerptA.annotation.id,
+    );
+    expect((await backend.loadNotebookGraph(nb.id)).cards[0]?.id).toBe(excerptA.card.id);
+    expect(await backend.listBookmarks()).toEqual([bookmarkA]);
+  });
 });

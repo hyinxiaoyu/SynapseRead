@@ -5391,3 +5391,138 @@ fn verify_document_source_with_hasher_skips_unchanged_rehashes_and_reuses_window
         "concurrent IPC verifications must share one in-flight hash across all platforms"
     );
 }
+
+/// Issue #234: opening a different file at a previously used path over IPC
+/// supports both "Open as a new document" (detaching the old document, granting
+/// asset scope to the new document, preserving old records for relink) and
+/// "Use updated file" (#214).
+#[test]
+fn same_path_different_file_open_as_new_and_use_updated_over_ipc_234() {
+    let h = Harness::new();
+    let doc_a = h.register("paper.pdf", "%PDF-1.4\nPaper A content");
+    let doc_a_id = doc_a["id"].as_str().unwrap().to_owned();
+    let doc_a_hash = doc_a["fileHash"].as_str().unwrap().to_owned();
+    let nb = h.ok("create_notebook", json!({ "title": "Study" }));
+    let nb_id = nb["id"].as_str().unwrap().to_owned();
+    let excerpt_a = h.ok(
+        "create_excerpt",
+        json!({
+            "input": {
+                "documentId": doc_a_id,
+                "notebookId": nb_id,
+                "anchor": {
+                    "format": "pdf",
+                    "pageIndex": 0,
+                    "rects": [{ "x": 0.1, "y": 0.1, "width": 0.2, "height": 0.05 }]
+                },
+                "excerptText": "Paper A highlight",
+                "excerptImagePng": null,
+                "color": "#fde047",
+                "parentNodeId": null,
+                "posX": 0,
+                "posY": 0
+            }
+        }),
+    );
+    let bookmark_a = h.ok(
+        "create_bookmark",
+        json!({
+            "input": {
+                "documentId": doc_a_id,
+                "anchor": {
+                    "format": "pdf",
+                    "pageIndex": 0,
+                    "rects": [{ "x": 0.1, "y": 0.1, "width": 0.2, "height": 0.05 }]
+                },
+                "label": "Page 1"
+            }
+        }),
+    );
+
+    // Replace `paper.pdf` with unrelated Paper B and keep a copy of Paper A elsewhere.
+    let paper_path = h.dir.path().join("paper.pdf");
+    let archive_a_path = h.dir.path().join("paper-a-saved.pdf");
+    std::fs::write(&archive_a_path, "%PDF-1.4\nPaper A content").unwrap();
+    std::fs::write(&paper_path, "%PDF-1.4\nPaper B unrelated content").unwrap();
+
+    // Dropping/opening `paper.pdf` initially resolves to `doc_a` and verifies as `changed`.
+    let dropped = register_dropped_paths(h.app.handle(), std::slice::from_ref(&paper_path));
+    assert!(dropped.errors.is_empty());
+    assert_eq!(dropped.documents.len(), 1);
+    assert_eq!(dropped.documents[0].id, doc_a_id);
+    assert_eq!(dropped.documents[0].file_hash, doc_a_hash);
+    assert_eq!(
+        h.ok("verify_document_source", json!({ "documentId": doc_a_id }))["state"],
+        "changed"
+    );
+
+    // Choice 1: `open_as_new_document` detaches `doc_a` and registers `doc_b`.
+    let opened = h.ok("open_as_new_document", json!({ "documentId": doc_a_id }));
+    let doc_b_id = opened["document"]["id"].as_str().unwrap().to_owned();
+    let doc_b_hash = opened["document"]["fileHash"].as_str().unwrap().to_owned();
+    assert_ne!(doc_b_id, doc_a_id);
+    assert!(opened["detachedDocument"]["pathDetachedAt"].is_string());
+    assert!(opened["document"]["pathDetachedAt"].is_null());
+    assert!(h.app.asset_protocol_scope().is_allowed(&paper_path));
+
+    // Old document verifies as `missing` (detached), new document verifies as `ok`.
+    assert_eq!(
+        h.ok("verify_document_source", json!({ "documentId": doc_a_id }))["state"],
+        "missing"
+    );
+    assert_eq!(
+        h.ok("verify_document_source", json!({ "documentId": doc_b_id }))["state"],
+        "ok"
+    );
+
+    // Old document's records remain untouched; new document has none.
+    let graph = h.ok("load_notebook_graph", json!({ "notebookId": nb_id }));
+    assert_eq!(graph["annotations"].as_array().unwrap().len(), 1);
+    assert_eq!(graph["annotations"][0]["id"], excerpt_a["annotation"]["id"]);
+    assert_eq!(graph["annotations"][0]["documentId"], doc_a_id);
+    assert_eq!(graph["cards"].as_array().unwrap().len(), 1);
+    assert_eq!(graph["cards"][0]["id"], excerpt_a["card"]["id"]);
+    let bookmarks = h.ok("list_bookmarks", json!({}));
+    assert_eq!(bookmarks.as_array().unwrap().len(), 1);
+    assert_eq!(bookmarks[0]["id"], bookmark_a["id"]);
+
+    // Subsequent reopen unchanged resolves to `doc_b`, and later edit in place resolves to `doc_b`.
+    let reopened_b = register_and_grant(h.app.handle(), &paper_path).unwrap();
+    assert_eq!(reopened_b.id, doc_b_id);
+    std::fs::write(&paper_path, "%PDF-1.4\nPaper B edited in place").unwrap();
+    let dropped_b_v2 = register_dropped_paths(h.app.handle(), std::slice::from_ref(&paper_path));
+    assert_eq!(dropped_b_v2.documents[0].id, doc_b_id);
+    assert_eq!(dropped_b_v2.documents[0].file_hash, doc_b_hash);
+    assert_eq!(
+        h.ok("verify_document_source", json!({ "documentId": doc_b_id }))["state"],
+        "changed"
+    );
+
+    // Choice 2 ("Use updated file") on `doc_b` updates `doc_b` cleanly.
+    let updated_b = h.ok(
+        "relink_document",
+        json!({ "documentId": doc_b_id, "confirmInPlace": true }),
+    );
+    assert_eq!(updated_b["document"]["id"], doc_b_id);
+    assert_eq!(updated_b["contentChanged"], true);
+
+    // Confirming in place on detached `doc_a` is rejected, while relinking `doc_a`
+    // to its moved original file succeeds and restores `ok`.
+    let detached_confirm_err = h
+        .call(
+            "relink_document",
+            json!({ "documentId": doc_a_id, "confirmInPlace": true }),
+        )
+        .unwrap_err();
+    assert_eq!(detached_confirm_err["code"], "invalid_graph");
+
+    let relinked_a = relink_and_grant(h.app.handle(), &doc_a_id, &archive_a_path).unwrap();
+    assert_eq!(relinked_a.document.id, doc_a_id);
+    assert!(!relinked_a.content_changed);
+    assert_eq!(relinked_a.document.path_detached_at, None);
+    assert!(h.app.asset_protocol_scope().is_allowed(&archive_a_path));
+    assert_eq!(
+        h.ok("verify_document_source", json!({ "documentId": doc_a_id }))["state"],
+        "ok"
+    );
+}

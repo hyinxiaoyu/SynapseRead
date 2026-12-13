@@ -25,6 +25,7 @@ import {
   type MindMapEdge,
   type NoteCard,
   type NotebookGraph,
+  type OpenAsNewDocumentResult,
   type PdfLayout,
   type ReadingPreferences,
   type RelinkDocumentResult,
@@ -160,6 +161,8 @@ export function createTauriBackend(): StudyBackend {
         confirmInPlace: confirmInPlace ?? false,
         duplicateLayoutResolution: duplicateLayoutResolution ?? null,
       }),
+    openAsNewDocument: (documentId) =>
+      invoke<OpenAsNewDocumentResult>('open_as_new_document', { documentId }),
     getWorkspaceSession: () => invoke<WorkspaceSession>('get_workspace_session'),
     saveWorkspaceSession: (session) =>
       invoke<WorkspaceSession>('save_workspace_session', { session }),

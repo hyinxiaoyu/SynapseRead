@@ -51,6 +51,7 @@ import {
   type MindMapEdge,
   type MindMapNode,
   type NoteCard,
+  type OpenAsNewDocumentResult,
   type ReaderHighlight,
   type ReaderSelection,
   type TextWindowSessionInfo,
@@ -341,6 +342,7 @@ export interface StudySyncState {
     confirmInPlace?: boolean,
     duplicateLayoutResolution?: DuplicatePdfLayoutResolution,
   ): Promise<RelinkDocumentResult | null>;
+  openAsNewDocument(documentId: string): Promise<OpenAsNewDocumentResult | null>;
   cancelRelinkLayoutConflict(documentId: string): void;
   dropFiles(files: readonly File[], options?: DropFilesOptions): Promise<void>;
   activateDocument(documentId: string): void;
@@ -3301,6 +3303,155 @@ export function createStudySyncStore(backend: StudyBackend) {
         return relinked;
       },
 
+      async openAsNewDocument(documentId) {
+        if (!get().documents.some((doc) => doc.id === documentId)) return null;
+        if (get().relinkingDocumentIds[documentId]) return null;
+        set((state) => ({
+          relinkingDocumentIds: {
+            ...state.relinkingDocumentIds,
+            [documentId]: true,
+          },
+        }));
+        const op = beginRecentOp(documentId);
+        let openedResult: OpenAsNewDocumentResult | null = null;
+        let openFailed = false;
+        try {
+          await guarded(async () => {
+            let result: OpenAsNewDocumentResult;
+            try {
+              result = await backend.openAsNewDocument(documentId);
+            } catch (err) {
+              openFailed = true;
+              set((state) => {
+                if (!(documentId in state.pendingRelinkLayoutConflicts)) return state;
+                const next = { ...state.pendingRelinkLayoutConflicts };
+                delete next[documentId];
+                return { pendingRelinkLayoutConflicts: next };
+              });
+              throw err;
+            }
+            openedResult = result;
+            const newDoc = result.document;
+            const detachedDoc = result.detachedDocument;
+            const extraDetachedIds = result.additionalDetachedDocumentIds ?? [];
+            const affectedIds = [documentId, newDoc.id, ...extraDetachedIds];
+            for (const id of affectedIds) {
+              nextDocumentRefreshSeq(id);
+              nextSourceVerifySeq(id);
+              nextDocumentTitleSeq(id);
+              pendingTxtLaunchVerifications.delete(id);
+              settlePendingTxtWindowProbe(id, { kind: 'superseded' });
+              inFlightSourceVerifications.delete(id);
+              inFlightTextWindowOpens.delete(id);
+            }
+            const applyRecentDirectly = op.isUncontested();
+            if (!applyRecentDirectly) op.markOverlapIfNeeded();
+            const extraDetachedSet = new Set(extraDetachedIds);
+            const detachedTimestamp = detachedDoc.pathDetachedAt ?? new Date().toISOString();
+
+            set((state) => {
+              const nextPendingConflicts = { ...state.pendingRelinkLayoutConflicts };
+              delete nextPendingConflicts[documentId];
+              for (const extraId of extraDetachedIds) {
+                delete nextPendingConflicts[extraId];
+              }
+
+              const nextSourceStatuses: Record<string, DocumentSourceStatus> = {
+                ...state.documentSourceStatuses,
+                [documentId]: {
+                  documentId,
+                  state: 'missing',
+                  currentFileHash: null,
+                  fileSizeBytes: null,
+                },
+                [newDoc.id]: {
+                  documentId: newDoc.id,
+                  state: 'ok',
+                  currentFileHash: newDoc.fileHash,
+                  fileSizeBytes: null,
+                },
+              };
+              for (const extraId of extraDetachedIds) {
+                nextSourceStatuses[extraId] = {
+                  documentId: extraId,
+                  state: 'missing',
+                  currentFileHash: null,
+                  fileSizeBytes: null,
+                };
+              }
+
+              const nextSourceVerifications = { ...state.documentSourceVerifications };
+              nextSourceVerifications[documentId] = { phase: 'verified' };
+              nextSourceVerifications[newDoc.id] = { phase: 'verified' };
+              for (const extraId of extraDetachedIds) {
+                nextSourceVerifications[extraId] = { phase: 'verified' };
+              }
+
+              const nextPdfLayouts = { ...state.pdfLayouts };
+              delete nextPdfLayouts[documentId];
+
+              let hasNewDoc = false;
+              const updatedDocuments = state.documents.map((doc) => {
+                if (doc.id === documentId) {
+                  return applyRecentDirectly
+                    ? detachedDoc
+                    : { ...detachedDoc, ...pickRecentFields(doc) };
+                }
+                if (doc.id === newDoc.id) {
+                  hasNewDoc = true;
+                  return newDoc;
+                }
+                if (extraDetachedSet.has(doc.id)) {
+                  return { ...doc, pathDetachedAt: detachedTimestamp };
+                }
+                return doc;
+              });
+              const nextDocuments = hasNewDoc ? updatedDocuments : [...updatedDocuments, newDoc];
+
+              // Replace the old recovery tab with the newly opened document tab,
+              // avoiding duplicate tabs if `newDoc` was already open elsewhere.
+              let nextOpenDocumentIds: string[];
+              const oldIndex = state.openDocumentIds.indexOf(documentId);
+              if (oldIndex !== -1) {
+                const alreadyOpen = state.openDocumentIds.includes(newDoc.id);
+                nextOpenDocumentIds = alreadyOpen
+                  ? state.openDocumentIds.filter((id) => id !== documentId)
+                  : state.openDocumentIds.map((id) => (id === documentId ? newDoc.id : id));
+              } else if (state.openDocumentIds.includes(newDoc.id)) {
+                nextOpenDocumentIds = state.openDocumentIds;
+              } else {
+                nextOpenDocumentIds = [...state.openDocumentIds, newDoc.id];
+              }
+
+              return {
+                documents: nextDocuments,
+                pendingRelinkLayoutConflicts: nextPendingConflicts,
+                openDocumentIds: nextOpenDocumentIds,
+                activeDocumentId: newDoc.id,
+                closedDocumentIds: withoutClosed(state.closedDocumentIds, newDoc.id),
+                pdfLayouts: nextPdfLayouts,
+                documentSourceStatuses: nextSourceStatuses,
+                documentSourceVerifications: nextSourceVerifications,
+                selection: state.selection?.documentId === documentId ? null : state.selection,
+              };
+            });
+            persistSession();
+          });
+        } finally {
+          set((state) => {
+            if (!(documentId in state.relinkingDocumentIds)) return state;
+            const nextRelinking = { ...state.relinkingDocumentIds };
+            delete nextRelinking[documentId];
+            return { relinkingDocumentIds: nextRelinking };
+          });
+          await op.finish();
+        }
+        if (openFailed) {
+          await reverifyDocumentSourceSilently(documentId);
+        }
+        return openedResult;
+      },
+
       async dropFiles(files, options) {
         if (files.length === 0) return;
         const batchSeq = ++nextHtmlDropBatchSeq;
@@ -3492,7 +3643,8 @@ export function createStudySyncStore(backend: StudyBackend) {
 
             const wasMissing = state.documentSourceStatuses[documentId]?.state === 'missing';
             const filePathChanged = previous !== undefined && previous.filePath !== target.filePath;
-            if (wasMissing && filePathChanged) {
+            const reattached = Boolean(previous?.pathDetachedAt) && !target.pathDetachedAt;
+            if (wasMissing && (filePathChanged || reattached)) {
               return {
                 documents: nextDocuments,
                 documentSourceStatuses: {

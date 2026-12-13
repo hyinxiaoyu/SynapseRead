@@ -13,16 +13,17 @@ use synapse_core::domain::{
     CreateBookmarkInput, CreateCardForAnnotationInput, CreateCardInput, CreateExcerptInput,
     CreatedCard, CreatedExcerpt, DeleteManagedCopyResult, DeletedCard, DeletedEdge, Document,
     DocumentSourceStatus, DuplicatePdfLayoutResolution, MarkdownExportResult, MindMapEdge,
-    NodeLayoutPatch, NoteCard, NotebookGraph, PdfLayout, ReadingPreferences,
-    ReanchorAnnotationInput, RelinkDocumentResult, RestoredAnnotation, RestoredCard, RestoredEdge,
-    StudyNotebook, Viewport, WorkspaceSession,
+    NodeLayoutPatch, NoteCard, NotebookGraph, OpenAsNewDocumentResult, PdfLayout,
+    ReadingPreferences, ReanchorAnnotationInput, RelinkDocumentResult, RestoredAnnotation,
+    RestoredCard, RestoredEdge, StudyNotebook, Viewport, WorkspaceSession,
 };
 use synapse_core::export::sanitize_export_filename;
 use tauri::{AppHandle, Manager, Runtime, State};
 use tauri_plugin_dialog::DialogExt;
 
 use crate::access::{
-    confirm_relink_in_place_and_grant, register_and_grant, relink_and_grant_with_layout_resolution,
+    confirm_relink_in_place_and_grant, open_as_new_document_and_grant, register_and_grant,
+    relink_and_grant_with_layout_resolution,
 };
 use crate::error::{IpcError, IpcResult};
 use crate::state::AppState;
@@ -366,7 +367,9 @@ where
     let mut snapshot = {
         let db = state.database()?;
         let doc = db.get_document(document_id)?;
-        if db.is_managed_path_blocked_for_access(Path::new(&doc.file_path))? {
+        if doc.path_detached_at.is_some()
+            || db.is_managed_path_blocked_for_access(Path::new(&doc.file_path))?
+        {
             return Ok(DocumentSourceStatus {
                 document_id: doc.id,
                 state: synapse_core::domain::DocumentSourceState::Missing,
@@ -382,7 +385,9 @@ where
         let current = {
             let db = state.database()?;
             let doc = db.get_document(document_id)?;
-            if db.is_managed_path_blocked_for_access(Path::new(&doc.file_path))? {
+            if doc.path_detached_at.is_some()
+                || db.is_managed_path_blocked_for_access(Path::new(&doc.file_path))?
+            {
                 return Ok(DocumentSourceStatus {
                     document_id: doc.id,
                     state: synapse_core::domain::DocumentSourceState::Missing,
@@ -392,7 +397,10 @@ where
             }
             doc
         };
-        if current.file_path == snapshot.file_path && current.file_hash == snapshot.file_hash {
+        if current.file_path == snapshot.file_path
+            && current.file_hash == snapshot.file_hash
+            && current.path_detached_at == snapshot.path_detached_at
+        {
             return Ok(result?);
         }
         snapshot = current;
@@ -495,6 +503,19 @@ pub async fn relink_document<R: Runtime>(
     })
     .await
     .map_err(|error| IpcError::internal(error.to_string()))?
+}
+
+/// Registers the current changed file at `document_id`'s path as a separate
+/// document, detaching `document_id` from that path without altering its study
+/// records (#234).
+#[tauri::command]
+pub async fn open_as_new_document<R: Runtime>(
+    document_id: String,
+    app: AppHandle<R>,
+) -> IpcResult<OpenAsNewDocumentResult> {
+    tauri::async_runtime::spawn_blocking(move || open_as_new_document_and_grant(&app, &document_id))
+        .await
+        .map_err(|error| IpcError::internal(error.to_string()))?
 }
 
 pub(crate) fn export_notebook_markdown_with_picker<R, F>(

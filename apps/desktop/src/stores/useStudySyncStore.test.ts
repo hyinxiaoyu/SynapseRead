@@ -10028,4 +10028,112 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
       }
     });
   });
+
+  describe('openAsNewDocument (#234)', () => {
+    it('detaches the old document, replaces its recovery tab with the new document, preserves old records in Recent, and routes later opens/edits to the new document', async () => {
+      const bytesA = new TextEncoder().encode('%PDF-1.4\nPaper A original');
+      const bytesB = new TextEncoder().encode('%PDF-1.4\nPaper B different file');
+      const bytesBV2 = new TextEncoder().encode('%PDF-1.4\nPaper B edited in place');
+      const customBackend = createMemoryBackend({
+        library: {
+          '/archive/paper-a.pdf': bytesA,
+        },
+      });
+      const customStore = createStudySyncStore(customBackend);
+      await customStore.getState().initialize();
+
+      // Drop Paper A as `paper.pdf` and create a highlight/card + bookmark on it.
+      await customStore
+        .getState()
+        .dropFiles([new File([bytesA], 'paper.pdf', { type: 'application/pdf' })]);
+      const docAId = customStore.getState().activeDocumentId!;
+      customStore.getState().setSelection({
+        documentId: docAId,
+        anchor: pdfAnchor as ReaderSelection['anchor'],
+        text: 'Paper A quote',
+        imagePng: null,
+      });
+      await customStore.getState().excerptSelection();
+      await customStore
+        .getState()
+        .addBookmark(docAId, pdfAnchor as ReaderSelection['anchor'], 'Page 1');
+
+      // Drop unrelated Paper B under the same filename `paper.pdf`:
+      // opens `docAId` in `changed` recovery state.
+      await customStore
+        .getState()
+        .dropFiles([new File([bytesB], 'paper.pdf', { type: 'application/pdf' })]);
+      expect(customStore.getState().activeDocumentId).toBe(docAId);
+      expect(customStore.getState().documentSourceStatuses[docAId]?.state).toBe('changed');
+
+      // Open as a new document: tab switches to `docBId`, `docAId` stays in Recent as `missing`
+      // with its highlight, bookmark, and card completely untouched.
+      const result = await customStore.getState().openAsNewDocument(docAId);
+      expect(result).not.toBeNull();
+      const docBId = result!.document.id;
+      expect(docBId).not.toBe(docAId);
+      expect(customStore.getState().openDocumentIds).toEqual([docBId]);
+      expect(customStore.getState().activeDocumentId).toBe(docBId);
+      expect(customStore.getState().documentSourceStatuses[docBId]?.state).toBe('ok');
+      expect(customStore.getState().documentSourceStatuses[docAId]?.state).toBe('missing');
+      expect(
+        customStore.getState().documents.find((d) => d.id === docAId)?.pathDetachedAt,
+      ).toBeTruthy();
+
+      expect(
+        customStore.getState().annotations.filter((a) => a.documentId === docAId),
+      ).toHaveLength(1);
+      expect(
+        customStore.getState().annotations.filter((a) => a.documentId === docBId),
+      ).toHaveLength(0);
+      expect(customStore.getState().bookmarks.filter((b) => b.documentId === docAId)).toHaveLength(
+        1,
+      );
+      expect(customStore.getState().bookmarks.filter((b) => b.documentId === docBId)).toHaveLength(
+        0,
+      );
+      expect(customStore.getState().cards).toHaveLength(1);
+
+      // Dropping `paper.pdf` again (unchanged, then edited) resolves to `docBId`, not `docAId`.
+      await customStore
+        .getState()
+        .dropFiles([new File([bytesB], 'paper.pdf', { type: 'application/pdf' })]);
+      expect(customStore.getState().activeDocumentId).toBe(docBId);
+      expect(customStore.getState().documentSourceStatuses[docBId]?.state).toBe('ok');
+
+      await customStore
+        .getState()
+        .dropFiles([new File([bytesBV2], 'paper.pdf', { type: 'application/pdf' })]);
+      expect(customStore.getState().activeDocumentId).toBe(docBId);
+      expect(customStore.getState().documentSourceStatuses[docBId]?.state).toBe('changed');
+
+      // Reopening `docAId` from Recent shows `missing`, and relinking to `/archive/paper-a.pdf` restores `ok`.
+      await customStore.getState().reopenRecentDocument(docAId);
+      expect(customStore.getState().activeDocumentId).toBe(docAId);
+      expect(customStore.getState().documentSourceStatuses[docAId]?.state).toBe('missing');
+
+      const relinked = await customStore.getState().relinkDocument(docAId, false);
+      expect(relinked?.document.id).toBe(docAId);
+      expect(relinked?.document.pathDetachedAt).toBeNull();
+      expect(customStore.getState().documentSourceStatuses[docAId]?.state).toBe('ok');
+    });
+
+    it('re-verifies silently and clears busy state when openAsNewDocument fails', async () => {
+      const customBackend = createMemoryBackend({
+        library: { '/docs/sample.txt': new TextEncoder().encode('original text') },
+      });
+      const customStore = createStudySyncStore(customBackend);
+      await customStore.getState().initialize();
+      await customStore.getState().openDocument();
+      const docId = customStore.getState().activeDocumentId!;
+      const verifySpy = vi.spyOn(customBackend, 'verifyDocumentSource');
+
+      // File matches original bytes -> backend rejects `openAsNewDocument`, store surfaces error and re-verifies.
+      const res = await customStore.getState().openAsNewDocument(docId);
+      expect(res).toBeNull();
+      expect(customStore.getState().relinkingDocumentIds[docId]).toBeUndefined();
+      expect(customStore.getState().error).toContain('matches this document again');
+      expect(verifySpy).toHaveBeenCalledWith(docId);
+    });
+  });
 });

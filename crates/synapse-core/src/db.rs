@@ -24,12 +24,12 @@ use crate::domain::{
     ExportPosition, ImportBookmarkEntry, ImportDocumentResult, ImportLimits,
     LanRecentSourceAddress, LanSavedSourcePairing, LanTrustedReceiver, LanTrustedReceiverRecord,
     MAX_LAN_SAVED_SOURCE_PAIRINGS, MAX_LAN_TRUSTED_RECEIVERS, MAX_RECENT_LAN_SOURCE_ADDRESSES,
-    MindMapEdge, MindMapNode, NodeLayoutPatch, NoteCard, NotebookGraph, PageTransition,
-    PdfDisplayMode, PdfLayout, PdfZoomMode, ReadingPreferences, ReanchorAnnotationInput,
-    RelinkDocumentResult, ReplaceCursorResult, RestoredAnnotation, RestoredCard, RestoredEdge,
-    ScrollPageTransition, SkippedBookmark, StudyNotebook, Viewport, WorkspacePaneLayout,
-    WorkspaceSession, opaque_device_label, sanitize_import_title, sanitize_single_line,
-    truncate_chars, validate_lan_pairing_retention_days,
+    MindMapEdge, MindMapNode, NodeLayoutPatch, NoteCard, NotebookGraph, OpenAsNewDocumentResult,
+    PageTransition, PdfDisplayMode, PdfLayout, PdfZoomMode, ReadingPreferences,
+    ReanchorAnnotationInput, RelinkDocumentResult, ReplaceCursorResult, RestoredAnnotation,
+    RestoredCard, RestoredEdge, ScrollPageTransition, SkippedBookmark, StudyNotebook, Viewport,
+    WorkspacePaneLayout, WorkspaceSession, opaque_device_label, sanitize_import_title,
+    sanitize_single_line, truncate_chars, validate_lan_pairing_retention_days,
 };
 #[cfg(test)]
 use crate::fs_reader::SUPPORTS_SESSION_VERIFICATION_CACHE;
@@ -70,6 +70,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0022_managed_deletion_commits.sql"),
     include_str!("../migrations/0023_lan_sync_reconnect.sql"),
     include_str!("../migrations/0024_window_state.sql"),
+    include_str!("../migrations/0025_document_path_detached.sql"),
 ];
 
 const CARD_TITLE_MAX_CHARS: usize = 80;
@@ -287,6 +288,20 @@ impl Database {
             RelinkCommitOutcome::Completed(mut result) => {
                 result.document = self.decorate_document(result.document);
                 RelinkCommitOutcome::Completed(result)
+            }
+            other => other,
+        }
+    }
+
+    fn decorate_open_as_new_outcome(
+        &self,
+        outcome: OpenAsNewCommitOutcome,
+    ) -> OpenAsNewCommitOutcome {
+        match outcome {
+            OpenAsNewCommitOutcome::Completed(mut result) => {
+                result.document = self.decorate_document(result.document);
+                result.detached_document = self.decorate_document(result.detached_document);
+                OpenAsNewCommitOutcome::Completed(result)
             }
             other => other,
         }
@@ -517,7 +532,7 @@ impl Database {
         // `sync-staging/` BEFORE committing SQLite, then record the deletion
         // token inside `tx` so startup reconciliation can distinguish committed
         // deletions (purge) from uncommitted crashes (restore back to `library/`).
-        let staged_deletion = if other_row_references_path {
+        let staged_deletion = if current.path_detached_at.is_some() || other_row_references_path {
             None
         } else {
             library.stage_managed_file_for_deletion(&target_path, &exclusive_lease)?
@@ -613,7 +628,9 @@ impl Database {
     /// unregistered file (#225).
     pub fn normalize_symlink_document_paths(&self) -> CoreResult<usize> {
         let pending_recovery = self.pending_recovery_library_filenames()?;
-        let mut statement = self.conn.prepare("SELECT id, file_path FROM documents")?;
+        let mut statement = self
+            .conn
+            .prepare("SELECT id, file_path FROM documents WHERE path_detached_at IS NULL")?;
         let rows: Vec<(String, String)> = statement
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<Result<_, _>>()?;
@@ -652,15 +669,21 @@ impl Database {
     /// Where a registered document lives. This is the only way a document id
     /// becomes a path: callers outside core never choose what gets read.
     pub fn document_path(&self, document_id: &str) -> CoreResult<PathBuf> {
-        let path: String = self
+        let (path, path_detached_at): (String, Option<String>) = self
             .conn
             .query_row(
-                "SELECT file_path FROM documents WHERE id = ?1",
+                "SELECT file_path, path_detached_at FROM documents WHERE id = ?1",
                 [document_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?
             .ok_or_else(|| not_found("document", document_id))?;
+        if path_detached_at.is_some() {
+            return Err(CoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "document is detached from its previous path",
+            )));
+        }
         let path_buf = PathBuf::from(path);
         if self.is_managed_path_blocked_for_access(&path_buf)? {
             return Err(CoreError::Io(std::io::Error::new(
@@ -846,13 +869,10 @@ impl Database {
     /// recorded SHA-256 `file_hash`, without mutating the database.
     pub fn verify_document_source(&self, document_id: &str) -> CoreResult<DocumentSourceStatus> {
         let document = self.get_document(document_id)?;
-        if self.is_managed_path_blocked_for_access(Path::new(&document.file_path))? {
-            return Ok(DocumentSourceStatus {
-                document_id: document.id,
-                state: DocumentSourceState::Missing,
-                current_file_hash: None,
-                file_size_bytes: None,
-            });
+        if document.path_detached_at.is_some()
+            || self.is_managed_path_blocked_for_access(Path::new(&document.file_path))?
+        {
+            return Ok(missing_document_source_status(&document.id));
         }
         verify_document_file(&document)
     }
@@ -978,6 +998,9 @@ impl Database {
         duplicate_layout_resolution: Option<&DuplicatePdfLayoutResolution>,
     ) -> CoreResult<RelinkDocumentResult> {
         let existing = self.get_document(document_id)?;
+        if existing.path_detached_at.is_some() {
+            return Err(detached_document_confirm_error());
+        }
         let path = PathBuf::from(&existing.file_path);
         let hashed = hash_file_with_fingerprint(&path)?;
         match self.confirm_relink_in_place_with_hashed_file(
@@ -1039,6 +1062,9 @@ impl Database {
         let _publish_lease = self.acquire_publish_shared_lock()?;
         let tx = self.conn.transaction()?;
         let current = get_document_in_conn(&tx, document_id)?;
+        if current.path_detached_at.is_some() {
+            return Err(detached_document_confirm_error());
+        }
         if Path::new(&current.file_path) != expected_path {
             return Ok(RelinkCommitOutcome::PathChanged);
         }
@@ -1060,6 +1086,80 @@ impl Database {
             drop(tx);
         }
         Ok(self.decorate_relink_outcome(RelinkCommitOutcome::Completed(Box::new(result))))
+    }
+
+    /// Registers the current changed file at `document_id`'s path as a separate
+    /// document and detaches `document_id` from that path in one transaction (#234).
+    ///
+    /// Leaves the old document's highlights, notes, bookmarks, MindMap cards,
+    /// and reading cursor untouched in Recent so it can still be relinked once
+    /// its original file is found.
+    pub fn open_as_new_document(
+        &mut self,
+        document_id: &str,
+    ) -> CoreResult<OpenAsNewDocumentResult> {
+        let existing = self.get_document(document_id)?;
+        if existing.path_detached_at.is_some() {
+            return Err(detached_document_confirm_error());
+        }
+        let path = PathBuf::from(&existing.file_path);
+        let hashed = hash_file_with_fingerprint(&path)?;
+        match self.open_as_new_document_with_hashed_file(document_id, &path, &hashed, false)? {
+            OpenAsNewCommitOutcome::Completed(result) => Ok(*result),
+            OpenAsNewCommitOutcome::PathChanged => Err(CoreError::InvalidGraph(
+                "document path changed while opening as a new document".to_owned(),
+            )),
+            OpenAsNewCommitOutcome::NeedsOffLockContentVerification => {
+                let reverified = hash_file_with_fingerprint(&path)?;
+                if reverified != hashed {
+                    return Err(file_changed_during_confirm_error());
+                }
+                match self.open_as_new_document_with_hashed_file(
+                    document_id,
+                    &path,
+                    &hashed,
+                    true,
+                )? {
+                    OpenAsNewCommitOutcome::Completed(result) => Ok(*result),
+                    OpenAsNewCommitOutcome::PathChanged => Err(CoreError::InvalidGraph(
+                        "document path changed while opening as a new document".to_owned(),
+                    )),
+                    OpenAsNewCommitOutcome::NeedsOffLockContentVerification => {
+                        Err(file_changed_during_confirm_error())
+                    }
+                }
+            }
+        }
+    }
+
+    /// Commits [`Self::open_as_new_document`] inside a transaction using a
+    /// [`HashedFile`] computed outside the database lock (#234).
+    ///
+    /// Performs ONLY O(1) metadata checks inside the lock (never reads file
+    /// contents), mirroring [`Self::confirm_relink_in_place_with_hashed_file`].
+    pub fn open_as_new_document_with_hashed_file(
+        &mut self,
+        document_id: &str,
+        expected_path: &Path,
+        hashed: &HashedFile,
+        content_reverified: bool,
+    ) -> CoreResult<OpenAsNewCommitOutcome> {
+        let _publish_lease = self.acquire_publish_shared_lock()?;
+        let tx = self.conn.transaction()?;
+        let current = get_document_in_conn(&tx, document_id)?;
+        if current.path_detached_at.is_some() {
+            return Err(detached_document_confirm_error());
+        }
+        if Path::new(&current.file_path) != expected_path {
+            return Ok(OpenAsNewCommitOutcome::PathChanged);
+        }
+        ensure_existing_regular_file(expected_path)?;
+        if !verify_hashed_file_metadata_in_lock(expected_path, hashed, content_reverified)? {
+            return Ok(OpenAsNewCommitOutcome::NeedsOffLockContentVerification);
+        }
+        let result = open_as_new_document_in_conn(&tx, document_id, expected_path, &hashed.hash)?;
+        tx.commit()?;
+        Ok(self.decorate_open_as_new_outcome(OpenAsNewCommitOutcome::Completed(Box::new(result))))
     }
 
     // ---- LAN Sync Import / Export ----------------------------------------
@@ -3570,6 +3670,27 @@ pub enum RelinkCommitOutcome {
     NeedsOffLockContentVerification,
 }
 
+/// Outcome of a lock-scoped [`Database::open_as_new_document_with_hashed_file`]
+/// commit attempt (#234).
+#[derive(Debug, Clone, PartialEq)]
+pub enum OpenAsNewCommitOutcome {
+    /// Detached the old document and registered (or reused by hash) the new document.
+    Completed(Box<OpenAsNewDocumentResult>),
+    /// Stored `documents.file_path` changed concurrently while hashing; caller
+    /// should reload the path and re-hash.
+    PathChanged,
+    /// Metadata matched, but `mtime` falls inside the coarse filesystem
+    /// timestamp window; caller must drop the DB lock and re-verify off-lock.
+    NeedsOffLockContentVerification,
+}
+
+fn detached_document_confirm_error() -> CoreError {
+    CoreError::InvalidGraph(
+        "this document is no longer linked to its previous path — choose Relink file… to locate it"
+            .to_owned(),
+    )
+}
+
 fn file_changed_during_confirm_error() -> CoreError {
     CoreError::InvalidGraph(
         "the file changed on disk while confirming — please verify and try again".to_owned(),
@@ -4113,6 +4234,11 @@ where
     const MAX_HASH_ATTEMPTS: usize = 4;
     const MAX_FOLLOWER_RETRIES: usize = 6;
 
+    if document.path_detached_at.is_some() {
+        cache.invalidate(&document.id);
+        return Ok(missing_document_source_status(&document.id));
+    }
+
     let path = Path::new(&document.file_path);
     let key = InFlightKey {
         document_id: document.id.clone(),
@@ -4358,6 +4484,9 @@ pub fn verify_document_file_with_hasher<F>(
 where
     F: FnOnce(&Path) -> CoreResult<String>,
 {
+    if document.path_detached_at.is_some() {
+        return Ok(missing_document_source_status(&document.id));
+    }
     let path = Path::new(&document.file_path);
     let metadata = match std::fs::metadata(path) {
         Ok(meta) if meta.is_file() => meta,
@@ -4483,7 +4612,11 @@ fn is_same_source_unrecorded_duplicate(
     duplicate: &Document,
     existing: &Document,
 ) -> CoreResult<bool> {
-    if duplicate.id == existing.id || duplicate.format != existing.format {
+    if duplicate.id == existing.id
+        || duplicate.format != existing.format
+        || duplicate.path_detached_at.is_some()
+        || existing.path_detached_at.is_some()
+    {
         return Ok(false);
     }
     if !paths_refer_to_same_file(
@@ -4513,6 +4646,7 @@ fn find_document_by_path_for_registration(
         "SELECT d.id
          FROM documents d
          WHERE d.file_path = ?1 AND d.format = ?2
+           AND d.path_detached_at IS NULL
            AND (?3 IS NULL OR d.id != ?3)
            {records_predicate}
          ORDER BY
@@ -4543,6 +4677,7 @@ fn find_document_by_path_for_registration(
         "SELECT d.id, d.file_path
          FROM documents d
          WHERE d.format = ?1
+           AND d.path_detached_at IS NULL
            AND (?2 IS NULL OR d.id != ?2)
            {records_predicate}
          ORDER BY
@@ -4614,6 +4749,7 @@ fn upsert_document_with_hash(
         conn.execute(
             "UPDATE documents
              SET file_path = ?2,
+                 path_detached_at = NULL,
                  last_opened_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
                  hidden_from_recent_at = NULL
              WHERE id = ?1",
@@ -4798,7 +4934,9 @@ fn import_document_in_conn(
         )
         .optional()?
     {
-        if !is_existing_regular_file(Path::new(&existing.file_path)) {
+        if existing.path_detached_at.is_some()
+            || !is_existing_regular_file(Path::new(&existing.file_path))
+        {
             ensure_valid_import_target_file(path)?;
             // Preserve the missing record's validated extension (critical for
             // `.md`/`.markdown` under `format: "txt"`, `R2-01` / `R3-08`):
@@ -4820,7 +4958,11 @@ fn import_document_in_conn(
             }
             let file_path = path.to_string_lossy();
             conn.execute(
-                "UPDATE documents SET file_path = ?2, hidden_from_recent_at = NULL WHERE id = ?1",
+                "UPDATE documents
+                 SET file_path = ?2,
+                     path_detached_at = NULL,
+                     hidden_from_recent_at = NULL
+                 WHERE id = ?1",
                 params![existing.id, file_path],
             )?;
             let repaired = get_document_in_conn(conn, &existing.id)?;
@@ -4891,7 +5033,11 @@ fn relink_document_in_conn(
 ) -> CoreResult<RelinkDocumentResult> {
     let existing = get_document_in_conn(tx, document_id)?;
     let resolved_path = canonicalize_if_symlink(new_path);
-    if !confirm_in_place {
+    if confirm_in_place {
+        if existing.path_detached_at.is_some() {
+            return Err(detached_document_confirm_error());
+        }
+    } else {
         let _format = validate_relink_format(existing.format, new_path)?;
     }
 
@@ -4912,10 +5058,12 @@ fn relink_document_in_conn(
             .unwrap_or(&duplicate.title)
             .to_owned();
         if !is_same_source_unrecorded_duplicate(tx, &duplicate, &existing)? {
-            let same_source = paths_refer_to_same_file(
-                Path::new(&duplicate.file_path),
-                Path::new(&existing.file_path),
-            );
+            let same_source = duplicate.path_detached_at.is_none()
+                && existing.path_detached_at.is_none()
+                && paths_refer_to_same_file(
+                    Path::new(&duplicate.file_path),
+                    Path::new(&existing.file_path),
+                );
             let message = if same_source {
                 format!(
                     "that file is already registered as \"{entry_name}\" in your library with its own highlights, bookmarks, or cards"
@@ -5014,6 +5162,7 @@ fn relink_document_in_conn(
                  title = ?2,
                  file_path = ?3,
                  file_hash = ?4,
+                 path_detached_at = NULL,
                  last_cursor_anchor = NULL,
                  last_progress = NULL,
                  last_opened_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
@@ -5033,6 +5182,7 @@ fn relink_document_in_conn(
             "UPDATE documents SET
                  title = ?2,
                  file_path = ?3,
+                 path_detached_at = NULL,
                  last_opened_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
                  hidden_from_recent_at = NULL
              WHERE id = ?1",
@@ -5047,6 +5197,137 @@ fn relink_document_in_conn(
         removed_document_id,
         layout_conflict: None,
         resolved_pdf_layout,
+    })
+}
+
+fn find_additional_same_path_document_ids(
+    conn: &Connection,
+    resolved_path: &Path,
+    format: DocumentFormat,
+    exclude_id_a: &str,
+    exclude_id_b: Option<&str>,
+) -> CoreResult<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, file_path
+         FROM documents
+         WHERE format = ?1
+           AND path_detached_at IS NULL
+           AND id != ?2
+           AND (?3 IS NULL OR id != ?3)",
+    )?;
+    let rows = stmt
+        .query_map(
+            params![format.as_str(), exclude_id_a, exclude_id_b],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut matched = Vec::new();
+    for (id, stored_path) in rows {
+        if paths_refer_to_same_file(Path::new(&stored_path), resolved_path) {
+            matched.push(id);
+        }
+    }
+    Ok(matched)
+}
+
+fn open_as_new_document_in_conn(
+    tx: &Transaction<'_>,
+    document_id: &str,
+    path: &Path,
+    new_hash: &str,
+) -> CoreResult<OpenAsNewDocumentResult> {
+    let existing = get_document_in_conn(tx, document_id)?;
+    if existing.path_detached_at.is_some() {
+        return Err(detached_document_confirm_error());
+    }
+    if new_hash == existing.file_hash {
+        return Err(CoreError::InvalidGraph(
+            "the file on disk matches this document again — no new document is needed".to_owned(),
+        ));
+    }
+
+    let resolved_path = canonicalize_if_symlink(path);
+    let file_path = resolved_path.to_string_lossy();
+    let format = document_format_for_path(path).unwrap_or(existing.format);
+    let title = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| file_path.clone().into_owned());
+
+    let existing_by_hash: Option<Document> = tx
+        .query_row(
+            &format!("{DOCUMENT_SELECT} WHERE file_hash = ?1 AND id != ?2"),
+            params![new_hash, document_id],
+            map_document,
+        )
+        .optional()?;
+    if let Some(ref target) = existing_by_hash
+        && target.format != format
+    {
+        return Err(CoreError::UnsupportedFormat(format!(
+            "cannot open a {} file as existing {} document",
+            format.as_str(),
+            target.format.as_str()
+        )));
+    }
+
+    tx.execute(
+        "UPDATE documents
+         SET path_detached_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+         WHERE id = ?1",
+        [document_id],
+    )?;
+
+    let additional_detached_document_ids = find_additional_same_path_document_ids(
+        tx,
+        &resolved_path,
+        format,
+        document_id,
+        existing_by_hash.as_ref().map(|doc| doc.id.as_str()),
+    )?;
+    for extra_id in &additional_detached_document_ids {
+        tx.execute(
+            "UPDATE documents
+             SET path_detached_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             WHERE id = ?1",
+            [extra_id],
+        )?;
+    }
+
+    let new_document = if let Some(target) = existing_by_hash {
+        tx.execute(
+            "UPDATE documents
+             SET file_path = ?2,
+                 path_detached_at = NULL,
+                 last_opened_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                 hidden_from_recent_at = NULL
+             WHERE id = ?1",
+            params![target.id, file_path],
+        )?;
+        get_document_in_conn(tx, &target.id)?
+    } else {
+        let new_doc_id = new_id();
+        tx.execute(
+            "INSERT INTO documents
+                 (id, title, file_path, file_hash, format, encoding, last_opened_at, path_detached_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), NULL)",
+            params![
+                new_doc_id,
+                title,
+                file_path,
+                new_hash,
+                format.as_str(),
+                UTF8_LABEL,
+            ],
+        )?;
+        get_document_in_conn(tx, &new_doc_id)?
+    };
+
+    let detached_document = get_document_in_conn(tx, document_id)?;
+    Ok(OpenAsNewDocumentResult {
+        document: new_document,
+        detached_document,
+        additional_detached_document_ids,
     })
 }
 
@@ -5416,7 +5697,7 @@ fn optional_json_column<T: DeserializeOwned>(
 
 const DOCUMENT_SELECT: &str = "SELECT id, title, file_path, file_hash, format, encoding,
     last_cursor_anchor, last_opened_at, created_at, last_progress, hidden_from_recent_at,
-    display_title FROM documents";
+    display_title, path_detached_at FROM documents";
 
 fn map_document(row: &Row<'_>) -> rusqlite::Result<Document> {
     let format: String = row.get(4)?;
@@ -5432,6 +5713,7 @@ fn map_document(row: &Row<'_>) -> rusqlite::Result<Document> {
         created_at: row.get(8)?,
         last_progress: row.get(9)?,
         hidden_from_recent_at: row.get(10)?,
+        path_detached_at: row.get(12)?,
         display_title: row.get(11)?,
         is_managed_copy: false,
     })
@@ -5443,7 +5725,9 @@ fn has_other_document_referencing_path(
     target_path: &Path,
 ) -> CoreResult<bool> {
     let target_canonical = std::fs::canonicalize(target_path).ok();
-    let mut statement = tx.prepare("SELECT id, file_path FROM documents WHERE id != ?1")?;
+    let mut statement = tx.prepare(
+        "SELECT id, file_path FROM documents WHERE id != ?1 AND path_detached_at IS NULL",
+    )?;
     let rows = statement
         .query_map([exclude_document_id], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -5720,6 +6004,7 @@ mod tests {
                     "last_progress",
                     "hidden_from_recent_at",
                     "display_title",
+                    "path_detached_at",
                 ],
             ),
             (
@@ -13803,5 +14088,264 @@ mod tests {
             let recovered = verify_document_file_cached(&doc, &cache).unwrap();
             assert_eq!(recovered.state, DocumentSourceState::Ok);
         }
+    }
+
+    /// Issue #234: opening a different file at a previously used path supports
+    /// both "Use updated file" (#214) and "Open as a new document" (detaching the
+    /// old document so later opens/edits resolve to the new document while the
+    /// old document keeps its records intact and remains relinkable).
+    #[test]
+    fn same_path_different_file_supports_open_as_new_and_use_updated_file_234() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("app.sqlite");
+        let mut db = Database::open(&db_path).unwrap();
+
+        let paper_path = dir.path().join("paper.pdf");
+        let bytes_a = b"%PDF-1.4\nPaper A original content";
+        let bytes_b = b"%PDF-1.4\nPaper B completely unrelated content";
+        let bytes_b_v2 = b"%PDF-1.4\nPaper B revised in place";
+        std::fs::write(&paper_path, bytes_a).unwrap();
+
+        let doc_a = db.register_document(&paper_path).unwrap();
+        let nb = db.create_notebook("Study").unwrap();
+        let pdf_anchor = AnchorLocation::Pdf {
+            page_index: 0,
+            rects: vec![NormalizedRect {
+                x: 0.1,
+                y: 0.1,
+                width: 0.2,
+                height: 0.05,
+            }],
+            page_spans: None,
+        };
+        let excerpt_a = db
+            .create_excerpt(&CreateExcerptInput {
+                document_id: doc_a.id.clone(),
+                notebook_id: nb.id.clone(),
+                anchor: pdf_anchor.clone(),
+                excerpt_text: Some("Paper A passage".to_owned()),
+                excerpt_image_png: None,
+                color: "#fde047".to_owned(),
+                parent_node_id: None,
+                pos_x: 0.0,
+                pos_y: 0.0,
+                location_label: Some("Page 1".to_owned()),
+                expected_file_hash: Some(doc_a.file_hash.clone()),
+            })
+            .unwrap();
+        let bookmark_a = db
+            .create_bookmark(&CreateBookmarkInput {
+                document_id: doc_a.id.clone(),
+                anchor: pdf_anchor.clone(),
+                label: Some("Page 1".to_owned()),
+                expected_file_hash: Some(doc_a.file_hash.clone()),
+            })
+            .unwrap();
+
+        // Replace `paper.pdf` with unrelated Paper B; move Paper A to archive.
+        let archived_a = dir.path().join("paper-a-archive.pdf");
+        std::fs::write(&archived_a, bytes_a).unwrap();
+        std::fs::write(&paper_path, bytes_b).unwrap();
+
+        // Registering `paper.pdf` initially resolves to `doc_a` with preserved hash (`Changed`).
+        let reopened = db.register_document(&paper_path).unwrap();
+        assert_eq!(reopened.id, doc_a.id);
+        assert_eq!(reopened.file_hash, doc_a.file_hash);
+        assert_eq!(
+            db.verify_document_source(&doc_a.id).unwrap().state,
+            DocumentSourceState::Changed
+        );
+
+        // Choice 1: Open as a new document.
+        let opened_new = db.open_as_new_document(&doc_a.id).unwrap();
+        let doc_b = opened_new.document;
+        let detached_a = opened_new.detached_document;
+        assert_ne!(doc_b.id, doc_a.id);
+        assert_eq!(doc_b.file_path, doc_a.file_path);
+        assert_eq!(doc_b.path_detached_at, None);
+        assert_eq!(doc_b.file_hash, hash_file(&paper_path).unwrap());
+        assert_eq!(detached_a.id, doc_a.id);
+        assert_eq!(detached_a.file_hash, doc_a.file_hash);
+        assert!(detached_a.path_detached_at.is_some());
+
+        // Old document's highlights, bookmarks, and cards remain completely untouched,
+        // and the new document has none of them.
+        let graph = db.load_notebook_graph(&nb.id).unwrap();
+        assert_eq!(graph.annotations.len(), 1);
+        assert_eq!(graph.annotations[0].id, excerpt_a.annotation.id);
+        assert_eq!(graph.annotations[0].document_id, doc_a.id);
+        assert_eq!(graph.cards.len(), 1);
+        assert_eq!(graph.cards[0].id, excerpt_a.card.id);
+        let bookmarks = db.list_bookmarks().unwrap();
+        assert_eq!(bookmarks.len(), 1);
+        assert_eq!(bookmarks[0].id, bookmark_a.id);
+        assert_eq!(bookmarks[0].document_id, doc_a.id);
+
+        // Detached old document reports `Missing`, cannot be read via `document_path`,
+        // and rejects `confirm_relink_in_place`.
+        assert_eq!(
+            db.verify_document_source(&doc_a.id).unwrap().state,
+            DocumentSourceState::Missing
+        );
+        assert!(matches!(
+            db.document_path(&doc_a.id),
+            Err(CoreError::Io(ref err)) if err.kind() == std::io::ErrorKind::NotFound
+        ));
+        assert!(matches!(
+            db.confirm_relink_in_place(&doc_a.id),
+            Err(CoreError::InvalidGraph(_))
+        ));
+        assert!(matches!(
+            db.open_as_new_document(&doc_a.id),
+            Err(CoreError::InvalidGraph(_))
+        ));
+        assert_eq!(
+            db.verify_document_source(&doc_b.id).unwrap().state,
+            DocumentSourceState::Ok
+        );
+
+        // Relinking detached `doc_a` onto `paper.pdf` (now owned by unrecorded `doc_b`)
+        // must be rejected without deleting `doc_b`.
+        assert!(matches!(
+            db.relink_document(&doc_a.id, &paper_path),
+            Err(CoreError::InvalidGraph(_))
+        ));
+        assert!(db.get_document(&doc_b.id).is_ok());
+
+        // Reopening `paper.pdf` unchanged MUST resolve to `doc_b`, not `doc_a`
+        // (even though `doc_a` has records and `doc_b` has none).
+        let reopened_b = db.register_document(&paper_path).unwrap();
+        assert_eq!(reopened_b.id, doc_b.id);
+        assert_eq!(reopened_b.file_hash, doc_b.file_hash);
+
+        // Editing `paper.pdf` in place later and reopening MUST resolve to `doc_b`
+        // (keeping `doc_b`'s hash so `doc_b` shows `Changed`), and "Use updated file"
+        // updates `doc_b` without touching `doc_a`.
+        std::fs::write(&paper_path, bytes_b_v2).unwrap();
+        let reopened_b_edited = db.register_document(&paper_path).unwrap();
+        assert_eq!(reopened_b_edited.id, doc_b.id);
+        assert_eq!(reopened_b_edited.file_hash, doc_b.file_hash);
+        assert_eq!(
+            db.verify_document_source(&doc_b.id).unwrap().state,
+            DocumentSourceState::Changed
+        );
+        let updated_b = db.confirm_relink_in_place(&doc_b.id).unwrap();
+        assert_eq!(updated_b.document.id, doc_b.id);
+        assert!(updated_b.content_changed);
+        assert_eq!(
+            updated_b.document.file_hash,
+            hash_file(&paper_path).unwrap()
+        );
+
+        // Attempting `open_as_new_document` when on-disk bytes match `doc_b` fails cleanly.
+        assert!(matches!(
+            db.open_as_new_document(&doc_b.id),
+            Err(CoreError::InvalidGraph(_))
+        ));
+
+        // Old document stays in `list_documents` and can be relinked when its original
+        // file is found at `archived_a`, clearing `path_detached_at` while `doc_b`
+        // continues owning `paper.pdf`.
+        assert_eq!(db.list_documents().unwrap().len(), 2);
+        let relinked_a = db.relink_document(&doc_a.id, &archived_a).unwrap();
+        assert_eq!(relinked_a.document.id, doc_a.id);
+        assert!(!relinked_a.content_changed);
+        assert_eq!(relinked_a.document.path_detached_at, None);
+        assert_eq!(relinked_a.document.file_path, archived_a.to_string_lossy());
+        assert_eq!(
+            db.verify_document_source(&doc_a.id).unwrap().state,
+            DocumentSourceState::Ok
+        );
+        assert_eq!(
+            db.verify_document_source(&doc_b.id).unwrap().state,
+            DocumentSourceState::Ok
+        );
+
+        // Choice 2 ("Use updated file" on unrelated bytes at the same path) still
+        // works as in #214, keeping `doc_a`'s highlights, bookmarks, and cards.
+        std::fs::write(&archived_a, b"%PDF-1.4\nPaper A edited in place").unwrap();
+        let reopened_a = db.register_document(&archived_a).unwrap();
+        assert_eq!(reopened_a.id, doc_a.id);
+        assert_eq!(
+            db.verify_document_source(&doc_a.id).unwrap().state,
+            DocumentSourceState::Changed
+        );
+        let confirmed_a = db.confirm_relink_in_place(&doc_a.id).unwrap();
+        assert!(confirmed_a.content_changed);
+        assert_eq!(confirmed_a.document.id, doc_a.id);
+        let graph_after = db.load_notebook_graph(&nb.id).unwrap();
+        assert_eq!(graph_after.annotations[0].id, excerpt_a.annotation.id);
+        assert_eq!(graph_after.cards[0].id, excerpt_a.card.id);
+        assert_eq!(db.list_bookmarks().unwrap()[0].id, bookmark_a.id);
+    }
+
+    /// Issue #234: reopening a detached document's original bytes by hash
+    /// reattaches it cleanly, and opening as new when the new bytes already
+    /// match another registered document reuses that document by hash.
+    #[test]
+    fn open_as_new_document_reuses_hash_match_and_hash_reopen_reattaches_234() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("app.sqlite")).unwrap();
+
+        let path_a = dir.path().join("paper.txt");
+        let path_b = dir.path().join("other.txt");
+        std::fs::write(&path_a, "Original A text\n").unwrap();
+        std::fs::write(&path_b, "Existing B text\n").unwrap();
+
+        let doc_a = db.register_document(&path_a).unwrap();
+        let doc_b = db.register_document(&path_b).unwrap();
+
+        // Overwrite `paper.txt` with B's exact bytes.
+        std::fs::write(&path_a, "Existing B text\n").unwrap();
+        let opened = db.open_as_new_document(&doc_a.id).unwrap();
+        assert_eq!(opened.document.id, doc_b.id);
+        assert_eq!(opened.document.file_path, path_a.to_string_lossy());
+        assert_eq!(opened.document.path_detached_at, None);
+        assert!(opened.detached_document.path_detached_at.is_some());
+
+        // Opening A's original bytes from a restored copy reattaches A cleanly.
+        let restored_a = dir.path().join("restored-a.txt");
+        std::fs::write(&restored_a, "Original A text\n").unwrap();
+        let reattached = db.register_document(&restored_a).unwrap();
+        assert_eq!(reattached.id, doc_a.id);
+        assert_eq!(reattached.path_detached_at, None);
+        assert_eq!(
+            db.verify_document_source(&doc_a.id).unwrap().state,
+            DocumentSourceState::Ok
+        );
+    }
+
+    #[test]
+    fn v24_database_migrates_to_v25_with_null_path_detached_at_234() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("v24.sqlite3");
+        let file_path = dir.path().join("doc.txt");
+        std::fs::write(&file_path, "legacy doc").unwrap();
+        let hash = hash_file(&file_path).unwrap();
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+            for (index, sql) in MIGRATIONS.iter().take(24).enumerate() {
+                conn.execute_batch(sql).unwrap();
+                conn.pragma_update(None, "user_version", (index + 1) as i64)
+                    .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO documents (id, title, file_path, file_hash, format, encoding)
+                 VALUES ('doc-v24', 'doc', ?1, ?2, 'txt', 'utf-8')",
+                params![file_path.to_string_lossy(), hash],
+            )
+            .unwrap();
+        }
+
+        let db = Database::open(&db_path).unwrap();
+        assert_eq!(db.schema_version().unwrap() as usize, MIGRATIONS.len());
+        let doc = db.get_document("doc-v24").unwrap();
+        assert_eq!(doc.path_detached_at, None);
+        assert_eq!(
+            db.verify_document_source("doc-v24").unwrap().state,
+            DocumentSourceState::Ok
+        );
     }
 }
