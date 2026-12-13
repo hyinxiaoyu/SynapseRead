@@ -1,6 +1,7 @@
 import {
   getDocument,
   GlobalWorkerOptions,
+  PasswordResponses,
   PDFWorker,
   TextLayer,
   type PDFDocumentProxy,
@@ -410,13 +411,85 @@ function cancellableOnPage(
   };
 }
 
-const PDF_RANGE_CHUNK_BYTES = 64 * 1024;
+export type PdfPasswordReason = 'need-password' | 'incorrect-password';
 
-export async function openPdfDocument(source: DocumentSource): Promise<PdfDocumentHandle> {
+export interface OpenPdfDocumentOptions {
+  /**
+   * Called when pdf.js needs a password to decrypt the document.
+   * Invoke `submitPassword` with the entered password to retry in the same worker.
+   */
+  onPassword?: (submitPassword: (password: string) => void, reason: PdfPasswordReason) => void;
+  /** Aborts opening (including while waiting for a password) and destroys the worker. */
+  signal?: AbortSignal;
+}
+
+const PDF_RANGE_CHUNK_BYTES = 64 * 1024;
+/**
+ * Maximum wait for `task.destroy()`'s `Terminate` handshake before forcefully
+ * terminating the external worker so an unresponsive worker never stalls abort
+ * or error settlement.
+ */
+export const PDF_TEARDOWN_TIMEOUT_MS = 250;
+
+function createAbortError(): DOMException {
+  return new DOMException('PDF open aborted', 'AbortError');
+}
+
+function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.reject(createAbortError());
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      promise.catch(() => {});
+      reject(createAbortError());
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+export async function openPdfDocument(
+  source: DocumentSource,
+  options?: OpenPdfDocumentOptions,
+): Promise<PdfDocumentHandle> {
+  const signal = options?.signal;
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
+
   const worker = new PDFWorker();
-  await worker.promise;
+  let workerDestroyed = false;
+  const destroyWorkerOnce = () => {
+    if (workerDestroyed) return;
+    workerDestroyed = true;
+    worker.destroy();
+  };
+
+  try {
+    await awaitWithAbort(worker.promise, signal);
+  } catch (error) {
+    destroyWorkerOnce();
+    throw error;
+  }
+  if (signal?.aborted) {
+    destroyWorkerOnce();
+    throw createAbortError();
+  }
+
   // pdf.js falls back silently and the page still renders, so nothing else would show this.
-  const usesRealWorker = worker.port instanceof Worker;
+  const usesRealWorker = typeof Worker !== 'undefined' && worker.port instanceof Worker;
   if (!usesRealWorker) console.error('pdf.js could not start its worker');
 
   const task = getDocument({
@@ -430,7 +503,95 @@ export async function openPdfDocument(source: DocumentSource): Promise<PdfDocume
     wasmUrl: assetUrl('wasm'),
     iccUrl: assetUrl('iccs'),
   });
-  const pdf = await task.promise;
+
+  // External workers are not owned by `task`, so `task.destroy()` must finish its
+  // `Terminate` round-trip and cancel any active network streams before we terminate
+  // the worker thread itself. Bound that wait so an unresponsive worker is still
+  // terminated once and never blocks abort or error settlement.
+  let teardownPromise: Promise<void> | null = null;
+  const destroyResources = (): Promise<void> => {
+    if (!teardownPromise) {
+      teardownPromise = new Promise<void>((resolve) => {
+        let finished = false;
+        const complete = () => {
+          if (finished) return;
+          finished = true;
+          clearTimeout(timer);
+          destroyWorkerOnce();
+          resolve();
+        };
+        const timer = setTimeout(complete, PDF_TEARDOWN_TIMEOUT_MS);
+        Promise.resolve()
+          .then(() => task.destroy())
+          .catch(() => {
+            // Best-effort teardown; always terminate the external worker below.
+          })
+          .finally(complete);
+      });
+    }
+    return teardownPromise;
+  };
+
+  if (options?.onPassword) {
+    const handlePassword = options.onPassword;
+    task.onPassword = (updatePassword: (password: string | Error) => void, reason: number) => {
+      if (signal?.aborted || task.destroyed) {
+        // Reject pdf.js's pending PasswordRequest so the worker unblocks and handles `Terminate`.
+        updatePassword(createAbortError());
+        return;
+      }
+      let submitted = false;
+      const mappedReason: PdfPasswordReason =
+        reason === PasswordResponses.INCORRECT_PASSWORD ? 'incorrect-password' : 'need-password';
+      handlePassword((password: string) => {
+        if (submitted) return;
+        submitted = true;
+        if (signal?.aborted || task.destroyed) {
+          updatePassword(createAbortError());
+          return;
+        }
+        updatePassword(password);
+      }, mappedReason);
+    };
+  }
+
+  const pdf = await new Promise<PDFDocumentProxy>((resolve, reject) => {
+    let settled = false;
+    const finish = (settle: () => void) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
+      settle();
+    };
+    const onAbort = () => {
+      void destroyResources().finally(() => {
+        finish(() => reject(createAbortError()));
+      });
+    };
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
+    task.promise.then(
+      (doc) => {
+        if (signal?.aborted) {
+          onAbort();
+          return;
+        }
+        finish(() => resolve(doc));
+      },
+      (error: unknown) => {
+        if (signal?.aborted) {
+          onAbort();
+          return;
+        }
+        void destroyResources().finally(() => {
+          finish(() => reject(error));
+        });
+      },
+    );
+  });
   const pageTextCache = new Map<number, Promise<PdfPageText>>();
   const pageAnnotationsCache = new Map<number, Promise<PdfPageAnnotations>>();
   const pageSizeCache = new Map<number, Promise<PageSize>>();
@@ -697,8 +858,7 @@ export async function openPdfDocument(source: DocumentSource): Promise<PdfDocume
       pageTextCache.clear();
       pageAnnotationsCache.clear();
       pageSizeCache.clear();
-      void task.destroy();
-      worker.destroy();
+      void destroyResources();
     },
   };
 }

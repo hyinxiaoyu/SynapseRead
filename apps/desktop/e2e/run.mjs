@@ -22,6 +22,7 @@ import {
   pdfAnnotationsAndNoTextFlow,
   pdfFlow,
   pdfLayoutFlow,
+  pdfProtectedFlow,
   pdfRotatedNavigationFlow,
   pdfZoomFlow,
 } from './pdf.mjs';
@@ -45,6 +46,7 @@ const FLOWS = {
   pdf: pdfFlow,
   'pdf-annotations-no-text': pdfAnnotationsAndNoTextFlow,
   'pdf-layout': pdfLayoutFlow,
+  'pdf-protected': pdfProtectedFlow,
   'pdf-rotated-nav': pdfRotatedNavigationFlow,
   'pdf-zoom': pdfZoomFlow,
   epub: epubFlow,

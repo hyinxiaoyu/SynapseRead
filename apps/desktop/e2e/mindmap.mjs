@@ -847,7 +847,7 @@ export async function mindmapFlow(page) {
      document.querySelector('[data-testid="unified-toolbar"] [data-testid="reader-toolbar-title"]')?.dataset.documentStem === 'sample'`,
     'sample.pdf for capture thumbnail placement check',
   );
-  for (const other of ['sample-labels', 'sample-footnotes']) {
+  for (const other of ['sample-labels', 'sample-footnotes', 'sample-protected']) {
     await page.evaluate(
       `[...document.querySelectorAll('[aria-label="Close ${other}"]')].forEach((b) => b.click())`,
     );
