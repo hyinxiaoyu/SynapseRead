@@ -1666,8 +1666,17 @@ export function createStudySyncStore(backend: StudyBackend) {
       return promise;
     };
 
-    const checkDocumentSource = (documentId: string): Promise<DocumentSourceStatus | null> =>
-      runDocumentSourceVerification(documentId, { surfaceError: true });
+    let pendingDetachedResync = false;
+    const gatedDisplacedDocumentIds = new Set<string>();
+
+    const checkDocumentSource = (documentId: string): Promise<DocumentSourceStatus | null> => {
+      if (pendingDetachedResync) {
+        return resyncPendingDetachedDocuments().then(() =>
+          runDocumentSourceVerification(documentId, { surfaceError: true }),
+        );
+      }
+      return runDocumentSourceVerification(documentId, { surfaceError: true });
+    };
 
     /**
      * Re-verifies a document's on-disk source without clearing the current
@@ -1887,6 +1896,7 @@ export function createStudySyncStore(backend: StudyBackend) {
         };
       });
       for (const id of committedIds) {
+        gatedDisplacedDocumentIds.delete(id);
         nextDocumentRefreshSeq(id);
         if (verifiedCommittedIds.has(id) || versionChangedIds.has(id)) {
           pendingTxtLaunchVerifications.delete(id);
@@ -2049,45 +2059,75 @@ export function createStudySyncStore(backend: StudyBackend) {
       return overlapped;
     };
 
+    interface DetachedSyncSnapshot {
+      lockEpochs: Map<string, number>;
+      refreshSeqs: Map<string, number>;
+    }
+
+    const captureDetachedSyncSnapshot = (): DetachedSyncSnapshot => ({
+      lockEpochs: new Map(documentLockEpochs),
+      refreshSeqs: new Map(documentRefreshSeqs),
+    });
+
     /**
      * Syncs any documents that became detached in the database (for example,
      * when a previously detached document reclaims an occupied path on reopen
-     * or relink, #234) so their `pathDetachedAt` and `missing` status update
-     * immediately in the store.
+     * or relink, #234). Compares per-document `(lockEpoch, refreshSeq)` captured
+     * BEFORE `listDocuments()` started so an older snapshot can never regress a
+     * document that was subsequently re-opened or relinked elsewhere.
      */
     const syncAuthoritativeDetachedDocuments = (
       allDocuments: readonly StudyDocument[],
+      snapshot: DetachedSyncSnapshot,
       excludeIds?: ReadonlySet<string>,
     ) => {
-      const detachedById = new Map<string, string>();
+      const authoritativeById = new Map<string, StudyDocument>();
       for (const authDoc of allDocuments) {
         if (
-          authDoc.pathDetachedAt &&
           !excludeIds?.has(authDoc.id) &&
           !removedDocumentIds.has(authDoc.id) &&
-          !isDocumentLocked(authDoc.id)
+          !isDocumentLocked(authDoc.id) &&
+          getDocumentLockEpoch(authDoc.id) === (snapshot.lockEpochs.get(authDoc.id) ?? 0) &&
+          getDocumentRefreshSeq(authDoc.id) === (snapshot.refreshSeqs.get(authDoc.id) ?? 0)
         ) {
-          detachedById.set(authDoc.id, authDoc.pathDetachedAt);
+          authoritativeById.set(authDoc.id, authDoc);
         }
       }
-      if (detachedById.size === 0) return;
-      const affectedIds: string[] = [];
+      if (authoritativeById.size === 0) return;
+      const affectedDetachedIds: string[] = [];
+      const affectedRestoredIds: string[] = [];
       set((state) => {
         let changed = false;
         const nextDocuments = state.documents.map((doc) => {
-          const detachedAt = detachedById.get(doc.id);
-          if (detachedAt === undefined) return doc;
-          const statusIsMissing = state.documentSourceStatuses[doc.id]?.state === 'missing';
-          if (doc.pathDetachedAt === detachedAt && statusIsMissing) return doc;
-          changed = true;
-          affectedIds.push(doc.id);
-          return { ...doc, pathDetachedAt: detachedAt };
+          const authDoc = authoritativeById.get(doc.id);
+          if (!authDoc) return doc;
+          if (authDoc.pathDetachedAt) {
+            const statusIsMissing = state.documentSourceStatuses[doc.id]?.state === 'missing';
+            const verificationIsDone =
+              state.documentSourceVerifications[doc.id]?.phase === 'verified';
+            if (
+              doc.pathDetachedAt === authDoc.pathDetachedAt &&
+              statusIsMissing &&
+              verificationIsDone
+            ) {
+              return doc;
+            }
+            changed = true;
+            affectedDetachedIds.push(doc.id);
+            return { ...doc, pathDetachedAt: authDoc.pathDetachedAt };
+          }
+          if (gatedDisplacedDocumentIds.has(doc.id)) {
+            changed = true;
+            affectedRestoredIds.push(doc.id);
+            return { ...doc, pathDetachedAt: null };
+          }
+          return doc;
         });
         if (!changed) return state;
         const nextSourceStatuses = { ...state.documentSourceStatuses };
         const nextSourceVerifications = { ...state.documentSourceVerifications };
         const nextPendingConflicts = { ...state.pendingRelinkLayoutConflicts };
-        for (const id of affectedIds) {
+        for (const id of affectedDetachedIds) {
           nextSourceStatuses[id] = {
             documentId: id,
             state: 'missing',
@@ -2097,6 +2137,9 @@ export function createStudySyncStore(backend: StudyBackend) {
           nextSourceVerifications[id] = { phase: 'verified' };
           delete nextPendingConflicts[id];
         }
+        for (const id of affectedRestoredIds) {
+          delete nextSourceVerifications[id];
+        }
         return {
           documents: nextDocuments,
           documentSourceStatuses: nextSourceStatuses,
@@ -2104,13 +2147,116 @@ export function createStudySyncStore(backend: StudyBackend) {
           pendingRelinkLayoutConflicts: nextPendingConflicts,
         };
       });
-      for (const id of affectedIds) {
+      for (const id of affectedDetachedIds) {
+        gatedDisplacedDocumentIds.delete(id);
         nextDocumentRefreshSeq(id);
         nextSourceVerifySeq(id);
         pendingTxtLaunchVerifications.delete(id);
         settlePendingTxtWindowProbe(id, { kind: 'superseded' });
         inFlightSourceVerifications.delete(id);
         inFlightTextWindowOpens.delete(id);
+      }
+      for (const id of affectedRestoredIds) {
+        gatedDisplacedDocumentIds.delete(id);
+      }
+    };
+
+    /**
+     * When supplementary `listDocuments()` fails after a detached document
+     * reclaimed a path, temporarily blocks any remaining document still showing
+     * an active binding to that same path so its tab cannot read the reclaimed
+     * file while waiting for resync (#234).
+     */
+    const gateDisplacedCandidates = (
+      reattachedDocs: readonly StudyDocument[],
+      snapshot: DetachedSyncSnapshot,
+      excludeIds: ReadonlySet<string> | undefined,
+      errorMessage: string,
+    ) => {
+      const gatedIds: string[] = [];
+      if (reattachedDocs.length > 0) {
+        set((state) => {
+          const matchedIds: string[] = [];
+          for (const doc of state.documents) {
+            if (
+              doc.pathDetachedAt ||
+              excludeIds?.has(doc.id) ||
+              removedDocumentIds.has(doc.id) ||
+              isDocumentLocked(doc.id) ||
+              getDocumentLockEpoch(doc.id) !== (snapshot.lockEpochs.get(doc.id) ?? 0) ||
+              getDocumentRefreshSeq(doc.id) !== (snapshot.refreshSeqs.get(doc.id) ?? 0)
+            ) {
+              continue;
+            }
+            const displaced = reattachedDocs.some(
+              (reattached) =>
+                reattached.id !== doc.id &&
+                reattached.format === doc.format &&
+                reattached.filePath === doc.filePath,
+            );
+            if (displaced) {
+              matchedIds.push(doc.id);
+            }
+          }
+          if (matchedIds.length === 0) {
+            return { error: errorMessage };
+          }
+          gatedIds.push(...matchedIds);
+          const nextSourceStatuses = { ...state.documentSourceStatuses };
+          const nextSourceVerifications = { ...state.documentSourceVerifications };
+          const nextPendingConflicts = { ...state.pendingRelinkLayoutConflicts };
+          for (const id of matchedIds) {
+            delete nextSourceStatuses[id];
+            nextSourceVerifications[id] = { phase: 'error', message: errorMessage };
+            delete nextPendingConflicts[id];
+          }
+          return {
+            error: errorMessage,
+            documentSourceStatuses: nextSourceStatuses,
+            documentSourceVerifications: nextSourceVerifications,
+            pendingRelinkLayoutConflicts: nextPendingConflicts,
+          };
+        });
+      } else {
+        set({ error: errorMessage });
+      }
+      for (const id of gatedIds) {
+        gatedDisplacedDocumentIds.add(id);
+        nextSourceVerifySeq(id);
+        pendingTxtLaunchVerifications.delete(id);
+        settlePendingTxtWindowProbe(id, { kind: 'superseded' });
+        inFlightSourceVerifications.delete(id);
+        inFlightTextWindowOpens.delete(id);
+      }
+    };
+
+    const syncDetachedDocumentsAfterReattach = async (
+      reattachedDocs: readonly StudyDocument[],
+      excludeIds?: ReadonlySet<string>,
+    ): Promise<void> => {
+      const snapshot = captureDetachedSyncSnapshot();
+      try {
+        const allDocuments = await backend.listDocuments();
+        pendingDetachedResync = false;
+        syncAuthoritativeDetachedDocuments(allDocuments, snapshot, excludeIds);
+      } catch (err) {
+        pendingDetachedResync = true;
+        gateDisplacedCandidates(reattachedDocs, snapshot, excludeIds, describeError(err));
+      }
+    };
+
+    const resyncPendingDetachedDocuments = async (
+      excludeIds?: ReadonlySet<string>,
+    ): Promise<void> => {
+      if (!pendingDetachedResync) return;
+      const snapshot = captureDetachedSyncSnapshot();
+      try {
+        const allDocuments = await backend.listDocuments();
+        pendingDetachedResync = false;
+        syncAuthoritativeDetachedDocuments(allDocuments, snapshot, excludeIds);
+      } catch {
+        // Keep `pendingDetachedResync` set so the next verification or open retries.
+        pendingDetachedResync = true;
       }
     };
 
@@ -2125,9 +2271,6 @@ export function createStudySyncStore(backend: StudyBackend) {
       if (opened.length === 0) return;
       const knownDocsById = new Map(get().documents.map((doc) => [doc.id, doc]));
       const knownIds = new Set(knownDocsById.keys());
-      const anyReattached = opened.some(
-        (doc) => Boolean(knownDocsById.get(doc.id)?.pathDetachedAt) && !doc.pathDetachedAt,
-      );
       const checkSeqConflict = () =>
         opened.some(
           (doc) =>
@@ -2140,10 +2283,7 @@ export function createStudySyncStore(backend: StudyBackend) {
         // Re-opening an already-registered path whose bytes changed on disk
         // returns the existing record with its original hash (#214); verify
         // known documents before applying so the recovery screen shows directly.
-        const [verifiedStatuses, allDocuments] = await Promise.all([
-          verifyKnownOpenedDocuments(opened, knownIds),
-          anyReattached ? backend.listDocuments() : Promise.resolve(null),
-        ]);
+        const verifiedStatuses = await verifyKnownOpenedDocuments(opened, knownIds);
         hasSeqConflict = checkSeqConflict();
         if (!hasSeqConflict) {
           const overlappedIds = collectRecentOverlappedIds(
@@ -2159,8 +2299,16 @@ export function createStudySyncStore(backend: StudyBackend) {
             verifiedStatuses,
             activationBatch,
           );
-          if (allDocuments !== null) {
-            syncAuthoritativeDetachedDocuments(allDocuments, committedIds);
+          const reattachedDocs = opened.filter(
+            (doc) =>
+              committedIds.has(doc.id) &&
+              Boolean(knownDocsById.get(doc.id)?.pathDetachedAt) &&
+              !doc.pathDetachedAt,
+          );
+          if (reattachedDocs.length > 0) {
+            await syncDetachedDocumentsAfterReattach(reattachedDocs, committedIds);
+          } else if (pendingDetachedResync) {
+            await resyncPendingDetachedDocuments(committedIds);
           }
           const toReconcile = [...overlappedIds].filter(
             (id) => committedIds.has(id) || (!isDocumentLocked(id) && recentNeedsReconcile.has(id)),
@@ -2185,11 +2333,16 @@ export function createStudySyncStore(backend: StudyBackend) {
           reconcileSeqs.set(doc.id, nextDocumentRefreshSeq(doc.id));
         }
       }
+      const syncSnapshot = captureDetachedSyncSnapshot();
+      let listDocumentsError: unknown = null;
       const [allDocuments, verifiedStatuses] = await Promise.all([
-        backend.listDocuments(),
+        backend.listDocuments().catch((err: unknown) => {
+          listDocumentsError = err;
+          return null;
+        }),
         verifyKnownOpenedDocuments(opened, knownIds),
       ]);
-      const byId = new Map(allDocuments.map((doc) => [doc.id, doc]));
+      const byId = allDocuments ? new Map(allDocuments.map((doc) => [doc.id, doc])) : null;
       const resolved = opened.flatMap((doc) => {
         if (
           removedDocumentIds.has(doc.id) ||
@@ -2199,10 +2352,15 @@ export function createStudySyncStore(backend: StudyBackend) {
         ) {
           return [];
         }
-        const authoritative = byId.get(doc.id);
+        const authoritative = byId ? byId.get(doc.id) : doc;
         return authoritative ? [authoritative] : [];
       });
-      if (resolved.length === 0) return;
+      if (resolved.length === 0) {
+        if (listDocumentsError !== null) {
+          throw listDocumentsError;
+        }
+        return;
+      }
       const overlappedIds = collectRecentOverlappedIds(
         resolved,
         recentSeqsAtStart,
@@ -2216,7 +2374,28 @@ export function createStudySyncStore(backend: StudyBackend) {
         verifiedStatuses,
         activationBatch,
       );
-      syncAuthoritativeDetachedDocuments(allDocuments, committedIds);
+      if (allDocuments !== null) {
+        pendingDetachedResync = false;
+        syncAuthoritativeDetachedDocuments(allDocuments, syncSnapshot, committedIds);
+      } else if (listDocumentsError !== null) {
+        const reattachedDocs = resolved.filter(
+          (doc) =>
+            committedIds.has(doc.id) &&
+            Boolean(knownDocsById.get(doc.id)?.pathDetachedAt) &&
+            !doc.pathDetachedAt,
+        );
+        if (reattachedDocs.length > 0 || pendingDetachedResync) {
+          pendingDetachedResync = true;
+          gateDisplacedCandidates(
+            reattachedDocs,
+            syncSnapshot,
+            committedIds,
+            describeError(listDocumentsError),
+          );
+        } else {
+          set({ error: describeError(listDocumentsError) });
+        }
+      }
       const toReconcile = [...overlappedIds].filter(
         (id) => committedIds.has(id) || (!isDocumentLocked(id) && recentNeedsReconcile.has(id)),
       );
@@ -2248,7 +2427,8 @@ export function createStudySyncStore(backend: StudyBackend) {
         latestReceivedNativeDropSeqByDocId.set(doc.id, resolvedSeq);
       }
       if (liveDropped.length === 0) return;
-      const knownIds = new Set(get().documents.map((doc) => doc.id));
+      const knownDocsById = new Map(get().documents.map((doc) => [doc.id, doc]));
+      const knownIds = new Set(knownDocsById.keys());
       const hasUnlockedKnownDocument = liveDropped.some(
         (doc) => knownIds.has(doc.id) && !isDocumentLocked(doc.id),
       );
@@ -2272,6 +2452,7 @@ export function createStudySyncStore(backend: StudyBackend) {
           seqsAtStart.set(doc.id, nextDocumentRefreshSeq(doc.id));
         }
       }
+      const syncSnapshot = captureDetachedSyncSnapshot();
       const recentSeqsAtStart = new Map(recentDocSeq);
       const recentActiveAtStart = new Map(recentActiveOps);
       void guarded(async () => {
@@ -2279,11 +2460,15 @@ export function createStudySyncStore(backend: StudyBackend) {
         // when `filePath` changed (e.g. reopened via a directory alias or
         // canonicalized real path after an in-place edit, #214), so the reader
         // never briefly mounts updated bytes under stale anchors.
+        let listDocumentsError: unknown = null;
         const [allDocuments, verifiedStatuses] = await Promise.all([
-          backend.listDocuments(),
+          backend.listDocuments().catch((err: unknown) => {
+            listDocumentsError = err;
+            return null;
+          }),
           verifyKnownOpenedDocuments(liveDropped, knownIds),
         ]);
-        const byId = new Map(allDocuments.map((doc) => [doc.id, doc]));
+        const byId = allDocuments ? new Map(allDocuments.map((doc) => [doc.id, doc])) : null;
         const resolved = liveDropped.flatMap((doc) => {
           if (
             removedDocumentIds.has(doc.id) ||
@@ -2293,10 +2478,15 @@ export function createStudySyncStore(backend: StudyBackend) {
           ) {
             return [];
           }
-          const authoritative = byId.get(doc.id);
+          const authoritative = byId ? byId.get(doc.id) : doc;
           return authoritative ? [authoritative] : [];
         });
-        if (resolved.length === 0) return;
+        if (resolved.length === 0) {
+          if (listDocumentsError !== null) {
+            throw listDocumentsError;
+          }
+          return;
+        }
         const overlappedIds = collectRecentOverlappedIds(
           resolved,
           recentSeqsAtStart,
@@ -2310,7 +2500,28 @@ export function createStudySyncStore(backend: StudyBackend) {
           verifiedStatuses,
           dropBatch,
         );
-        syncAuthoritativeDetachedDocuments(allDocuments, committedIds);
+        if (allDocuments !== null) {
+          pendingDetachedResync = false;
+          syncAuthoritativeDetachedDocuments(allDocuments, syncSnapshot, committedIds);
+        } else if (listDocumentsError !== null) {
+          const reattachedDocs = resolved.filter(
+            (doc) =>
+              committedIds.has(doc.id) &&
+              Boolean(knownDocsById.get(doc.id)?.pathDetachedAt) &&
+              !doc.pathDetachedAt,
+          );
+          if (reattachedDocs.length > 0 || pendingDetachedResync) {
+            pendingDetachedResync = true;
+            gateDisplacedCandidates(
+              reattachedDocs,
+              syncSnapshot,
+              committedIds,
+              describeError(listDocumentsError),
+            );
+          } else {
+            set({ error: describeError(listDocumentsError) });
+          }
+        }
         const toReconcile = [...overlappedIds].filter(
           (id) => committedIds.has(id) || (!isDocumentLocked(id) && recentNeedsReconcile.has(id)),
         );
@@ -2906,7 +3117,10 @@ export function createStudySyncStore(backend: StudyBackend) {
             set((state) => ({
               documents: state.documents.map((doc) => {
                 if (doc.id !== documentId) return doc;
-                return applyRecentDirectly ? { ...doc, ...pickRecentFields(touched) } : doc;
+                const nextDetached = touched.pathDetachedAt ?? null;
+                return applyRecentDirectly
+                  ? { ...doc, ...pickRecentFields(touched), pathDetachedAt: nextDetached }
+                  : { ...doc, pathDetachedAt: nextDetached };
               }),
               ...(shouldPublishStatus
                 ? {
@@ -3224,6 +3438,7 @@ export function createStudySyncStore(backend: StudyBackend) {
             nextDocumentRefreshSeq(documentId);
             nextSourceVerifySeq(documentId);
             nextDocumentTitleSeq(documentId);
+            gatedDisplacedDocumentIds.delete(documentId);
             if (result.contentChanged) {
               documentContentEpochs.set(
                 documentId,
@@ -3355,8 +3570,9 @@ export function createStudySyncStore(backend: StudyBackend) {
             });
             if (sessionChanged) persistSession();
             if (wasDetachedBeforeRelink && !result.document.pathDetachedAt) {
-              const allDocuments = await backend.listDocuments();
-              syncAuthoritativeDetachedDocuments(allDocuments, new Set([documentId]));
+              await syncDetachedDocumentsAfterReattach([result.document], new Set([documentId]));
+            } else if (pendingDetachedResync) {
+              await resyncPendingDetachedDocuments(new Set([documentId]));
             }
           });
         } finally {
@@ -3426,6 +3642,7 @@ export function createStudySyncStore(backend: StudyBackend) {
             const extraDetachedIds = result.additionalDetachedDocumentIds ?? [];
             const affectedIds = [documentId, newDoc.id, ...extraDetachedIds];
             for (const id of affectedIds) {
+              gatedDisplacedDocumentIds.delete(id);
               nextDocumentRefreshSeq(id);
               nextSourceVerifySeq(id);
               nextDocumentTitleSeq(id);

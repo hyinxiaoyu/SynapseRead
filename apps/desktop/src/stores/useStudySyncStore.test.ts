@@ -10182,5 +10182,245 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
         1,
       );
     });
+
+    it('never regresses a newly recovered document back to missing when an earlier listDocuments snapshot resolves late across open, drop, native-drop, and relink (#234)', async () => {
+      const bytesA = new TextEncoder().encode('%PDF-1.4\nPaper A original');
+      const bytesB = new TextEncoder().encode('%PDF-1.4\nPaper B unrelated');
+
+      for (const trigger of ['open', 'drop', 'native-drop', 'relink'] as const) {
+        let onDiskPaperBytes = bytesA;
+        let nativeDropListener: ((event: FileDropEvent) => void) | null = null;
+        const baseBackend = createMemoryBackend({
+          library: {
+            '/docs/paper.pdf': async () => onDiskPaperBytes,
+          },
+        });
+        const customBackend: StudyBackend =
+          trigger === 'native-drop'
+            ? {
+                ...baseBackend,
+                onFileDrop(listener) {
+                  nativeDropListener = listener;
+                  return () => {
+                    nativeDropListener = null;
+                  };
+                },
+              }
+            : baseBackend;
+
+        const customStore = createStudySyncStore(customBackend);
+        await customStore.getState().initialize();
+
+        let docAId: string;
+        let originalPath: string;
+        if (trigger === 'drop') {
+          await customStore
+            .getState()
+            .dropFiles([new File([bytesA], 'paper.pdf', { type: 'application/pdf' })]);
+          docAId = customStore.getState().activeDocumentId!;
+          originalPath = customStore.getState().documents.find((d) => d.id === docAId)!.filePath;
+          await customStore
+            .getState()
+            .dropFiles([new File([bytesB], 'paper.pdf', { type: 'application/pdf' })]);
+        } else {
+          await customStore.getState().openDocument();
+          docAId = customStore.getState().activeDocumentId!;
+          originalPath = customStore.getState().documents.find((d) => d.id === docAId)!.filePath;
+          onDiskPaperBytes = bytesB;
+          await customStore.getState().openDocument();
+        }
+        const openedB = await customStore.getState().openAsNewDocument(docAId);
+        const docBId = openedB!.document.id;
+
+        // Restore A's original bytes at `originalPath`.
+        onDiskPaperBytes = bytesA;
+
+        // Intercept the supplementary `listDocuments()` call so it captures the stale snapshot
+        // (where B is detached) and pauses until AFTER B has been recovered at a new path.
+        const origListDocuments = customBackend.listDocuments.bind(customBackend);
+        let markListStarted!: () => void;
+        const listStarted = new Promise<void>((resolve) => {
+          markListStarted = resolve;
+        });
+        let releaseStaleList!: () => void;
+        const staleListGate = new Promise<void>((resolve) => {
+          releaseStaleList = resolve;
+        });
+        vi.spyOn(customBackend, 'listDocuments').mockImplementationOnce(async () => {
+          const staleSnapshot = await origListDocuments();
+          expect(staleSnapshot.find((d) => d.id === docBId)?.pathDetachedAt).toBeTruthy();
+          markListStarted();
+          await staleListGate;
+          return staleSnapshot;
+        });
+
+        let reclaimPromise: Promise<unknown>;
+        if (trigger === 'open') {
+          reclaimPromise = customStore.getState().openDocument();
+        } else if (trigger === 'drop') {
+          reclaimPromise = customStore
+            .getState()
+            .dropFiles([new File([bytesA], 'paper.pdf', { type: 'application/pdf' })]);
+        } else if (trigger === 'native-drop') {
+          // Simulate Rust registering A on native drop (which reclaims `/docs/paper.pdf`
+          // and detaches B in the backend) and emitting the native drop event.
+          const registeredA = (await baseBackend.pickDocument())!;
+          expect(registeredA.id).toBe(docAId);
+          expect(registeredA.pathDetachedAt).toBeNull();
+          nativeDropListener!({
+            type: 'drop',
+            documents: [registeredA],
+            errors: [],
+            batchSeq: 1,
+          });
+          reclaimPromise = Promise.resolve();
+        } else {
+          // Relink detached A back to `/docs/paper.pdf`.
+          reclaimPromise = customStore.getState().relinkDocument(docAId, false);
+        }
+
+        await listStarted;
+
+        // While the stale `listDocuments()` is still paused, recover B at a brand-new path.
+        await customStore
+          .getState()
+          .dropFiles([new File([bytesB], 'paper-b-recovered.pdf', { type: 'application/pdf' })]);
+        const newPathB = '/dropped/paper-b-recovered.pdf';
+
+        // Confirm BOTH backend and store show B recovered at `newPathB` with `ok`.
+        const backendDocsBeforeRelease = await origListDocuments();
+        const backendBBefore = backendDocsBeforeRelease.find((d) => d.id === docBId)!;
+        expect(backendBBefore.filePath).toBe(newPathB);
+        expect(backendBBefore.pathDetachedAt).toBeNull();
+        expect(customStore.getState().documents.find((d) => d.id === docBId)?.filePath).toBe(
+          newPathB,
+        );
+        expect(
+          customStore.getState().documents.find((d) => d.id === docBId)?.pathDetachedAt,
+        ).toBeNull();
+        expect(customStore.getState().documentSourceStatuses[docBId]?.state).toBe('ok');
+
+        // Release the stale `listDocuments()` snapshot and let the first operation finish.
+        releaseStaleList();
+        await reclaimPromise;
+        // Flush any microtasks for native-drop async handler.
+        await new Promise((resolve) => setTimeout(resolve, 0));
+
+        // Assert A still claims `originalPath` (ok) AND B still binds `newPathB` (ok, NOT missing!).
+        const finalA = customStore.getState().documents.find((d) => d.id === docAId)!;
+        const finalB = customStore.getState().documents.find((d) => d.id === docBId)!;
+        expect(finalA.filePath).toBe(originalPath);
+        expect(finalA.pathDetachedAt).toBeNull();
+        expect(customStore.getState().documentSourceStatuses[docAId]?.state).toBe('ok');
+
+        expect(finalB.filePath).toBe(newPathB);
+        expect(finalB.pathDetachedAt).toBeNull();
+        expect(customStore.getState().documentSourceStatuses[docBId]?.state).toBe('ok');
+      }
+    });
+
+    it('still commits the opened/relinked document and gates displaced tabs when supplementary listDocuments fails, then reconciles on resync (#234)', async () => {
+      const bytesA = new TextEncoder().encode('%PDF-1.4\nPaper A original');
+      const bytesB = new TextEncoder().encode('%PDF-1.4\nPaper B unrelated');
+
+      for (const trigger of ['open', 'drop', 'native-drop', 'relink'] as const) {
+        let onDiskPaperBytes = bytesA;
+        let nativeDropListener: ((event: FileDropEvent) => void) | null = null;
+        const baseBackend = createMemoryBackend({
+          library: {
+            '/docs/paper.pdf': async () => onDiskPaperBytes,
+          },
+        });
+        const customBackend: StudyBackend =
+          trigger === 'native-drop'
+            ? {
+                ...baseBackend,
+                onFileDrop(listener) {
+                  nativeDropListener = listener;
+                  return () => {
+                    nativeDropListener = null;
+                  };
+                },
+              }
+            : baseBackend;
+
+        const customStore = createStudySyncStore(customBackend);
+        await customStore.getState().initialize();
+
+        let docAId: string;
+        if (trigger === 'drop') {
+          await customStore
+            .getState()
+            .dropFiles([new File([bytesA], 'paper.pdf', { type: 'application/pdf' })]);
+          docAId = customStore.getState().activeDocumentId!;
+          await customStore
+            .getState()
+            .dropFiles([new File([bytesB], 'paper.pdf', { type: 'application/pdf' })]);
+        } else {
+          await customStore.getState().openDocument();
+          docAId = customStore.getState().activeDocumentId!;
+          onDiskPaperBytes = bytesB;
+          await customStore.getState().openDocument();
+        }
+        const openedB = await customStore.getState().openAsNewDocument(docAId);
+        const docBId = openedB!.document.id;
+        expect(customStore.getState().activeDocumentId).toBe(docBId);
+        expect(customStore.getState().documentSourceStatuses[docBId]?.state).toBe('ok');
+
+        // Restore A's original bytes and inject a one-time `listDocuments()` failure.
+        onDiskPaperBytes = bytesA;
+        vi.spyOn(customBackend, 'listDocuments').mockRejectedValueOnce(
+          new Error('transient listDocuments failure'),
+        );
+
+        if (trigger === 'open') {
+          await customStore.getState().openDocument();
+        } else if (trigger === 'drop') {
+          await customStore
+            .getState()
+            .dropFiles([new File([bytesA], 'paper.pdf', { type: 'application/pdf' })]);
+        } else if (trigger === 'native-drop') {
+          const registeredA = (await baseBackend.pickDocument())!;
+          nativeDropListener!({
+            type: 'drop',
+            documents: [registeredA],
+            errors: [],
+            batchSeq: 1,
+          });
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        } else {
+          await customStore.getState().reopenRecentDocument(docAId);
+          const relinked = await customStore.getState().relinkDocument(docAId, false);
+          expect(relinked?.document.id).toBe(docAId);
+        }
+
+        // 1. A MUST still be opened and active (`ok`, attached), never dropped by listDocuments failure.
+        expect(customStore.getState().activeDocumentId).toBe(docAId);
+        expect(
+          customStore.getState().documents.find((d) => d.id === docAId)?.pathDetachedAt,
+        ).toBeNull();
+        expect(customStore.getState().documentSourceStatuses[docAId]?.state).toBe('ok');
+
+        // 2. B MUST be temporarily blocked from reading the old path (no longer `ok`, gated by verification error).
+        expect(customStore.getState().documentSourceStatuses[docBId]).toBeUndefined();
+        expect(customStore.getState().documentSourceVerifications[docBId]).toMatchObject({
+          phase: 'error',
+          message: expect.stringContaining('transient listDocuments failure'),
+        });
+
+        // 3. Once `listDocuments()` recovers and resync runs (e.g. via verifyDocumentSource / Retry),
+        //    UI and backend converge cleanly: B is detached & missing, A remains attached & ok.
+        const verifiedB = await customStore.getState().verifyDocumentSource(docBId);
+        expect(verifiedB?.state).toBe('missing');
+        expect(
+          customStore.getState().documents.find((d) => d.id === docBId)?.pathDetachedAt,
+        ).toBeTruthy();
+        expect(customStore.getState().documentSourceStatuses[docBId]?.state).toBe('missing');
+        expect(customStore.getState().documentSourceVerifications[docBId]).toEqual({
+          phase: 'verified',
+        });
+        expect(customStore.getState().documentSourceStatuses[docAId]?.state).toBe('ok');
+      }
+    });
   });
 });
