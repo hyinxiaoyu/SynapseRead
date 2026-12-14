@@ -2162,16 +2162,17 @@ export function createStudySyncStore(backend: StudyBackend) {
     };
 
     /**
-     * When supplementary `listDocuments()` fails after a detached document
-     * reclaimed a path, temporarily blocks any remaining document still showing
-     * an active binding to that same path so its tab cannot read the reclaimed
-     * file while waiting for resync (#234).
+     * Blocks candidate displaced documents (still showing an active binding to
+     * a path just reclaimed by a previously detached document) BEFORE
+     * supplementary `listDocuments()` starts (`phase: 'pending'`) or after it
+     * fails (`phase: 'error'`), so neither `<Viewer>` nor `store.content` can
+     * read the reclaimed path's bytes while waiting for sync (#234).
      */
     const gateDisplacedCandidates = (
       reattachedDocs: readonly StudyDocument[],
       snapshot: DetachedSyncSnapshot,
       excludeIds: ReadonlySet<string> | undefined,
-      errorMessage: string,
+      mode: { phase: 'pending' } | { phase: 'error'; message: string },
     ) => {
       const gatedIds: string[] = [];
       if (reattachedDocs.length > 0) {
@@ -2199,7 +2200,7 @@ export function createStudySyncStore(backend: StudyBackend) {
             }
           }
           if (matchedIds.length === 0) {
-            return { error: errorMessage };
+            return mode.phase === 'error' ? { error: mode.message } : state;
           }
           gatedIds.push(...matchedIds);
           const nextSourceStatuses = { ...state.documentSourceStatuses };
@@ -2207,18 +2208,21 @@ export function createStudySyncStore(backend: StudyBackend) {
           const nextPendingConflicts = { ...state.pendingRelinkLayoutConflicts };
           for (const id of matchedIds) {
             delete nextSourceStatuses[id];
-            nextSourceVerifications[id] = { phase: 'error', message: errorMessage };
+            nextSourceVerifications[id] =
+              mode.phase === 'pending'
+                ? { phase: 'pending', allowWindowedTxtBootstrap: false }
+                : { phase: 'error', message: mode.message };
             delete nextPendingConflicts[id];
           }
           return {
-            error: errorMessage,
+            ...(mode.phase === 'error' ? { error: mode.message } : {}),
             documentSourceStatuses: nextSourceStatuses,
             documentSourceVerifications: nextSourceVerifications,
             pendingRelinkLayoutConflicts: nextPendingConflicts,
           };
         });
-      } else {
-        set({ error: errorMessage });
+      } else if (mode.phase === 'error') {
+        set({ error: mode.message });
       }
       for (const id of gatedIds) {
         gatedDisplacedDocumentIds.add(id);
@@ -2235,13 +2239,17 @@ export function createStudySyncStore(backend: StudyBackend) {
       excludeIds?: ReadonlySet<string>,
     ): Promise<void> => {
       const snapshot = captureDetachedSyncSnapshot();
+      gateDisplacedCandidates(reattachedDocs, snapshot, excludeIds, { phase: 'pending' });
       try {
         const allDocuments = await backend.listDocuments();
         pendingDetachedResync = false;
         syncAuthoritativeDetachedDocuments(allDocuments, snapshot, excludeIds);
       } catch (err) {
         pendingDetachedResync = true;
-        gateDisplacedCandidates(reattachedDocs, snapshot, excludeIds, describeError(err));
+        gateDisplacedCandidates(reattachedDocs, snapshot, excludeIds, {
+          phase: 'error',
+          message: describeError(err),
+        });
       }
     };
 
@@ -2334,6 +2342,17 @@ export function createStudySyncStore(backend: StudyBackend) {
         }
       }
       const syncSnapshot = captureDetachedSyncSnapshot();
+      const reattachedCandidates = opened.filter(
+        (doc) => Boolean(knownDocsById.get(doc.id)?.pathDetachedAt) && !doc.pathDetachedAt,
+      );
+      if (reattachedCandidates.length > 0) {
+        gateDisplacedCandidates(
+          reattachedCandidates,
+          syncSnapshot,
+          new Set(opened.map((doc) => doc.id)),
+          { phase: 'pending' },
+        );
+      }
       let listDocumentsError: unknown = null;
       const [allDocuments, verifiedStatuses] = await Promise.all([
         backend.listDocuments().catch((err: unknown) => {
@@ -2352,12 +2371,27 @@ export function createStudySyncStore(backend: StudyBackend) {
         ) {
           return [];
         }
-        const authoritative = byId ? byId.get(doc.id) : doc;
+        // When `listDocuments()` fails after a concurrent conflict, never apply
+        // an unconfirmed pre-conflict row onto an already-known document (#234).
+        if (byId === null) {
+          return knownIds.has(doc.id) ? [] : [doc];
+        }
+        const authoritative = byId.get(doc.id);
         return authoritative ? [authoritative] : [];
       });
       if (resolved.length === 0) {
         if (listDocumentsError !== null) {
-          throw listDocumentsError;
+          if (reattachedCandidates.length > 0 || pendingDetachedResync) {
+            pendingDetachedResync = true;
+            gateDisplacedCandidates(
+              reattachedCandidates,
+              syncSnapshot,
+              new Set(opened.map((doc) => doc.id)),
+              { phase: 'error', message: describeError(listDocumentsError) },
+            );
+          } else {
+            set({ error: describeError(listDocumentsError) });
+          }
         }
         return;
       }
@@ -2378,20 +2412,12 @@ export function createStudySyncStore(backend: StudyBackend) {
         pendingDetachedResync = false;
         syncAuthoritativeDetachedDocuments(allDocuments, syncSnapshot, committedIds);
       } else if (listDocumentsError !== null) {
-        const reattachedDocs = resolved.filter(
-          (doc) =>
-            committedIds.has(doc.id) &&
-            Boolean(knownDocsById.get(doc.id)?.pathDetachedAt) &&
-            !doc.pathDetachedAt,
-        );
-        if (reattachedDocs.length > 0 || pendingDetachedResync) {
+        if (reattachedCandidates.length > 0 || pendingDetachedResync) {
           pendingDetachedResync = true;
-          gateDisplacedCandidates(
-            reattachedDocs,
-            syncSnapshot,
-            committedIds,
-            describeError(listDocumentsError),
-          );
+          gateDisplacedCandidates(reattachedCandidates, syncSnapshot, committedIds, {
+            phase: 'error',
+            message: describeError(listDocumentsError),
+          });
         } else {
           set({ error: describeError(listDocumentsError) });
         }
@@ -2453,6 +2479,15 @@ export function createStudySyncStore(backend: StudyBackend) {
         }
       }
       const syncSnapshot = captureDetachedSyncSnapshot();
+      const reattachedCandidates = liveDropped.filter(
+        (doc) => Boolean(knownDocsById.get(doc.id)?.pathDetachedAt) && !doc.pathDetachedAt,
+      );
+      const liveDroppedIds = new Set(liveDropped.map((doc) => doc.id));
+      if (reattachedCandidates.length > 0) {
+        gateDisplacedCandidates(reattachedCandidates, syncSnapshot, liveDroppedIds, {
+          phase: 'pending',
+        });
+      }
       const recentSeqsAtStart = new Map(recentDocSeq);
       const recentActiveAtStart = new Map(recentActiveOps);
       void guarded(async () => {
@@ -2478,12 +2513,28 @@ export function createStudySyncStore(backend: StudyBackend) {
           ) {
             return [];
           }
-          const authoritative = byId ? byId.get(doc.id) : doc;
+          // Native drop push events carry no commit version and may arrive late
+          // after a newer open/relink moved a known document to a new path.
+          // When `listDocuments()` fails, preserve already-known documents'
+          // current path and source status instead of applying the unconfirmed
+          // push payload (#234).
+          if (byId === null) {
+            return knownIds.has(doc.id) ? [] : [doc];
+          }
+          const authoritative = byId.get(doc.id);
           return authoritative ? [authoritative] : [];
         });
         if (resolved.length === 0) {
           if (listDocumentsError !== null) {
-            throw listDocumentsError;
+            if (reattachedCandidates.length > 0 || pendingDetachedResync) {
+              pendingDetachedResync = true;
+              gateDisplacedCandidates(reattachedCandidates, syncSnapshot, liveDroppedIds, {
+                phase: 'error',
+                message: describeError(listDocumentsError),
+              });
+            } else {
+              set({ error: describeError(listDocumentsError) });
+            }
           }
           return;
         }
@@ -2504,20 +2555,12 @@ export function createStudySyncStore(backend: StudyBackend) {
           pendingDetachedResync = false;
           syncAuthoritativeDetachedDocuments(allDocuments, syncSnapshot, committedIds);
         } else if (listDocumentsError !== null) {
-          const reattachedDocs = resolved.filter(
-            (doc) =>
-              committedIds.has(doc.id) &&
-              Boolean(knownDocsById.get(doc.id)?.pathDetachedAt) &&
-              !doc.pathDetachedAt,
-          );
-          if (reattachedDocs.length > 0 || pendingDetachedResync) {
+          if (reattachedCandidates.length > 0 || pendingDetachedResync) {
             pendingDetachedResync = true;
-            gateDisplacedCandidates(
-              reattachedDocs,
-              syncSnapshot,
-              committedIds,
-              describeError(listDocumentsError),
-            );
+            gateDisplacedCandidates(reattachedCandidates, syncSnapshot, committedIds, {
+              phase: 'error',
+              message: describeError(listDocumentsError),
+            });
           } else {
             set({ error: describeError(listDocumentsError) });
           }
@@ -2670,6 +2713,10 @@ export function createStudySyncStore(backend: StudyBackend) {
                 encoding: string | null,
                 signal?: AbortSignal,
               ) => {
+                const verification = get().documentSourceVerifications[documentId];
+                if (gatedDisplacedDocumentIds.has(documentId) || verification?.phase === 'error') {
+                  throw { code: 'stream_cancelled', message: 'source verification pending' };
+                }
                 const docAtStart = get().documents.find((candidate) => candidate.id === documentId);
                 const lockEpoch = getDocumentLockEpoch(documentId);
                 const seqAtStart = sourceVerifySeqs.get(documentId) ?? 0;

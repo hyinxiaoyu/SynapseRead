@@ -2066,12 +2066,19 @@ export function createMemoryBackendWithPreview({
     },
 
     loadDocumentSource: async (document) => {
-      if (document.pathDetachedAt) {
+      const liveDoc = documents.get(document.id);
+      if (document.pathDetachedAt || liveDoc?.pathDetachedAt) {
         throw fail('io', `document is detached from its previous path: ${document.filePath}`);
+      }
+      if (
+        liveDoc &&
+        (liveDoc.filePath !== document.filePath || liveDoc.fileHash !== document.fileHash)
+      ) {
+        throw fail('io', `document source changed for ${document.id}`);
       }
       return {
         kind: 'bytes',
-        bytes: await readFile(document.filePath),
+        bytes: await readFile(liveDoc ? liveDoc.filePath : document.filePath),
       };
     },
 
