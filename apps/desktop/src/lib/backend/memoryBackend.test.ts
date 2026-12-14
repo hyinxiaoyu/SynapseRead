@@ -2579,4 +2579,134 @@ describe('memory backend card delete and restore', () => {
     expect((await backend.loadNotebookGraph(nb.id)).cards[0]?.id).toBe(excerptA.card.id);
     expect(await backend.listBookmarks()).toEqual([bookmarkA]);
   });
+
+  it('transfers path ownership when a detached document reclaims an occupied path by hash and keeps free-path restores intact (#234)', async () => {
+    const bytesA = new TextEncoder().encode('%PDF-1.4\nPaper A original');
+    const bytesAEdited = new TextEncoder().encode('%PDF-1.4\nPaper A edited after restore');
+    const bytesB = new TextEncoder().encode('%PDF-1.4\nPaper B unrelated');
+
+    const backend = createMemoryBackend();
+
+    // A -> drop unrelated B -> Open as new -> add bookmark on B.
+    const docA = (
+      await backend.dropFiles([new File([bytesA], 'paper.pdf', { type: 'application/pdf' })])
+    ).documents[0]!;
+    await backend.dropFiles([new File([bytesB], 'paper.pdf', { type: 'application/pdf' })]);
+    const openedB = await backend.openAsNewDocument(docA.id);
+    const docB = openedB.document;
+    const bookmarkB = await backend.createBookmark({
+      documentId: docB.id,
+      anchor: {
+        format: 'pdf',
+        pageIndex: 0,
+        rects: [{ x: 0.1, y: 0.1, width: 0.2, height: 0.05 }],
+      },
+      label: 'B bookmark',
+    });
+
+    // Restore A's original bytes back onto `paper.pdf` -> A reclaims path and detaches B.
+    const restoredA = (
+      await backend.dropFiles([new File([bytesA], 'paper.pdf', { type: 'application/pdf' })])
+    ).documents[0]!;
+    expect(restoredA.id).toBe(docA.id);
+    expect(restoredA.pathDetachedAt).toBeNull();
+    const listedAfterRestore = await backend.listDocuments();
+    expect(listedAfterRestore.find((d) => d.id === docB.id)?.pathDetachedAt).toBeTruthy();
+    expect((await backend.verifyDocumentSource(docB.id)).state).toBe('missing');
+
+    // Edit A at `paper.pdf` and open again -> MUST resolve to A (not B!), while B's bookmark stays on B.
+    const editedA = (
+      await backend.dropFiles([new File([bytesAEdited], 'paper.pdf', { type: 'application/pdf' })])
+    ).documents[0]!;
+    expect(editedA.id).toBe(docA.id);
+    expect(editedA.fileHash).toBe(docA.fileHash);
+    expect((await backend.verifyDocumentSource(docA.id)).state).toBe('changed');
+    expect(await backend.listBookmarks()).toEqual([bookmarkB]);
+
+    // Restoring detached B at another free path leaves A attached at `paper.pdf`.
+    const restoredB = (
+      await backend.dropFiles([new File([bytesB], 'paper-b-copy.pdf', { type: 'application/pdf' })])
+    ).documents[0]!;
+    expect(restoredB.id).toBe(docB.id);
+    expect(restoredB.pathDetachedAt).toBeNull();
+    expect(
+      (await backend.listDocuments()).find((d) => d.id === docA.id)?.pathDetachedAt,
+    ).toBeNull();
+    expect((await backend.verifyDocumentSource(docB.id)).state).toBe('ok');
+  });
+
+  it('rejects openAsNewDocument on read failure, preserves concurrent metadata updates, and serializes racing detaches (#234)', async () => {
+    const bytesA = new TextEncoder().encode('Paper A initial content\n');
+    const bytesB = new TextEncoder().encode('Paper B replacement content\n');
+    let nextRead: () => Promise<Uint8Array> = async () => bytesA;
+
+    const backend = createMemoryBackend({
+      library: {
+        '/docs/paper.txt': () => nextRead(),
+      },
+    });
+    const docA = (await backend.pickDocument())!;
+
+    // 1. Read failure must NOT fall back to `memory:<path>` or detach `docA` or create a new record.
+    nextRead = async () => {
+      throw new Error('simulated disk read failure');
+    };
+    await expect(backend.openAsNewDocument(docA.id)).rejects.toMatchObject({
+      code: 'io',
+      message: expect.stringContaining('simulated disk read failure'),
+    });
+    const docsAfterFailure = await backend.listDocuments();
+    expect(docsAfterFailure).toHaveLength(1);
+    expect(docsAfterFailure[0]?.id).toBe(docA.id);
+    expect(docsAfterFailure[0]?.pathDetachedAt).toBeNull();
+
+    // 2. Concurrent displayTitle + cursor/progress writes while read is suspended must be preserved,
+    //    and two concurrent `openAsNewDocument` requests must detach once and reject the second.
+    let resolvePendingRead!: (bytes: Uint8Array) => void;
+    const pendingRead = new Promise<Uint8Array>((resolve) => {
+      resolvePendingRead = resolve;
+    });
+    nextRead = () => pendingRead;
+
+    const firstOpen = backend.openAsNewDocument(docA.id);
+    const secondOpen = backend.openAsNewDocument(docA.id);
+
+    const updatedTitle = await backend.setDocumentDisplayTitle(
+      docA.id,
+      'Updated Title During Read',
+      docA.fileHash,
+    );
+    expect(updatedTitle?.displayTitle).toBe('Updated Title During Read');
+    const savedAnchor = {
+      format: 'txt' as const,
+      startByteOffset: 0,
+      endByteOffset: 7,
+      lineIndex: 0,
+    };
+    await backend.updateDocumentCursor(docA.id, savedAnchor, 0.42);
+
+    resolvePendingRead(bytesB);
+
+    const [firstResult, secondResult] = await Promise.allSettled([firstOpen, secondOpen]);
+    expect(firstResult.status).toBe('fulfilled');
+    expect(secondResult.status).toBe('rejected');
+    if (firstResult.status !== 'fulfilled' || secondResult.status !== 'rejected') {
+      throw new Error('expected one fulfilled and one rejected concurrent openAsNewDocument');
+    }
+    expect(secondResult.reason).toMatchObject({ code: 'invalid_graph' });
+
+    expect(firstResult.value.detachedDocument.id).toBe(docA.id);
+    expect(firstResult.value.detachedDocument.pathDetachedAt).toBeTruthy();
+    expect(firstResult.value.detachedDocument.displayTitle).toBe('Updated Title During Read');
+    expect(firstResult.value.detachedDocument.lastCursorAnchor).toEqual(savedAnchor);
+    expect(firstResult.value.detachedDocument.lastProgress).toBe(0.42);
+
+    const docsAfterRace = await backend.listDocuments();
+    expect(docsAfterRace).toHaveLength(2);
+    const persistedOld = docsAfterRace.find((d) => d.id === docA.id)!;
+    expect(persistedOld.displayTitle).toBe('Updated Title During Read');
+    expect(persistedOld.lastCursorAnchor).toEqual(savedAnchor);
+    expect(persistedOld.lastProgress).toBe(0.42);
+    expect(persistedOld.pathDetachedAt).toBeTruthy();
+  });
 });

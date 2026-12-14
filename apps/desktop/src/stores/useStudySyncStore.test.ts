@@ -10135,5 +10135,52 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
       expect(customStore.getState().error).toContain('matches this document again');
       expect(verifySpy).toHaveBeenCalledWith(docId);
     });
+
+    it('syncs displaced document detached/missing state in the store when a detached document reclaims an occupied path (#234)', async () => {
+      const bytesA = new TextEncoder().encode('%PDF-1.4\nPaper A original');
+      const bytesAEdited = new TextEncoder().encode('%PDF-1.4\nPaper A edited');
+      const bytesB = new TextEncoder().encode('%PDF-1.4\nPaper B unrelated');
+      const customBackend = createMemoryBackend();
+      const customStore = createStudySyncStore(customBackend);
+      await customStore.getState().initialize();
+
+      // Drop A, drop B, open B as new, add bookmark on B.
+      await customStore
+        .getState()
+        .dropFiles([new File([bytesA], 'paper.pdf', { type: 'application/pdf' })]);
+      const docAId = customStore.getState().activeDocumentId!;
+      await customStore
+        .getState()
+        .dropFiles([new File([bytesB], 'paper.pdf', { type: 'application/pdf' })]);
+      const openedB = await customStore.getState().openAsNewDocument(docAId);
+      const docBId = openedB!.document.id;
+      await customStore
+        .getState()
+        .addBookmark(docBId, pdfAnchor as ReaderSelection['anchor'], 'B bookmark');
+
+      // Restore A's original bytes at `paper.pdf` and drop -> store immediately syncs B as detached & missing.
+      await customStore
+        .getState()
+        .dropFiles([new File([bytesA], 'paper.pdf', { type: 'application/pdf' })]);
+      expect(customStore.getState().activeDocumentId).toBe(docAId);
+      expect(customStore.getState().documentSourceStatuses[docAId]?.state).toBe('ok');
+      expect(
+        customStore.getState().documents.find((d) => d.id === docAId)?.pathDetachedAt,
+      ).toBeNull();
+      expect(
+        customStore.getState().documents.find((d) => d.id === docBId)?.pathDetachedAt,
+      ).toBeTruthy();
+      expect(customStore.getState().documentSourceStatuses[docBId]?.state).toBe('missing');
+
+      // Subsequent edit at `paper.pdf` resolves to A (not B), and B's bookmark stays on B.
+      await customStore
+        .getState()
+        .dropFiles([new File([bytesAEdited], 'paper.pdf', { type: 'application/pdf' })]);
+      expect(customStore.getState().activeDocumentId).toBe(docAId);
+      expect(customStore.getState().documentSourceStatuses[docAId]?.state).toBe('changed');
+      expect(customStore.getState().bookmarks.filter((b) => b.documentId === docBId)).toHaveLength(
+        1,
+      );
+    });
   });
 });

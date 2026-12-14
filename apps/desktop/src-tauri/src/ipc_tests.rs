@@ -5526,3 +5526,137 @@ fn same_path_different_file_open_as_new_and_use_updated_over_ipc_234() {
         "ok"
     );
 }
+
+/// Finding 1 (#234): desktop IPC `open_as_new_document` must refuse managed
+/// slots replaced by a symlink or awaiting staged-deletion recovery, keeping
+/// the old record bound, creating no new record, and granting no asset scope.
+#[test]
+fn open_as_new_document_ipc_rejects_blocked_managed_slots_without_granting_scope_234() {
+    use synapse_core::domain::{DocumentFormat, ImportDocumentResult};
+    use synapse_core::fs_reader::hash_file;
+
+    let h = Harness::new();
+    let lib = {
+        let state = h.app.state::<AppState>();
+        let db = state.database().unwrap();
+        db.managed_library().unwrap().clone()
+    };
+
+    // Case 1: pending staged-deletion recovery slot overwritten with a new file.
+    let pending_orig = b"Managed book awaiting recovery\n";
+    let pending_seed = h.dir.path().join("seed-pending-ipc.txt");
+    std::fs::write(&pending_seed, pending_orig).unwrap();
+    let pending_hash = hash_file(&pending_seed).unwrap();
+    std::fs::remove_file(&pending_seed).unwrap();
+
+    let managed_pending_path = lib
+        .target_path(DocumentFormat::Txt, &pending_hash, "txt")
+        .unwrap();
+    std::fs::create_dir_all(managed_pending_path.parent().unwrap()).unwrap();
+    std::fs::write(&managed_pending_path, pending_orig).unwrap();
+
+    let pending_doc = {
+        let state = h.app.state::<AppState>();
+        let mut db = state.database().unwrap();
+        let ImportDocumentResult::Created(doc) = db
+            .import_document(
+                &managed_pending_path,
+                &pending_hash,
+                "Pending Managed",
+                DocumentFormat::Txt,
+            )
+            .unwrap()
+        else {
+            panic!("expected Created");
+        };
+        doc
+    };
+
+    let lease = lib.try_acquire_publish_exclusive_lock().unwrap().unwrap();
+    let staged = lib
+        .stage_managed_file_for_deletion(&managed_pending_path, &lease)
+        .unwrap()
+        .expect("staged");
+    std::mem::forget(staged);
+    drop(lease);
+
+    // Replace the pending slot with new bytes; do NOT grant asset scope to it.
+    std::fs::write(
+        &managed_pending_path,
+        b"Replacement bytes in pending slot\n",
+    )
+    .unwrap();
+    assert!(!h.asset_allowed(&managed_pending_path));
+
+    let pending_err = h
+        .call(
+            "open_as_new_document",
+            json!({ "documentId": pending_doc.id }),
+        )
+        .unwrap_err();
+    assert_eq!(pending_err["code"], "io");
+    assert!(!h.asset_allowed(&managed_pending_path));
+    let docs_after_pending = h.ok("list_documents", json!({}));
+    assert_eq!(docs_after_pending.as_array().unwrap().len(), 1);
+    assert!(docs_after_pending[0]["pathDetachedAt"].is_null());
+
+    // Case 2 (Unix): managed slot replaced by a symlink pointing to an external file.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let sym_orig = b"Managed book before symlink replacement\n";
+        let sym_seed = h.dir.path().join("seed-sym-ipc.txt");
+        std::fs::write(&sym_seed, sym_orig).unwrap();
+        let sym_hash = hash_file(&sym_seed).unwrap();
+        std::fs::remove_file(&sym_seed).unwrap();
+
+        let managed_sym_path = lib
+            .target_path(DocumentFormat::Txt, &sym_hash, "txt")
+            .unwrap();
+        std::fs::write(&managed_sym_path, sym_orig).unwrap();
+
+        let sym_doc = {
+            let state = h.app.state::<AppState>();
+            let mut db = state.database().unwrap();
+            let ImportDocumentResult::Created(doc) = db
+                .import_document(
+                    &managed_sym_path,
+                    &sym_hash,
+                    "Symlink Managed",
+                    DocumentFormat::Txt,
+                )
+                .unwrap()
+            else {
+                panic!("expected Created");
+            };
+            doc
+        };
+
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside_secret = outside_dir.path().join("outside-ipc-secret.txt");
+        std::fs::write(&outside_secret, b"UNREGISTERED OUTSIDE SECRET\n").unwrap();
+        let canonical_outside = std::fs::canonicalize(&outside_secret).unwrap();
+
+        std::fs::remove_file(&managed_sym_path).unwrap();
+        symlink(&outside_secret, &managed_sym_path).unwrap();
+
+        let sym_err = h
+            .call("open_as_new_document", json!({ "documentId": sym_doc.id }))
+            .unwrap_err();
+        assert_eq!(sym_err["code"], "io");
+        assert!(
+            !h.asset_allowed(&outside_secret) && !h.asset_allowed(&canonical_outside),
+            "symlink target outside managed library must NEVER be granted asset access"
+        );
+        let docs_after_sym = h.ok("list_documents", json!({}));
+        assert_eq!(docs_after_sym.as_array().unwrap().len(), 2);
+        let kept = docs_after_sym
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["id"].as_str() == Some(sym_doc.id.as_str()))
+            .unwrap();
+        assert!(kept["pathDetachedAt"].is_null());
+    }
+}

@@ -328,8 +328,10 @@ impl Database {
         let file_hash = hash_document_for_registration(path)?;
         let _publish_lease = self.acquire_publish_shared_lock()?;
         ensure_existing_regular_file(path)?;
-        upsert_document_with_hash(&self.conn, path, &file_hash)
-            .map(|doc| self.decorate_document(doc))
+        let tx = self.conn.unchecked_transaction()?;
+        let document = upsert_document_with_hash(&tx, path, &file_hash)?;
+        tx.commit()?;
+        Ok(self.decorate_document(document))
     }
 
     /// Commits a document registration inside a transaction using a `file_hash`
@@ -686,10 +688,7 @@ impl Database {
         }
         let path_buf = PathBuf::from(path);
         if self.is_managed_path_blocked_for_access(&path_buf)? {
-            return Err(CoreError::Io(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "managed document copy is awaiting recovery",
-            )));
+            return Err(managed_path_blocked_error());
         }
         Ok(path_buf)
     }
@@ -1103,6 +1102,9 @@ impl Database {
             return Err(detached_document_confirm_error());
         }
         let path = PathBuf::from(&existing.file_path);
+        if self.is_managed_path_blocked_for_access(&path)? {
+            return Err(managed_path_blocked_error());
+        }
         let hashed = hash_file_with_fingerprint(&path)?;
         match self.open_as_new_document_with_hashed_file(document_id, &path, &hashed, false)? {
             OpenAsNewCommitOutcome::Completed(result) => Ok(*result),
@@ -1110,6 +1112,9 @@ impl Database {
                 "document path changed while opening as a new document".to_owned(),
             )),
             OpenAsNewCommitOutcome::NeedsOffLockContentVerification => {
+                if self.is_managed_path_blocked_for_access(&path)? {
+                    return Err(managed_path_blocked_error());
+                }
                 let reverified = hash_file_with_fingerprint(&path)?;
                 if reverified != hashed {
                     return Err(file_changed_during_confirm_error());
@@ -1145,6 +1150,9 @@ impl Database {
         content_reverified: bool,
     ) -> CoreResult<OpenAsNewCommitOutcome> {
         let _publish_lease = self.acquire_publish_shared_lock()?;
+        if self.is_managed_path_blocked_for_access(expected_path)? {
+            return Err(managed_path_blocked_error());
+        }
         let tx = self.conn.transaction()?;
         let current = get_document_in_conn(&tx, document_id)?;
         if current.path_detached_at.is_some() {
@@ -3691,6 +3699,13 @@ fn detached_document_confirm_error() -> CoreError {
     )
 }
 
+fn managed_path_blocked_error() -> CoreError {
+    CoreError::Io(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "managed document copy is awaiting recovery",
+    ))
+}
+
 fn file_changed_during_confirm_error() -> CoreError {
     CoreError::InvalidGraph(
         "the file changed on disk while confirming — please verify and try again".to_owned(),
@@ -4746,6 +4761,28 @@ fn upsert_document_with_hash(
             return get_document_in_conn(conn, &original.id);
         }
 
+        // When a previously detached document reclaims a path currently claimed
+        // by another document of the same format (e.g. restoring A's original
+        // bytes over B after B was opened as a new document), transfer active
+        // path ownership atomically in this transaction (#234).
+        if hash_doc.path_detached_at.is_some() {
+            let displaced_ids = find_additional_same_path_document_ids(
+                conn,
+                &resolved_path,
+                hash_doc.format,
+                &hash_doc.id,
+                None,
+            )?;
+            for displaced_id in &displaced_ids {
+                conn.execute(
+                    "UPDATE documents
+                     SET path_detached_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                     WHERE id = ?1",
+                    [displaced_id],
+                )?;
+            }
+        }
+
         conn.execute(
             "UPDATE documents
              SET file_path = ?2,
@@ -4822,15 +4859,16 @@ fn verify_lan_target_in_tx(
     expected_file_path: &str,
     action: &str,
 ) -> CoreResult<VerifiedLanTarget> {
-    let (format, file_hash, file_path, hidden_from_recent_at, cursor): (
+    let (format, file_hash, file_path, hidden_from_recent_at, path_detached_at, cursor): (
         String,
         String,
         String,
         Option<String>,
+        Option<String>,
         CursorSnapshot,
     ) = tx
         .query_row(
-            "SELECT format, file_hash, file_path, hidden_from_recent_at,
+            "SELECT format, file_hash, file_path, hidden_from_recent_at, path_detached_at,
                     last_cursor_anchor, last_progress
              FROM documents
              WHERE id = ?1",
@@ -4841,9 +4879,10 @@ fn verify_lan_target_in_tx(
                     row.get(1)?,
                     row.get(2)?,
                     row.get(3)?,
+                    row.get(4)?,
                     CursorSnapshot {
-                        anchor: optional_json_column(row, 4)?,
-                        progress: row.get(5)?,
+                        anchor: optional_json_column(row, 5)?,
+                        progress: row.get(6)?,
                     },
                 ))
             },
@@ -4861,7 +4900,7 @@ fn verify_lan_target_in_tx(
             "target document file path changed before {action}"
         )));
     }
-    if !is_existing_regular_file(Path::new(&file_path)) {
+    if path_detached_at.is_some() || !is_existing_regular_file(Path::new(&file_path)) {
         return Err(not_found("document_file", document_id));
     }
 
@@ -5156,6 +5195,27 @@ fn relink_document_in_conn(
             .unwrap_or_else(|| file_path.clone().into_owned())
     };
 
+    // When a detached document is explicitly relinked onto a path currently
+    // claimed by another document of the same format, transfer active path
+    // ownership in the same transaction (#234).
+    if existing.path_detached_at.is_some() {
+        let displaced_ids = find_additional_same_path_document_ids(
+            tx,
+            &resolved_path,
+            existing.format,
+            document_id,
+            None,
+        )?;
+        for displaced_id in &displaced_ids {
+            tx.execute(
+                "UPDATE documents
+                 SET path_detached_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                 WHERE id = ?1",
+                [displaced_id],
+            )?;
+        }
+    }
+
     if content_changed {
         tx.execute(
             "UPDATE documents SET
@@ -5248,7 +5308,10 @@ fn open_as_new_document_in_conn(
 
     let resolved_path = canonicalize_if_symlink(path);
     let file_path = resolved_path.to_string_lossy();
-    let format = document_format_for_path(path).unwrap_or(existing.format);
+    // Recovery only receives `document_id` (not the user's original symlink
+    // path), so preserve the registered record's format instead of re-inferring
+    // from a canonicalized symlink target whose extension may differ (#227, #234).
+    let format = existing.format;
     let title = path
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
@@ -14347,5 +14410,402 @@ mod tests {
             db.verify_document_source("doc-v24").unwrap().state,
             DocumentSourceState::Ok
         );
+    }
+
+    /// Finding 1 (#234): `open_as_new_document` must respect managed-library
+    /// access guards for both symlink-replaced slots and pending-recovery slots.
+    #[test]
+    fn open_as_new_document_rejects_managed_symlink_and_pending_recovery_slots_234() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("app.sqlite");
+        let mut db = Database::open(&db_path).unwrap();
+        let lib = db.managed_library().unwrap().clone();
+
+        // Case 1: pending staged-deletion recovery file at the managed slot.
+        let original_bytes = b"Original managed book content\n";
+        let replacement_bytes = b"Replaced file written onto pending managed slot\n";
+        let seed_path = dir.path().join("seed-pending.txt");
+        std::fs::write(&seed_path, original_bytes).unwrap();
+        let orig_hash = hash_file(&seed_path).unwrap();
+        std::fs::remove_file(&seed_path).unwrap();
+
+        let managed_pending_path = lib
+            .target_path(DocumentFormat::Txt, &orig_hash, "txt")
+            .unwrap();
+        std::fs::create_dir_all(managed_pending_path.parent().unwrap()).unwrap();
+        std::fs::write(&managed_pending_path, original_bytes).unwrap();
+        let ImportDocumentResult::Created(pending_doc) = db
+            .import_document(
+                &managed_pending_path,
+                &orig_hash,
+                "Pending Book",
+                DocumentFormat::Txt,
+            )
+            .unwrap()
+        else {
+            panic!("expected Created");
+        };
+
+        let lease = lib.try_acquire_publish_exclusive_lock().unwrap().unwrap();
+        let staged = lib
+            .stage_managed_file_for_deletion(&managed_pending_path, &lease)
+            .unwrap()
+            .expect("staged deletion");
+        std::mem::forget(staged);
+        drop(lease);
+
+        // Place a different regular file at the pending-recovery slot.
+        std::fs::write(&managed_pending_path, replacement_bytes).unwrap();
+
+        let err = db.open_as_new_document(&pending_doc.id).unwrap_err();
+        assert!(
+            matches!(err, CoreError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::NotFound),
+            "pending-recovery managed slot must be rejected with Io(NotFound), got {err:?}"
+        );
+        let hashed_replacement = hash_file_with_fingerprint(&managed_pending_path).unwrap();
+        let err_with_hash = db
+            .open_as_new_document_with_hashed_file(
+                &pending_doc.id,
+                &managed_pending_path,
+                &hashed_replacement,
+                false,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err_with_hash, CoreError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::NotFound),
+            "with_hashed_file must also re-check managed slot under publish lock, got {err_with_hash:?}"
+        );
+        assert_eq!(
+            db.get_document(&pending_doc.id).unwrap().path_detached_at,
+            None,
+            "old record must remain bound when blocked"
+        );
+        assert_eq!(
+            db.list_documents().unwrap().len(),
+            1,
+            "no new document may be created for a pending-recovery slot"
+        );
+
+        // Case 2 (Unix): managed slot replaced by a symlink pointing to an external file.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let orig_sym_bytes = b"Original synced book before symlink hijack\n";
+            let seed_sym = dir.path().join("seed-sym.txt");
+            std::fs::write(&seed_sym, orig_sym_bytes).unwrap();
+            let sym_hash = hash_file(&seed_sym).unwrap();
+            std::fs::remove_file(&seed_sym).unwrap();
+
+            let managed_sym_path = lib
+                .target_path(DocumentFormat::Txt, &sym_hash, "txt")
+                .unwrap();
+            std::fs::write(&managed_sym_path, orig_sym_bytes).unwrap();
+            let ImportDocumentResult::Created(sym_doc) = db
+                .import_document(
+                    &managed_sym_path,
+                    &sym_hash,
+                    "Symlink Book",
+                    DocumentFormat::Txt,
+                )
+                .unwrap()
+            else {
+                panic!("expected Created");
+            };
+
+            let outside_dir = tempfile::tempdir().unwrap();
+            let outside_secret = outside_dir.path().join("outside-secret.txt");
+            std::fs::write(&outside_secret, b"EXTERNAL SECRET BYTES\n").unwrap();
+
+            std::fs::remove_file(&managed_sym_path).unwrap();
+            symlink(&outside_secret, &managed_sym_path).unwrap();
+
+            let sym_err = db.open_as_new_document(&sym_doc.id).unwrap_err();
+            assert!(
+                matches!(sym_err, CoreError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::NotFound),
+                "symlink-occupied managed slot must be rejected with Io(NotFound), got {sym_err:?}"
+            );
+            let hashed_outside = hash_file_with_fingerprint(&outside_secret).unwrap();
+            let sym_err_with_hash = db
+                .open_as_new_document_with_hashed_file(
+                    &sym_doc.id,
+                    &managed_sym_path,
+                    &hashed_outside,
+                    false,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(sym_err_with_hash, CoreError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::NotFound),
+                "with_hashed_file must reject symlink-occupied managed slot under publish lock, got {sym_err_with_hash:?}"
+            );
+            assert_eq!(
+                db.get_document(&sym_doc.id).unwrap().path_detached_at,
+                None,
+                "old symlink-slot record must remain bound"
+            );
+            assert_eq!(
+                db.list_documents().unwrap().len(),
+                2,
+                "no new document may be created from a symlink-occupied managed slot"
+            );
+        }
+    }
+
+    /// Finding 2 (#234): `open_as_new_document` must preserve the registered
+    /// document's format even when the canonicalized symlink target has a
+    /// different extension (e.g. `paper.pdf -> download.txt`) or no extension,
+    /// including for hash-reuse checks and same-path detach scoping.
+    #[cfg(unix)]
+    #[test]
+    fn open_as_new_document_preserves_registered_format_across_symlink_targets_234() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("app.sqlite")).unwrap();
+
+        // 1. Target has a different extension: `paper.pdf -> download.txt`.
+        let target_txt = dir.path().join("download.txt");
+        let link_pdf = dir.path().join("paper.pdf");
+        std::fs::write(&target_txt, b"%PDF-1.4\nSymlink PDF v1").unwrap();
+        symlink(&target_txt, &link_pdf).unwrap();
+
+        let doc_pdf_1 = db.register_document(&link_pdf).unwrap();
+        assert_eq!(doc_pdf_1.format, DocumentFormat::Pdf);
+
+        // Replace target bytes with a different PDF and open as new -> MUST stay Pdf.
+        std::fs::write(&target_txt, b"%PDF-1.4\nSymlink PDF v2").unwrap();
+        let opened_v2 = db.open_as_new_document(&doc_pdf_1.id).unwrap();
+        assert_eq!(opened_v2.document.format, DocumentFormat::Pdf);
+        assert_ne!(opened_v2.document.id, doc_pdf_1.id);
+        assert!(opened_v2.detached_document.path_detached_at.is_some());
+
+        // 2. Target has NO extension: `bare.pdf -> payload`.
+        let target_noext = dir.path().join("payload");
+        let link_noext = dir.path().join("bare.pdf");
+        std::fs::write(&target_noext, b"%PDF-1.4\nNo-ext PDF v1").unwrap();
+        symlink(&target_noext, &link_noext).unwrap();
+
+        let doc_noext_1 = db.register_document(&link_noext).unwrap();
+        assert_eq!(doc_noext_1.format, DocumentFormat::Pdf);
+
+        std::fs::write(&target_noext, b"%PDF-1.4\nNo-ext PDF v2").unwrap();
+        let opened_noext_v2 = db.open_as_new_document(&doc_noext_1.id).unwrap();
+        assert_eq!(opened_noext_v2.document.format, DocumentFormat::Pdf);
+
+        // 3. New content already matches an existing PDF vs an existing TXT by hash:
+        //    format check MUST use `existing.format` (`Pdf`), NOT `.txt` from `download.txt`.
+        let existing_pdf_path = dir.path().join("known.pdf");
+        let known_pdf_bytes = b"%PDF-1.4\nAlready registered PDF";
+        std::fs::write(&existing_pdf_path, known_pdf_bytes).unwrap();
+        let known_pdf = db.register_document(&existing_pdf_path).unwrap();
+
+        let existing_txt_path = dir.path().join("known.txt");
+        let known_txt_bytes = b"Already registered plain text";
+        std::fs::write(&existing_txt_path, known_txt_bytes).unwrap();
+        let _known_txt = db.register_document(&existing_txt_path).unwrap();
+
+        // Matching an existing TXT hash from a PDF record must be rejected as UnsupportedFormat.
+        std::fs::write(&target_txt, known_txt_bytes).unwrap();
+        assert!(matches!(
+            db.open_as_new_document(&opened_v2.document.id),
+            Err(CoreError::UnsupportedFormat(_))
+        ));
+        assert_eq!(
+            db.get_document(&opened_v2.document.id)
+                .unwrap()
+                .path_detached_at,
+            None,
+            "rejected format mismatch must leave previous record bound"
+        );
+
+        // Matching an existing PDF hash succeeds and reuses `known_pdf` as Pdf.
+        std::fs::write(&target_txt, known_pdf_bytes).unwrap();
+        let reused_pdf = db.open_as_new_document(&opened_v2.document.id).unwrap();
+        assert_eq!(reused_pdf.document.id, known_pdf.id);
+        assert_eq!(reused_pdf.document.format, DocumentFormat::Pdf);
+        assert!(reused_pdf.detached_document.path_detached_at.is_some());
+    }
+
+    /// Finding 3 (#234): when a detached document A reclaims its original path
+    /// by content hash (after B was opened as new and bookmarked there), ownership
+    /// transfers atomically from B to A so subsequent edits resolve to A while B
+    /// keeps its bookmarks intact. Restoring A at a different free path leaves B
+    /// untouched at the original path.
+    #[test]
+    fn reclaiming_occupied_path_on_hash_reopen_transfers_ownership_and_preserves_other_records_234()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("app.sqlite")).unwrap();
+
+        let paper_path = dir.path().join("paper.pdf");
+        let bytes_a = b"%PDF-1.4\nPaper A original";
+        let bytes_a_edited = b"%PDF-1.4\nPaper A edited after restore";
+        let bytes_b = b"%PDF-1.4\nPaper B unrelated";
+        std::fs::write(&paper_path, bytes_a).unwrap();
+
+        let doc_a = db.register_document(&paper_path).unwrap();
+        std::fs::write(&paper_path, bytes_b).unwrap();
+        let opened_b = db.open_as_new_document(&doc_a.id).unwrap();
+        let doc_b = opened_b.document;
+
+        let pdf_anchor = AnchorLocation::Pdf {
+            page_index: 0,
+            rects: vec![NormalizedRect {
+                x: 0.1,
+                y: 0.1,
+                width: 0.2,
+                height: 0.05,
+            }],
+            page_spans: None,
+        };
+        let bookmark_b = db
+            .create_bookmark(&CreateBookmarkInput {
+                document_id: doc_b.id.clone(),
+                anchor: pdf_anchor,
+                label: Some("B bookmark".to_owned()),
+                expected_file_hash: Some(doc_b.file_hash.clone()),
+            })
+            .unwrap();
+
+        // Restore A's original bytes back to `paper.pdf` and reopen -> A reclaims `paper.pdf`
+        // and B is atomically detached.
+        std::fs::write(&paper_path, bytes_a).unwrap();
+        let restored_a = db.register_document(&paper_path).unwrap();
+        assert_eq!(restored_a.id, doc_a.id);
+        assert_eq!(restored_a.path_detached_at, None);
+        assert!(
+            db.get_document(&doc_b.id)
+                .unwrap()
+                .path_detached_at
+                .is_some(),
+            "B must be detached when A reclaims paper.pdf"
+        );
+        assert_eq!(
+            db.verify_document_source(&doc_b.id).unwrap().state,
+            DocumentSourceState::Missing
+        );
+
+        // Edit A in place at `paper.pdf` and reopen -> MUST resolve to A (not B!).
+        std::fs::write(&paper_path, bytes_a_edited).unwrap();
+        let edited_a = db.register_document(&paper_path).unwrap();
+        assert_eq!(edited_a.id, doc_a.id);
+        assert_eq!(edited_a.file_hash, doc_a.file_hash);
+        assert_eq!(
+            db.verify_document_source(&doc_a.id).unwrap().state,
+            DocumentSourceState::Changed
+        );
+        // B's bookmark still belongs to B.
+        let all_bookmarks = db.list_bookmarks().unwrap();
+        assert_eq!(all_bookmarks.len(), 1);
+        assert_eq!(all_bookmarks[0].id, bookmark_b.id);
+        assert_eq!(all_bookmarks[0].document_id, doc_b.id);
+
+        // Also verify restoring a detached document at a DIFFERENT free path leaves
+        // the current owner of `paper.pdf` untouched and healthy.
+        let free_b_path = dir.path().join("archive-b.pdf");
+        std::fs::write(&free_b_path, bytes_b).unwrap();
+        let restored_b_elsewhere = db.register_document(&free_b_path).unwrap();
+        assert_eq!(restored_b_elsewhere.id, doc_b.id);
+        assert_eq!(restored_b_elsewhere.path_detached_at, None);
+        assert_eq!(
+            db.get_document(&doc_a.id).unwrap().path_detached_at,
+            None,
+            "restoring B at another free path must not detach A"
+        );
+        assert_eq!(
+            db.verify_document_source(&doc_b.id).unwrap().state,
+            DocumentSourceState::Ok
+        );
+    }
+
+    /// Finding 4 (#234): `verify_lan_target_in_tx` must reject a detached
+    /// document with `NotFound("document_file")` even when another file sits at
+    /// the same path, protecting Recent visibility, cursor, and bookmarks.
+    #[test]
+    fn verify_lan_target_rejects_detached_document_for_recent_cursor_and_bookmarks_234() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("app.sqlite")).unwrap();
+
+        let file_path = dir.path().join("book.txt");
+        std::fs::write(&file_path, "Book A line 1\nBook A line 2\n").unwrap();
+        let doc_a = db.register_document(&file_path).unwrap();
+        let hidden_a = db.hide_document_from_recent(&doc_a.id).unwrap();
+        assert!(hidden_a.hidden_from_recent_at.is_some());
+
+        // Replace `book.txt` with Book B and open B as a new document, detaching A.
+        std::fs::write(&file_path, "Book B completely different\n").unwrap();
+        let opened_b = db.open_as_new_document(&doc_a.id).unwrap();
+        assert!(opened_b.detached_document.path_detached_at.is_some());
+
+        // All three LAN target-guarded writes using A's pre-detach snapshot must fail
+        // with `NotFound { entity: "document_file", .. }` and write nothing.
+        let restore_err = db
+            .restore_document_to_recent_for_target(&doc_a.id, &doc_a.file_hash, &doc_a.file_path)
+            .unwrap_err();
+        assert!(matches!(
+            restore_err,
+            CoreError::NotFound {
+                entity: "document_file",
+                ..
+            }
+        ));
+
+        let next_cursor = CursorSnapshot {
+            anchor: Some(AnchorLocation::Txt {
+                start_byte_offset: 0,
+                end_byte_offset: 6,
+                line_index: 0,
+            }),
+            progress: Some(0.5),
+        };
+        let cursor_err = db
+            .replace_cursor_if_for_target(
+                &doc_a.id,
+                &doc_a.file_hash,
+                &doc_a.file_path,
+                &CursorSnapshot::default(),
+                &next_cursor,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            cursor_err,
+            CoreError::NotFound {
+                entity: "document_file",
+                ..
+            }
+        ));
+
+        let bm_entry = ImportBookmarkEntry {
+            anchor: AnchorLocation::Txt {
+                start_byte_offset: 0,
+                end_byte_offset: 6,
+                line_index: 0,
+            },
+            label: Some("Line 1".to_owned()),
+            created_at: Some("2026-01-01T00:00:00.000Z".to_owned()),
+        };
+        let bm_err = db
+            .import_bookmarks_for_target(
+                &doc_a.id,
+                &doc_a.file_hash,
+                &doc_a.file_path,
+                &[bm_entry],
+                &ImportLimits::default(),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            bm_err,
+            CoreError::NotFound {
+                entity: "document_file",
+                ..
+            }
+        ));
+
+        // Verify nothing was mutated on A.
+        let after_a = db.get_document(&doc_a.id).unwrap();
+        assert!(after_a.hidden_from_recent_at.is_some());
+        assert_eq!(after_a.last_cursor_anchor, None);
+        assert_eq!(after_a.last_progress, None);
+        assert!(db.list_bookmarks().unwrap().is_empty());
     }
 }

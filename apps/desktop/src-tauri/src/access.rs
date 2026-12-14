@@ -408,18 +408,27 @@ where
     const MAX_CONFIRM_ATTEMPTS: usize = 8;
 
     for _ in 0..MAX_CONFIRM_ATTEMPTS {
-        let snapshot = app
-            .state::<AppState>()
-            .database()?
-            .get_document(document_id)?;
-        if snapshot.path_detached_at.is_some() {
-            return Err(synapse_core::CoreError::InvalidGraph(
-                "this document is no longer linked to its previous path — choose Relink file… to locate it"
-                    .to_owned(),
-            )
-            .into());
-        }
-        let path = PathBuf::from(&snapshot.file_path);
+        let path = {
+            let state = app.state::<AppState>();
+            let db = state.database()?;
+            let snapshot = db.get_document(document_id)?;
+            if snapshot.path_detached_at.is_some() {
+                return Err(synapse_core::CoreError::InvalidGraph(
+                    "this document is no longer linked to its previous path — choose Relink file… to locate it"
+                        .to_owned(),
+                )
+                .into());
+            }
+            let path = PathBuf::from(&snapshot.file_path);
+            if db.is_managed_path_blocked_for_access(&path)? {
+                return Err(synapse_core::CoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "managed document copy is awaiting recovery",
+                ))
+                .into());
+            }
+            path
+        };
         let hashed = hash_initial(&path)?;
         let mut content_reverified = false;
         for _ in 0..2 {
@@ -446,6 +455,17 @@ where
                 }
                 OpenAsNewCommitOutcome::PathChanged => break,
                 OpenAsNewCommitOutcome::NeedsOffLockContentVerification => {
+                    if app
+                        .state::<AppState>()
+                        .database()?
+                        .is_managed_path_blocked_for_access(&path)?
+                    {
+                        return Err(synapse_core::CoreError::Io(std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            "managed document copy is awaiting recovery",
+                        ))
+                        .into());
+                    }
                     let reverified = hash_reverify(&path)?;
                     if reverified != hashed {
                         return Err(synapse_core::CoreError::InvalidGraph(

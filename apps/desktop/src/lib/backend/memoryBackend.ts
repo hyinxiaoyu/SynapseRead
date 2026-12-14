@@ -551,6 +551,20 @@ export function createMemoryBackendWithPreview({
           return touchedOriginal;
         }
       }
+      if (byHash.pathDetachedAt) {
+        const detachedAt = monotonicNow();
+        for (const [id, doc] of documents) {
+          if (
+            id !== byHash.id &&
+            !doc.pathDetachedAt &&
+            doc.filePath === path &&
+            doc.format === byHash.format
+          ) {
+            documents.set(id, { ...doc, pathDetachedAt: detachedAt });
+            pendingRelinkPaths.delete(id);
+          }
+        }
+      }
       const touched: StudyDocument = {
         ...byHash,
         filePath: path,
@@ -1008,6 +1022,21 @@ export function createMemoryBackendWithPreview({
       }
       pendingRelinkPaths.delete(documentId);
 
+      if (existing.pathDetachedAt) {
+        const detachedAt = monotonicNow();
+        for (const [id, doc] of documents) {
+          if (
+            id !== documentId &&
+            !doc.pathDetachedAt &&
+            doc.filePath === targetPath &&
+            doc.format === existing.format
+          ) {
+            documents.set(id, { ...doc, pathDetachedAt: detachedAt });
+            pendingRelinkPaths.delete(id);
+          }
+        }
+      }
+
       const contentChanged = newHash !== existing.fileHash;
       const updated: StudyDocument = {
         ...existing,
@@ -1048,33 +1077,63 @@ export function createMemoryBackendWithPreview({
     },
 
     async openAsNewDocument(documentId) {
-      const existing = require(documents, documentId, 'document');
-      if (existing.pathDetachedAt) {
+      const initial = require(documents, documentId, 'document');
+      if (initial.pathDetachedAt) {
         throw fail(
           'invalid_graph',
           'this document is no longer linked to its previous path — choose Relink file… to locate it',
         );
       }
-      const targetPath = existing.filePath;
+      const targetPath = initial.filePath;
+      const initialHash = initial.fileHash;
       if (!(targetPath in files)) {
         throw fail('io', `document file is missing: ${targetPath}`);
       }
-      const newHash = await resolveHash(targetPath);
-      if (newHash === existing.fileHash) {
+      let bytes: Uint8Array;
+      try {
+        bytes = await readFile(targetPath);
+      } catch (err) {
+        if (
+          typeof err === 'object' &&
+          err !== null &&
+          'code' in err &&
+          typeof err.code === 'string' &&
+          'message' in err &&
+          typeof err.message === 'string'
+        ) {
+          throw err;
+        }
+        throw fail('io', err instanceof Error ? err.message : String(err));
+      }
+      const newHash = hashBytes(bytes);
+
+      // Re-read the latest document record after awaiting file I/O so concurrent
+      // metadata updates are never clobbered and racing detaches/relinks are rejected (#234).
+      const current = require(documents, documentId, 'document');
+      if (current.pathDetachedAt) {
+        throw fail(
+          'invalid_graph',
+          'this document is no longer linked to its previous path — choose Relink file… to locate it',
+        );
+      }
+      if (current.filePath !== targetPath || current.fileHash !== initialHash) {
+        throw fail(
+          'invalid_graph',
+          'the file changed on disk while confirming — please verify and try again',
+        );
+      }
+      if (newHash === current.fileHash) {
         throw fail(
           'invalid_graph',
           'the file on disk matches this document again — no new document is needed',
         );
       }
-      let title = existing.title;
-      let format = existing.format;
-      try {
-        const parsed = parseExtensionFormat(targetPath);
-        title = parsed.title;
-        format = parsed.format;
-      } catch {
-        // Keep the existing format when the canonical path has no recognized extension (#227).
-      }
+
+      // Preserve the registered record's format (never re-infer from a target path
+      // whose extension may differ from a symlink name, #227 / #234).
+      const format = current.format;
+      const fileName = targetPath.split('/').pop() ?? targetPath;
+      const title = fileName.replace(/\.[^.]+$/, '') || current.title;
 
       const existingByHash = [...documents.values()].find(
         (doc) => doc.id !== documentId && doc.fileHash === newHash,
@@ -1088,7 +1147,7 @@ export function createMemoryBackendWithPreview({
 
       const detachedAt = monotonicNow();
       const detachedDocument: StudyDocument = {
-        ...existing,
+        ...current,
         pathDetachedAt: detachedAt,
       };
       documents.set(documentId, detachedDocument);

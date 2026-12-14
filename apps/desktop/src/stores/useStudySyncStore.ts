@@ -1776,8 +1776,14 @@ export function createStudySyncStore(backend: StudyBackend) {
           const existing = documents.find((d) => d.id === document.id);
           const versionChanged =
             existing !== undefined &&
-            (existing.filePath !== document.filePath || existing.fileHash !== document.fileHash);
-          if (existing !== undefined && existing.filePath !== document.filePath) {
+            (existing.filePath !== document.filePath ||
+              existing.fileHash !== document.fileHash ||
+              Boolean(existing.pathDetachedAt) !== Boolean(document.pathDetachedAt));
+          if (
+            existing !== undefined &&
+            (existing.filePath !== document.filePath ||
+              (Boolean(existing.pathDetachedAt) && !document.pathDetachedAt))
+          ) {
             relinkedNonceByDocumentId[document.id] =
               (relinkedNonceByDocumentId[document.id] ?? 0) + 1;
           }
@@ -1925,6 +1931,7 @@ export function createStudySyncStore(backend: StudyBackend) {
           liveDoc !== undefined &&
           liveDoc.filePath === targetDoc.filePath &&
           liveDoc.fileHash === targetDoc.fileHash &&
+          Boolean(liveDoc.pathDetachedAt) === Boolean(targetDoc.pathDetachedAt) &&
           getDocumentLockEpoch(documentId) === lockEpoch
         );
       };
@@ -2042,6 +2049,71 @@ export function createStudySyncStore(backend: StudyBackend) {
       return overlapped;
     };
 
+    /**
+     * Syncs any documents that became detached in the database (for example,
+     * when a previously detached document reclaims an occupied path on reopen
+     * or relink, #234) so their `pathDetachedAt` and `missing` status update
+     * immediately in the store.
+     */
+    const syncAuthoritativeDetachedDocuments = (
+      allDocuments: readonly StudyDocument[],
+      excludeIds?: ReadonlySet<string>,
+    ) => {
+      const detachedById = new Map<string, string>();
+      for (const authDoc of allDocuments) {
+        if (
+          authDoc.pathDetachedAt &&
+          !excludeIds?.has(authDoc.id) &&
+          !removedDocumentIds.has(authDoc.id) &&
+          !isDocumentLocked(authDoc.id)
+        ) {
+          detachedById.set(authDoc.id, authDoc.pathDetachedAt);
+        }
+      }
+      if (detachedById.size === 0) return;
+      const affectedIds: string[] = [];
+      set((state) => {
+        let changed = false;
+        const nextDocuments = state.documents.map((doc) => {
+          const detachedAt = detachedById.get(doc.id);
+          if (detachedAt === undefined) return doc;
+          const statusIsMissing = state.documentSourceStatuses[doc.id]?.state === 'missing';
+          if (doc.pathDetachedAt === detachedAt && statusIsMissing) return doc;
+          changed = true;
+          affectedIds.push(doc.id);
+          return { ...doc, pathDetachedAt: detachedAt };
+        });
+        if (!changed) return state;
+        const nextSourceStatuses = { ...state.documentSourceStatuses };
+        const nextSourceVerifications = { ...state.documentSourceVerifications };
+        const nextPendingConflicts = { ...state.pendingRelinkLayoutConflicts };
+        for (const id of affectedIds) {
+          nextSourceStatuses[id] = {
+            documentId: id,
+            state: 'missing',
+            currentFileHash: null,
+            fileSizeBytes: null,
+          };
+          nextSourceVerifications[id] = { phase: 'verified' };
+          delete nextPendingConflicts[id];
+        }
+        return {
+          documents: nextDocuments,
+          documentSourceStatuses: nextSourceStatuses,
+          documentSourceVerifications: nextSourceVerifications,
+          pendingRelinkLayoutConflicts: nextPendingConflicts,
+        };
+      });
+      for (const id of affectedIds) {
+        nextDocumentRefreshSeq(id);
+        nextSourceVerifySeq(id);
+        pendingTxtLaunchVerifications.delete(id);
+        settlePendingTxtWindowProbe(id, { kind: 'superseded' });
+        inFlightSourceVerifications.delete(id);
+        inFlightTextWindowOpens.delete(id);
+      }
+    };
+
     const reconcileAndApplyOpenedDocuments = async (
       opened: readonly StudyDocument[],
       epochsAtStart: ReadonlyMap<string, number>,
@@ -2051,7 +2123,11 @@ export function createStudySyncStore(backend: StudyBackend) {
       activationBatch?: DropBatchMeta,
     ) => {
       if (opened.length === 0) return;
-      const knownIds = new Set(get().documents.map((doc) => doc.id));
+      const knownDocsById = new Map(get().documents.map((doc) => [doc.id, doc]));
+      const knownIds = new Set(knownDocsById.keys());
+      const anyReattached = opened.some(
+        (doc) => Boolean(knownDocsById.get(doc.id)?.pathDetachedAt) && !doc.pathDetachedAt,
+      );
       const checkSeqConflict = () =>
         opened.some(
           (doc) =>
@@ -2064,7 +2140,10 @@ export function createStudySyncStore(backend: StudyBackend) {
         // Re-opening an already-registered path whose bytes changed on disk
         // returns the existing record with its original hash (#214); verify
         // known documents before applying so the recovery screen shows directly.
-        const verifiedStatuses = await verifyKnownOpenedDocuments(opened, knownIds);
+        const [verifiedStatuses, allDocuments] = await Promise.all([
+          verifyKnownOpenedDocuments(opened, knownIds),
+          anyReattached ? backend.listDocuments() : Promise.resolve(null),
+        ]);
         hasSeqConflict = checkSeqConflict();
         if (!hasSeqConflict) {
           const overlappedIds = collectRecentOverlappedIds(
@@ -2080,6 +2159,9 @@ export function createStudySyncStore(backend: StudyBackend) {
             verifiedStatuses,
             activationBatch,
           );
+          if (allDocuments !== null) {
+            syncAuthoritativeDetachedDocuments(allDocuments, committedIds);
+          }
           const toReconcile = [...overlappedIds].filter(
             (id) => committedIds.has(id) || (!isDocumentLocked(id) && recentNeedsReconcile.has(id)),
           );
@@ -2134,6 +2216,7 @@ export function createStudySyncStore(backend: StudyBackend) {
         verifiedStatuses,
         activationBatch,
       );
+      syncAuthoritativeDetachedDocuments(allDocuments, committedIds);
       const toReconcile = [...overlappedIds].filter(
         (id) => committedIds.has(id) || (!isDocumentLocked(id) && recentNeedsReconcile.has(id)),
       );
@@ -2227,6 +2310,7 @@ export function createStudySyncStore(backend: StudyBackend) {
           verifiedStatuses,
           dropBatch,
         );
+        syncAuthoritativeDetachedDocuments(allDocuments, committedIds);
         const toReconcile = [...overlappedIds].filter(
           (id) => committedIds.has(id) || (!isDocumentLocked(id) && recentNeedsReconcile.has(id)),
         );
@@ -3070,8 +3154,10 @@ export function createStudySyncStore(backend: StudyBackend) {
       },
 
       async relinkDocument(documentId, confirmInPlace = false, duplicateLayoutResolution) {
-        if (!get().documents.some((doc) => doc.id === documentId)) return null;
+        const existingBeforeRelink = get().documents.find((doc) => doc.id === documentId);
+        if (!existingBeforeRelink) return null;
         if (get().relinkingDocumentIds[documentId]) return null;
+        const wasDetachedBeforeRelink = Boolean(existingBeforeRelink.pathDetachedAt);
         set((state) => {
           const pending = state.pendingRelinkLayoutConflicts[documentId];
           return {
@@ -3268,6 +3354,10 @@ export function createStudySyncStore(backend: StudyBackend) {
               };
             });
             if (sessionChanged) persistSession();
+            if (wasDetachedBeforeRelink && !result.document.pathDetachedAt) {
+              const allDocuments = await backend.listDocuments();
+              syncAuthoritativeDetachedDocuments(allDocuments, new Set([documentId]));
+            }
           });
         } finally {
           set((state) => {
