@@ -11264,5 +11264,134 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
       expect(loadDocumentSourceSpy).toHaveBeenCalledTimes(0);
       expect(readTextStreamSpy).toHaveBeenCalledTimes(0);
     });
+
+    it('invalidates deferred native-drop opens when the user explicitly closes the tab after queuing, during replay listDocuments, or during replay verification, while allowing a subsequent reopen (#234)', async () => {
+      const bytesA = new TextEncoder().encode('%PDF-1.4\nPaper A close-invalidation bytes');
+      const bytesB = new TextEncoder().encode('%PDF-1.4\nPaper B close-invalidation bytes');
+
+      for (const closePhase of [
+        'after-queue',
+        'during-replay-list',
+        'during-replay-verify',
+      ] as const) {
+        let nativeDropListener: ((event: FileDropEvent) => void) | null = null;
+        const baseBackend = createMemoryBackend({
+          library: {
+            '/docs/a.pdf': bytesA,
+            '/docs/b.pdf': bytesB,
+          },
+        });
+        const customBackend: StudyBackend = {
+          ...baseBackend,
+          onFileDrop(listener) {
+            nativeDropListener = listener;
+            return () => {
+              nativeDropListener = null;
+            };
+          },
+        };
+        const customStore = createStudySyncStore(customBackend);
+        await customStore.getState().initialize();
+
+        // 1. Open A and B, keeping B active.
+        await customStore.getState().openDocument(); // a.pdf
+        const docAId = customStore.getState().activeDocumentId!;
+        await customStore.getState().openDocument(); // b.pdf
+        const docBId = customStore.getState().activeDocumentId!;
+        const docA = { ...customStore.getState().documents.find((d) => d.id === docAId)! };
+        expect(customStore.getState().openDocumentIds).toEqual([docAId, docBId]);
+        expect(customStore.getState().activeDocumentId).toBe(docBId);
+
+        // 2. Drop A and fail its first `listDocuments()` so A enters the deferred retry queue.
+        const origList = customBackend.listDocuments.bind(customBackend);
+        const listSpy = vi.spyOn(customBackend, 'listDocuments');
+        listSpy.mockRejectedValueOnce(new Error('transient list failure for queued A drop'));
+        nativeDropListener!({
+          type: 'drop',
+          documents: [docA],
+          errors: [],
+          batchSeq: 1,
+        });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(customStore.getState().openDocumentIds).toEqual([docAId, docBId]);
+        expect(customStore.getState().activeDocumentId).toBe(docBId);
+
+        // 3. Close A at the target phase while B triggers resync via `verifyDocumentSource(docBId)`.
+        if (closePhase === 'after-queue') {
+          customStore.getState().closeDocument(docAId);
+          expect(customStore.getState().openDocumentIds).toEqual([docBId]);
+          expect(customStore.getState().activeDocumentId).toBe(docBId);
+
+          const verifiedB = await customStore.getState().verifyDocumentSource(docBId);
+          expect(verifiedB?.state).toBe('ok');
+        } else if (closePhase === 'during-replay-list') {
+          let markReplayListEntered!: () => void;
+          const replayListEntered = new Promise<void>((resolve) => {
+            markReplayListEntered = resolve;
+          });
+          let releaseReplayList!: () => void;
+          const replayListGate = new Promise<void>((resolve) => {
+            releaseReplayList = resolve;
+          });
+          listSpy.mockImplementationOnce(async () => {
+            markReplayListEntered();
+            await replayListGate;
+            return origList();
+          });
+
+          const verifyBPromise = customStore.getState().verifyDocumentSource(docBId);
+          await replayListEntered;
+
+          customStore.getState().closeDocument(docAId);
+          expect(customStore.getState().openDocumentIds).toEqual([docBId]);
+          expect(customStore.getState().activeDocumentId).toBe(docBId);
+
+          releaseReplayList();
+          const verifiedB = await verifyBPromise;
+          expect(verifiedB?.state).toBe('ok');
+        } else {
+          const origVerify = customBackend.verifyDocumentSource.bind(customBackend);
+          let markReplayVerifyEntered!: () => void;
+          const replayVerifyEntered = new Promise<void>((resolve) => {
+            markReplayVerifyEntered = resolve;
+          });
+          let releaseReplayVerify!: () => void;
+          const replayVerifyGate = new Promise<void>((resolve) => {
+            releaseReplayVerify = resolve;
+          });
+          const verifySpy = vi
+            .spyOn(customBackend, 'verifyDocumentSource')
+            .mockImplementation(async (id) => {
+              if (id === docAId) {
+                markReplayVerifyEntered();
+                await replayVerifyGate;
+              }
+              return origVerify(id);
+            });
+
+          const verifyBPromise = customStore.getState().verifyDocumentSource(docBId);
+          await replayVerifyEntered;
+
+          customStore.getState().closeDocument(docAId);
+          expect(customStore.getState().openDocumentIds).toEqual([docBId]);
+          expect(customStore.getState().activeDocumentId).toBe(docBId);
+
+          releaseReplayVerify();
+          const verifiedB = await verifyBPromise;
+          expect(verifiedB?.state).toBe('ok');
+          verifySpy.mockRestore();
+        }
+
+        // 4. In every phase, A MUST remain closed and B MUST remain active.
+        expect(customStore.getState().openDocumentIds).toEqual([docBId]);
+        expect(customStore.getState().activeDocumentId).toBe(docBId);
+
+        // 5. Actively opening A again after closing succeeds cleanly.
+        await customStore.getState().openDocument(); // wraps around to /docs/a.pdf
+        expect(customStore.getState().openDocumentIds).toEqual([docBId, docAId]);
+        expect(customStore.getState().activeDocumentId).toBe(docAId);
+        expect(customStore.getState().documentSourceStatuses[docAId]?.state).toBe('ok');
+      }
+    });
   });
 });

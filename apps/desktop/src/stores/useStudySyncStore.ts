@@ -1029,8 +1029,9 @@ export function createStudySyncStore(backend: StudyBackend) {
      * refreshed state after the lock is released.
      */
     const documentLockEpochs = new Map<string, number>();
-    /** Monotonic per-document sequence numbers for `refreshDocument` and `refreshBookmarks`. */
+    /** Monotonic per-document sequence numbers for `refreshDocument`, `closeDocument`, and `refreshBookmarks`. */
     const documentRefreshSeqs = new Map<string, number>();
+    const documentCloseSeqs = new Map<string, number>();
     const bookmarkRefreshSeqs = new Map<string, number>();
     /** Monotonic per-document sequence numbers for `reportDocumentTitle` and source relinks. */
     const documentTitleSeqs = new Map<string, number>();
@@ -1223,6 +1224,15 @@ export function createStudySyncStore(backend: StudyBackend) {
     const nextDocumentRefreshSeq = (documentId: string): number => {
       const next = getDocumentRefreshSeq(documentId) + 1;
       documentRefreshSeqs.set(documentId, next);
+      return next;
+    };
+
+    const getDocumentCloseSeq = (documentId: string): number =>
+      documentCloseSeqs.get(documentId) ?? 0;
+
+    const nextDocumentCloseSeq = (documentId: string): number => {
+      const next = getDocumentCloseSeq(documentId) + 1;
+      documentCloseSeqs.set(documentId, next);
       return next;
     };
 
@@ -1683,6 +1693,7 @@ export function createStudySyncStore(backend: StudyBackend) {
       documentId: string;
       lockEpoch: number;
       refreshSeq: number;
+      closeSeq: number;
       recentSeqAtStart: number;
       recentActiveAtStart: number;
       activationEpochAtStart: number;
@@ -2295,6 +2306,9 @@ export function createStudySyncStore(backend: StudyBackend) {
       if (getDocumentRefreshSeq(intent.documentId) !== intent.refreshSeq) {
         return false;
       }
+      if (getDocumentCloseSeq(intent.documentId) !== intent.closeSeq) {
+        return false;
+      }
       if (
         intent.nativeDropSeq !== undefined &&
         (latestReceivedNativeDropSeqByDocId.get(intent.documentId) ?? 0) > intent.nativeDropSeq
@@ -2309,6 +2323,7 @@ export function createStudySyncStore(backend: StudyBackend) {
       knownIds: ReadonlySet<string>,
       epochsAtStart: ReadonlyMap<string, number>,
       seqsAtStart: ReadonlyMap<string, number>,
+      closeSeqsAtStart: ReadonlyMap<string, number>,
       recentSeqsAtStart: ReadonlyMap<string, number> | undefined,
       recentActiveAtStart: ReadonlyMap<string, number> | undefined,
       activationEpochAtStart: number,
@@ -2318,12 +2333,14 @@ export function createStudySyncStore(backend: StudyBackend) {
       for (const doc of docs) {
         if (!knownIds.has(doc.id)) continue;
         const seq = seqsAtStart.get(doc.id);
+        const closeSeq = closeSeqsAtStart.get(doc.id) ?? 0;
         if (
           seq === undefined ||
           removedDocumentIds.has(doc.id) ||
           isDocumentLocked(doc.id) ||
           getDocumentLockEpoch(doc.id) !== (epochsAtStart.get(doc.id) ?? 0) ||
-          getDocumentRefreshSeq(doc.id) !== seq
+          getDocumentRefreshSeq(doc.id) !== seq ||
+          getDocumentCloseSeq(doc.id) !== closeSeq
         ) {
           continue;
         }
@@ -2331,6 +2348,7 @@ export function createStudySyncStore(backend: StudyBackend) {
           documentId: doc.id,
           lockEpoch: epochsAtStart.get(doc.id) ?? 0,
           refreshSeq: seq,
+          closeSeq,
           recentSeqAtStart: recentSeqsAtStart?.get(doc.id) ?? 0,
           recentActiveAtStart: recentActiveAtStart?.get(doc.id) ?? 0,
           activationEpochAtStart,
@@ -2535,6 +2553,7 @@ export function createStudySyncStore(backend: StudyBackend) {
     ) => {
       if (opened.length === 0) return;
       const activationEpochAtStart = activeDocumentEpoch;
+      const closeSeqsAtStart = new Map(documentCloseSeqs);
       const knownDocsById = new Map(get().documents.map((doc) => [doc.id, doc]));
       const knownIds = new Set(knownDocsById.keys());
       const openedIds = new Set(opened.map((doc) => doc.id));
@@ -2633,7 +2652,8 @@ export function createStudySyncStore(backend: StudyBackend) {
           removedDocumentIds.has(doc.id) ||
           isDocumentLocked(doc.id) ||
           !reconcileSeqs.has(doc.id) ||
-          getDocumentRefreshSeq(doc.id) !== reconcileSeqs.get(doc.id)
+          getDocumentRefreshSeq(doc.id) !== reconcileSeqs.get(doc.id) ||
+          getDocumentCloseSeq(doc.id) !== (closeSeqsAtStart.get(doc.id) ?? 0)
         ) {
           return [];
         }
@@ -2651,6 +2671,7 @@ export function createStudySyncStore(backend: StudyBackend) {
           knownIds,
           epochsAtStart,
           reconcileSeqs,
+          closeSeqsAtStart,
           recentSeqsAtStart,
           recentActiveAtStart,
           activationEpochAtStart,
@@ -2764,6 +2785,7 @@ export function createStudySyncStore(backend: StudyBackend) {
       // during a sync lock would invalidate the sync's own `refreshDocument`.
       const activationEpochAtStart = activeDocumentEpoch;
       const epochsAtStart = new Map(documentLockEpochs);
+      const closeSeqsAtStart = new Map(documentCloseSeqs);
       const seqsAtStart = new Map<string, number>();
       for (const doc of liveDropped) {
         if (!isDocumentLocked(doc.id)) {
@@ -2809,7 +2831,8 @@ export function createStudySyncStore(backend: StudyBackend) {
             removedDocumentIds.has(doc.id) ||
             isDocumentLocked(doc.id) ||
             !seqsAtStart.has(doc.id) ||
-            getDocumentRefreshSeq(doc.id) !== seqsAtStart.get(doc.id)
+            getDocumentRefreshSeq(doc.id) !== seqsAtStart.get(doc.id) ||
+            getDocumentCloseSeq(doc.id) !== (closeSeqsAtStart.get(doc.id) ?? 0)
           ) {
             return [];
           }
@@ -2830,6 +2853,7 @@ export function createStudySyncStore(backend: StudyBackend) {
             knownIds,
             epochsAtStart,
             seqsAtStart,
+            closeSeqsAtStart,
             recentSeqsAtStart,
             recentActiveAtStart,
             activationEpochAtStart,
@@ -4229,6 +4253,8 @@ export function createStudySyncStore(backend: StudyBackend) {
         inFlightSourceVerifications.delete(documentId);
         inFlightTextWindowOpens.delete(documentId);
         if (!get().openDocumentIds.includes(documentId)) return;
+        pendingAuthoritativeOpens.delete(documentId);
+        nextDocumentCloseSeq(documentId);
         set((state) => {
           const index = state.openDocumentIds.indexOf(documentId);
           if (index === -1) return state;
