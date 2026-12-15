@@ -329,7 +329,7 @@ impl Database {
         let _publish_lease = self.acquire_publish_shared_lock()?;
         ensure_existing_regular_file(path)?;
         let tx = self.conn.unchecked_transaction()?;
-        let document = upsert_document_with_hash(&tx, path, &file_hash)?;
+        let (document, _detached_ids) = upsert_document_with_hash(&tx, path, &file_hash)?;
         tx.commit()?;
         Ok(self.decorate_document(document))
     }
@@ -342,12 +342,25 @@ impl Database {
         path: &Path,
         file_hash: &str,
     ) -> CoreResult<Document> {
+        let (document, _detached_ids) =
+            self.register_document_with_hash_and_detached(path, file_hash)?;
+        Ok(document)
+    }
+
+    /// Same as [`register_document_with_hash`], also returning the ids of any
+    /// same-path documents detached in the same transaction when a previously
+    /// detached document reclaimed an occupied path (#234).
+    pub fn register_document_with_hash_and_detached(
+        &mut self,
+        path: &Path,
+        file_hash: &str,
+    ) -> CoreResult<(Document, Vec<String>)> {
         let _publish_lease = self.acquire_publish_shared_lock()?;
         ensure_existing_regular_file(path)?;
         let tx = self.conn.transaction()?;
-        let document = upsert_document_with_hash(&tx, path, file_hash)?;
+        let (document, detached_ids) = upsert_document_with_hash(&tx, path, file_hash)?;
         tx.commit()?;
-        Ok(self.decorate_document(document))
+        Ok((self.decorate_document(document), detached_ids))
     }
 
     pub fn touch_document_opened(&self, document_id: &str) -> CoreResult<Document> {
@@ -4720,7 +4733,7 @@ fn upsert_document_with_hash(
     conn: &Connection,
     path: &Path,
     file_hash: &str,
-) -> CoreResult<Document> {
+) -> CoreResult<(Document, Vec<String>)> {
     let format = document_format_for_path(path)?;
     let resolved_path = canonicalize_if_symlink(path);
     let file_path = resolved_path.to_string_lossy();
@@ -4758,14 +4771,14 @@ fn upsert_document_with_hash(
                  WHERE id = ?1",
                 params![original.id, file_path],
             )?;
-            return get_document_in_conn(conn, &original.id);
+            return Ok((get_document_in_conn(conn, &original.id)?, Vec::new()));
         }
 
         // When a previously detached document reclaims a path currently claimed
         // by another document of the same format (e.g. restoring A's original
         // bytes over B after B was opened as a new document), transfer active
         // path ownership atomically in this transaction (#234).
-        if hash_doc.path_detached_at.is_some() {
+        let detached_ids = if hash_doc.path_detached_at.is_some() {
             let displaced_ids = find_additional_same_path_document_ids(
                 conn,
                 &resolved_path,
@@ -4781,7 +4794,10 @@ fn upsert_document_with_hash(
                     [displaced_id],
                 )?;
             }
-        }
+            displaced_ids
+        } else {
+            Vec::new()
+        };
 
         conn.execute(
             "UPDATE documents
@@ -4792,7 +4808,7 @@ fn upsert_document_with_hash(
              WHERE id = ?1",
             params![hash_doc.id, file_path],
         )?;
-        return get_document_in_conn(conn, &hash_doc.id);
+        return Ok((get_document_in_conn(conn, &hash_doc.id)?, detached_ids));
     }
 
     // 2. Same path with changed bytes (#214): reuse the existing document and
@@ -4809,7 +4825,7 @@ fn upsert_document_with_hash(
              WHERE id = ?1",
             params![existing.id, file_path],
         )?;
-        return get_document_in_conn(conn, &existing.id);
+        return Ok((get_document_in_conn(conn, &existing.id)?, Vec::new()));
     }
 
     // 3. Brand-new document (ON CONFLICT remains race-safe across connections).
@@ -4829,11 +4845,12 @@ fn upsert_document_with_hash(
             UTF8_LABEL
         ],
     )?;
-    Ok(conn.query_row(
+    let document = conn.query_row(
         &format!("{DOCUMENT_SELECT} WHERE file_hash = ?1"),
         [file_hash],
         map_document,
-    )?)
+    )?;
+    Ok((document, Vec::new()))
 }
 
 fn is_existing_regular_file(path: &Path) -> bool {
@@ -5142,6 +5159,7 @@ fn relink_document_in_conn(
                         duplicate_layout,
                     }),
                     resolved_pdf_layout: None,
+                    detached_document_ids: Vec::new(),
                 });
             };
             let chosen = match resolution.choice {
@@ -5198,7 +5216,7 @@ fn relink_document_in_conn(
     // When a detached document is explicitly relinked onto a path currently
     // claimed by another document of the same format, transfer active path
     // ownership in the same transaction (#234).
-    if existing.path_detached_at.is_some() {
+    let detached_document_ids = if existing.path_detached_at.is_some() {
         let displaced_ids = find_additional_same_path_document_ids(
             tx,
             &resolved_path,
@@ -5214,7 +5232,10 @@ fn relink_document_in_conn(
                 [displaced_id],
             )?;
         }
-    }
+        displaced_ids
+    } else {
+        Vec::new()
+    };
 
     if content_changed {
         tx.execute(
@@ -5257,6 +5278,7 @@ fn relink_document_in_conn(
         removed_document_id,
         layout_conflict: None,
         resolved_pdf_layout,
+        detached_document_ids,
     })
 }
 
@@ -9126,6 +9148,7 @@ mod tests {
                 message: plain_err.to_string(),
             }],
             batch_seq: Some(7),
+            detached_document_ids: Vec::new(),
         };
         let encoded = serde_json::to_value(&payload).unwrap();
         assert_eq!(encoded["errors"][0]["fileName"], "CourseNotes");

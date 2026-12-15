@@ -152,6 +152,8 @@ export interface RelinkDocumentResult {
   layoutConflict?: DuplicatePdfLayoutConflict | null;
   /** Committed PDF layout when resolving a duplicate layout conflict (#214). */
   resolvedPdfLayout?: PdfLayout | null;
+  /** Ids of other documents detached from the target path in the same transaction (#234). */
+  detachedDocumentIds?: string[];
 }
 
 export interface OpenAsNewDocumentResult {
@@ -174,6 +176,8 @@ export interface DroppedDocumentsPayload {
   errors: DroppedDocumentError[];
   /** Monotonic batch sequence assigned when the OS drop event arrived (#130). */
   batchSeq?: number;
+  /** Ids of other documents detached from reclaimed paths in this drop batch (#234). */
+  detachedDocumentIds?: string[];
 }
 
 export interface WorkspacePaneLayout {

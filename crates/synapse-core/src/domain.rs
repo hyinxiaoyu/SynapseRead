@@ -386,6 +386,10 @@ pub struct RelinkDocumentResult {
     /// The PDF layout committed for `document` when resolving a layout conflict (#214).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_pdf_layout: Option<PdfLayout>,
+    /// Ids of other documents detached from the target path in the same
+    /// transaction when a detached document reclaimed it (#234).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detached_document_ids: Vec<String>,
 }
 
 /// Result of opening a different file at an existing document's path as a
@@ -421,6 +425,9 @@ pub struct DroppedDocumentsPayload {
     /// newer batch's feedback (#130).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_seq: Option<u64>,
+    /// Ids of other documents detached from reclaimed paths in this drop batch (#234).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detached_document_ids: Vec<String>,
 }
 
 /// Persisted MindMap and Inspector pane state across application restarts (#119).

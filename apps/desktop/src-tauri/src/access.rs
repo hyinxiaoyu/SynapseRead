@@ -113,13 +113,25 @@ where
     R: Runtime,
     F: FnOnce(&Path) -> CoreResult<String>,
 {
+    register_and_grant_with_hasher_and_detached(app, path, hasher).map(|(doc, _)| doc)
+}
+
+fn register_and_grant_with_hasher_and_detached<R, F>(
+    app: &impl Manager<R>,
+    path: &Path,
+    hasher: F,
+) -> IpcResult<(Document, Vec<String>)>
+where
+    R: Runtime,
+    F: FnOnce(&Path) -> CoreResult<String>,
+{
     let file_hash = hasher(path)?;
-    let document = app
+    let (document, detached_ids) = app
         .state::<AppState>()
         .database()?
-        .register_document_with_hash(path, &file_hash)?;
+        .register_document_with_hash_and_detached(path, &file_hash)?;
     grant_documents(app, std::slice::from_ref(&document))?;
-    Ok(document)
+    Ok((document, detached_ids))
 }
 
 /// Relinks an existing document to a replacement path from the native picker,
@@ -540,9 +552,17 @@ where
 {
     let mut documents = Vec::with_capacity(paths.len());
     let mut errors = Vec::new();
+    let mut detached_document_ids = Vec::new();
     for path in paths {
-        match register_and_grant_with_hasher(app, path, |target| hasher(target)) {
-            Ok(document) => documents.push(document),
+        match register_and_grant_with_hasher_and_detached(app, path, |target| hasher(target)) {
+            Ok((document, detached_ids)) => {
+                documents.push(document);
+                for id in detached_ids {
+                    if !detached_document_ids.contains(&id) {
+                        detached_document_ids.push(id);
+                    }
+                }
+            }
             Err(err) => errors.push(DroppedDocumentError {
                 file_name: dropped_file_name(path),
                 code: err.code().to_owned(),
@@ -554,5 +574,6 @@ where
         documents,
         errors,
         batch_seq,
+        detached_document_ids,
     }
 }

@@ -5660,3 +5660,36 @@ fn open_as_new_document_ipc_rejects_blocked_managed_slots_without_granting_scope
         assert!(kept["pathDetachedAt"].is_null());
     }
 }
+
+/// Reclaiming an occupied path via native drop or relink must report the
+/// displaced document ids directly in the commit payload (#234).
+#[test]
+fn drop_and_relink_report_detached_document_ids_when_reclaiming_occupied_path_234() {
+    let h = Harness::new();
+    let paper_path = h.dir.path().join("paper.pdf");
+    let bytes_a = b"%PDF-1.4\nPaper A bytes";
+    let bytes_b = b"%PDF-1.4\nPaper B bytes";
+    std::fs::write(&paper_path, bytes_a).unwrap();
+
+    let doc_a = register_and_grant(h.app.handle(), &paper_path).unwrap();
+    std::fs::write(&paper_path, bytes_b).unwrap();
+    let opened_b = h.ok("open_as_new_document", json!({ "documentId": doc_a.id }));
+    let doc_b_id = opened_b["document"]["id"].as_str().unwrap().to_owned();
+
+    // 1. Native drop restores A at `paper.pdf`, detaching B and reporting B's id.
+    std::fs::write(&paper_path, bytes_a).unwrap();
+    let drop_payload = register_dropped_paths(h.app.handle(), std::slice::from_ref(&paper_path));
+    assert_eq!(drop_payload.documents.len(), 1);
+    assert_eq!(drop_payload.documents[0].id, doc_a.id);
+    assert_eq!(drop_payload.detached_document_ids, vec![doc_b_id.clone()]);
+    let drop_json = serde_json::to_value(&drop_payload).unwrap();
+    assert_eq!(drop_json["detachedDocumentIds"], json!([doc_b_id]));
+
+    // 2. Relink restores B back onto `paper.pdf`, detaching A and reporting A's id.
+    std::fs::write(&paper_path, bytes_b).unwrap();
+    let relink_result = relink_and_grant(h.app.handle(), &doc_b_id, &paper_path).unwrap();
+    assert_eq!(relink_result.document.id, doc_b_id);
+    assert_eq!(relink_result.detached_document_ids, vec![doc_a.id.clone()]);
+    let relink_json = serde_json::to_value(&relink_result).unwrap();
+    assert_eq!(relink_json["detachedDocumentIds"], json!([doc_a.id]));
+}

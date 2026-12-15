@@ -251,10 +251,15 @@ export function createTauriBackend(): StudyBackend {
       ),
 
     // The asset protocol enforces its scope in Rust, whatever this URL names.
-    loadDocumentSource: async (document) => ({
-      kind: 'url',
-      url: convertFileSrc(document.filePath),
-    }),
+    loadDocumentSource: async (document) => {
+      if (document.pathDetachedAt) {
+        throw { code: 'io', message: 'document path is detached' };
+      }
+      return {
+        kind: 'url',
+        url: convertFileSrc(document.filePath),
+      };
+    },
 
     readTextStream(documentId, encoding, onChunk, signal) {
       const streamId = crypto.randomUUID();

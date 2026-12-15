@@ -519,7 +519,9 @@ export function createMemoryBackendWithPreview({
     duplicate.filePath === existing.filePath &&
     !documentHasUserRecords(duplicate.id);
 
-  const registerDocument = async (path: string): Promise<StudyDocument> => {
+  const registerDocumentWithDetached = async (
+    path: string,
+  ): Promise<{ document: StudyDocument; detachedDocumentIds: string[] }> => {
     const { title, format } = parseExtensionFormat(path);
     const fileHash = await resolveHash(path);
     // 1. Same content hash: reuse the existing document and track moves/renames,
@@ -548,9 +550,10 @@ export function createMemoryBackendWithPreview({
             hiddenFromRecentAt: null,
           };
           documents.set(touchedOriginal.id, touchedOriginal);
-          return touchedOriginal;
+          return { document: touchedOriginal, detachedDocumentIds: [] };
         }
       }
+      const detachedDocumentIds: string[] = [];
       if (byHash.pathDetachedAt) {
         const detachedAt = monotonicNow();
         for (const [id, doc] of documents) {
@@ -562,6 +565,7 @@ export function createMemoryBackendWithPreview({
           ) {
             documents.set(id, { ...doc, pathDetachedAt: detachedAt });
             pendingRelinkPaths.delete(id);
+            detachedDocumentIds.push(id);
           }
         }
       }
@@ -573,7 +577,7 @@ export function createMemoryBackendWithPreview({
         hiddenFromRecentAt: null,
       };
       documents.set(touched.id, touched);
-      return touched;
+      return { document: touched, detachedDocumentIds };
     }
     // 2. Same path with changed bytes (#214): reuse the existing non-detached
     // document and keep its stored `fileHash` so source verification reports `changed`.
@@ -597,7 +601,7 @@ export function createMemoryBackendWithPreview({
         hiddenFromRecentAt: null,
       };
       documents.set(touched.id, touched);
-      return touched;
+      return { document: touched, detachedDocumentIds: [] };
     }
     const timestamp = monotonicNow();
     const document: StudyDocument = {
@@ -617,8 +621,11 @@ export function createMemoryBackendWithPreview({
       isManagedCopy: path.startsWith('/library/'),
     };
     documents.set(document.id, document);
-    return document;
+    return { document, detachedDocumentIds: [] };
   };
+
+  const registerDocument = async (path: string): Promise<StudyDocument> =>
+    (await registerDocumentWithDetached(path)).document;
 
   const { adapter: lanAdapter, controller: lanController } = createMemoryLanAdapterWithController(
     {
@@ -657,6 +664,7 @@ export function createMemoryBackendWithPreview({
     async dropFiles(droppedFiles, options) {
       const opened: StudyDocument[] = [];
       const errors: DroppedDocumentError[] = [];
+      const detachedDocumentIds: string[] = [];
       for (const [index, file] of droppedFiles.entries()) {
         if (options?.directoryIndices?.has(index)) {
           errors.push({
@@ -671,8 +679,14 @@ export function createMemoryBackendWithPreview({
           parseExtensionFormat(path);
           const bytes = new Uint8Array(await file.arrayBuffer());
           files[path] = bytes;
-          const document = await registerDocument(path);
+          const { document, detachedDocumentIds: detached } =
+            await registerDocumentWithDetached(path);
           opened.push(document);
+          for (const id of detached) {
+            if (!detachedDocumentIds.includes(id)) {
+              detachedDocumentIds.push(id);
+            }
+          }
         } catch (err) {
           const ipcError =
             typeof err === 'object' &&
@@ -693,7 +707,11 @@ export function createMemoryBackendWithPreview({
           });
         }
       }
-      return { documents: opened, errors };
+      return {
+        documents: opened,
+        errors,
+        ...(detachedDocumentIds.length > 0 ? { detachedDocumentIds } : {}),
+      };
     },
 
     onFileDrop: () => () => undefined,
@@ -1022,6 +1040,7 @@ export function createMemoryBackendWithPreview({
       }
       pendingRelinkPaths.delete(documentId);
 
+      const detachedDocumentIds: string[] = [];
       if (existing.pathDetachedAt) {
         const detachedAt = monotonicNow();
         for (const [id, doc] of documents) {
@@ -1033,6 +1052,7 @@ export function createMemoryBackendWithPreview({
           ) {
             documents.set(id, { ...doc, pathDetachedAt: detachedAt });
             pendingRelinkPaths.delete(id);
+            detachedDocumentIds.push(id);
           }
         }
       }
@@ -1073,6 +1093,7 @@ export function createMemoryBackendWithPreview({
         previousFileHash: existing.fileHash,
         ...(removedDocumentId !== null ? { removedDocumentId } : {}),
         ...(resolvedPdfLayout !== null ? { resolvedPdfLayout } : {}),
+        ...(detachedDocumentIds.length > 0 ? { detachedDocumentIds } : {}),
       };
     },
 
