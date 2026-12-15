@@ -14,7 +14,8 @@ use synapse_core::db::{
 };
 use synapse_core::domain::{
     Document, DocumentFormat, DroppedDocumentError, DroppedDocumentsPayload,
-    DuplicatePdfLayoutResolution, OpenAsNewDocumentResult, RelinkDocumentResult,
+    DuplicatePdfLayoutResolution, OpenAsNewDocumentResult, PickDocumentResult,
+    RelinkDocumentResult,
 };
 use synapse_core::fs_reader::{HashedFile, hash_file_with_fingerprint};
 use tauri::{Manager, Runtime};
@@ -100,8 +101,23 @@ pub fn grant_all<R: Runtime>(app: &impl Manager<R>, state: &AppState) -> IpcResu
 ///
 /// Hashing runs outside the database lock so large files do not stall other
 /// commands.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn register_and_grant<R: Runtime>(app: &impl Manager<R>, path: &Path) -> IpcResult<Document> {
     register_and_grant_with_hasher(app, path, hash_document_for_registration)
+}
+
+/// Registers the file at `path`, grants asset-protocol access, and reports any
+/// same-path documents detached in the same transaction (#234).
+pub fn register_and_grant_with_detached<R: Runtime>(
+    app: &impl Manager<R>,
+    path: &Path,
+) -> IpcResult<PickDocumentResult> {
+    let (document, detached_document_ids) =
+        register_and_grant_with_hasher_and_detached(app, path, hash_document_for_registration)?;
+    Ok(PickDocumentResult {
+        document,
+        detached_document_ids,
+    })
 }
 
 pub(crate) fn register_and_grant_with_hasher<R, F>(

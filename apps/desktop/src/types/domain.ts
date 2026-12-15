@@ -139,6 +139,12 @@ export interface DuplicatePdfLayoutResolution {
   duplicateLayout: PdfLayout;
 }
 
+export interface PickDocumentResult {
+  document: StudyDocument;
+  /** Ids of other documents detached from the target path in the same transaction (#234). */
+  detachedDocumentIds?: string[];
+}
+
 export interface RelinkDocumentResult {
   document: StudyDocument;
   contentChanged: boolean;

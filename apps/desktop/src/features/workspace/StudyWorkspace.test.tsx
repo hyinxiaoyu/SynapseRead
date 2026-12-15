@@ -3803,7 +3803,7 @@ describe('StudyWorkspace', () => {
             '/lib/large-paper.pdf': new TextEncoder().encode('%PDF-1.4\nlarge-paper'),
           },
         });
-        const restoredDoc = (await backend.pickDocument())!;
+        const restoredDoc = (await backend.pickDocument())!.document;
         await backend.saveWorkspaceSession({
           openDocumentIds: [restoredDoc.id],
           activeDocumentId: restoredDoc.id,

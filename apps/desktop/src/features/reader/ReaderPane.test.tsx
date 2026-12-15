@@ -983,8 +983,13 @@ describe('ReaderPane tab commands', () => {
       const pickedFile = new File(['text:overlap1-target.txt'], 'overlap1-target.txt', {
         type: 'text/plain',
       });
-      const { documents } = await backend.dropFiles([pickedFile]);
-      return documents[0] ?? null;
+      const { documents, detachedDocumentIds } = await backend.dropFiles([pickedFile]);
+      return documents[0]
+        ? {
+            document: documents[0],
+            ...(detachedDocumentIds ? { detachedDocumentIds } : {}),
+          }
+        : null;
     });
 
     const view1 = render(<ReaderPane />);

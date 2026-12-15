@@ -624,9 +624,6 @@ export function createMemoryBackendWithPreview({
     return { document, detachedDocumentIds: [] };
   };
 
-  const registerDocument = async (path: string): Promise<StudyDocument> =>
-    (await registerDocumentWithDetached(path)).document;
-
   const { adapter: lanAdapter, controller: lanController } = createMemoryLanAdapterWithController(
     {
       files,
@@ -658,7 +655,11 @@ export function createMemoryBackendWithPreview({
       const path = paths[picks % paths.length];
       if (path === undefined) return null;
       picks += 1;
-      return registerDocument(path);
+      const { document, detachedDocumentIds } = await registerDocumentWithDetached(path);
+      return {
+        document,
+        ...(detachedDocumentIds.length > 0 ? { detachedDocumentIds } : {}),
+      };
     },
 
     async dropFiles(droppedFiles, options) {

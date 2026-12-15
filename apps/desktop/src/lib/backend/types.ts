@@ -41,6 +41,7 @@ import type {
   NotebookGraph,
   OpenAsNewDocumentResult,
   PdfLayout,
+  PickDocumentResult,
   PlanProgress,
   ReadingPreferences,
   ReanchorAnnotationInput,
@@ -92,7 +93,7 @@ export interface StudyBackend extends DocumentContentReader {
    * Shows the OS file picker and registers the choice; `null` if the user cancels.
    * The UI never handles a path: see `docs/adr/0001-path-scope.md`.
    */
-  pickDocument(): Promise<StudyDocument | null>;
+  pickDocument(): Promise<PickDocumentResult | null>;
   /**
    * Registers files dropped via HTML5 drag-and-drop in the browser/memory
    * backend. In Tauri, native OS file drops are handled in Rust and delivered

@@ -14,16 +14,16 @@ use synapse_core::domain::{
     CreatedCard, CreatedExcerpt, DeleteManagedCopyResult, DeletedCard, DeletedEdge, Document,
     DocumentSourceStatus, DuplicatePdfLayoutResolution, MarkdownExportResult, MindMapEdge,
     NodeLayoutPatch, NoteCard, NotebookGraph, OpenAsNewDocumentResult, PdfLayout,
-    ReadingPreferences, ReanchorAnnotationInput, RelinkDocumentResult, RestoredAnnotation,
-    RestoredCard, RestoredEdge, StudyNotebook, Viewport, WorkspaceSession,
+    PickDocumentResult, ReadingPreferences, ReanchorAnnotationInput, RelinkDocumentResult,
+    RestoredAnnotation, RestoredCard, RestoredEdge, StudyNotebook, Viewport, WorkspaceSession,
 };
 use synapse_core::export::sanitize_export_filename;
 use tauri::{AppHandle, Manager, Runtime, State};
 use tauri_plugin_dialog::DialogExt;
 
 use crate::access::{
-    confirm_relink_in_place_and_grant, open_as_new_document_and_grant, register_and_grant,
-    relink_and_grant_with_layout_resolution,
+    confirm_relink_in_place_and_grant, open_as_new_document_and_grant,
+    register_and_grant_with_detached, relink_and_grant_with_layout_resolution,
 };
 use crate::error::{IpcError, IpcResult};
 use crate::state::AppState;
@@ -34,7 +34,7 @@ use crate::state::AppState;
 /// The dialog blocks and hashing a large file is slow, so neither may run on
 /// the main thread or a runtime worker.
 #[tauri::command]
-pub async fn pick_document<R: Runtime>(app: AppHandle<R>) -> IpcResult<Option<Document>> {
+pub async fn pick_document<R: Runtime>(app: AppHandle<R>) -> IpcResult<Option<PickDocumentResult>> {
     tauri::async_runtime::spawn_blocking(move || {
         let picked = app
             .dialog()
@@ -47,7 +47,7 @@ pub async fn pick_document<R: Runtime>(app: AppHandle<R>) -> IpcResult<Option<Do
         let path = picked
             .into_path()
             .map_err(|error| IpcError::internal(error.to_string()))?;
-        register_and_grant(&app, &path).map(Some)
+        register_and_grant_with_detached(&app, &path).map(Some)
     })
     .await
     .map_err(|error| IpcError::internal(error.to_string()))?

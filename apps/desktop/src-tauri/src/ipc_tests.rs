@@ -5692,4 +5692,41 @@ fn drop_and_relink_report_detached_document_ids_when_reclaiming_occupied_path_23
     assert_eq!(relink_result.detached_document_ids, vec![doc_a.id.clone()]);
     let relink_json = serde_json::to_value(&relink_result).unwrap();
     assert_eq!(relink_json["detachedDocumentIds"], json!([doc_a.id]));
+
+    // 3. Picker (`register_and_grant_with_detached`) restores A via a directory
+    //    alias symlink, detaching B and returning B's id in `PickDocumentResult`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let real_dir = h.dir.path().join("real-dir");
+        let alias_dir = h.dir.path().join("alias-dir");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        symlink(&real_dir, &alias_dir).unwrap();
+
+        let real_paper = real_dir.join("aliased.pdf");
+        let alias_paper = alias_dir.join("aliased.pdf");
+        let alias_bytes_a = b"%PDF-1.4\nAliased paper A bytes";
+        let alias_bytes_b = b"%PDF-1.4\nAliased paper B bytes";
+        std::fs::write(&real_paper, alias_bytes_a).unwrap();
+
+        let alias_doc_a = register_and_grant(h.app.handle(), &real_paper).unwrap();
+        std::fs::write(&real_paper, alias_bytes_b).unwrap();
+        let opened_alias_b = h.ok(
+            "open_as_new_document",
+            json!({ "documentId": alias_doc_a.id }),
+        );
+        let alias_doc_b_id = opened_alias_b["document"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        std::fs::write(&real_paper, alias_bytes_a).unwrap();
+        let picked =
+            crate::access::register_and_grant_with_detached(h.app.handle(), &alias_paper).unwrap();
+        assert_eq!(picked.document.id, alias_doc_a.id);
+        assert_eq!(picked.document.path_detached_at, None);
+        assert_eq!(picked.detached_document_ids, vec![alias_doc_b_id.clone()]);
+        let picked_json = serde_json::to_value(&picked).unwrap();
+        assert_eq!(picked_json["detachedDocumentIds"], json!([alias_doc_b_id]));
+    }
 }

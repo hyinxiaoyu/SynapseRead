@@ -298,7 +298,7 @@ describe.each(searchCases)('txt-search contract shared with Rust: $name', (testC
       library: { [`/books/${testCase.name}.txt`]: source },
       largeTextThresholdBytes: 1,
     });
-    const doc = (await backend.pickDocument())!;
+    const doc = (await backend.pickDocument())!.document;
     const session = await backend.openTextWindowSession!(doc.id, null);
     expect(session).not.toBeNull();
 

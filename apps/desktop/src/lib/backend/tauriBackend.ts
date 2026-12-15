@@ -27,6 +27,7 @@ import {
   type NotebookGraph,
   type OpenAsNewDocumentResult,
   type PdfLayout,
+  type PickDocumentResult,
   type ReadingPreferences,
   type RelinkDocumentResult,
   type ResolvedTextPosition,
@@ -95,7 +96,7 @@ export function createTauriBackend(): StudyBackend {
     // Only macOS gets the overlay title bar: see `create_main_window` in `lib.rs`.
     chromeStyle: detectPlatform() === 'mac' ? 'overlay' : 'standard',
 
-    pickDocument: () => invoke<StudyDocument | null>('pick_document'),
+    pickDocument: () => invoke<PickDocumentResult | null>('pick_document'),
     dropFiles: async () => ({ documents: [], errors: [] }),
     onFileDrop(listener) {
       let disposed = false;

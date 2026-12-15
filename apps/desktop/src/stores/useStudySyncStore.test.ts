@@ -1070,7 +1070,7 @@ describe('useStudySyncStore', () => {
 
     it('buffers cold-launch native open events until initialize finishes and preserves restored tabs (#215)', async () => {
       // Seed one already-open document in the persisted session.
-      const existing = await backend.pickDocument();
+      const existing = (await backend.pickDocument())?.document ?? null;
       expect(existing).not.toBeNull();
       await backend.saveWorkspaceSession({
         openDocumentIds: [existing!.id],
@@ -1140,7 +1140,7 @@ describe('useStudySyncStore', () => {
     });
 
     it('verifies already-registered documents opened during cold launch before activating (#215, #214)', async () => {
-      const existing = await backend.pickDocument();
+      const existing = (await backend.pickDocument())?.document ?? null;
       expect(existing).not.toBeNull();
       const verifySpy = vi.spyOn(backend, 'verifyDocumentSource').mockResolvedValue({
         documentId: existing!.id,
@@ -1241,8 +1241,8 @@ describe('useStudySyncStore', () => {
     });
 
     it('keeps newer active tab and selection during cold launch when older known-doc verification resolves later (#241)', async () => {
-      const restored = await backend.pickDocument();
-      const olderKnown = await backend.pickDocument();
+      const restored = (await backend.pickDocument())?.document ?? null;
+      const olderKnown = (await backend.pickDocument())?.document ?? null;
       expect(restored).not.toBeNull();
       expect(olderKnown).not.toBeNull();
       await backend.saveWorkspaceSession({
@@ -4798,7 +4798,7 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
     expect(state().openDocumentIds).toEqual([otherDocId]);
     expect(state().activeDocumentId).toBe(otherDocId);
 
-    const pickSpy = vi.spyOn(backend, 'pickDocument').mockResolvedValue(lockedDoc);
+    const pickSpy = vi.spyOn(backend, 'pickDocument').mockResolvedValue({ document: lockedDoc });
     const dropSpy = vi
       .spyOn(backend, 'dropFiles')
       .mockResolvedValue({ documents: [lockedDoc, otherDoc], errors: [] });
@@ -4927,10 +4927,10 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
     const staleSnapshot = { ...state().documents.find((d) => d.id === docId)! };
 
     // 1) File picker starts before sync, returns stale snapshot after sync unlocks.
-    let resolvePick!: (doc: StudyDocument | null) => void;
+    let resolvePick!: (result: { document: StudyDocument } | null) => void;
     const pickSpy = vi.spyOn(backend, 'pickDocument').mockImplementationOnce(
       () =>
-        new Promise<StudyDocument | null>((resolve) => {
+        new Promise<{ document: StudyDocument } | null>((resolve) => {
           resolvePick = resolve;
         }),
     );
@@ -4944,7 +4944,7 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
     });
     expect(state().lockedDocumentIds).not.toContain(docId);
 
-    resolvePick(staleSnapshot);
+    resolvePick({ document: staleSnapshot });
     await stalePick;
 
     expect(state().documents.find((d) => d.id === docId)?.lastCursorAnchor).toEqual(syncedAnchor);
@@ -4982,7 +4982,7 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
 
     // A fresh file-picker open after sync succeeds with the synced document.
     const freshSyncedDoc = { ...state().documents.find((d) => d.id === docId)! };
-    pickSpy.mockResolvedValueOnce(freshSyncedDoc);
+    pickSpy.mockResolvedValueOnce({ document: freshSyncedDoc });
     await state().openDocument();
     expect(state().openDocumentIds).toContain(docId);
     expect(state().documents.find((d) => d.id === docId)?.lastCursorAnchor).toEqual(newerAnchor);
@@ -5285,7 +5285,9 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
           resolveDropList = resolve;
         }),
     );
-    const pickSpy = vi.spyOn(nativeBackend, 'pickDocument').mockResolvedValueOnce(pickerNewPath);
+    const pickSpy = vi
+      .spyOn(nativeBackend, 'pickDocument')
+      .mockResolvedValueOnce({ document: pickerNewPath });
 
     // 1) Native drop starts and awaits listDocuments().
     emitDrop?.({ type: 'drop', documents: [dropOldPath], errors: [] });
@@ -5334,7 +5336,7 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
     const pickerNewPath: StudyDocument = { ...originalEpub, filePath: '/picker-new/b.epub' };
 
     let resolveDropList!: (docs: StudyDocument[]) => void;
-    let resolvePick!: (doc: StudyDocument | null) => void;
+    let resolvePick!: (result: { document: StudyDocument } | null) => void;
     const listSpy = vi
       .spyOn(nativeBackend, 'listDocuments')
       .mockImplementationOnce(
@@ -5348,7 +5350,7 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
       );
     const pickSpy = vi.spyOn(nativeBackend, 'pickDocument').mockImplementationOnce(
       () =>
-        new Promise<StudyDocument | null>((resolve) => {
+        new Promise<{ document: StudyDocument } | null>((resolve) => {
           resolvePick = resolve;
         }),
     );
@@ -5367,7 +5369,7 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
 
     // 3) User selects the new path in the file picker; reconciliation re-reads
     // the authoritative DB row and applies /picker-new/b.epub.
-    resolvePick(pickerNewPath);
+    resolvePick({ document: pickerNewPath });
     await picking;
 
     expect(nativeStore.getState().openDocumentIds).toContain(epubId);
@@ -5660,7 +5662,7 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
     const base = createMemoryBackend({
       library: { '/library/same-path.txt': book1Bytes },
     });
-    const doc1 = (await base.pickDocument())!;
+    const doc1 = (await base.pickDocument())!.document;
     let releaseBook2!: () => void;
 
     const customBackend: StudyBackend = {
@@ -5790,7 +5792,7 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
     const base = createMemoryBackend({
       library: { '/library/report-first.txt': importedBytes },
     });
-    const importedDoc = (await base.pickDocument())!;
+    const importedDoc = (await base.pickDocument())!.document;
     const progressSink: {
       cb: ((p: Parameters<Parameters<StudyBackend['lanImportExecute']>[1]>[0]) => void) | null;
     } = { cb: null };
@@ -5868,7 +5870,7 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
     const base = createMemoryBackend({
       library: { '/library/managed.txt': bookBytes },
     });
-    const doc = (await base.pickDocument())!;
+    const doc = (await base.pickDocument())!.document;
     let resolveSlowLanVerify!: (
       status: Awaited<ReturnType<StudyBackend['verifyDocumentSource']>>,
     ) => void;
@@ -8770,8 +8772,8 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
           '/lib/active.pdf': new TextEncoder().encode('%PDF-1.4\nactive'),
         },
       });
-      const bgDoc = (await launchBackend.pickDocument())!;
-      const activeDoc = (await launchBackend.pickDocument())!;
+      const bgDoc = (await launchBackend.pickDocument())!.document;
+      const activeDoc = (await launchBackend.pickDocument())!.document;
       await launchBackend.saveWorkspaceSession({
         openDocumentIds: [bgDoc.id, activeDoc.id],
         activeDocumentId: activeDoc.id,
@@ -8843,9 +8845,9 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
           },
         },
       });
-      const hugeDoc = (await launchBackend.pickDocument())!;
-      const smallDoc = (await launchBackend.pickDocument())!;
-      const goneDoc = (await launchBackend.pickDocument())!;
+      const hugeDoc = (await launchBackend.pickDocument())!.document;
+      const smallDoc = (await launchBackend.pickDocument())!.document;
+      const goneDoc = (await launchBackend.pickDocument())!.document;
       missingFilePresent = false;
 
       await launchBackend.saveWorkspaceSession({
@@ -9061,7 +9063,7 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
             '/lib/restored.pdf': new TextEncoder().encode('%PDF-1.4\nrestored'),
           },
         });
-        const doc = (await backend.pickDocument())!;
+        const doc = (await backend.pickDocument())!.document;
         await backend.saveWorkspaceSession({
           openDocumentIds: [doc.id],
           activeDocumentId: doc.id,
@@ -9086,8 +9088,10 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
         // Reopening the same known doc via `pickDocument` (with a canonicalized path alias
         // so the 2nd check runs independently and fails while launch verify #1 is still in flight).
         vi.spyOn(backend, 'pickDocument').mockResolvedValueOnce({
-          ...doc,
-          filePath: '/lib/restored.pdf',
+          document: {
+            ...doc,
+            filePath: '/lib/restored.pdf',
+          },
         });
 
         const loadSpy = vi.spyOn(backend, 'loadDocumentSource');
@@ -9136,7 +9140,7 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
             '/lib/fresh-sibling.pdf': new TextEncoder().encode('%PDF-1.4\nsibling'),
           },
         });
-        const pendingDoc = (await backend.pickDocument())!;
+        const pendingDoc = (await backend.pickDocument())!.document;
         await backend.saveWorkspaceSession({
           openDocumentIds: [pendingDoc.id],
           activeDocumentId: pendingDoc.id,
@@ -9185,16 +9189,20 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
         let siblingDoc: StudyDocument | null = null;
         if (entry === 'picker') {
           vi.spyOn(customBackend, 'pickDocument').mockResolvedValueOnce({
-            ...pendingDoc,
-            filePath: '/lib/pending-known.pdf',
+            document: {
+              ...pendingDoc,
+              filePath: '/lib/pending-known.pdf',
+            },
           });
           // Simulate a second verify request arriving independently (e.g. different lock/alias):
           // first verify is still suspended; trigger reopen with a canonicalized alias path that
           // misses in-flight reuse and rejects!
           vi.spyOn(customBackend, 'pickDocument').mockReset();
           vi.spyOn(customBackend, 'pickDocument').mockResolvedValueOnce({
-            ...pendingDoc,
-            filePath: '/lib/alias-pending-known.pdf',
+            document: {
+              ...pendingDoc,
+              filePath: '/lib/alias-pending-known.pdf',
+            },
           });
           const openPromise = s.getState().openDocument();
           await vi.waitFor(() => expect(verifyCalls).toBe(2));
@@ -9281,7 +9289,7 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
             '/lib/same-path.pdf': new TextEncoder().encode('%PDF-1.4\nsame-path'),
           },
         });
-        const doc = (await backend.pickDocument())!;
+        const doc = (await backend.pickDocument())!.document;
         await backend.saveWorkspaceSession({
           openDocumentIds: [doc.id],
           activeDocumentId: doc.id,
@@ -10264,7 +10272,7 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
         } else if (trigger === 'native-drop') {
           // Simulate Rust registering A on native drop (which reclaims `/docs/paper.pdf`
           // and detaches B in the backend) and emitting the native drop event.
-          const registeredA = (await baseBackend.pickDocument())!;
+          const registeredA = (await baseBackend.pickDocument())!.document;
           expect(registeredA.id).toBe(docAId);
           expect(registeredA.pathDetachedAt).toBeNull();
           nativeDropListener!({
@@ -10708,7 +10716,7 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
         } else if (trigger === 'native-drop') {
           // Simulate backend committing A via an alias path string that differs
           // from B's stored string while reporting `detachedDocumentIds: [docBId]`.
-          const reattachedA = (await baseBackend.pickDocument())!;
+          const reattachedA = (await baseBackend.pickDocument())!.document;
           expect(reattachedA.id).toBe(docAId);
           nativeDropListener!({
             type: 'drop',
@@ -10816,7 +10824,7 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
 
         // Backend commits A reattachment & detaches B; inject one-time `listDocuments()` failure.
         onDiskBytes = bytesA;
-        const reattachedA = (await baseBackend.pickDocument())!;
+        const reattachedA = (await baseBackend.pickDocument())!.document;
         expect(reattachedA.id).toBe(docAId);
         expect(reattachedA.pathDetachedAt).toBeNull();
         vi.spyOn(customBackend, 'listDocuments').mockRejectedValueOnce(
@@ -10893,7 +10901,7 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
         expect(customStore.getState().activeDocumentId).toBe(docBId);
 
         onDiskBytes = bytesA;
-        const reattachedA = (await baseBackend.pickDocument())!;
+        const reattachedA = (await baseBackend.pickDocument())!.document;
         expect(reattachedA.id).toBe(docAId);
         vi.spyOn(customBackend, 'listDocuments').mockRejectedValueOnce(
           new Error('transient list failure before tab switch'),
@@ -11008,6 +11016,253 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
         );
         expect(customStore.getState().activeDocumentId).toBe(docCId);
       }
+    });
+
+    it('does not let an earlier in-flight listDocuments snapshot consume or discard a newer pending authoritative open (#234)', async () => {
+      const bytesA = new TextEncoder().encode('%PDF-1.4\nPaper A bytes for stale list test');
+      const bytesB = new TextEncoder().encode('%PDF-1.4\nPaper B bytes for stale list test');
+      const bytesC = new TextEncoder().encode('%PDF-1.4\nPaper C unrelated bytes');
+      let onDiskPaperBytes = bytesA;
+      let nativeDropListener: ((event: FileDropEvent) => void) | null = null;
+
+      const baseBackend = createMemoryBackend({
+        library: {
+          '/docs/paper.pdf': async () => onDiskPaperBytes,
+          '/docs/other.pdf': bytesC,
+        },
+      });
+      const customBackend: StudyBackend = {
+        ...baseBackend,
+        onFileDrop(listener) {
+          nativeDropListener = listener;
+          return () => {
+            nativeDropListener = null;
+          };
+        },
+      };
+      const customStore = createStudySyncStore(customBackend);
+      await customStore.getState().initialize();
+
+      // 1. Open A and C, replace A's file with B, and open B as a new document (A detached, B active).
+      await customStore.getState().openDocument(); // paper.pdf (A)
+      const docAId = customStore.getState().activeDocumentId!;
+      await customStore.getState().openDocument(); // other.pdf (C)
+      const docCId = customStore.getState().activeDocumentId!;
+      const docC = { ...customStore.getState().documents.find((d) => d.id === docCId)! };
+      customStore.getState().activateDocument(docAId);
+
+      onDiskPaperBytes = bytesB;
+      await customStore.getState().verifyDocumentSource(docAId);
+      const openedB = await customStore.getState().openAsNewDocument(docAId);
+      const docBId = openedB!.document.id;
+      expect(
+        customStore.getState().documents.find((d) => d.id === docAId)?.pathDetachedAt,
+      ).toBeTruthy();
+
+      // Capture the STALE backend snapshot BEFORE A is restored (A still detached, B still bound).
+      const staleSnapshotBeforeReattach = await baseBackend.listDocuments();
+      expect(staleSnapshotBeforeReattach.find((d) => d.id === docAId)?.pathDetachedAt).toBeTruthy();
+
+      // 2. Start an unrelated native drop for C whose `listDocuments()` pauses on that stale snapshot.
+      let markStaleListEntered!: () => void;
+      const staleListEntered = new Promise<void>((resolve) => {
+        markStaleListEntered = resolve;
+      });
+      let releaseStaleList!: () => void;
+      const staleListGate = new Promise<void>((resolve) => {
+        releaseStaleList = resolve;
+      });
+      const listSpy = vi.spyOn(customBackend, 'listDocuments');
+      listSpy.mockImplementationOnce(async () => {
+        markStaleListEntered();
+        await staleListGate;
+        return staleSnapshotBeforeReattach;
+      });
+
+      nativeDropListener!({
+        type: 'drop',
+        documents: [docC],
+        errors: [],
+        batchSeq: 1,
+      });
+      await staleListEntered;
+
+      // 3. While C's stale `listDocuments()` is still paused, restore A in the backend
+      //    and deliver A's native drop whose own `listDocuments()` fails (enqueuing A for retry).
+      onDiskPaperBytes = bytesA;
+      const reattachedA = (await baseBackend.pickDocument())!.document;
+      expect(reattachedA.id).toBe(docAId);
+      expect(reattachedA.pathDetachedAt).toBeNull();
+
+      listSpy.mockRejectedValueOnce(new Error('transient failure on A native drop'));
+      nativeDropListener!({
+        type: 'drop',
+        documents: [reattachedA],
+        errors: [],
+        batchSeq: 2,
+        detachedDocumentIds: [docBId],
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      // A's own list failed: B is gated in error, A still shows detached until resync succeeds.
+      expect(customStore.getState().documentSourceVerifications[docBId]?.phase).toBe('error');
+      expect(
+        customStore.getState().documents.find((d) => d.id === docAId)?.pathDetachedAt,
+      ).toBeTruthy();
+
+      // 4. Release C's older paused snapshot (which still shows A as detached!).
+      //    It MUST neither apply the stale detached A nor consume/remove A's newer pending open.
+      releaseStaleList();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(
+        customStore.getState().documents.find((d) => d.id === docAId)?.pathDetachedAt,
+      ).toBeTruthy();
+
+      // 5. Next source verification triggers a fresh `listDocuments()` read: A's pending open
+      //    is STILL queued and now opens A cleanly with its bound path and `ok` status!
+      const verifiedB = await customStore.getState().verifyDocumentSource(docBId);
+      expect(verifiedB?.state).toBe('missing');
+
+      const recoveredA = customStore.getState().documents.find((d) => d.id === docAId)!;
+      expect(recoveredA.pathDetachedAt).toBeNull();
+      expect(recoveredA.filePath).toBe('/docs/paper.pdf');
+      expect(customStore.getState().documentSourceStatuses[docAId]?.state).toBe('ok');
+      expect(customStore.getState().documentSourceVerifications[docAId]).toEqual({
+        phase: 'verified',
+      });
+      expect(customStore.getState().openDocumentIds).toContain(docAId);
+      expect(
+        customStore.getState().documents.find((d) => d.id === docBId)?.pathDetachedAt,
+      ).toBeTruthy();
+      expect(customStore.getState().documentSourceStatuses[docBId]?.state).toBe('missing');
+    });
+
+    it('blocks displaced document content loads via pickDocument detachedDocumentIds when reclaiming through a directory alias path (#234)', async () => {
+      const bytesA = new TextEncoder().encode('%PDF-1.4\nAliased picker paper A');
+      const bytesB = new TextEncoder().encode('%PDF-1.4\nAliased picker paper B');
+      let onDiskBytes = bytesA;
+
+      const loadDocumentSourceSpy = vi.fn(async (document: StudyDocument) => ({
+        kind: 'url' as const,
+        url: `asset://${document.filePath}`,
+      }));
+
+      const baseBackend = createMemoryBackend({
+        library: { '/real/paper.pdf': async () => onDiskBytes },
+      });
+      const customBackend: StudyBackend = {
+        ...baseBackend,
+        loadDocumentSource: loadDocumentSourceSpy,
+      };
+      const readTextStreamSpy = vi.spyOn(customBackend, 'readTextStream');
+      const customStore = createStudySyncStore(customBackend);
+      await customStore.getState().initialize();
+
+      // 1. Open A at `/real/paper.pdf`, replace with B, and open B as a new document.
+      await customStore.getState().openDocument();
+      const docAId = customStore.getState().activeDocumentId!;
+      onDiskBytes = bytesB;
+      await customStore.getState().verifyDocumentSource(docAId);
+      const openedB = await customStore.getState().openAsNewDocument(docAId);
+      const docBId = openedB!.document.id;
+      const staleDocB = { ...customStore.getState().documents.find((d) => d.id === docBId)! };
+      expect(staleDocB.filePath).toBe('/real/paper.pdf');
+      expect(customStore.getState().activeDocumentId).toBe(docBId);
+
+      // 2. Restore A's bytes and simulate `pick_document` opening via a directory alias
+      //    (`/alias/paper.pdf` !== `/real/paper.pdf`) while returning `detachedDocumentIds: [docBId]`.
+      onDiskBytes = bytesA;
+      const origPick = customBackend.pickDocument.bind(customBackend);
+      vi.spyOn(customBackend, 'pickDocument').mockImplementationOnce(async () => {
+        const picked = (await origPick())!;
+        expect(picked.document.id).toBe(docAId);
+        expect(picked.detachedDocumentIds).toEqual([docBId]);
+        return {
+          document: { ...picked.document, filePath: '/alias/paper.pdf' },
+          ...(picked.detachedDocumentIds
+            ? { detachedDocumentIds: picked.detachedDocumentIds }
+            : {}),
+        };
+      });
+
+      // Pause BOTH `verifyDocumentSource(docAId)` and `listDocuments()`.
+      let markVerifyEntered!: () => void;
+      const verifyEntered = new Promise<void>((resolve) => {
+        markVerifyEntered = resolve;
+      });
+      let releaseVerifyGate!: () => void;
+      const verifyGate = new Promise<void>((resolve) => {
+        releaseVerifyGate = resolve;
+      });
+      const origVerify = customBackend.verifyDocumentSource.bind(customBackend);
+      vi.spyOn(customBackend, 'verifyDocumentSource').mockImplementationOnce(async (id) => {
+        markVerifyEntered();
+        await verifyGate;
+        return origVerify(id);
+      });
+
+      let markListEntered!: () => void;
+      const listEntered = new Promise<void>((resolve) => {
+        markListEntered = resolve;
+      });
+      let releaseListGate!: () => void;
+      const listGate = new Promise<void>((resolve) => {
+        releaseListGate = resolve;
+      });
+      const origList = customBackend.listDocuments.bind(customBackend);
+      vi.spyOn(customBackend, 'listDocuments').mockImplementationOnce(async () => {
+        markListEntered();
+        await listGate;
+        return origList();
+      });
+
+      const openPromise = customStore.getState().openDocument();
+
+      // Phase 1: Source verification is paused -> B is ALREADY blocked by `detachedDocumentIds`
+      // despite the different path string (`/alias/paper.pdf` vs `/real/paper.pdf`).
+      await verifyEntered;
+      expect(customStore.getState().documentSourceVerifications[docBId]).toEqual({
+        phase: 'pending',
+        allowWindowedTxtBootstrap: false,
+      });
+      await expect(
+        customStore.getState().content.loadDocumentSource(staleDocB),
+      ).rejects.toMatchObject({ code: 'stream_cancelled' });
+      await expect(
+        customStore.getState().content.readTextStream(docBId, null, () => undefined),
+      ).rejects.toMatchObject({ code: 'stream_cancelled' });
+      expect(loadDocumentSourceSpy).toHaveBeenCalledTimes(0);
+      expect(readTextStreamSpy).toHaveBeenCalledTimes(0);
+
+      // Phase 2: Release verification; supplementary `listDocuments()` is paused -> STILL 0 calls!
+      releaseVerifyGate();
+      await listEntered;
+      expect(customStore.getState().documentSourceVerifications[docBId]).toEqual({
+        phase: 'pending',
+        allowWindowedTxtBootstrap: false,
+      });
+      await expect(
+        customStore.getState().content.loadDocumentSource(staleDocB),
+      ).rejects.toMatchObject({ code: 'stream_cancelled' });
+      await expect(
+        customStore.getState().content.readTextStream(docBId, null, () => undefined),
+      ).rejects.toMatchObject({ code: 'stream_cancelled' });
+      expect(loadDocumentSourceSpy).toHaveBeenCalledTimes(0);
+      expect(readTextStreamSpy).toHaveBeenCalledTimes(0);
+
+      // Phase 3: Release `listDocuments()` -> B is detached/missing and STILL 0 backend loads!
+      releaseListGate();
+      await openPromise;
+      expect(
+        customStore.getState().documents.find((d) => d.id === docBId)?.pathDetachedAt,
+      ).toBeTruthy();
+      expect(customStore.getState().documentSourceStatuses[docBId]?.state).toBe('missing');
+      await expect(
+        customStore.getState().content.loadDocumentSource(staleDocB),
+      ).rejects.toMatchObject({ code: 'stream_cancelled' });
+      expect(loadDocumentSourceSpy).toHaveBeenCalledTimes(0);
+      expect(readTextStreamSpy).toHaveBeenCalledTimes(0);
     });
   });
 });

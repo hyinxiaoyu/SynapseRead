@@ -3015,7 +3015,7 @@ describe('TxtViewer', () => {
         library: { '/books/verify.txt': async () => currentBytes },
         largeTextThresholdBytes: 512,
       });
-      const pickedDoc = (await backend.pickDocument())!;
+      const pickedDoc = (await backend.pickDocument())!.document;
       const documentId = pickedDoc.id;
       const notebook =
         (await backend.listNotebooks())[0] ?? (await backend.createNotebook('Notes'));
@@ -3118,7 +3118,7 @@ describe('TxtViewer', () => {
         code: 'text_slice_limit_exceeded',
         message: 'too large',
       });
-      const failPicked = (await sliceFailBackend.pickDocument())!;
+      const failPicked = (await sliceFailBackend.pickDocument())!.document;
       const failDocId = failPicked.id;
       const failNotebook =
         (await sliceFailBackend.listNotebooks())[0] ??
@@ -3740,7 +3740,7 @@ describe('TxtViewer', () => {
             '/lib/small-restored.txt': async () => onDiskBytes,
           },
         });
-        const doc = (await backend.pickDocument())!;
+        const doc = (await backend.pickDocument())!.document;
         await backend.saveWorkspaceSession({
           openDocumentIds: [doc.id],
           activeDocumentId: doc.id,

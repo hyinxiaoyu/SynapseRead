@@ -369,6 +369,17 @@ pub struct DuplicatePdfLayoutResolution {
     pub duplicate_layout: PdfLayout,
 }
 
+/// Result of registering a single document chosen from the native file picker (#234).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PickDocumentResult {
+    pub document: Document,
+    /// Ids of other documents detached from the target path in the same
+    /// transaction when a detached document reclaimed it (#234).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detached_document_ids: Vec<String>,
+}
+
 /// Result of explicitly relinking a document to a replacement file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
