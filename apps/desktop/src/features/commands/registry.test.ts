@@ -978,4 +978,34 @@ describe('focus scope fall-through (#217)', () => {
     expect(readerZoomIn).toHaveBeenCalledTimes(1);
     expect(canvasZoomIn).not.toHaveBeenCalled();
   });
+
+  it('mirrors ArrowLeft and ArrowRight when mirrorHorizontalArrows is set, without flipping Space, PageUp/Down, or menu calls (#249)', () => {
+    const previous = vi.fn();
+    const next = vi.fn();
+    register(() => ({
+      'go.previousPage': { run: previous, mirrorHorizontalArrows: true },
+      'go.nextPage': { run: next, mirrorHorizontalArrows: true },
+    }));
+
+    expect(dispatchCommandKeydown(key({ key: 'ArrowLeft', code: 'ArrowLeft' }))).toBe(true);
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(previous).not.toHaveBeenCalled();
+
+    expect(dispatchCommandKeydown(key({ key: 'ArrowRight', code: 'ArrowRight' }))).toBe(true);
+    expect(previous).toHaveBeenCalledTimes(1);
+
+    expect(dispatchCommandKeydown(key({ key: ' ', code: 'Space' }))).toBe(true);
+    expect(dispatchCommandKeydown(key({ key: 'PageDown', code: 'PageDown' }))).toBe(true);
+    expect(next).toHaveBeenCalledTimes(3);
+
+    expect(dispatchCommandKeydown(key({ key: ' ', code: 'Space', shiftKey: true }))).toBe(true);
+    expect(dispatchCommandKeydown(key({ key: 'PageUp', code: 'PageUp' }))).toBe(true);
+    expect(previous).toHaveBeenCalledTimes(3);
+
+    forgetRecentCommandRuns();
+    expect(runCommand('go.nextPage', 'menu')).toBe(true);
+    expect(next).toHaveBeenCalledTimes(4);
+    expect(runCommand('go.previousPage', 'menu')).toBe(true);
+    expect(previous).toHaveBeenCalledTimes(4);
+  });
 });

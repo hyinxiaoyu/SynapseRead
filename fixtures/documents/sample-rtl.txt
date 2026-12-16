@@ -1,0 +1,5 @@
+هذا هو السطر الأول باللغة العربية وينتهي بنقطة.
+שורה זו כתובה בעברית ומסתיימת בנקודה.
+This English line stays left to right and ends with a period.
+سطر عربي آخر يتضمن كلمة English في المنتصف وينتهي بنقطة.
+Another LTR line with عربي inside keeps left-to-right base direction.

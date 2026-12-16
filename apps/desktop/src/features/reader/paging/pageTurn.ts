@@ -67,11 +67,15 @@ const INTERACTIVE =
 const CODE_CONTENT = 'pre, code';
 
 /** Which zone a point is in, if any. Everything beside the page counts too. */
-export function zoneAt(x: number, page: { left: number; width: number }): TurnZone | null {
+export function zoneAt(
+  x: number,
+  page: { left: number; width: number },
+  rtl = false,
+): TurnZone | null {
   if (page.width <= 0) return null;
   const zone = page.width * CLICK_ZONE_FRACTION;
-  if (x < page.left + zone) return 'previous';
-  if (x > page.left + page.width - zone) return 'next';
+  if (x < page.left + zone) return rtl ? 'next' : 'previous';
+  if (x > page.left + page.width - zone) return rtl ? 'previous' : 'next';
   return null;
 }
 
@@ -733,6 +737,8 @@ export interface PageTurnGestures {
 
 export interface UsePageTurnGesturesOptions {
   enabled: boolean;
+  /** Mirrors click zones and horizontal swipes for right-to-left books. */
+  rtl?: boolean | undefined;
   areaRef: RefObject<HTMLElement | null>;
   pageRef?: RefObject<HTMLElement | null> | undefined;
   /**
@@ -830,6 +836,7 @@ function now(): number {
  */
 export function usePageTurnGestures({
   enabled,
+  rtl = false,
   areaRef,
   pageRef,
   scrubWidth,
@@ -848,6 +855,7 @@ export function usePageTurnGestures({
   const verticalThresholds = resolveVerticalWheelThresholds(resolvedSensitivity);
   const latest = useRef({
     enabled,
+    rtl,
     onTurn,
     canSwipe,
     canTurn,
@@ -861,6 +869,7 @@ export function usePageTurnGestures({
   useEffect(() => {
     latest.current = {
       enabled,
+      rtl,
       onTurn,
       canSwipe,
       canTurn,
@@ -909,7 +918,7 @@ export function usePageTurnGestures({
       const page = pageRef?.current ?? areaRef.current;
       if (!page) return null;
       const rect = page.getBoundingClientRect();
-      return zoneAt(x, rect);
+      return zoneAt(x, rect, latest.current.rtl);
     },
     [areaRef, pageRef],
   );
@@ -1084,24 +1093,27 @@ export function usePageTurnGestures({
       if (Math.abs(wheel.deltaX) > Math.abs(wheel.deltaY) * 1.5) {
         if (wheel.ctrlKey) return false;
         if (swipeAllowed && !swipeAllowed()) return false;
+        // In RTL books, dragging the left-hand next page onto screen moves fingers
+        // right (`deltaX < 0`), so flip horizontal travel into logical forward/back.
+        const deltaX = latest.current.rtl ? -wheel.deltaX : wheel.deltaX;
         const pageWidth = () =>
           (pageRef?.current ?? areaRef.current)?.getBoundingClientRect().width ?? 0;
         // Read before `isDiscreteWheel`: the tail of a flick decays below the notch
         // size partway through, and those events must not start a scrub either.
-        if (absorbTailInto(notchTail, wheel.deltaX, timestamp)) return true;
+        if (absorbTailInto(notchTail, deltaX, timestamp)) return true;
         notchTail.current = null;
         if (isDiscreteWheel(wheel, mode, !scrub.isScrubbing(timestamp))) {
           return pushDiscreteAxis(
             discreteState.current,
-            wheel.deltaX,
+            deltaX,
             mode,
             mode === DOM_DELTA_PAGE ? pageWidth() : 0,
             WHEEL_LINE_PX,
             (direction) => {
               if (commitTurn(direction, 'swipe')) {
                 notchTail.current = {
-                  delta: wheel.deltaX,
-                  peak: Math.abs(wheel.deltaX),
+                  delta: deltaX,
+                  peak: Math.abs(deltaX),
                   at: now(),
                 };
               }
@@ -1112,7 +1124,7 @@ export function usePageTurnGestures({
         // Built here, in the event, so nothing that reads a ref is handed to the
         // tracker while React is rendering.
         emit(
-          scrub.push(wheel.deltaX, timestamp, {
+          scrub.push(deltaX, timestamp, {
             pageWidth,
             ...(scrubWidth === undefined ? {} : { surfaceWidth: scrubWidth }),
             canTurn: (direction) => latest.current.canTurn?.(direction) ?? true,
@@ -1326,9 +1338,9 @@ export function usePageTurnGestures({
 }
 
 /** The cursor that hints which way a click turns. */
-export function zoneCursor(zone: TurnZone | null): string {
-  if (zone === 'previous') return 'w-resize';
-  if (zone === 'next') return 'e-resize';
+export function zoneCursor(zone: TurnZone | null, rtl = false): string {
+  if (zone === 'previous') return rtl ? 'e-resize' : 'w-resize';
+  if (zone === 'next') return rtl ? 'w-resize' : 'e-resize';
   return '';
 }
 

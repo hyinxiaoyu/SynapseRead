@@ -100,6 +100,7 @@ const engine = vi.hoisted(() => ({
   setPreferences: vi.fn(),
   setColumns: vi.fn<(columns: 1 | 2) => void>(),
   metadataTitle: null as string | null,
+  direction: 'ltr' as 'ltr' | 'rtl',
   /** Optional text resolved at a CFI for changed-file anchor verification tests (#181). */
   cfiTexts: new Map<string, string | null>(),
   resolveCfiTextGate: null as (() => Promise<void>) | null,
@@ -117,6 +118,9 @@ vi.mock('./epubEngine', () => ({
     },
     get metadataTitle() {
       return engine.metadataTitle;
+    },
+    get direction() {
+      return engine.direction;
     },
     get chapterCount() {
       return engine.chapters.length;
@@ -383,6 +387,7 @@ describe('EpubViewer', () => {
       { id: 'toc-2', label: 'Two', href: 'OEBPS/chapter2.xhtml', children: [] },
     ];
     engine.displayed = [];
+    engine.direction = 'ltr';
     engine.highlighted = new Map();
     engine.highlightStyles = new Map();
     engine.noted = new Set();
@@ -4064,6 +4069,54 @@ describe('EpubViewer', () => {
         expect(report?.mismatchedAnnotationIds).toEqual([]);
         expect(report?.mismatchedBookmarkIds).toEqual([]);
       });
+    });
+
+    it('mirrors keyboard arrows, chevrons, and progress scrubber for RTL EPUBs (#249)', async () => {
+      engine.direction = 'rtl';
+      const { store, documentId } = await setup();
+      render(<Harness store={store} documentId={documentId} />);
+      await opened();
+
+      act(() => {
+        engine.emitLocation({
+          cfi: CFI,
+          href: 'OEBPS/chapter1.xhtml',
+          chapterIndex: 0,
+          totalChapters: 2,
+          bookProgress: 25,
+          fraction: 0.25,
+          chapterStart: 0.25,
+          chapterEnd: 0.5,
+          page: 1,
+          totalPages: 4,
+          direction: 'rtl',
+        });
+      });
+
+      expect(screen.getByTestId('epub-viewer')).toHaveAttribute('data-page-direction', 'rtl');
+      expect(screen.getByTestId('page-turn-next')).toHaveClass('left-2');
+      expect(screen.getByTestId('page-turn-previous')).toHaveClass('right-2');
+
+      // ArrowLeft turns forward (+1); ArrowRight turns back (-1); Space still turns forward (+1).
+      fireEvent.keyDown(window, { key: 'ArrowLeft', code: 'ArrowLeft' });
+      expect(engine.next).toHaveBeenCalledTimes(1);
+      fireEvent.keyDown(window, { key: 'ArrowRight', code: 'ArrowRight' });
+      expect(engine.previous).toHaveBeenCalledTimes(1);
+      fireEvent.keyDown(window, { key: ' ', code: 'Space' });
+      expect(engine.next).toHaveBeenCalledTimes(2);
+
+      // Scrubber runs right-to-left: left edge is 100%, right edge is 0%, ArrowLeft steps forward.
+      const scrubber = screen.getByTestId('progress-scrubber');
+      expect(scrubber).toHaveAttribute('data-direction', 'rtl');
+      vi.spyOn(scrubber, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 200, 20));
+      fireEvent.pointerDown(scrubber, { clientX: 20, button: 0, pointerId: 1 });
+      fireEvent.pointerUp(scrubber, { clientX: 20, button: 0, pointerId: 1 });
+      expect(engine.displayedFractions.at(-1)?.[0]).toBe(1);
+
+      fireEvent.keyDown(scrubber, { key: 'ArrowLeft' });
+      expect(engine.next).toHaveBeenCalledTimes(3);
+      fireEvent.keyDown(scrubber, { key: 'ArrowRight' });
+      expect(engine.previous).toHaveBeenCalledTimes(2);
     });
   });
 });
