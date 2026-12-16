@@ -6449,3 +6449,158 @@ async fn both_upgrade_orders_detect_v1_v2_incompatibility_before_code_submission
     v1_handle.stop();
     v1_handle.wait_stopped().await;
 }
+
+/// Finding 4 (#234): if a local document A is detached via `open_as_new_document`
+/// (with another file B now at A's path) between LAN receiver verification and
+/// metadata commit, `verify_lan_target_in_tx` rejects position, bookmarks, and
+/// Recent restore with `NotFound("document_file")`, leaving A untouched and
+/// reporting `MissingFile`.
+#[tokio::test]
+async fn lan_receiver_blocks_position_bookmarks_and_restore_when_target_detached_before_commit_234()
+{
+    let source = PeerNode::new("lan-detach-src");
+    let receiver = PeerNode::new("lan-detach-rx");
+
+    let book_a_bytes = b"Alpha chapter one.\nAlpha chapter two.\n";
+    let book_b_bytes = b"Beta completely different document.\n";
+
+    let src_path = source.files_dir.join("paper.txt");
+    let rx_path = receiver.files_dir.join("paper.txt");
+    std::fs::write(&src_path, book_a_bytes).expect("write src");
+    std::fs::write(&rx_path, book_a_bytes).expect("write rx");
+
+    let src_doc = source.register(&src_path);
+    {
+        let mut db = source.db.lock().expect("lock");
+        db.update_document_cursor(
+            &src_doc.id,
+            &AnchorLocation::Txt {
+                start_byte_offset: 0,
+                end_byte_offset: 5,
+                line_index: 0,
+            },
+            Some(0.45),
+        )
+        .expect("cursor");
+        db.create_bookmark(&CreateBookmarkInput {
+            document_id: src_doc.id.clone(),
+            anchor: AnchorLocation::Txt {
+                start_byte_offset: 0,
+                end_byte_offset: 5,
+                line_index: 0,
+            },
+            label: Some("Source bookmark".into()),
+            expected_file_hash: Some(src_doc.file_hash.clone()),
+        })
+        .expect("bookmark");
+    }
+
+    let rx_doc = receiver.register(&rx_path);
+    {
+        let db = receiver.db.lock().expect("lock");
+        db.hide_document_from_recent(&rx_doc.id).expect("hide rx");
+    }
+
+    let mut server = RunningSource::start(
+        Arc::clone(&source.db),
+        SharePermissions {
+            positions: true,
+            bookmarks: true,
+        },
+        vec![SnapshotBook {
+            document_id: src_doc.id.clone(),
+            snapshot_file_hash: src_doc.file_hash.clone(),
+        }],
+        None,
+    );
+    let paired = server.pair_receiver().await;
+    let catalog = paired
+        .catalog(&CancelToken::never())
+        .await
+        .expect("catalog");
+
+    let mut plan = plan_import(
+        &paired,
+        &receiver.db,
+        &catalog.books,
+        &OrchestratorConfig::default(),
+        &CancelToken::never(),
+        |_| {},
+    )
+    .await
+    .expect("plan");
+    assert_eq!(plan.summary().books.len(), 1);
+    assert_eq!(plan.summary().books[0].state, BookSyncState::AlreadyPresent);
+
+    let decisions = vec![BookImportDecision {
+        book_id: src_doc.file_hash.clone(),
+        import_file: false,
+        restore_to_recent: true,
+        import_position: true,
+        import_bookmarks: true,
+        selected_bookmark_indices: None,
+        override_position_conflict: false,
+    }];
+
+    // Deterministically overwrite `rx_path` with B and detach A via `open_as_new_document`
+    // AFTER receiver verification and BEFORE position/bookmark/restore commits.
+    let rx_db_for_hook = Arc::clone(&receiver.db);
+    let rx_path_for_hook = rx_path.clone();
+    let hooks = ExecuteTestHooks {
+        before_metadata_writes: Some(Arc::new(move |_hash, doc_id| {
+            std::fs::write(&rx_path_for_hook, book_b_bytes).expect("overwrite with B");
+            let mut rx = rx_db_for_hook.lock().expect("lock");
+            let opened = rx
+                .open_as_new_document(doc_id)
+                .expect("detach A and open B as new");
+            assert!(opened.detached_document.path_detached_at.is_some());
+        })),
+        ..ExecuteTestHooks::default()
+    };
+
+    let report = execute_import_with_test_hooks(
+        &paired,
+        &receiver.db,
+        &receiver.library,
+        &mut plan,
+        &decisions,
+        &OrchestratorConfig::default(),
+        &CancelToken::never(),
+        &DefaultStageFactory,
+        &hooks,
+        |_| {},
+        |_| {},
+    )
+    .await;
+
+    assert_eq!(report.books.len(), 1);
+    let book_res = &report.books[0];
+    assert_eq!(book_res.state, BookSyncState::MissingFile);
+    assert!(!book_res.restored_to_recent);
+    assert!(matches!(
+        book_res.position,
+        ComponentOutcome::Blocked { .. }
+    ));
+    assert!(matches!(
+        book_res.bookmarks,
+        ComponentOutcome::Blocked { .. }
+    ));
+    assert!(matches!(
+        book_res.restore_to_recent,
+        Some(ComponentOutcome::Blocked { .. })
+    ));
+
+    // Assert none of position, bookmarks, or Recent visibility were written onto A.
+    {
+        let rx_guard = receiver.db.lock().expect("lock");
+        let after_a = rx_guard.get_document(&rx_doc.id).expect("rx doc A");
+        assert!(after_a.path_detached_at.is_some());
+        assert!(after_a.hidden_from_recent_at.is_some());
+        assert_eq!(after_a.last_cursor_anchor, None);
+        assert_eq!(after_a.last_progress, None);
+        assert!(rx_guard.list_bookmarks().expect("bookmarks").is_empty());
+    }
+
+    server._listener.stop();
+    server._listener.wait_stopped().await;
+}

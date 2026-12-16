@@ -74,6 +74,11 @@ export interface StudyDocument {
    */
   hiddenFromRecentAt?: string | null;
   /**
+   * Timestamp set when the reader opens a different file at this path as a new
+   * document, detaching this entry from `filePath` until relinked or reopened (#234).
+   */
+  pathDetachedAt?: string | null;
+  /**
    * Metadata title reported by the reader (EPUB `dc:title`, PDF `Info.Title`),
    * leaving the filename stem in `title` available.
    */
@@ -134,6 +139,12 @@ export interface DuplicatePdfLayoutResolution {
   duplicateLayout: PdfLayout;
 }
 
+export interface PickDocumentResult {
+  document: StudyDocument;
+  /** Ids of other documents detached from the target path in the same transaction (#234). */
+  detachedDocumentIds?: string[];
+}
+
 export interface RelinkDocumentResult {
   document: StudyDocument;
   contentChanged: boolean;
@@ -147,6 +158,15 @@ export interface RelinkDocumentResult {
   layoutConflict?: DuplicatePdfLayoutConflict | null;
   /** Committed PDF layout when resolving a duplicate layout conflict (#214). */
   resolvedPdfLayout?: PdfLayout | null;
+  /** Ids of other documents detached from the target path in the same transaction (#234). */
+  detachedDocumentIds?: string[];
+}
+
+export interface OpenAsNewDocumentResult {
+  document: StudyDocument;
+  detachedDocument: StudyDocument;
+  /** Any additional documents previously claiming the same path that were also detached (#234). */
+  additionalDetachedDocumentIds?: string[];
 }
 
 /** A single dropped path that could not be opened (#130). */
@@ -162,6 +182,8 @@ export interface DroppedDocumentsPayload {
   errors: DroppedDocumentError[];
   /** Monotonic batch sequence assigned when the OS drop event arrived (#130). */
   batchSeq?: number;
+  /** Ids of other documents detached from reclaimed paths in this drop batch (#234). */
+  detachedDocumentIds?: string[];
 }
 
 export interface WorkspacePaneLayout {

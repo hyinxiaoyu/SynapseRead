@@ -248,6 +248,11 @@ pub struct Document {
     /// cleared back to `None` when the file is opened again.
     #[serde(default)]
     pub hidden_from_recent_at: Option<String>,
+    /// Set when the user opens a different file at this path as a new document,
+    /// releasing this document's claim on `file_path` until relinked, reopened
+    /// by content hash, or repaired (#234).
+    #[serde(default)]
+    pub path_detached_at: Option<String>,
     /// Optional metadata title reported by the reader (EPUB `dc:title`,
     /// PDF `Info.Title`), keeping the filename stem in `title` untouched.
     #[serde(default)]
@@ -364,6 +369,17 @@ pub struct DuplicatePdfLayoutResolution {
     pub duplicate_layout: PdfLayout,
 }
 
+/// Result of registering a single document chosen from the native file picker (#234).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PickDocumentResult {
+    pub document: Document,
+    /// Ids of other documents detached from the target path in the same
+    /// transaction when a detached document reclaimed it (#234).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detached_document_ids: Vec<String>,
+}
+
 /// Result of explicitly relinking a document to a replacement file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -381,6 +397,23 @@ pub struct RelinkDocumentResult {
     /// The PDF layout committed for `document` when resolving a layout conflict (#214).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_pdf_layout: Option<PdfLayout>,
+    /// Ids of other documents detached from the target path in the same
+    /// transaction when a detached document reclaimed it (#234).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detached_document_ids: Vec<String>,
+}
+
+/// Result of opening a different file at an existing document's path as a
+/// separate document, detaching the old document from that path (#234).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OpenAsNewDocumentResult {
+    pub document: Document,
+    pub detached_document: Document,
+    /// Any additional documents previously claiming the same path that were
+    /// also detached in the same transaction (#234).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_detached_document_ids: Vec<String>,
 }
 
 /// A single dropped path that could not be opened (#130).
@@ -403,6 +436,9 @@ pub struct DroppedDocumentsPayload {
     /// newer batch's feedback (#130).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_seq: Option<u64>,
+    /// Ids of other documents detached from reclaimed paths in this drop batch (#234).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detached_document_ids: Vec<String>,
 }
 
 /// Persisted MindMap and Inspector pane state across application restarts (#119).

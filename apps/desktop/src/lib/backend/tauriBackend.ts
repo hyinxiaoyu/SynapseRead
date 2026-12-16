@@ -25,7 +25,9 @@ import {
   type MindMapEdge,
   type NoteCard,
   type NotebookGraph,
+  type OpenAsNewDocumentResult,
   type PdfLayout,
+  type PickDocumentResult,
   type ReadingPreferences,
   type RelinkDocumentResult,
   type ResolvedTextPosition,
@@ -94,7 +96,7 @@ export function createTauriBackend(): StudyBackend {
     // Only macOS gets the overlay title bar: see `create_main_window` in `lib.rs`.
     chromeStyle: detectPlatform() === 'mac' ? 'overlay' : 'standard',
 
-    pickDocument: () => invoke<StudyDocument | null>('pick_document'),
+    pickDocument: () => invoke<PickDocumentResult | null>('pick_document'),
     dropFiles: async () => ({ documents: [], errors: [] }),
     onFileDrop(listener) {
       let disposed = false;
@@ -160,6 +162,8 @@ export function createTauriBackend(): StudyBackend {
         confirmInPlace: confirmInPlace ?? false,
         duplicateLayoutResolution: duplicateLayoutResolution ?? null,
       }),
+    openAsNewDocument: (documentId) =>
+      invoke<OpenAsNewDocumentResult>('open_as_new_document', { documentId }),
     getWorkspaceSession: () => invoke<WorkspaceSession>('get_workspace_session'),
     saveWorkspaceSession: (session) =>
       invoke<WorkspaceSession>('save_workspace_session', { session }),
@@ -248,10 +252,15 @@ export function createTauriBackend(): StudyBackend {
       ),
 
     // The asset protocol enforces its scope in Rust, whatever this URL names.
-    loadDocumentSource: async (document) => ({
-      kind: 'url',
-      url: convertFileSrc(document.filePath),
-    }),
+    loadDocumentSource: async (document) => {
+      if (document.pathDetachedAt) {
+        throw { code: 'io', message: 'document path is detached' };
+      }
+      return {
+        kind: 'url',
+        url: convertFileSrc(document.filePath),
+      };
+    },
 
     readTextStream(documentId, encoding, onChunk, signal) {
       const streamId = crypto.randomUUID();

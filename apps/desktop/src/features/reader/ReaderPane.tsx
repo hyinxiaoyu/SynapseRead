@@ -4,6 +4,7 @@ import {
   ChevronDown,
   Clock,
   FileCheck,
+  FilePlus2,
   FolderOpen,
   Link2,
   Quote,
@@ -1334,6 +1335,7 @@ function SourceRecoveryDialog({
   isRelinking,
   onRelinkFile,
   onConfirmChangedInPlace,
+  onOpenAsNewDocument,
   onResolveLayoutConflict,
   onCancelLayoutConflict,
   onCloseTab,
@@ -1347,6 +1349,7 @@ function SourceRecoveryDialog({
   isRelinking: boolean;
   onRelinkFile: () => void;
   onConfirmChangedInPlace: () => void;
+  onOpenAsNewDocument: () => void;
   onResolveLayoutConflict: (choice: DuplicatePdfLayoutChoice) => void;
   onCancelLayoutConflict: () => void;
   onCloseTab: () => void;
@@ -1392,8 +1395,8 @@ function SourceRecoveryDialog({
             : isOk
               ? 'Choose which saved PDF layout to keep before completing the relink.'
               : recordCounts
-                ? `This file changed after you made ${recordCounts} here. Use updated file keeps everything and checks each highlight and bookmark against the new text — any that no longer match are marked for review instead of painted on different text. Relink file… lets you choose the original file or another copy.`
-                : 'This file changed since you last opened it. Use updated file opens the new version, or choose Relink file… to pick another copy.'}
+                ? `This file changed after you made ${recordCounts} here. Use updated file keeps everything and checks each highlight and bookmark against the new text — any that no longer match are marked for review instead of painted on different text. Open as a new document opens the current file separately and leaves ${displayTitle} and its records untouched in Recent. Relink file… lets you choose the original file or another copy.`
+                : `This file changed since you last opened it. Use updated file opens the new version, Open as a new document opens the current file separately while keeping ${displayTitle} in Recent, or choose Relink file… to pick another copy.`}
         </p>
         <p className="font-mono text-[11px] break-all text-muted-foreground">
           Path: {document.filePath}
@@ -1519,16 +1522,28 @@ function SourceRecoveryDialog({
             Relink file…
           </Button>
           {!isMissing && (
-            <Button
-              variant="secondary"
-              size="sm"
-              data-testid="confirm-changed-file-button"
-              disabled={isRelinking}
-              onClick={onConfirmChangedInPlace}
-            >
-              <FileCheck />
-              Use updated file
-            </Button>
+            <>
+              <Button
+                variant="secondary"
+                size="sm"
+                data-testid="confirm-changed-file-button"
+                disabled={isRelinking}
+                onClick={onConfirmChangedInPlace}
+              >
+                <FileCheck />
+                Use updated file
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                data-testid="open-as-new-document-button"
+                disabled={isRelinking}
+                onClick={onOpenAsNewDocument}
+              >
+                <FilePlus2 />
+                Open as a new document
+              </Button>
+            </>
           )}
           <Button variant="outline" size="sm" onClick={onCloseTab}>
             Close tab
@@ -1608,6 +1623,7 @@ function DocumentTab({
     (state) => state.relinkedNonceByDocumentId[document.id] ?? 0,
   );
   const relinkDocument = useStudySyncStore((state) => state.relinkDocument);
+  const openAsNewDocument = useStudySyncStore((state) => state.openAsNewDocument);
   const cancelRelinkLayoutConflict = useStudySyncStore((state) => state.cancelRelinkLayoutConflict);
   const pendingLayoutConflict = useStudySyncStore(
     (state) => state.pendingRelinkLayoutConflicts[document.id] ?? null,
@@ -1787,6 +1803,7 @@ function DocumentTab({
         isRelinking={isRelinking}
         onRelinkFile={onRelinkFile}
         onConfirmChangedInPlace={() => void relinkDocument(document.id, true)}
+        onOpenAsNewDocument={() => void openAsNewDocument(document.id)}
         onResolveLayoutConflict={(choice) => {
           if (!pendingLayoutConflict || isRelinking) return;
           const { conflict, confirmInPlace } = pendingLayoutConflict;

@@ -10,7 +10,7 @@ describe('memory backend annotation delete and restore', () => {
     const backend = createMemoryBackend({
       library: { '/test/a.pdf': new TextEncoder().encode('pdf') },
     });
-    const document = await backend.pickDocument();
+    const document = (await backend.pickDocument())!.document;
     const notebook = await backend.createNotebook('Study');
     const created = await backend.createExcerpt({
       documentId: document?.id as string,
@@ -111,7 +111,7 @@ describe('memory backend card delete and restore', () => {
     const backend = createMemoryBackend({
       library: { '/test/a.txt': new TextEncoder().encode('parent child') },
     });
-    const document = await backend.pickDocument();
+    const document = (await backend.pickDocument())!.document;
     const notebook = await backend.createNotebook('Study');
     const parent = await backend.createExcerpt({
       documentId: document?.id as string,
@@ -272,9 +272,9 @@ describe('memory backend card delete and restore', () => {
     cancelBackendRef = backend;
 
     // Register the three local books (using `memory:<len>:<fnv1a>` hashes per R2-06).
-    const docPresent = (await backend.pickDocument())!;
-    const docMissing = (await backend.pickDocument())!;
-    const docChanged = (await backend.pickDocument())!;
+    const docPresent = (await backend.pickDocument())!.document;
+    const docMissing = (await backend.pickDocument())!.document;
+    const docChanged = (await backend.pickDocument())!.document;
 
     await backend.createBookmark({
       documentId: docPresent.id,
@@ -426,7 +426,7 @@ describe('memory backend card delete and restore', () => {
         },
       },
     });
-    const doc = (await declinedBackend.pickDocument())!;
+    const doc = (await declinedBackend.pickDocument())!.document;
     expect(
       await declinedBackend.lanShareStart({
         documentIds: [doc.id],
@@ -473,7 +473,7 @@ describe('memory backend card delete and restore', () => {
         ],
       },
     });
-    const localDoc = (await noPermsBackend.pickDocument())!;
+    const localDoc = (await noPermsBackend.pickDocument())!.document;
     const noPermsSession = await noPermsBackend.lanImportConnect({
       address: '192.168.1.25:49319',
       code: '123456',
@@ -820,7 +820,7 @@ describe('memory backend card delete and restore', () => {
         },
       });
 
-      const doc = (await backend.pickDocument())!;
+      const doc = (await backend.pickDocument())!.document;
       fileMissing = true;
       expect((await backend.verifyDocumentSource(doc.id)).state).toBe('missing');
 
@@ -962,7 +962,7 @@ describe('memory backend card delete and restore', () => {
 
     await commitEntered;
     // Register the exact same file via native picker while the LAN import is paused.
-    const picked = (await backend.pickDocument())!;
+    const picked = (await backend.pickDocument())!.document;
     expect(picked.filePath).toBe('/local/book.txt');
     releaseCommit();
 
@@ -1037,7 +1037,7 @@ describe('memory backend card delete and restore', () => {
         },
       });
 
-      const doc = (await backend.pickDocument())!;
+      const doc = (await backend.pickDocument())!.document;
       fileMissing = true;
       const session = await backend.lanImportConnect({
         address: '192.168.1.25:49319',
@@ -1125,7 +1125,7 @@ describe('memory backend card delete and restore', () => {
       },
     });
 
-    const doc = (await backend.pickDocument())!;
+    const doc = (await backend.pickDocument())!.document;
     diskState = 'missing';
     const session = await backend.lanImportConnect({
       address: '192.168.1.25:49319',
@@ -1212,7 +1212,7 @@ describe('memory backend card delete and restore', () => {
       },
     });
 
-    const doc = (await backend.pickDocument())!;
+    const doc = (await backend.pickDocument())!.document;
     expect(doc.filePath).toBe('/local/book.txt');
     originalMissing = true;
 
@@ -1302,7 +1302,7 @@ describe('memory backend card delete and restore', () => {
     });
 
     // Pick `/local/original.txt` (index 0), then mark it missing.
-    const oldDoc = (await backend.pickDocument())!;
+    const oldDoc = (await backend.pickDocument())!.document;
     const originalHash = oldDoc.fileHash;
     originalMissing = true;
 
@@ -1332,7 +1332,7 @@ describe('memory backend card delete and restore', () => {
     // pick `/local/reregistered.txt` (index 2, same hash as `originalBytes`).
     const relinked = (await backend.relinkDocument(oldDoc.id))!;
     expect(relinked.document.fileHash).not.toBe(originalHash);
-    const newlyPicked = (await backend.pickDocument())!;
+    const newlyPicked = (await backend.pickDocument())!.document;
     expect(newlyPicked.fileHash).toBe(originalHash);
     expect(newlyPicked.filePath).toBe('/local/reregistered.txt');
     releaseCommit();
@@ -1358,7 +1358,7 @@ describe('memory backend card delete and restore', () => {
       },
     });
 
-    const doc = (await backend.pickDocument())!;
+    const doc = (await backend.pickDocument())!.document;
     expect(doc.hiddenFromRecentAt).toBeNull();
 
     const bookmark = await backend.createBookmark({
@@ -1409,9 +1409,9 @@ describe('memory backend card delete and restore', () => {
       },
     });
 
-    const externalDoc = (await backend.pickDocument())!;
-    const plainManaged = (await backend.pickDocument())!;
-    const annotatedManaged = (await backend.pickDocument())!;
+    const externalDoc = (await backend.pickDocument())!.document;
+    const plainManaged = (await backend.pickDocument())!.document;
+    const annotatedManaged = (await backend.pickDocument())!.document;
     expect(externalDoc.isManagedCopy).toBe(false);
     expect(plainManaged.isManagedCopy).toBe(true);
     expect(annotatedManaged.isManagedCopy).toBe(true);
@@ -1472,7 +1472,7 @@ describe('memory backend card delete and restore', () => {
       },
     });
 
-    const doc = (await backend.pickDocument())!;
+    const doc = (await backend.pickDocument())!.document;
     expect(doc.title).toBe('pg1342');
     expect(doc.displayTitle).toBeNull();
 
@@ -1543,8 +1543,8 @@ describe('memory backend card delete and restore', () => {
         '/books/slides.pdf': new TextEncoder().encode('%PDF-1.7'),
       },
     });
-    const txt = (await backend.pickDocument())!;
-    const pdf = (await backend.pickDocument())!;
+    const txt = (await backend.pickDocument())!.document;
+    const pdf = (await backend.pickDocument())!.document;
     const nb = await backend.createNotebook('Study');
 
     const excerpt = await backend.createExcerpt({
@@ -1624,7 +1624,7 @@ describe('memory backend card delete and restore', () => {
         '/books/revised.txt': revisedBytes,
       },
     });
-    const doc = (await backend.pickDocument())!;
+    const doc = (await backend.pickDocument())!.document;
     const nb = await backend.createNotebook('Study');
     const active = await backend.createExcerpt({
       documentId: doc.id,
@@ -1708,7 +1708,7 @@ describe('memory backend card delete and restore', () => {
     const backend = createMemoryBackend({
       library: { '/docs/a.txt': new TextEncoder().encode('The quick brown fox jumps') },
     });
-    const doc = (await backend.pickDocument())!;
+    const doc = (await backend.pickDocument())!.document;
     const nb = await backend.createNotebook('Study');
     const otherNb = await backend.createNotebook('Other');
 
@@ -1821,7 +1821,7 @@ describe('memory backend card delete and restore', () => {
     const backend = createMemoryBackend({
       library: { '/books/habits.txt': new TextEncoder().encode('Cue, craving, response, reward.') },
     });
-    const doc = (await backend.pickDocument())!;
+    const doc = (await backend.pickDocument())!.document;
     const nb = await backend.createNotebook('Habits');
     const otherNb = await backend.createNotebook('Other');
 
@@ -1929,7 +1929,7 @@ describe('memory backend card delete and restore', () => {
     const backend = createMemoryBackend({
       library: { '/books/links.txt': new TextEncoder().encode('parent child peer') },
     });
-    const doc = (await backend.pickDocument())!;
+    const doc = (await backend.pickDocument())!.document;
     const nb = await backend.createNotebook('Links');
 
     const parent = await backend.createExcerpt({
@@ -2035,7 +2035,7 @@ describe('memory backend card delete and restore', () => {
       },
     });
     const nb = await backend.createNotebook('Study');
-    const original = (await backend.pickDocument())!;
+    const original = (await backend.pickDocument())!.document;
     const highlight = await backend.createAnnotation({
       documentId: original.id,
       notebookId: nb.id,
@@ -2048,9 +2048,9 @@ describe('memory backend card delete and restore', () => {
     });
 
     // Register the remaining library files so the picker wraps around back to `/docs/notes.md`.
-    const stagedDup = (await backend.pickDocument())!;
-    const pdfA = (await backend.pickDocument())!;
-    const pdfB = (await backend.pickDocument())!;
+    const stagedDup = (await backend.pickDocument())!.document;
+    const pdfA = (await backend.pickDocument())!.document;
+    const pdfB = (await backend.pickDocument())!.document;
     await backend.savePdfLayout(pdfB.id, {
       displayMode: 'continuous',
       zoomMode: 'fit-width',
@@ -2061,7 +2061,7 @@ describe('memory backend card delete and restore', () => {
 
     // Edit `/docs/notes.md` in place and open it again via pickDocument.
     notesBytes = new TextEncoder().encode('edited notes v2');
-    const reopened = (await backend.pickDocument())!;
+    const reopened = (await backend.pickDocument())!.document;
     expect(reopened.id).toBe(original.id);
     expect(reopened.fileHash).toBe(original.fileHash);
     expect(await backend.listDocuments()).toHaveLength(4);
@@ -2094,7 +2094,7 @@ describe('memory backend card delete and restore', () => {
     // Legacy same-source empty duplicate at `/docs/notes.md`: move `stagedDup`'s hash onto `/docs/notes.md`
     // via a same-hash registration, then verify reopening selects `original` and confirm-in-place cleans `stagedDup`.
     stagedBytes = new TextEncoder().encode('version three');
-    const movedOntoNotes = (await backend.pickDocument())!; // wraps to /docs/notes.md (same hash as stagedDup)
+    const movedOntoNotes = (await backend.pickDocument())!.document; // wraps to /docs/notes.md (same hash as stagedDup)
     expect(movedOntoNotes.id).toBe(stagedDup.id);
     expect(movedOntoNotes.filePath).toBe('/docs/notes.md');
 
@@ -2105,7 +2105,7 @@ describe('memory backend card delete and restore', () => {
     await backend.pickDocument(); // staged
     await backend.pickDocument(); // a.pdf
     await backend.pickDocument(); // b.pdf
-    const reopenedLegacy = (await backend.pickDocument())!; // notes.md
+    const reopenedLegacy = (await backend.pickDocument())!.document; // notes.md
     expect(reopenedLegacy.id).toBe(original.id);
     expect(reopenedLegacy.fileHash).toBe(confirmed.document.fileHash);
     expect((await backend.verifyDocumentSource(original.id)).state).toBe('changed');
@@ -2129,7 +2129,7 @@ describe('memory backend card delete and restore', () => {
         '/docs/temp-v3.pdf': async () => pdfManualBytes,
       },
     });
-    const paper = (await pdfBackend.pickDocument())!;
+    const paper = (await pdfBackend.pickDocument())!.document;
     expect(await pdfBackend.getPdfLayout(paper.id)).toMatchObject({ displayMode: 'continuous' });
     const paperBookmark = await pdfBackend.createBookmark({
       documentId: paper.id,
@@ -2141,7 +2141,7 @@ describe('memory backend card delete and restore', () => {
       label: 'Page 1',
       expectedFileHash: paper.fileHash,
     });
-    const otherPdf = (await pdfBackend.pickDocument())!;
+    const otherPdf = (await pdfBackend.pickDocument())!.document;
     await pdfBackend.savePdfLayout(otherPdf.id, {
       displayMode: 'two-page',
       zoomMode: 'fit-width',
@@ -2151,10 +2151,10 @@ describe('memory backend card delete and restore', () => {
     });
 
     // Timing 1: `dupV2` inherits two-page from `otherPdf`, then `otherPdf` saves 90° rotation.
-    const dupV2 = (await pdfBackend.pickDocument())!; // temp-v2.pdf
-    const dupV3 = (await pdfBackend.pickDocument())!; // temp-v3.pdf
+    const dupV2 = (await pdfBackend.pickDocument())!.document; // temp-v2.pdf
+    const dupV3 = (await pdfBackend.pickDocument())!.document; // temp-v3.pdf
     pdfPaperBytes = new TextEncoder().encode('%PDF-1.4\npaper-v2');
-    const movedV2 = (await pdfBackend.pickDocument())!; // paper.pdf -> associates dupV2
+    const movedV2 = (await pdfBackend.pickDocument())!.document; // paper.pdf -> associates dupV2
     expect(movedV2.id).toBe(dupV2.id);
     expect((await pdfBackend.getPdfLayout(dupV2.id)).displayMode).toBe('two-page');
     await pdfBackend.savePdfLayout(otherPdf.id, {
@@ -2170,7 +2170,7 @@ describe('memory backend card delete and restore', () => {
     await pdfBackend.pickDocument(); // other.pdf
     await pdfBackend.pickDocument(); // temp-v2.pdf
     await pdfBackend.pickDocument(); // temp-v3.pdf
-    const reopenedPaper = (await pdfBackend.pickDocument())!; // paper.pdf
+    const reopenedPaper = (await pdfBackend.pickDocument())!.document; // paper.pdf
     expect(reopenedPaper.id).toBe(paper.id);
     expect(reopenedPaper.fileHash).toBe(paper.fileHash);
     expect((await pdfBackend.verifyDocumentSource(paper.id)).state).toBe('changed');
@@ -2207,7 +2207,7 @@ describe('memory backend card delete and restore', () => {
     await pdfBackend.pickDocument(); // other.pdf
     await pdfBackend.pickDocument(); // temp-v2.pdf
     await pdfBackend.pickDocument(); // temp-v3.pdf
-    const movedV3 = (await pdfBackend.pickDocument())!; // paper.pdf -> associates dupV3
+    const movedV3 = (await pdfBackend.pickDocument())!.document; // paper.pdf -> associates dupV3
     expect(movedV3.id).toBe(dupV3.id);
     await pdfBackend.savePdfLayout(dupV3.id, {
       displayMode: 'continuous',
@@ -2234,7 +2234,7 @@ describe('memory backend card delete and restore', () => {
     await pdfBackend.pickDocument(); // other.pdf
     await pdfBackend.pickDocument(); // temp-v2.pdf
     await pdfBackend.pickDocument(); // temp-v3.pdf
-    const reopenedWithManual = (await pdfBackend.pickDocument())!; // paper.pdf
+    const reopenedWithManual = (await pdfBackend.pickDocument())!.document; // paper.pdf
     expect(reopenedWithManual.id).toBe(paper.id);
 
     const pausedV3 = (await pdfBackend.relinkDocument(paper.id, true))!;
@@ -2275,13 +2275,13 @@ describe('memory backend card delete and restore', () => {
       },
     });
 
-    const original = (await backend.pickDocument())!; // paper.pdf (A)
-    const dupB = (await backend.pickDocument())!; // seed-b.pdf (B)
-    const dupC = (await backend.pickDocument())!; // seed-c.pdf (C)
+    const original = (await backend.pickDocument())!.document; // paper.pdf (A)
+    const dupB = (await backend.pickDocument())!.document; // seed-b.pdf (B)
+    const dupC = (await backend.pickDocument())!.document; // seed-c.pdf (C)
 
     // Associate both empty duplicates with `/docs/paper.pdf` and save distinct layouts.
     paperBytes = bytesB;
-    expect((await backend.pickDocument())!.id).toBe(dupB.id); // paper.pdf -> dupB
+    expect((await backend.pickDocument())!.document.id).toBe(dupB.id); // paper.pdf -> dupB
     await backend.savePdfLayout(dupB.id, {
       displayMode: 'two-page',
       zoomMode: 'fit-width',
@@ -2293,7 +2293,7 @@ describe('memory backend card delete and restore', () => {
     await backend.pickDocument(); // seed-b.pdf
     await backend.pickDocument(); // seed-c.pdf
     paperBytes = bytesC;
-    expect((await backend.pickDocument())!.id).toBe(dupC.id); // paper.pdf -> dupC
+    expect((await backend.pickDocument())!.document.id).toBe(dupC.id); // paper.pdf -> dupC
     await backend.savePdfLayout(dupC.id, {
       displayMode: 'continuous',
       zoomMode: 'fit-width',
@@ -2408,8 +2408,8 @@ describe('memory backend card delete and restore', () => {
       },
     });
     const notebook = await backend.createNotebook('Undo Test');
-    const doc1 = (await backend.pickDocument())!;
-    const doc2 = (await backend.pickDocument())!;
+    const doc1 = (await backend.pickDocument())!.document;
+    const doc2 = (await backend.pickDocument())!.document;
 
     const excerpt1 = await backend.createExcerpt({
       documentId: doc1.id,
@@ -2455,5 +2455,258 @@ describe('memory backend card delete and restore', () => {
     const restored2 = await backend.restoreAnnotation(excerpt2.annotation.id);
     expect(restored2.annotation.id).toBe(excerpt2.annotation.id);
     expect(restored2.cards.map((c) => c.id)).toContain(excerpt2.card.id);
+  });
+
+  it('supports both "Open as a new document" and "Use updated file" for unrelated files at the same path (#234)', async () => {
+    const bytesA = new TextEncoder().encode('%PDF-1.4\nPaper A original');
+    const bytesB = new TextEncoder().encode('%PDF-1.4\nPaper B completely different');
+    const bytesBV2 = new TextEncoder().encode('%PDF-1.4\nPaper B edited in place');
+    const bytesAV2 = new TextEncoder().encode('%PDF-1.4\nPaper A edited in place');
+    let currentArchiveBytes = bytesA;
+
+    const backend = createMemoryBackend({
+      library: {
+        '/archive/paper-a.pdf': async () => currentArchiveBytes,
+      },
+    });
+    const nb = await backend.createNotebook('Study');
+
+    // 1. Drop Paper A as `paper.pdf` and add a highlight, card, and bookmark.
+    const dropA = await backend.dropFiles([
+      new File([bytesA], 'paper.pdf', { type: 'application/pdf' }),
+    ]);
+    expect(dropA.errors).toEqual([]);
+    const docA = dropA.documents[0]!;
+    const pdfAnchor = {
+      format: 'pdf' as const,
+      pageIndex: 0,
+      rects: [{ x: 0.1, y: 0.1, width: 0.2, height: 0.05 }],
+    };
+    const excerptA = await backend.createExcerpt({
+      documentId: docA.id,
+      notebookId: nb.id,
+      anchor: pdfAnchor,
+      excerptText: 'Paper A quote',
+      excerptImagePng: null,
+      color: '#fde047',
+      parentNodeId: null,
+      posX: 0,
+      posY: 0,
+    });
+    const bookmarkA = await backend.createBookmark({
+      documentId: docA.id,
+      anchor: pdfAnchor,
+      label: 'Page 1',
+    });
+
+    // 2. Drop unrelated Paper B under the same name `paper.pdf`:
+    //    registration returns `docA` with its original hash so verification reports `changed`.
+    const dropB = await backend.dropFiles([
+      new File([bytesB], 'paper.pdf', { type: 'application/pdf' }),
+    ]);
+    expect(dropB.documents[0]?.id).toBe(docA.id);
+    expect(dropB.documents[0]?.fileHash).toBe(docA.fileHash);
+    expect((await backend.verifyDocumentSource(docA.id)).state).toBe('changed');
+
+    // 3. Choose "Open as a new document": detaches `docA` and registers separate `docB`.
+    const opened = await backend.openAsNewDocument(docA.id);
+    const docB = opened.document;
+    expect(docB.id).not.toBe(docA.id);
+    expect(docB.filePath).toBe(docA.filePath);
+    expect(docB.pathDetachedAt).toBeNull();
+    expect(opened.detachedDocument.id).toBe(docA.id);
+    expect(opened.detachedDocument.pathDetachedAt).toBeTruthy();
+
+    // Old document's records are untouched; new document has none.
+    const graphAfterNew = await backend.loadNotebookGraph(nb.id);
+    expect(graphAfterNew.annotations).toHaveLength(1);
+    expect(graphAfterNew.annotations[0]?.id).toBe(excerptA.annotation.id);
+    expect(graphAfterNew.annotations[0]?.documentId).toBe(docA.id);
+    expect(graphAfterNew.cards).toHaveLength(1);
+    expect(graphAfterNew.cards[0]?.id).toBe(excerptA.card.id);
+    expect(await backend.listBookmarks()).toEqual([bookmarkA]);
+
+    // Detached `docA` verifies as `missing`, cannot confirm in place, and refuses to stream new bytes.
+    expect((await backend.verifyDocumentSource(docA.id)).state).toBe('missing');
+    expect((await backend.verifyDocumentSource(docB.id)).state).toBe('ok');
+    await expect(backend.relinkDocument(docA.id, true)).rejects.toMatchObject({
+      code: 'invalid_graph',
+    });
+    await expect(backend.openAsNewDocument(docA.id)).rejects.toMatchObject({
+      code: 'invalid_graph',
+    });
+    await expect(backend.loadDocumentSource(opened.detachedDocument)).rejects.toMatchObject({
+      code: 'io',
+    });
+
+    // 4. Subsequent drops at `paper.pdf` (unchanged OR edited later) resolve to `docB`, not `docA`.
+    const dropBAgain = await backend.dropFiles([
+      new File([bytesB], 'paper.pdf', { type: 'application/pdf' }),
+    ]);
+    expect(dropBAgain.documents[0]?.id).toBe(docB.id);
+
+    const dropBEdited = await backend.dropFiles([
+      new File([bytesBV2], 'paper.pdf', { type: 'application/pdf' }),
+    ]);
+    expect(dropBEdited.documents[0]?.id).toBe(docB.id);
+    expect(dropBEdited.documents[0]?.fileHash).toBe(docB.fileHash);
+    expect((await backend.verifyDocumentSource(docB.id)).state).toBe('changed');
+
+    // Choice 2 ("Use updated file") updates `docB` in place.
+    const confirmedB = (await backend.relinkDocument(docB.id, true))!;
+    expect(confirmedB.document.id).toBe(docB.id);
+    expect(confirmedB.contentChanged).toBe(true);
+    expect((await backend.verifyDocumentSource(docB.id)).state).toBe('ok');
+
+    // 5. Old document stays in listDocuments and can be relinked to its original file `/archive/paper-a.pdf`.
+    expect(await backend.listDocuments()).toHaveLength(2);
+    const relinkedA = (await backend.relinkDocument(docA.id, false))!;
+    expect(relinkedA.document.id).toBe(docA.id);
+    expect(relinkedA.contentChanged).toBe(false);
+    expect(relinkedA.document.pathDetachedAt).toBeNull();
+    expect(relinkedA.document.filePath).toBe('/archive/paper-a.pdf');
+    expect((await backend.verifyDocumentSource(docA.id)).state).toBe('ok');
+
+    // Editing `/archive/paper-a.pdf` in place and choosing "Use updated file" preserves all records (#214).
+    currentArchiveBytes = bytesAV2;
+    expect((await backend.verifyDocumentSource(docA.id)).state).toBe('changed');
+    const updatedA = (await backend.relinkDocument(docA.id, true))!;
+    expect(updatedA.document.id).toBe(docA.id);
+    expect(updatedA.contentChanged).toBe(true);
+    expect((await backend.loadNotebookGraph(nb.id)).annotations[0]?.id).toBe(
+      excerptA.annotation.id,
+    );
+    expect((await backend.loadNotebookGraph(nb.id)).cards[0]?.id).toBe(excerptA.card.id);
+    expect(await backend.listBookmarks()).toEqual([bookmarkA]);
+  });
+
+  it('transfers path ownership when a detached document reclaims an occupied path by hash and keeps free-path restores intact (#234)', async () => {
+    const bytesA = new TextEncoder().encode('%PDF-1.4\nPaper A original');
+    const bytesAEdited = new TextEncoder().encode('%PDF-1.4\nPaper A edited after restore');
+    const bytesB = new TextEncoder().encode('%PDF-1.4\nPaper B unrelated');
+
+    const backend = createMemoryBackend();
+
+    // A -> drop unrelated B -> Open as new -> add bookmark on B.
+    const docA = (
+      await backend.dropFiles([new File([bytesA], 'paper.pdf', { type: 'application/pdf' })])
+    ).documents[0]!;
+    await backend.dropFiles([new File([bytesB], 'paper.pdf', { type: 'application/pdf' })]);
+    const openedB = await backend.openAsNewDocument(docA.id);
+    const docB = openedB.document;
+    const bookmarkB = await backend.createBookmark({
+      documentId: docB.id,
+      anchor: {
+        format: 'pdf',
+        pageIndex: 0,
+        rects: [{ x: 0.1, y: 0.1, width: 0.2, height: 0.05 }],
+      },
+      label: 'B bookmark',
+    });
+
+    // Restore A's original bytes back onto `paper.pdf` -> A reclaims path and detaches B.
+    const restoredA = (
+      await backend.dropFiles([new File([bytesA], 'paper.pdf', { type: 'application/pdf' })])
+    ).documents[0]!;
+    expect(restoredA.id).toBe(docA.id);
+    expect(restoredA.pathDetachedAt).toBeNull();
+    const listedAfterRestore = await backend.listDocuments();
+    expect(listedAfterRestore.find((d) => d.id === docB.id)?.pathDetachedAt).toBeTruthy();
+    expect((await backend.verifyDocumentSource(docB.id)).state).toBe('missing');
+
+    // Edit A at `paper.pdf` and open again -> MUST resolve to A (not B!), while B's bookmark stays on B.
+    const editedA = (
+      await backend.dropFiles([new File([bytesAEdited], 'paper.pdf', { type: 'application/pdf' })])
+    ).documents[0]!;
+    expect(editedA.id).toBe(docA.id);
+    expect(editedA.fileHash).toBe(docA.fileHash);
+    expect((await backend.verifyDocumentSource(docA.id)).state).toBe('changed');
+    expect(await backend.listBookmarks()).toEqual([bookmarkB]);
+
+    // Restoring detached B at another free path leaves A attached at `paper.pdf`.
+    const restoredB = (
+      await backend.dropFiles([new File([bytesB], 'paper-b-copy.pdf', { type: 'application/pdf' })])
+    ).documents[0]!;
+    expect(restoredB.id).toBe(docB.id);
+    expect(restoredB.pathDetachedAt).toBeNull();
+    expect(
+      (await backend.listDocuments()).find((d) => d.id === docA.id)?.pathDetachedAt,
+    ).toBeNull();
+    expect((await backend.verifyDocumentSource(docB.id)).state).toBe('ok');
+  });
+
+  it('rejects openAsNewDocument on read failure, preserves concurrent metadata updates, and serializes racing detaches (#234)', async () => {
+    const bytesA = new TextEncoder().encode('Paper A initial content\n');
+    const bytesB = new TextEncoder().encode('Paper B replacement content\n');
+    let nextRead: () => Promise<Uint8Array> = async () => bytesA;
+
+    const backend = createMemoryBackend({
+      library: {
+        '/docs/paper.txt': () => nextRead(),
+      },
+    });
+    const docA = (await backend.pickDocument())!.document;
+
+    // 1. Read failure must NOT fall back to `memory:<path>` or detach `docA` or create a new record.
+    nextRead = async () => {
+      throw new Error('simulated disk read failure');
+    };
+    await expect(backend.openAsNewDocument(docA.id)).rejects.toMatchObject({
+      code: 'io',
+      message: expect.stringContaining('simulated disk read failure'),
+    });
+    const docsAfterFailure = await backend.listDocuments();
+    expect(docsAfterFailure).toHaveLength(1);
+    expect(docsAfterFailure[0]?.id).toBe(docA.id);
+    expect(docsAfterFailure[0]?.pathDetachedAt).toBeNull();
+
+    // 2. Concurrent displayTitle + cursor/progress writes while read is suspended must be preserved,
+    //    and two concurrent `openAsNewDocument` requests must detach once and reject the second.
+    let resolvePendingRead!: (bytes: Uint8Array) => void;
+    const pendingRead = new Promise<Uint8Array>((resolve) => {
+      resolvePendingRead = resolve;
+    });
+    nextRead = () => pendingRead;
+
+    const firstOpen = backend.openAsNewDocument(docA.id);
+    const secondOpen = backend.openAsNewDocument(docA.id);
+
+    const updatedTitle = await backend.setDocumentDisplayTitle(
+      docA.id,
+      'Updated Title During Read',
+      docA.fileHash,
+    );
+    expect(updatedTitle?.displayTitle).toBe('Updated Title During Read');
+    const savedAnchor = {
+      format: 'txt' as const,
+      startByteOffset: 0,
+      endByteOffset: 7,
+      lineIndex: 0,
+    };
+    await backend.updateDocumentCursor(docA.id, savedAnchor, 0.42);
+
+    resolvePendingRead(bytesB);
+
+    const [firstResult, secondResult] = await Promise.allSettled([firstOpen, secondOpen]);
+    expect(firstResult.status).toBe('fulfilled');
+    expect(secondResult.status).toBe('rejected');
+    if (firstResult.status !== 'fulfilled' || secondResult.status !== 'rejected') {
+      throw new Error('expected one fulfilled and one rejected concurrent openAsNewDocument');
+    }
+    expect(secondResult.reason).toMatchObject({ code: 'invalid_graph' });
+
+    expect(firstResult.value.detachedDocument.id).toBe(docA.id);
+    expect(firstResult.value.detachedDocument.pathDetachedAt).toBeTruthy();
+    expect(firstResult.value.detachedDocument.displayTitle).toBe('Updated Title During Read');
+    expect(firstResult.value.detachedDocument.lastCursorAnchor).toEqual(savedAnchor);
+    expect(firstResult.value.detachedDocument.lastProgress).toBe(0.42);
+
+    const docsAfterRace = await backend.listDocuments();
+    expect(docsAfterRace).toHaveLength(2);
+    const persistedOld = docsAfterRace.find((d) => d.id === docA.id)!;
+    expect(persistedOld.displayTitle).toBe('Updated Title During Read');
+    expect(persistedOld.lastCursorAnchor).toEqual(savedAnchor);
+    expect(persistedOld.lastProgress).toBe(0.42);
+    expect(persistedOld.pathDetachedAt).toBeTruthy();
   });
 });

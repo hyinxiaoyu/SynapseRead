@@ -39,7 +39,9 @@ import type {
   NodeLayoutPatch,
   NoteCard,
   NotebookGraph,
+  OpenAsNewDocumentResult,
   PdfLayout,
+  PickDocumentResult,
   PlanProgress,
   ReadingPreferences,
   ReanchorAnnotationInput,
@@ -91,7 +93,7 @@ export interface StudyBackend extends DocumentContentReader {
    * Shows the OS file picker and registers the choice; `null` if the user cancels.
    * The UI never handles a path: see `docs/adr/0001-path-scope.md`.
    */
-  pickDocument(): Promise<StudyDocument | null>;
+  pickDocument(): Promise<PickDocumentResult | null>;
   /**
    * Registers files dropped via HTML5 drag-and-drop in the browser/memory
    * backend. In Tauri, native OS file drops are handled in Rust and delivered
@@ -139,6 +141,12 @@ export interface StudyBackend extends DocumentContentReader {
     confirmInPlace?: boolean,
     duplicateLayoutResolution?: DuplicatePdfLayoutResolution,
   ): Promise<RelinkDocumentResult | null>;
+  /**
+   * Registers the current changed file at `documentId`'s path as a separate
+   * document and detaches `documentId` from that path without altering its
+   * study records (#234).
+   */
+  openAsNewDocument(documentId: string): Promise<OpenAsNewDocumentResult>;
   getWorkspaceSession(): Promise<WorkspaceSession>;
   saveWorkspaceSession(session: WorkspaceSession): Promise<WorkspaceSession>;
 

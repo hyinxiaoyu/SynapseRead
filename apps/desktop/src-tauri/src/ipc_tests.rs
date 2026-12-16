@@ -5391,3 +5391,342 @@ fn verify_document_source_with_hasher_skips_unchanged_rehashes_and_reuses_window
         "concurrent IPC verifications must share one in-flight hash across all platforms"
     );
 }
+
+/// Issue #234: opening a different file at a previously used path over IPC
+/// supports both "Open as a new document" (detaching the old document, granting
+/// asset scope to the new document, preserving old records for relink) and
+/// "Use updated file" (#214).
+#[test]
+fn same_path_different_file_open_as_new_and_use_updated_over_ipc_234() {
+    let h = Harness::new();
+    let doc_a = h.register("paper.pdf", "%PDF-1.4\nPaper A content");
+    let doc_a_id = doc_a["id"].as_str().unwrap().to_owned();
+    let doc_a_hash = doc_a["fileHash"].as_str().unwrap().to_owned();
+    let nb = h.ok("create_notebook", json!({ "title": "Study" }));
+    let nb_id = nb["id"].as_str().unwrap().to_owned();
+    let excerpt_a = h.ok(
+        "create_excerpt",
+        json!({
+            "input": {
+                "documentId": doc_a_id,
+                "notebookId": nb_id,
+                "anchor": {
+                    "format": "pdf",
+                    "pageIndex": 0,
+                    "rects": [{ "x": 0.1, "y": 0.1, "width": 0.2, "height": 0.05 }]
+                },
+                "excerptText": "Paper A highlight",
+                "excerptImagePng": null,
+                "color": "#fde047",
+                "parentNodeId": null,
+                "posX": 0,
+                "posY": 0
+            }
+        }),
+    );
+    let bookmark_a = h.ok(
+        "create_bookmark",
+        json!({
+            "input": {
+                "documentId": doc_a_id,
+                "anchor": {
+                    "format": "pdf",
+                    "pageIndex": 0,
+                    "rects": [{ "x": 0.1, "y": 0.1, "width": 0.2, "height": 0.05 }]
+                },
+                "label": "Page 1"
+            }
+        }),
+    );
+
+    // Replace `paper.pdf` with unrelated Paper B and keep a copy of Paper A elsewhere.
+    let paper_path = h.dir.path().join("paper.pdf");
+    let archive_a_path = h.dir.path().join("paper-a-saved.pdf");
+    std::fs::write(&archive_a_path, "%PDF-1.4\nPaper A content").unwrap();
+    std::fs::write(&paper_path, "%PDF-1.4\nPaper B unrelated content").unwrap();
+
+    // Dropping/opening `paper.pdf` initially resolves to `doc_a` and verifies as `changed`.
+    let dropped = register_dropped_paths(h.app.handle(), std::slice::from_ref(&paper_path));
+    assert!(dropped.errors.is_empty());
+    assert_eq!(dropped.documents.len(), 1);
+    assert_eq!(dropped.documents[0].id, doc_a_id);
+    assert_eq!(dropped.documents[0].file_hash, doc_a_hash);
+    assert_eq!(
+        h.ok("verify_document_source", json!({ "documentId": doc_a_id }))["state"],
+        "changed"
+    );
+
+    // Choice 1: `open_as_new_document` detaches `doc_a` and registers `doc_b`.
+    let opened = h.ok("open_as_new_document", json!({ "documentId": doc_a_id }));
+    let doc_b_id = opened["document"]["id"].as_str().unwrap().to_owned();
+    let doc_b_hash = opened["document"]["fileHash"].as_str().unwrap().to_owned();
+    assert_ne!(doc_b_id, doc_a_id);
+    assert!(opened["detachedDocument"]["pathDetachedAt"].is_string());
+    assert!(opened["document"]["pathDetachedAt"].is_null());
+    assert!(h.app.asset_protocol_scope().is_allowed(&paper_path));
+
+    // Old document verifies as `missing` (detached), new document verifies as `ok`.
+    assert_eq!(
+        h.ok("verify_document_source", json!({ "documentId": doc_a_id }))["state"],
+        "missing"
+    );
+    assert_eq!(
+        h.ok("verify_document_source", json!({ "documentId": doc_b_id }))["state"],
+        "ok"
+    );
+
+    // Old document's records remain untouched; new document has none.
+    let graph = h.ok("load_notebook_graph", json!({ "notebookId": nb_id }));
+    assert_eq!(graph["annotations"].as_array().unwrap().len(), 1);
+    assert_eq!(graph["annotations"][0]["id"], excerpt_a["annotation"]["id"]);
+    assert_eq!(graph["annotations"][0]["documentId"], doc_a_id);
+    assert_eq!(graph["cards"].as_array().unwrap().len(), 1);
+    assert_eq!(graph["cards"][0]["id"], excerpt_a["card"]["id"]);
+    let bookmarks = h.ok("list_bookmarks", json!({}));
+    assert_eq!(bookmarks.as_array().unwrap().len(), 1);
+    assert_eq!(bookmarks[0]["id"], bookmark_a["id"]);
+
+    // Subsequent reopen unchanged resolves to `doc_b`, and later edit in place resolves to `doc_b`.
+    let reopened_b = register_and_grant(h.app.handle(), &paper_path).unwrap();
+    assert_eq!(reopened_b.id, doc_b_id);
+    std::fs::write(&paper_path, "%PDF-1.4\nPaper B edited in place").unwrap();
+    let dropped_b_v2 = register_dropped_paths(h.app.handle(), std::slice::from_ref(&paper_path));
+    assert_eq!(dropped_b_v2.documents[0].id, doc_b_id);
+    assert_eq!(dropped_b_v2.documents[0].file_hash, doc_b_hash);
+    assert_eq!(
+        h.ok("verify_document_source", json!({ "documentId": doc_b_id }))["state"],
+        "changed"
+    );
+
+    // Choice 2 ("Use updated file") on `doc_b` updates `doc_b` cleanly.
+    let updated_b = h.ok(
+        "relink_document",
+        json!({ "documentId": doc_b_id, "confirmInPlace": true }),
+    );
+    assert_eq!(updated_b["document"]["id"], doc_b_id);
+    assert_eq!(updated_b["contentChanged"], true);
+
+    // Confirming in place on detached `doc_a` is rejected, while relinking `doc_a`
+    // to its moved original file succeeds and restores `ok`.
+    let detached_confirm_err = h
+        .call(
+            "relink_document",
+            json!({ "documentId": doc_a_id, "confirmInPlace": true }),
+        )
+        .unwrap_err();
+    assert_eq!(detached_confirm_err["code"], "invalid_graph");
+
+    let relinked_a = relink_and_grant(h.app.handle(), &doc_a_id, &archive_a_path).unwrap();
+    assert_eq!(relinked_a.document.id, doc_a_id);
+    assert!(!relinked_a.content_changed);
+    assert_eq!(relinked_a.document.path_detached_at, None);
+    assert!(h.app.asset_protocol_scope().is_allowed(&archive_a_path));
+    assert_eq!(
+        h.ok("verify_document_source", json!({ "documentId": doc_a_id }))["state"],
+        "ok"
+    );
+}
+
+/// Finding 1 (#234): desktop IPC `open_as_new_document` must refuse managed
+/// slots replaced by a symlink or awaiting staged-deletion recovery, keeping
+/// the old record bound, creating no new record, and granting no asset scope.
+#[test]
+fn open_as_new_document_ipc_rejects_blocked_managed_slots_without_granting_scope_234() {
+    use synapse_core::domain::{DocumentFormat, ImportDocumentResult};
+    use synapse_core::fs_reader::hash_file;
+
+    let h = Harness::new();
+    let lib = {
+        let state = h.app.state::<AppState>();
+        let db = state.database().unwrap();
+        db.managed_library().unwrap().clone()
+    };
+
+    // Case 1: pending staged-deletion recovery slot overwritten with a new file.
+    let pending_orig = b"Managed book awaiting recovery\n";
+    let pending_seed = h.dir.path().join("seed-pending-ipc.txt");
+    std::fs::write(&pending_seed, pending_orig).unwrap();
+    let pending_hash = hash_file(&pending_seed).unwrap();
+    std::fs::remove_file(&pending_seed).unwrap();
+
+    let managed_pending_path = lib
+        .target_path(DocumentFormat::Txt, &pending_hash, "txt")
+        .unwrap();
+    std::fs::create_dir_all(managed_pending_path.parent().unwrap()).unwrap();
+    std::fs::write(&managed_pending_path, pending_orig).unwrap();
+
+    let pending_doc = {
+        let state = h.app.state::<AppState>();
+        let mut db = state.database().unwrap();
+        let ImportDocumentResult::Created(doc) = db
+            .import_document(
+                &managed_pending_path,
+                &pending_hash,
+                "Pending Managed",
+                DocumentFormat::Txt,
+            )
+            .unwrap()
+        else {
+            panic!("expected Created");
+        };
+        doc
+    };
+
+    let lease = lib.try_acquire_publish_exclusive_lock().unwrap().unwrap();
+    let staged = lib
+        .stage_managed_file_for_deletion(&managed_pending_path, &lease)
+        .unwrap()
+        .expect("staged");
+    std::mem::forget(staged);
+    drop(lease);
+
+    // Replace the pending slot with new bytes; do NOT grant asset scope to it.
+    std::fs::write(
+        &managed_pending_path,
+        b"Replacement bytes in pending slot\n",
+    )
+    .unwrap();
+    assert!(!h.asset_allowed(&managed_pending_path));
+
+    let pending_err = h
+        .call(
+            "open_as_new_document",
+            json!({ "documentId": pending_doc.id }),
+        )
+        .unwrap_err();
+    assert_eq!(pending_err["code"], "io");
+    assert!(!h.asset_allowed(&managed_pending_path));
+    let docs_after_pending = h.ok("list_documents", json!({}));
+    assert_eq!(docs_after_pending.as_array().unwrap().len(), 1);
+    assert!(docs_after_pending[0]["pathDetachedAt"].is_null());
+
+    // Case 2 (Unix): managed slot replaced by a symlink pointing to an external file.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let sym_orig = b"Managed book before symlink replacement\n";
+        let sym_seed = h.dir.path().join("seed-sym-ipc.txt");
+        std::fs::write(&sym_seed, sym_orig).unwrap();
+        let sym_hash = hash_file(&sym_seed).unwrap();
+        std::fs::remove_file(&sym_seed).unwrap();
+
+        let managed_sym_path = lib
+            .target_path(DocumentFormat::Txt, &sym_hash, "txt")
+            .unwrap();
+        std::fs::write(&managed_sym_path, sym_orig).unwrap();
+
+        let sym_doc = {
+            let state = h.app.state::<AppState>();
+            let mut db = state.database().unwrap();
+            let ImportDocumentResult::Created(doc) = db
+                .import_document(
+                    &managed_sym_path,
+                    &sym_hash,
+                    "Symlink Managed",
+                    DocumentFormat::Txt,
+                )
+                .unwrap()
+            else {
+                panic!("expected Created");
+            };
+            doc
+        };
+
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside_secret = outside_dir.path().join("outside-ipc-secret.txt");
+        std::fs::write(&outside_secret, b"UNREGISTERED OUTSIDE SECRET\n").unwrap();
+        let canonical_outside = std::fs::canonicalize(&outside_secret).unwrap();
+
+        std::fs::remove_file(&managed_sym_path).unwrap();
+        symlink(&outside_secret, &managed_sym_path).unwrap();
+
+        let sym_err = h
+            .call("open_as_new_document", json!({ "documentId": sym_doc.id }))
+            .unwrap_err();
+        assert_eq!(sym_err["code"], "io");
+        assert!(
+            !h.asset_allowed(&outside_secret) && !h.asset_allowed(&canonical_outside),
+            "symlink target outside managed library must NEVER be granted asset access"
+        );
+        let docs_after_sym = h.ok("list_documents", json!({}));
+        assert_eq!(docs_after_sym.as_array().unwrap().len(), 2);
+        let kept = docs_after_sym
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["id"].as_str() == Some(sym_doc.id.as_str()))
+            .unwrap();
+        assert!(kept["pathDetachedAt"].is_null());
+    }
+}
+
+/// Reclaiming an occupied path via native drop or relink must report the
+/// displaced document ids directly in the commit payload (#234).
+#[test]
+fn drop_and_relink_report_detached_document_ids_when_reclaiming_occupied_path_234() {
+    let h = Harness::new();
+    let paper_path = h.dir.path().join("paper.pdf");
+    let bytes_a = b"%PDF-1.4\nPaper A bytes";
+    let bytes_b = b"%PDF-1.4\nPaper B bytes";
+    std::fs::write(&paper_path, bytes_a).unwrap();
+
+    let doc_a = register_and_grant(h.app.handle(), &paper_path).unwrap();
+    std::fs::write(&paper_path, bytes_b).unwrap();
+    let opened_b = h.ok("open_as_new_document", json!({ "documentId": doc_a.id }));
+    let doc_b_id = opened_b["document"]["id"].as_str().unwrap().to_owned();
+
+    // 1. Native drop restores A at `paper.pdf`, detaching B and reporting B's id.
+    std::fs::write(&paper_path, bytes_a).unwrap();
+    let drop_payload = register_dropped_paths(h.app.handle(), std::slice::from_ref(&paper_path));
+    assert_eq!(drop_payload.documents.len(), 1);
+    assert_eq!(drop_payload.documents[0].id, doc_a.id);
+    assert_eq!(drop_payload.detached_document_ids, vec![doc_b_id.clone()]);
+    let drop_json = serde_json::to_value(&drop_payload).unwrap();
+    assert_eq!(drop_json["detachedDocumentIds"], json!([doc_b_id]));
+
+    // 2. Relink restores B back onto `paper.pdf`, detaching A and reporting A's id.
+    std::fs::write(&paper_path, bytes_b).unwrap();
+    let relink_result = relink_and_grant(h.app.handle(), &doc_b_id, &paper_path).unwrap();
+    assert_eq!(relink_result.document.id, doc_b_id);
+    assert_eq!(relink_result.detached_document_ids, vec![doc_a.id.clone()]);
+    let relink_json = serde_json::to_value(&relink_result).unwrap();
+    assert_eq!(relink_json["detachedDocumentIds"], json!([doc_a.id]));
+
+    // 3. Picker (`register_and_grant_with_detached`) restores A via a directory
+    //    alias symlink, detaching B and returning B's id in `PickDocumentResult`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let real_dir = h.dir.path().join("real-dir");
+        let alias_dir = h.dir.path().join("alias-dir");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        symlink(&real_dir, &alias_dir).unwrap();
+
+        let real_paper = real_dir.join("aliased.pdf");
+        let alias_paper = alias_dir.join("aliased.pdf");
+        let alias_bytes_a = b"%PDF-1.4\nAliased paper A bytes";
+        let alias_bytes_b = b"%PDF-1.4\nAliased paper B bytes";
+        std::fs::write(&real_paper, alias_bytes_a).unwrap();
+
+        let alias_doc_a = register_and_grant(h.app.handle(), &real_paper).unwrap();
+        std::fs::write(&real_paper, alias_bytes_b).unwrap();
+        let opened_alias_b = h.ok(
+            "open_as_new_document",
+            json!({ "documentId": alias_doc_a.id }),
+        );
+        let alias_doc_b_id = opened_alias_b["document"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        std::fs::write(&real_paper, alias_bytes_a).unwrap();
+        let picked =
+            crate::access::register_and_grant_with_detached(h.app.handle(), &alias_paper).unwrap();
+        assert_eq!(picked.document.id, alias_doc_a.id);
+        assert_eq!(picked.document.path_detached_at, None);
+        assert_eq!(picked.detached_document_ids, vec![alias_doc_b_id.clone()]);
+        let picked_json = serde_json::to_value(&picked).unwrap();
+        assert_eq!(picked_json["detachedDocumentIds"], json!([alias_doc_b_id]));
+    }
+}

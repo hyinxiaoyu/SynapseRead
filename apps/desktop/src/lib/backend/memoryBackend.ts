@@ -514,10 +514,14 @@ export function createMemoryBackendWithPreview({
   ): boolean =>
     duplicate.id !== existing.id &&
     duplicate.format === existing.format &&
+    !duplicate.pathDetachedAt &&
+    !existing.pathDetachedAt &&
     duplicate.filePath === existing.filePath &&
     !documentHasUserRecords(duplicate.id);
 
-  const registerDocument = async (path: string): Promise<StudyDocument> => {
+  const registerDocumentWithDetached = async (
+    path: string,
+  ): Promise<{ document: StudyDocument; detachedDocumentIds: string[] }> => {
     const { title, format } = parseExtensionFormat(path);
     const fileHash = await resolveHash(path);
     // 1. Same content hash: reuse the existing document and track moves/renames,
@@ -525,11 +529,12 @@ export function createMemoryBackendWithPreview({
     //    beside an annotated/bookmarked original at the same path (#214).
     const byHash = [...documents.values()].find((document) => document.fileHash === fileHash);
     if (byHash) {
-      if (byHash.filePath === path) {
+      if (byHash.filePath === path && !byHash.pathDetachedAt) {
         const original = [...documents.values()]
           .filter(
             (document) =>
               document.id !== byHash.id &&
+              !document.pathDetachedAt &&
               document.filePath === path &&
               document.format === format &&
               documentHasUserRecords(document.id),
@@ -545,22 +550,42 @@ export function createMemoryBackendWithPreview({
             hiddenFromRecentAt: null,
           };
           documents.set(touchedOriginal.id, touchedOriginal);
-          return touchedOriginal;
+          return { document: touchedOriginal, detachedDocumentIds: [] };
+        }
+      }
+      const detachedDocumentIds: string[] = [];
+      if (byHash.pathDetachedAt) {
+        const detachedAt = monotonicNow();
+        for (const [id, doc] of documents) {
+          if (
+            id !== byHash.id &&
+            !doc.pathDetachedAt &&
+            doc.filePath === path &&
+            doc.format === byHash.format
+          ) {
+            documents.set(id, { ...doc, pathDetachedAt: detachedAt });
+            pendingRelinkPaths.delete(id);
+            detachedDocumentIds.push(id);
+          }
         }
       }
       const touched: StudyDocument = {
         ...byHash,
         filePath: path,
+        pathDetachedAt: null,
         lastOpenedAt: monotonicNow(),
         hiddenFromRecentAt: null,
       };
       documents.set(touched.id, touched);
-      return touched;
+      return { document: touched, detachedDocumentIds };
     }
-    // 2. Same path with changed bytes (#214): reuse the existing document and
-    // keep its stored `fileHash` so source verification reports `changed`.
+    // 2. Same path with changed bytes (#214): reuse the existing non-detached
+    // document and keep its stored `fileHash` so source verification reports `changed`.
     const byPathCandidates = [...documents.values()]
-      .filter((document) => document.filePath === path && document.format === format)
+      .filter(
+        (document) =>
+          !document.pathDetachedAt && document.filePath === path && document.format === format,
+      )
       .sort((a, b) => {
         const aHas = documentHasUserRecords(a.id) ? 1 : 0;
         const bHas = documentHasUserRecords(b.id) ? 1 : 0;
@@ -576,7 +601,7 @@ export function createMemoryBackendWithPreview({
         hiddenFromRecentAt: null,
       };
       documents.set(touched.id, touched);
-      return touched;
+      return { document: touched, detachedDocumentIds: [] };
     }
     const timestamp = monotonicNow();
     const document: StudyDocument = {
@@ -591,11 +616,12 @@ export function createMemoryBackendWithPreview({
       createdAt: timestamp,
       lastProgress: null,
       hiddenFromRecentAt: null,
+      pathDetachedAt: null,
       displayTitle: null,
       isManagedCopy: path.startsWith('/library/'),
     };
     documents.set(document.id, document);
-    return document;
+    return { document, detachedDocumentIds: [] };
   };
 
   const { adapter: lanAdapter, controller: lanController } = createMemoryLanAdapterWithController(
@@ -629,12 +655,17 @@ export function createMemoryBackendWithPreview({
       const path = paths[picks % paths.length];
       if (path === undefined) return null;
       picks += 1;
-      return registerDocument(path);
+      const { document, detachedDocumentIds } = await registerDocumentWithDetached(path);
+      return {
+        document,
+        ...(detachedDocumentIds.length > 0 ? { detachedDocumentIds } : {}),
+      };
     },
 
     async dropFiles(droppedFiles, options) {
       const opened: StudyDocument[] = [];
       const errors: DroppedDocumentError[] = [];
+      const detachedDocumentIds: string[] = [];
       for (const [index, file] of droppedFiles.entries()) {
         if (options?.directoryIndices?.has(index)) {
           errors.push({
@@ -649,8 +680,14 @@ export function createMemoryBackendWithPreview({
           parseExtensionFormat(path);
           const bytes = new Uint8Array(await file.arrayBuffer());
           files[path] = bytes;
-          const document = await registerDocument(path);
+          const { document, detachedDocumentIds: detached } =
+            await registerDocumentWithDetached(path);
           opened.push(document);
+          for (const id of detached) {
+            if (!detachedDocumentIds.includes(id)) {
+              detachedDocumentIds.push(id);
+            }
+          }
         } catch (err) {
           const ipcError =
             typeof err === 'object' &&
@@ -671,7 +708,11 @@ export function createMemoryBackendWithPreview({
           });
         }
       }
-      return { documents: opened, errors };
+      return {
+        documents: opened,
+        errors,
+        ...(detachedDocumentIds.length > 0 ? { detachedDocumentIds } : {}),
+      };
     },
 
     onFileDrop: () => () => undefined,
@@ -754,7 +795,7 @@ export function createMemoryBackendWithPreview({
       ).length;
       const retainedAnnotations = liveAnnotations + undoableAnnotations;
       const otherRowUsesPath = [...documents.values()].some(
-        (doc) => doc.id !== documentId && doc.filePath === existing.filePath,
+        (doc) => doc.id !== documentId && !doc.pathDetachedAt && doc.filePath === existing.filePath,
       );
       const scrubSession = () => {
         const nextOpen = workspaceSession.openDocumentIds.filter((id) => id !== documentId);
@@ -771,7 +812,7 @@ export function createMemoryBackendWithPreview({
         };
       };
       const removeManagedFile = (): boolean => {
-        if (otherRowUsesPath) return false;
+        if (existing.pathDetachedAt || otherRowUsesPath) return false;
         if (!(existing.filePath in files)) return false;
         delete files[existing.filePath];
         return true;
@@ -828,6 +869,14 @@ export function createMemoryBackendWithPreview({
 
     async verifyDocumentSource(documentId) {
       const existing = require(documents, documentId, 'document');
+      if (existing.pathDetachedAt) {
+        return {
+          documentId: existing.id,
+          state: 'missing',
+          currentFileHash: null,
+          fileSizeBytes: null,
+        };
+      }
       const file = files[existing.filePath];
       if (file === undefined) {
         return {
@@ -882,6 +931,12 @@ export function createMemoryBackendWithPreview({
       const existing = require(documents, documentId, 'document');
       let targetPath: string;
       if (confirmInPlace) {
+        if (existing.pathDetachedAt) {
+          throw fail(
+            'invalid_graph',
+            'this document is no longer linked to its previous path — choose Relink file… to locate it',
+          );
+        }
         targetPath = existing.filePath;
       } else if (duplicateLayoutResolution !== undefined) {
         const stashed = pendingRelinkPaths.get(documentId);
@@ -924,7 +979,10 @@ export function createMemoryBackendWithPreview({
       if (collision) {
         const entryName = collision.displayTitle?.trim() || collision.title;
         if (!isSameSourceUnrecordedDuplicate(collision, existing)) {
-          const sameSource = collision.filePath === existing.filePath;
+          const sameSource =
+            !collision.pathDetachedAt &&
+            !existing.pathDetachedAt &&
+            collision.filePath === existing.filePath;
           throw fail(
             'invalid_graph',
             sameSource
@@ -983,12 +1041,30 @@ export function createMemoryBackendWithPreview({
       }
       pendingRelinkPaths.delete(documentId);
 
+      const detachedDocumentIds: string[] = [];
+      if (existing.pathDetachedAt) {
+        const detachedAt = monotonicNow();
+        for (const [id, doc] of documents) {
+          if (
+            id !== documentId &&
+            !doc.pathDetachedAt &&
+            doc.filePath === targetPath &&
+            doc.format === existing.format
+          ) {
+            documents.set(id, { ...doc, pathDetachedAt: detachedAt });
+            pendingRelinkPaths.delete(id);
+            detachedDocumentIds.push(id);
+          }
+        }
+      }
+
       const contentChanged = newHash !== existing.fileHash;
       const updated: StudyDocument = {
         ...existing,
         title: nextTitle,
         filePath: targetPath,
         fileHash: newHash,
+        pathDetachedAt: null,
         lastCursorAnchor: contentChanged ? null : existing.lastCursorAnchor,
         lastProgress: contentChanged ? null : (existing.lastProgress ?? null),
         lastOpenedAt: monotonicNow(),
@@ -1018,6 +1094,138 @@ export function createMemoryBackendWithPreview({
         previousFileHash: existing.fileHash,
         ...(removedDocumentId !== null ? { removedDocumentId } : {}),
         ...(resolvedPdfLayout !== null ? { resolvedPdfLayout } : {}),
+        ...(detachedDocumentIds.length > 0 ? { detachedDocumentIds } : {}),
+      };
+    },
+
+    async openAsNewDocument(documentId) {
+      const initial = require(documents, documentId, 'document');
+      if (initial.pathDetachedAt) {
+        throw fail(
+          'invalid_graph',
+          'this document is no longer linked to its previous path — choose Relink file… to locate it',
+        );
+      }
+      const targetPath = initial.filePath;
+      const initialHash = initial.fileHash;
+      if (!(targetPath in files)) {
+        throw fail('io', `document file is missing: ${targetPath}`);
+      }
+      let bytes: Uint8Array;
+      try {
+        bytes = await readFile(targetPath);
+      } catch (err) {
+        if (
+          typeof err === 'object' &&
+          err !== null &&
+          'code' in err &&
+          typeof err.code === 'string' &&
+          'message' in err &&
+          typeof err.message === 'string'
+        ) {
+          throw err;
+        }
+        throw fail('io', err instanceof Error ? err.message : String(err));
+      }
+      const newHash = hashBytes(bytes);
+
+      // Re-read the latest document record after awaiting file I/O so concurrent
+      // metadata updates are never clobbered and racing detaches/relinks are rejected (#234).
+      const current = require(documents, documentId, 'document');
+      if (current.pathDetachedAt) {
+        throw fail(
+          'invalid_graph',
+          'this document is no longer linked to its previous path — choose Relink file… to locate it',
+        );
+      }
+      if (current.filePath !== targetPath || current.fileHash !== initialHash) {
+        throw fail(
+          'invalid_graph',
+          'the file changed on disk while confirming — please verify and try again',
+        );
+      }
+      if (newHash === current.fileHash) {
+        throw fail(
+          'invalid_graph',
+          'the file on disk matches this document again — no new document is needed',
+        );
+      }
+
+      // Preserve the registered record's format (never re-infer from a target path
+      // whose extension may differ from a symlink name, #227 / #234).
+      const format = current.format;
+      const fileName = targetPath.split('/').pop() ?? targetPath;
+      const title = fileName.replace(/\.[^.]+$/, '') || current.title;
+
+      const existingByHash = [...documents.values()].find(
+        (doc) => doc.id !== documentId && doc.fileHash === newHash,
+      );
+      if (existingByHash && existingByHash.format !== format) {
+        throw fail(
+          'unsupported_format',
+          `cannot open a ${format} file as existing ${existingByHash.format} document`,
+        );
+      }
+
+      const detachedAt = monotonicNow();
+      const detachedDocument: StudyDocument = {
+        ...current,
+        pathDetachedAt: detachedAt,
+      };
+      documents.set(documentId, detachedDocument);
+      pendingRelinkPaths.delete(documentId);
+
+      const additionalDetachedDocumentIds: string[] = [];
+      for (const [id, doc] of documents) {
+        if (
+          id !== documentId &&
+          id !== existingByHash?.id &&
+          !doc.pathDetachedAt &&
+          doc.filePath === targetPath &&
+          doc.format === format
+        ) {
+          documents.set(id, { ...doc, pathDetachedAt: detachedAt });
+          pendingRelinkPaths.delete(id);
+          additionalDetachedDocumentIds.push(id);
+        }
+      }
+
+      let nextDocument: StudyDocument;
+      if (existingByHash) {
+        nextDocument = {
+          ...existingByHash,
+          filePath: targetPath,
+          pathDetachedAt: null,
+          lastOpenedAt: monotonicNow(),
+          hiddenFromRecentAt: null,
+          isManagedCopy: targetPath.startsWith('/library/'),
+        };
+        documents.set(nextDocument.id, nextDocument);
+      } else {
+        const timestamp = monotonicNow();
+        nextDocument = {
+          id: crypto.randomUUID(),
+          title,
+          filePath: targetPath,
+          fileHash: newHash,
+          format,
+          encoding: 'utf-8',
+          lastCursorAnchor: null,
+          lastOpenedAt: timestamp,
+          createdAt: timestamp,
+          lastProgress: null,
+          hiddenFromRecentAt: null,
+          pathDetachedAt: null,
+          displayTitle: null,
+          isManagedCopy: targetPath.startsWith('/library/'),
+        };
+        documents.set(nextDocument.id, nextDocument);
+      }
+
+      return {
+        document: nextDocument,
+        detachedDocument,
+        ...(additionalDetachedDocumentIds.length > 0 ? { additionalDetachedDocumentIds } : {}),
       };
     },
 
@@ -1879,13 +2087,28 @@ export function createMemoryBackendWithPreview({
       };
     },
 
-    loadDocumentSource: async (document) => ({
-      kind: 'bytes',
-      bytes: await readFile(document.filePath),
-    }),
+    loadDocumentSource: async (document) => {
+      const liveDoc = documents.get(document.id);
+      if (document.pathDetachedAt || liveDoc?.pathDetachedAt) {
+        throw fail('io', `document is detached from its previous path: ${document.filePath}`);
+      }
+      if (
+        liveDoc &&
+        (liveDoc.filePath !== document.filePath || liveDoc.fileHash !== document.fileHash)
+      ) {
+        throw fail('io', `document source changed for ${document.id}`);
+      }
+      return {
+        kind: 'bytes',
+        bytes: await readFile(liveDoc ? liveDoc.filePath : document.filePath),
+      };
+    },
 
     async readTextStream(documentId, encoding, onChunk, signal) {
       const document = require(documents, documentId, 'document');
+      if (document.pathDetachedAt) {
+        throw fail('io', `document is detached from its previous path: ${document.filePath}`);
+      }
       if (encoding !== null && !/^\s*utf-?8\s*$/i.test(encoding)) {
         throw fail('unsupported_encoding', `unsupported text encoding: ${encoding}`);
       }
@@ -1897,6 +2120,9 @@ export function createMemoryBackendWithPreview({
 
     async openTextWindowSession(documentId, encoding, signal) {
       const document = require(documents, documentId, 'document');
+      if (document.pathDetachedAt) {
+        throw fail('io', `document is detached from its previous path: ${document.filePath}`);
+      }
       if (signal?.aborted) throw fail('stream_cancelled', 'stream cancelled by consumer');
       const bytes = await readFile(document.filePath);
       if (signal?.aborted) throw fail('stream_cancelled', 'stream cancelled by consumer');

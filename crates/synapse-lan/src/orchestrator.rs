@@ -642,22 +642,32 @@ fn classify_single_stat_only(
         BookSyncState::FormatMismatch
     } else if let Some(ref local) = local_doc {
         match resolved_format {
-            Some(fmt) if fmt == local.format => match std::fs::metadata(&local.file_path) {
-                Ok(meta) if meta.is_file() => {
-                    if remote.file_available && meta.len() != remote.size_bytes {
-                        BookSyncState::LocalFileChanged
-                    } else {
-                        BookSyncState::AlreadyPresent
-                    }
-                }
-                _ => {
+            Some(fmt) if fmt == local.format => {
+                if local.path_detached_at.is_some() {
                     if remote.file_available {
                         BookSyncState::MissingFile
                     } else {
                         BookSyncState::SourceUnavailable
                     }
+                } else {
+                    match std::fs::metadata(&local.file_path) {
+                        Ok(meta) if meta.is_file() => {
+                            if remote.file_available && meta.len() != remote.size_bytes {
+                                BookSyncState::LocalFileChanged
+                            } else {
+                                BookSyncState::AlreadyPresent
+                            }
+                        }
+                        _ => {
+                            if remote.file_available {
+                                BookSyncState::MissingFile
+                            } else {
+                                BookSyncState::SourceUnavailable
+                            }
+                        }
+                    }
                 }
-            },
+            }
             _ => BookSyncState::FormatMismatch,
         }
     } else {
@@ -2875,6 +2885,9 @@ fn is_path_referenced_by_db(db: &Database, published_path: &Path) -> bool {
         return true;
     };
     docs.iter().any(|doc| {
+        if doc.path_detached_at.is_some() {
+            return false;
+        }
         let doc_path = Path::new(&doc.file_path);
         doc_path == published_path
             || std::fs::canonicalize(doc_path)
@@ -2891,7 +2904,10 @@ fn missing_local_extension_locked(
     let docs = db.list_documents()?;
     let ext = docs
         .into_iter()
-        .find(|doc| doc.file_hash == file_hash && !Path::new(&doc.file_path).is_file())
+        .find(|doc| {
+            doc.file_hash == file_hash
+                && (doc.path_detached_at.is_some() || !Path::new(&doc.file_path).is_file())
+        })
         .and_then(|doc| {
             Path::new(&doc.file_path)
                 .extension()

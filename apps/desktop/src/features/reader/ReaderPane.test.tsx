@@ -983,8 +983,13 @@ describe('ReaderPane tab commands', () => {
       const pickedFile = new File(['text:overlap1-target.txt'], 'overlap1-target.txt', {
         type: 'text/plain',
       });
-      const { documents } = await backend.dropFiles([pickedFile]);
-      return documents[0] ?? null;
+      const { documents, detachedDocumentIds } = await backend.dropFiles([pickedFile]);
+      return documents[0]
+        ? {
+            document: documents[0],
+            ...(detachedDocumentIds ? { detachedDocumentIds } : {}),
+          }
+        : null;
     });
 
     const view1 = render(<ReaderPane />);
@@ -2850,6 +2855,86 @@ describe('ReaderPane tab commands', () => {
       const restoredCard1 = store().cards.find((c) => c.id === excerpt1.card.id);
       expect(restoredCard1?.annotationIds).toContain(excerpt1.annotation.id);
     } finally {
+      unsub();
+    }
+  });
+
+  it('offers "Open as a new document" on changed files, keeps old records in Recent as missing, and hides it when missing (#234)', async () => {
+    const bytesA = new TextEncoder().encode('Paper A original text\n');
+    const bytesB = new TextEncoder().encode('Paper B unrelated text\n');
+    const customBackend = createMemoryBackend();
+    const customStore = createStudySyncStore(customBackend);
+    await customStore.getState().initialize();
+    const unsub = customStore.subscribe((next) => useStudySyncStore.setState(next));
+    useStudySyncStore.setState(customStore.getState());
+    const view = render(<ReaderPane />);
+    try {
+      // 1. Drop `paper.txt` (Paper A) and create a highlight/card + bookmark on it.
+      await act(async () => {
+        await customStore
+          .getState()
+          .dropFiles([new File([bytesA], 'paper.txt', { type: 'text/plain' })]);
+      });
+      const docAId = customStore.getState().activeDocumentId!;
+      await act(async () => {
+        customStore.getState().setSelection({
+          documentId: docAId,
+          anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 7, lineIndex: 0 },
+          text: 'Paper A',
+          imagePng: null,
+        });
+        await customStore.getState().excerptSelection();
+        await customStore
+          .getState()
+          .addBookmark(
+            docAId,
+            { format: 'txt', startByteOffset: 0, endByteOffset: 7, lineIndex: 0 },
+            'Line 1',
+          );
+      });
+
+      // 2. Drop unrelated `paper.txt` (Paper B): shows `changed` recovery dialog with
+      //    "Use updated file", "Open as a new document", and "Relink file…".
+      await act(async () => {
+        await customStore
+          .getState()
+          .dropFiles([new File([bytesB], 'paper.txt', { type: 'text/plain' })]);
+      });
+
+      const changedDialog = await screen.findByTestId('source-recovery-dialog');
+      expect(changedDialog).toHaveAttribute('data-source-state', 'changed');
+      expect(changedDialog).toHaveTextContent(/Open as a new document/i);
+      expect(screen.getByTestId('confirm-changed-file-button')).toBeInTheDocument();
+      const openAsNewBtn = screen.getByTestId('open-as-new-document-button');
+      expect(openAsNewBtn).toBeInTheDocument();
+
+      // 3. Click "Open as a new document": recovery dialog closes and the new document opens.
+      fireEvent.click(openAsNewBtn);
+      await waitFor(() =>
+        expect(screen.queryByTestId('source-recovery-dialog')).not.toBeInTheDocument(),
+      );
+      const docBId = customStore.getState().activeDocumentId!;
+      expect(docBId).not.toBe(docAId);
+      expect(
+        customStore.getState().annotations.filter((a) => a.documentId === docAId),
+      ).toHaveLength(1);
+      expect(
+        customStore.getState().annotations.filter((a) => a.documentId === docBId),
+      ).toHaveLength(0);
+
+      // 4. Reopening the old document from Recent shows `missing` recovery dialog with
+      //    "Relink file…" and WITHOUT "Use updated file" or "Open as a new document".
+      await act(async () => {
+        await customStore.getState().reopenRecentDocument(docAId);
+      });
+      const missingDialog = await screen.findByTestId('source-recovery-dialog');
+      expect(missingDialog).toHaveAttribute('data-source-state', 'missing');
+      expect(missingDialog).toHaveTextContent(/could not be found at its original location/i);
+      expect(screen.getByTestId('relink-file-button')).toBeInTheDocument();
+      expect(screen.queryByTestId('confirm-changed-file-button')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('open-as-new-document-button')).not.toBeInTheDocument();
+    } finally {
+      view.unmount();
       unsub();
     }
   });
