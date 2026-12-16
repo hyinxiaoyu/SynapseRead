@@ -119,6 +119,7 @@ import {
   type EpubCodeBlockHover,
   type EpubHandle,
   type EpubLocation,
+  type EpubPageDirection,
   type EpubReadingMode,
   type EpubSearchMatch,
   type EpubTocItem,
@@ -349,6 +350,8 @@ export function EpubViewer({
   }, []);
   const [currentHref, setCurrentHref] = useState<string | null>(null);
   const [currentCfi, setCurrentCfi] = useState<string | null>(null);
+  const [pageDirection, setPageDirection] = useState<EpubPageDirection>('ltr');
+  const isRtl = pageDirection === 'rtl';
   const [chapterFontFamily, setChapterFontFamily] = useState<string | null>(null);
   /**
    * Each chapter's resolved body font, by href. The family is the book's own unless
@@ -529,6 +532,7 @@ export function EpubViewer({
           return;
         }
         opened = engine;
+        setPageDirection(engine.direction ?? 'ltr');
 
         const metadataTitle = normalizeMetadataTitle(engine.metadataTitle);
         if (metadataTitle) {
@@ -576,6 +580,9 @@ export function EpubViewer({
           currentLocationRef.current = location;
           setCurrentHref(location.href);
           setCurrentCfi(location.cfi);
+          if (location.direction !== undefined) {
+            setPageDirection(location.direction);
+          }
           // `getComputedStyle` across an iframe boundary is a layout read on the
           // chapter's document, and it used to run on every turn inside the same
           // chapter for a value that cannot change there. One lookup per chapter.
@@ -1728,9 +1735,16 @@ export function EpubViewer({
       .then((turned) => {
         if (!turned) return;
         if (!slides && !engineCurls && effectiveTransition !== 'none') {
-          animatePageTurn(hostRef.current, direction, effectiveTransition, turnShadowRef.current, {
-            spread,
-          });
+          const visualDirection: TurnDirection = isRtl ? (direction > 0 ? -1 : 1) : direction;
+          animatePageTurn(
+            hostRef.current,
+            visualDirection,
+            effectiveTransition,
+            turnShadowRef.current,
+            {
+              spread,
+            },
+          );
         }
       })
       .catch(() => undefined);
@@ -1777,9 +1791,10 @@ export function EpubViewer({
       void settleScrub
         .then(() => {
           if (motion) {
+            const visualDirection: TurnDirection = isRtl ? (committed > 0 ? -1 : 1) : committed;
             animatePageTurn(
               hostRef.current,
-              committed,
+              visualDirection,
               effectiveTransition,
               turnShadowRef.current,
               {
@@ -1814,6 +1829,7 @@ export function EpubViewer({
       ? {
           value: Math.min(Math.max(bookProgress.fraction, 0), 1),
           valueText: `Chapter ${bookProgress.chapter} of ${chapterCount}, ${bookProgress.percent}%`,
+          rtl: isRtl,
           ticks,
           searchMarks: scrubberSearchMarks(
             search.results.map((match) =>
@@ -1871,6 +1887,7 @@ export function EpubViewer({
   const gesturesEnabled = handle !== null && isActive && paged && expandedCodeBlock === null;
   const gestures = usePageTurnGestures({
     enabled: gesturesEnabled,
+    rtl: isRtl,
     areaRef,
     pageRef: pageFrameRef,
     // Both `slide` and `curl` act across the full page area, not the narrower
@@ -1990,8 +2007,8 @@ export function EpubViewer({
     };
   }, [areaRef, gesturesEnabled, handleSample]);
   useEffect(() => {
-    handle?.setCursor(zoneCursor(zone));
-  }, [handle, zone]);
+    handle?.setCursor(zoneCursor(zone, isRtl));
+  }, [handle, isRtl, zone]);
 
   const currentHistoryLocation = (): string =>
     currentLocationRef.current?.cfi ?? currentLocationRef.current?.href ?? currentCfi ?? '';
@@ -2080,8 +2097,16 @@ export function EpubViewer({
         run: () => updatePreferences({ epubReadingMode: 'scroll' }),
         enabled: ready,
       },
-      'go.previousPage': { run: () => turnPage(-1), enabled: ready && expandedCodeBlock === null },
-      'go.nextPage': { run: () => turnPage(1), enabled: ready && expandedCodeBlock === null },
+      'go.previousPage': {
+        run: () => turnPage(-1),
+        enabled: ready && expandedCodeBlock === null,
+        mirrorHorizontalArrows: isRtl,
+      },
+      'go.nextPage': {
+        run: () => turnPage(1),
+        enabled: ready && expandedCodeBlock === null,
+        mirrorHorizontalArrows: isRtl,
+      },
       'go.previousChapter': {
         run: () => goToChapter(currentChapterIndex - 1),
         enabled: ready && currentChapterIndex > 0,
@@ -2123,6 +2148,7 @@ export function EpubViewer({
       data-resolved-theme={theme}
       data-reading-margins={effectivePreferences.margins}
       data-columns={layout.columns}
+      data-page-direction={pageDirection}
       data-chrome-hidden={chromeHidden || undefined}
     >
       <ReaderToolbar
@@ -2340,7 +2366,7 @@ export function EpubViewer({
               // The slide's seam shadow reads the same calibrated cast colour as
               // the curl, so it stays visible on Light, Sepia, and Dark paper.
               ...(paperCurlVariables(PAPER_CURL_PALETTES[theme]) as CSSProperties),
-              cursor: zoneCursor(zone) || undefined,
+              cursor: zoneCursor(zone, isRtl) || undefined,
               // The toolbar floats over the page in focus mode. A page does not
               // scroll out from under it, so its band is the page's top margin and
               // showing the toolbar never covers the first line (#45).
@@ -2427,6 +2453,7 @@ export function EpubViewer({
             {paged && (
               <PageTurnChevrons
                 disabled={!handle || expandedCodeBlock !== null}
+                rtl={isRtl}
                 onPrevious={() => turnPage(-1)}
                 onNext={() => turnPage(1)}
               />

@@ -542,6 +542,120 @@ def build_shared_xhtml_epub():
     write_epub(OUT / "sample-shared-xhtml.epub", files)
 
 
+def build_rtl_epub():
+    """Two-chapter Arabic EPUB 3 with right-to-left page progression (#249)."""
+    def rtl_chapter(title, body):
+        return f"""<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" dir="rtl" lang="ar" xml:lang="ar">
+<head><title>{title}</title></head>
+<body>{body}</body></html>
+"""
+
+    ch1_paragraphs = "".join(
+        f"<p>الفقرة رقم {n} من الفصل الأول تصف رحلة القارئ من اليمين إلى اليسار عبر صفحات الكتاب العربي بنص كافٍ لملء عدة صفحات متتالية.</p>"
+        for n in range(1, 46)
+    )
+    ch2_paragraphs = "".join(
+        f"<p>الفقرة رقم {n} من الفصل الثاني تتابع السرد العربي وتتحقق من الانتقال السليم بين الفصول في الاتجاه من اليمين إلى اليسار.</p>"
+        for n in range(1, 21)
+    )
+    files = {
+        "META-INF/container.xml": """<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+</rootfiles></container>
+""",
+        "OEBPS/content.opf": """<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+<dc:identifier id="id">synapseread-rtl-fixture</dc:identifier>
+<dc:title>كتاب تجريبي</dc:title><dc:language>ar</dc:language>
+<meta property="dcterms:modified">2026-01-01T00:00:00Z</meta></metadata>
+<manifest>
+<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+<item id="ch1" href="chapter1.xhtml" media-type="application/xhtml+xml"/>
+<item id="ch2" href="chapter2.xhtml" media-type="application/xhtml+xml"/>
+</manifest>
+<spine page-progression-direction="rtl"><itemref idref="ch1"/><itemref idref="ch2"/></spine>
+</package>
+""",
+        "OEBPS/nav.xhtml": rtl_chapter(
+            "الفهرس",
+            """<nav xmlns:epub="http://www.idpf.org/2007/ops" epub:type="toc"><ol>
+<li><a href="chapter1.xhtml">الفصل الأول</a></li>
+<li><a href="chapter2.xhtml">الفصل الثاني</a></li>
+</ol></nav>""",
+        ),
+        "OEBPS/chapter1.xhtml": rtl_chapter("الفصل الأول", f"<h1>الفصل الأول</h1>{ch1_paragraphs}"),
+        "OEBPS/chapter2.xhtml": rtl_chapter("الفصل الثاني", f"<h1>الفصل الثاني</h1>{ch2_paragraphs}"),
+    }
+    write_epub(OUT / "sample-rtl.epub", files)
+
+
+def build_vertical_epub():
+    """Two-chapter Japanese vertical-rl EPUB 3 (#249)."""
+    def vertical_chapter(title, body):
+        return f"""<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" lang="ja" xml:lang="ja">
+<head><title>{title}</title><link rel="stylesheet" type="text/css" href="style.css"/></head>
+<body>{body}</body></html>
+"""
+
+    ch1_paragraphs = "".join(
+        f"<p>第一章の第{n}段落です。縦書きの日本語書籍では右から左へページが進み、戻る操作で前のページへ自然に戻れる必要があります。</p>"
+        for n in range(1, 46)
+    )
+    ch2_paragraphs = "".join(
+        f"<p>第二章の第{n}段落です。章の境界を越えて次章へ進み、さらに逆方向へ戻って第一章の末尾ページに着地することを確認します。</p>"
+        for n in range(1, 21)
+    )
+    files = {
+        "META-INF/container.xml": """<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+</rootfiles></container>
+""",
+        "OEBPS/content.opf": """<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+<dc:identifier id="id">synapseread-vertical-fixture</dc:identifier>
+<dc:title>縦書きテスト</dc:title><dc:language>ja</dc:language>
+<meta property="dcterms:modified">2026-01-01T00:00:00Z</meta></metadata>
+<manifest>
+<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+<item id="ch1" href="chapter1.xhtml" media-type="application/xhtml+xml"/>
+<item id="ch2" href="chapter2.xhtml" media-type="application/xhtml+xml"/>
+<item id="css" href="style.css" media-type="text/css"/>
+</manifest>
+<spine page-progression-direction="rtl"><itemref idref="ch1"/><itemref idref="ch2"/></spine>
+</package>
+""",
+        "OEBPS/style.css": "html { writing-mode: vertical-rl; -webkit-writing-mode: vertical-rl; }\n",
+        "OEBPS/nav.xhtml": vertical_chapter(
+            "目次",
+            """<nav xmlns:epub="http://www.idpf.org/2007/ops" epub:type="toc"><ol>
+<li><a href="chapter1.xhtml">第一章</a></li>
+<li><a href="chapter2.xhtml">第二章</a></li>
+</ol></nav>""",
+        ),
+        "OEBPS/chapter1.xhtml": vertical_chapter("第一章", f"<h1>第一章</h1>{ch1_paragraphs}"),
+        "OEBPS/chapter2.xhtml": vertical_chapter("第二章", f"<h1>第二章</h1>{ch2_paragraphs}"),
+    }
+    write_epub(OUT / "sample-vertical.epub", files)
+
+
+def build_rtl_txt():
+    """Mixed Arabic, Hebrew, and English text lines for per-line bidi direction (#249)."""
+    lines = [
+        "هذا هو السطر الأول باللغة العربية وينتهي بنقطة.",
+        "שורה זו כתובה בעברית ומסתיימת בנקודה.",
+        "This English line stays left to right and ends with a period.",
+        "سطر عربي آخر يتضمن كلمة English في المنتصف وينتهي بنقطة.",
+        "Another LTR line with عربي inside keeps left-to-right base direction.",
+    ]
+    (OUT / "sample-rtl.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / "sample.pdf").write_bytes(build_pdf())
@@ -552,6 +666,9 @@ def main():
     (OUT / "sample-protected.pdf").write_bytes(build_protected_pdf())
     build_footnotes_epub()
     build_shared_xhtml_epub()
+    build_rtl_epub()
+    build_vertical_epub()
+    build_rtl_txt()
 
 
 if __name__ == "__main__":

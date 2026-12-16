@@ -5,20 +5,23 @@ import { cn } from '@/lib/utils';
 
 function Chevron({
   side,
+  edge,
   disabled,
   onClick,
 }: {
   side: 'previous' | 'next';
+  edge: 'left' | 'right';
   disabled: boolean;
   onClick: () => void;
 }) {
   const label = side === 'previous' ? 'Previous Page' : 'Next Page';
-  const Icon = side === 'previous' ? ChevronLeft : ChevronRight;
+  const Icon = edge === 'left' ? ChevronLeft : ChevronRight;
+  const shortcutCommand = edge === 'left' ? 'go.previousPage' : 'go.nextPage';
   return (
     <button
       type="button"
       aria-label={label}
-      title={commandTooltip(label, side === 'previous' ? 'go.previousPage' : 'go.nextPage')}
+      title={commandTooltip(label, shortcutCommand)}
       data-testid={`page-turn-${side}`}
       disabled={disabled}
       // Keeps a text selection alive, and the page keeps keyboard focus.
@@ -31,7 +34,7 @@ function Chevron({
         // Gate the nudge and press scale on `motion-safe:` rather than `motion-reduce:translate-none`:
         // `translate-none` clears `-translate-y-1/2`, and `:hover` has higher specificity so
         // hovering re-applies `-50%` and jumps the button out from under a click.
-        side === 'previous'
+        edge === 'left'
           ? 'left-2 motion-safe:hover:-translate-x-[2px]'
           : 'right-2 motion-safe:hover:translate-x-[2px]',
       )}
@@ -43,21 +46,29 @@ function Chevron({
 
 /**
  * Previous and Next beside the page, shown while the pointer is over it (or a
- * key focuses them), like the arrows at the edges of a Books page.
+ * key focuses them), like the arrows at the edges of a Books page. In RTL books
+ * the edges mirror: the left chevron advances forward and the right goes back.
  */
 export function PageTurnChevrons({
   onPrevious,
   onNext,
   disabled = false,
+  rtl = false,
 }: {
   onPrevious: () => void;
   onNext: () => void;
   disabled?: boolean;
+  rtl?: boolean;
 }) {
   return (
     <>
-      <Chevron side="previous" disabled={disabled} onClick={onPrevious} />
-      <Chevron side="next" disabled={disabled} onClick={onNext} />
+      <Chevron
+        side="previous"
+        edge={rtl ? 'right' : 'left'}
+        disabled={disabled}
+        onClick={onPrevious}
+      />
+      <Chevron side="next" edge={rtl ? 'left' : 'right'} disabled={disabled} onClick={onNext} />
     </>
   );
 }
