@@ -1791,6 +1791,7 @@ export function createStudySyncStore(backend: StudyBackend) {
       verificationOutcomes?: ReadonlyMap<string, KnownDocumentVerificationOutcome>,
       activationBatch?: DropBatchMeta,
       allowActivation = true,
+      closeSeqsAtStart?: ReadonlyMap<string, number>,
     ): Set<string> => {
       const committedIds = new Set<string>();
       const verifiedCommittedIds = new Set<string>();
@@ -1827,6 +1828,13 @@ export function createStudySyncStore(backend: StudyBackend) {
             getDocumentRefreshSeq(document.id) !== (seqsAtStart.get(document.id) ?? 0)
           ) {
             // A newer open, drop, relink, or refresh superseded this response.
+            continue;
+          }
+          if (
+            closeSeqsAtStart !== undefined &&
+            getDocumentCloseSeq(document.id) !== (closeSeqsAtStart.get(document.id) ?? 0)
+          ) {
+            // The user explicitly closed this tab while the open/drop was in flight (#234).
             continue;
           }
           const existing = documents.find((d) => d.id === document.id);
@@ -2550,10 +2558,11 @@ export function createStudySyncStore(backend: StudyBackend) {
       recentActiveAtStart?: ReadonlyMap<string, number>,
       activationBatch?: DropBatchMeta,
       explicitDetachedIds?: readonly string[],
+      passedCloseSeqsAtStart?: ReadonlyMap<string, number>,
     ) => {
       if (opened.length === 0) return;
       const activationEpochAtStart = activeDocumentEpoch;
-      const closeSeqsAtStart = new Map(documentCloseSeqs);
+      const closeSeqsAtStart = passedCloseSeqsAtStart ?? new Map(documentCloseSeqs);
       const knownDocsById = new Map(get().documents.map((doc) => [doc.id, doc]));
       const knownIds = new Set(knownDocsById.keys());
       const openedIds = new Set(opened.map((doc) => doc.id));
@@ -2602,6 +2611,8 @@ export function createStudySyncStore(backend: StudyBackend) {
             overlappedIds,
             verifiedStatuses,
             activationBatch,
+            true,
+            closeSeqsAtStart,
           );
           if (hasDisplacedHint) {
             await syncDetachedDocumentsAfterReattach(
@@ -2679,7 +2690,9 @@ export function createStudySyncStore(backend: StudyBackend) {
         );
       }
       if (resolved.length === 0) {
-        if (listDocumentsError !== null) {
+        if (allDocuments !== null) {
+          await completeAuthoritativeListSync(allDocuments, syncSnapshot, replaySnapshot);
+        } else if (listDocumentsError !== null) {
           if (hasDisplacedHint || hasPendingDetachedOrOpenResync()) {
             markPendingDetachedResync();
             gateDisplacedCandidates(
@@ -2707,6 +2720,8 @@ export function createStudySyncStore(backend: StudyBackend) {
         overlappedIds,
         verifiedStatuses,
         activationBatch,
+        true,
+        closeSeqsAtStart,
       );
       if (allDocuments !== null) {
         await completeAuthoritativeListSync(
@@ -2862,7 +2877,9 @@ export function createStudySyncStore(backend: StudyBackend) {
           );
         }
         if (resolved.length === 0) {
-          if (listDocumentsError !== null) {
+          if (allDocuments !== null) {
+            await completeAuthoritativeListSync(allDocuments, syncSnapshot, replaySnapshot);
+          } else if (listDocumentsError !== null) {
             if (hasDisplacedHint || hasPendingDetachedOrOpenResync()) {
               markPendingDetachedResync();
               gateDisplacedCandidates(
@@ -2893,6 +2910,8 @@ export function createStudySyncStore(backend: StudyBackend) {
           overlappedIds,
           verifiedStatuses,
           dropBatch,
+          true,
+          closeSeqsAtStart,
         );
         if (allDocuments !== null) {
           await completeAuthoritativeListSync(
@@ -3459,6 +3478,7 @@ export function createStudySyncStore(backend: StudyBackend) {
       async openDocument() {
         const epochsAtStart = new Map(documentLockEpochs);
         const seqsAtStart = new Map(documentRefreshSeqs);
+        const closeSeqsAtStart = new Map(documentCloseSeqs);
         const recentSeqsAtStart = new Map(recentDocSeq);
         const recentActiveAtStart = new Map(recentActiveOps);
         await guarded(async () => {
@@ -3472,6 +3492,7 @@ export function createStudySyncStore(backend: StudyBackend) {
             recentActiveAtStart,
             undefined,
             picked.detachedDocumentIds,
+            closeSeqsAtStart,
           );
         });
       },
@@ -4218,6 +4239,7 @@ export function createStudySyncStore(backend: StudyBackend) {
         const batchSeq = ++nextHtmlDropBatchSeq;
         const epochsAtStart = new Map(documentLockEpochs);
         const seqsAtStart = new Map(documentRefreshSeqs);
+        const closeSeqsAtStart = new Map(documentCloseSeqs);
         const recentSeqsAtStart = new Map(recentDocSeq);
         const recentActiveAtStart = new Map(recentActiveOps);
         await guarded(async () => {
@@ -4235,6 +4257,7 @@ export function createStudySyncStore(backend: StudyBackend) {
             recentActiveAtStart,
             dropBatch,
             detachedDocumentIds,
+            closeSeqsAtStart,
           );
         });
       },

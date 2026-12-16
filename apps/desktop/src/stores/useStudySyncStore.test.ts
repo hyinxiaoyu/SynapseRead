@@ -11393,5 +11393,167 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
         expect(customStore.getState().documentSourceStatuses[docAId]?.state).toBe('ok');
       }
     });
+
+    it('still syncs displaced B to missing when A is closed before native drop listDocuments resolves (#234)', async () => {
+      const bytesA = new TextEncoder().encode('%PDF-1.4\nPaper A bytes before close');
+      const bytesB = new TextEncoder().encode('%PDF-1.4\nPaper B bytes displaced');
+      let onDiskBytes = bytesA;
+      let nativeDropListener: ((event: FileDropEvent) => void) | null = null;
+
+      const baseBackend = createMemoryBackend({
+        library: { '/docs/paper.pdf': async () => onDiskBytes },
+      });
+      const customBackend: StudyBackend = {
+        ...baseBackend,
+        onFileDrop(listener) {
+          nativeDropListener = listener;
+          return () => {
+            nativeDropListener = null;
+          };
+        },
+      };
+      const customStore = createStudySyncStore(customBackend);
+      await customStore.getState().initialize();
+
+      // 1. Open A, replace with B, open B as new (A detached, B bound), then reopen A as a missing tab
+      //    and keep B active so both A and B are open tabs.
+      await customStore.getState().openDocument();
+      const docAId = customStore.getState().activeDocumentId!;
+      onDiskBytes = bytesB;
+      await customStore.getState().verifyDocumentSource(docAId);
+      const openedB = await customStore.getState().openAsNewDocument(docAId);
+      const docBId = openedB!.document.id;
+      await customStore.getState().reopenRecentDocument(docAId);
+      customStore.getState().activateDocument(docBId);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(customStore.getState().openDocumentIds).toEqual([docBId, docAId]);
+      expect(customStore.getState().activeDocumentId).toBe(docBId);
+
+      // 2. Backend commits A reattachment (detaching B); pause `listDocuments()` on native drop.
+      onDiskBytes = bytesA;
+      const pickedA = (await baseBackend.pickDocument())!;
+      expect(pickedA.document.id).toBe(docAId);
+      expect(pickedA.detachedDocumentIds).toEqual([docBId]);
+
+      const origList = customBackend.listDocuments.bind(customBackend);
+      let markListEntered!: () => void;
+      const listEntered = new Promise<void>((resolve) => {
+        markListEntered = resolve;
+      });
+      let releaseList!: () => void;
+      const listGate = new Promise<void>((resolve) => {
+        releaseList = resolve;
+      });
+      vi.spyOn(customBackend, 'listDocuments').mockImplementationOnce(async () => {
+        markListEntered();
+        await listGate;
+        return origList();
+      });
+
+      nativeDropListener!({
+        type: 'drop',
+        documents: [pickedA.document],
+        errors: [],
+        batchSeq: 1,
+        detachedDocumentIds: pickedA.detachedDocumentIds ?? [],
+      });
+      await listEntered;
+
+      // B is already gated as pending while `listDocuments()` is in flight.
+      expect(customStore.getState().documentSourceVerifications[docBId]).toEqual({
+        phase: 'pending',
+        allowWindowedTxtBootstrap: false,
+      });
+
+      // 3. Close A BEFORE `listDocuments()` resolves, then release `listDocuments()`.
+      customStore.getState().closeDocument(docAId);
+      expect(customStore.getState().openDocumentIds).toEqual([docBId]);
+
+      releaseList();
+      await vi.waitFor(() => {
+        expect(customStore.getState().documentSourceStatuses[docBId]?.state).toBe('missing');
+      });
+
+      // 4. A stays closed AND B automatically transitions to `missing` + `pathDetachedAt`
+      //    with zero extra `verifyDocumentSource` calls needed.
+      expect(customStore.getState().openDocumentIds).toEqual([docBId]);
+      expect(customStore.getState().activeDocumentId).toBe(docBId);
+      expect(
+        customStore.getState().documents.find((d) => d.id === docBId)?.pathDetachedAt,
+      ).toBeTruthy();
+      expect(customStore.getState().documentSourceVerifications[docBId]).toEqual({
+        phase: 'verified',
+      });
+    });
+
+    it('does not reopen a tab closed while HTML dropFiles verification is pending, opens sibling files in the same batch, and allows dropping it again later (#234)', async () => {
+      const bytesA = new TextEncoder().encode('%PDF-1.4\nHTML drop paper A');
+      const bytesB = new TextEncoder().encode('%PDF-1.4\nHTML drop paper B');
+      const bytesC = new TextEncoder().encode('%PDF-1.4\nHTML drop paper C');
+
+      const customBackend = createMemoryBackend({ library: {} });
+      const customStore = createStudySyncStore(customBackend);
+      await customStore.getState().initialize();
+
+      // 1. Open A and B via HTML drop; keep B active.
+      await customStore
+        .getState()
+        .dropFiles([new File([bytesA], 'a.pdf', { type: 'application/pdf' })]);
+      const docAId = customStore.getState().activeDocumentId!;
+      await customStore
+        .getState()
+        .dropFiles([new File([bytesB], 'b.pdf', { type: 'application/pdf' })]);
+      const docBId = customStore.getState().activeDocumentId!;
+      expect(customStore.getState().openDocumentIds).toEqual([docAId, docBId]);
+      expect(customStore.getState().activeDocumentId).toBe(docBId);
+
+      // 2. Drop a batch containing already-open A and new sibling C; pause A's source verification.
+      const origVerify = customBackend.verifyDocumentSource.bind(customBackend);
+      let markVerifyEntered!: () => void;
+      const verifyEntered = new Promise<void>((resolve) => {
+        markVerifyEntered = resolve;
+      });
+      let releaseVerify!: () => void;
+      const verifyGate = new Promise<void>((resolve) => {
+        releaseVerify = resolve;
+      });
+      vi.spyOn(customBackend, 'verifyDocumentSource').mockImplementationOnce(async (id) => {
+        expect(id).toBe(docAId);
+        markVerifyEntered();
+        await verifyGate;
+        return origVerify(id);
+      });
+
+      const dropBatchPromise = customStore
+        .getState()
+        .dropFiles([
+          new File([bytesA], 'a.pdf', { type: 'application/pdf' }),
+          new File([bytesC], 'c.pdf', { type: 'application/pdf' }),
+        ]);
+      await verifyEntered;
+
+      // 3. Close A while verification is paused, then let verification succeed.
+      customStore.getState().closeDocument(docAId);
+      expect(customStore.getState().openDocumentIds).toEqual([docBId]);
+
+      releaseVerify();
+      await dropBatchPromise;
+
+      const docCId = customStore.getState().documents.find((d) => d.title === 'c')?.id;
+      expect(docCId).toBeTruthy();
+
+      // A stays closed while sibling C from the same batch opened and activated normally.
+      expect(customStore.getState().openDocumentIds).not.toContain(docAId);
+      expect(customStore.getState().openDocumentIds).toEqual([docBId, docCId]);
+      expect(customStore.getState().activeDocumentId).toBe(docCId);
+
+      // 4. Dropping A again AFTER closing opens and activates A cleanly.
+      await customStore
+        .getState()
+        .dropFiles([new File([bytesA], 'a.pdf', { type: 'application/pdf' })]);
+      expect(customStore.getState().openDocumentIds).toEqual([docBId, docCId, docAId]);
+      expect(customStore.getState().activeDocumentId).toBe(docAId);
+      expect(customStore.getState().documentSourceStatuses[docAId]?.state).toBe('ok');
+    });
   });
 });
