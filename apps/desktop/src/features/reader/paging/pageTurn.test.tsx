@@ -40,6 +40,7 @@ import {
   type WheelSample,
   WheelScrub,
   zoneAt,
+  zoneCursor,
 } from './pageTurn';
 import { PageTurnChevrons } from './PageTurnChevrons';
 
@@ -54,6 +55,16 @@ describe('zoneAt', () => {
     expect(zoneAt(600, page)).toBeNull();
     expect(zoneAt(230, page)).toBeNull();
     expect(zoneAt(150, { left: 0, width: 0 })).toBeNull();
+  });
+
+  it('mirrors left/right click zones and edge cursors for RTL books (#249)', () => {
+    expect(zoneAt(150, page, true)).toBe('next');
+    expect(zoneAt(1050, page, true)).toBe('previous');
+    expect(zoneAt(600, page, true)).toBeNull();
+    expect(zoneCursor('next', true)).toBe('w-resize');
+    expect(zoneCursor('previous', true)).toBe('e-resize');
+    expect(zoneCursor('next', false)).toBe('e-resize');
+    expect(zoneCursor('previous', false)).toBe('w-resize');
   });
 });
 
@@ -2687,5 +2698,74 @@ describe('PageTurnChevrons', () => {
       expect(button).not.toHaveClass('motion-reduce:translate-none');
       expect(button).not.toHaveClass('motion-reduce:scale-none');
     }
+  });
+
+  it('mirrors left and right chevron placement for RTL books (#249)', () => {
+    const onPrevious = vi.fn();
+    const onNext = vi.fn();
+    render(<PageTurnChevrons onPrevious={onPrevious} onNext={onNext} rtl />);
+
+    const previous = screen.getByTestId('page-turn-previous');
+    const next = screen.getByTestId('page-turn-next');
+
+    expect(next).toHaveClass('left-2', 'motion-safe:hover:-translate-x-[2px]');
+    expect(previous).toHaveClass('right-2', 'motion-safe:hover:translate-x-[2px]');
+
+    fireEvent.click(next);
+    fireEvent.click(previous);
+    expect(onNext).toHaveBeenCalledTimes(1);
+    expect(onPrevious).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('usePageTurnGestures RTL mirroring (#249)', () => {
+  afterEach(cleanup);
+
+  it('mirrors edge clicks and horizontal swipes while keeping vertical wheel forward', () => {
+    const onTurn = vi.fn();
+    function Harness() {
+      const areaRef = useRef<HTMLDivElement>(null);
+      usePageTurnGestures({
+        enabled: true,
+        rtl: true,
+        areaRef,
+        verticalWheel: true,
+        onTurn,
+      });
+      return <div ref={areaRef} data-testid="rtl-area" />;
+    }
+    render(<Harness />);
+    const area = screen.getByTestId('rtl-area');
+    vi.spyOn(area, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 1000,
+      bottom: 600,
+      width: 1000,
+      height: 600,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    // Left edge click goes forward (+1) in RTL; right edge click goes back (-1).
+    fireEvent.pointerDown(area, { button: 0, clientX: 40, clientY: 300 });
+    fireEvent.click(area, { button: 0, clientX: 40, clientY: 300 });
+    expect(onTurn).toHaveBeenLastCalledWith(1, { source: 'click' });
+
+    fireEvent.pointerDown(area, { button: 0, clientX: 960, clientY: 300 });
+    fireEvent.click(area, { button: 0, clientX: 960, clientY: 300 });
+    expect(onTurn).toHaveBeenLastCalledWith(-1, { source: 'click' });
+
+    // Discrete horizontal swipe right (deltaX < 0) goes forward (+1); left (deltaX > 0) goes back (-1).
+    fireEvent.wheel(area, { deltaX: -120, deltaY: 0, deltaMode: 0 });
+    expect(onTurn).toHaveBeenLastCalledWith(1, { source: 'swipe' });
+
+    fireEvent.wheel(area, { deltaX: 120, deltaY: 0, deltaMode: 0 });
+    expect(onTurn).toHaveBeenLastCalledWith(-1, { source: 'swipe' });
+
+    // Vertical wheel down (deltaY > 0) still advances forward (+1).
+    fireEvent.wheel(area, { deltaX: 0, deltaY: 120, deltaMode: 0 });
+    expect(onTurn).toHaveBeenLastCalledWith(1, { source: 'vertical-wheel' });
   });
 });

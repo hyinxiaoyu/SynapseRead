@@ -42,6 +42,12 @@ export interface CommandHandler {
    * `null` to keep the handler inactive everywhere.
    */
   focusScope?: () => Element | null;
+  /**
+   * Swaps `ArrowLeft` and `ArrowRight` between `go.previousPage` and `go.nextPage`
+   * while keeping `Space`, `PageUp`/`PageDown`, and menu items directional
+   * (used by right-to-left EPUB books, #249).
+   */
+  mirrorHorizontalArrows?: boolean;
 }
 
 export type CommandHandlers = Partial<Record<CommandId, CommandHandler>>;
@@ -451,7 +457,16 @@ function dispatchToCommand(event: KeyboardEvent): KeydownResult {
       }
       return 'passed';
     }
-    const handler = resolve(id, event.target);
+    let targetId: CommandId = id;
+    if (
+      (id === 'go.previousPage' && binding === 'ArrowLeft') ||
+      (id === 'go.nextPage' && binding === 'ArrowRight')
+    ) {
+      if (resolve(id, event.target)?.mirrorHorizontalArrows) {
+        targetId = id === 'go.previousPage' ? 'go.nextPage' : 'go.previousPage';
+      }
+    }
+    const handler = resolve(targetId, event.target);
     if (handler?.keyboardScope && !isWithinScope(handler.keyboardScope(), event.target)) {
       // Out of scope, the key is the page's own: Backspace and Return in the
       // reader must reach the reader, not the selected MindMap card.
@@ -459,7 +474,7 @@ function dispatchToCommand(event: KeyboardEvent): KeydownResult {
       return 'passed';
     }
     if (binding !== definition.shortcut && handler?.nativeAliases) return 'passed';
-    if (runCommand(id, 'keyboard', event.target)) {
+    if (runCommand(targetId, 'keyboard', event.target)) {
       event.preventDefault();
       return 'ran';
     }

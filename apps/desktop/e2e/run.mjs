@@ -27,6 +27,7 @@ import {
   pdfZoomFlow,
 } from './pdf.mjs';
 import { recentListFlow } from './recentList.mjs';
+import { rtlFlow } from './rtl.mjs';
 import { scrollPagingFlow } from './scrollPaging.mjs';
 import { tabLabelsFlow } from './tabLabels.mjs';
 import { txtFlow } from './txt.mjs';
@@ -64,6 +65,7 @@ const FLOWS = {
   paging: pagingFlow,
   'paging-modes': pagingModesFlow,
   'recent-list': recentListFlow,
+  rtl: rtlFlow,
   'scroll-paging': scrollPagingFlow,
   'tab-labels': tabLabelsFlow,
   'toolbar-title': toolbarTitleFlow,

@@ -34,6 +34,9 @@ import sampleUnevenEpubUrl from '../../../../../fixtures/documents/sample-uneven
 import sampleFootnotesEpubUrl from '../../../../../fixtures/documents/sample-footnotes.epub?url&no-inline';
 import sampleFootnotesPdfUrl from '../../../../../fixtures/documents/sample-footnotes.pdf?url&no-inline';
 import sampleProtectedPdfUrl from '../../../../../fixtures/documents/sample-protected.pdf?url&no-inline';
+import sampleRtlEpubUrl from '../../../../../fixtures/documents/sample-rtl.epub?url&no-inline';
+import sampleVerticalEpubUrl from '../../../../../fixtures/documents/sample-vertical.epub?url&no-inline';
+import sampleRtlTxtUrl from '../../../../../fixtures/documents/sample-rtl.txt?url&no-inline';
 import sampleChaptersTxtUrl from '../../../../../fixtures/documents/sample-chapters.txt?url&no-inline';
 import sampleTxtUrl from '../../../../../fixtures/documents/sample.txt?url&no-inline';
 
@@ -187,6 +190,10 @@ const PREVIEW_LIBRARY: Record<string, MemoryFile> = {
   '/preview/sample-shared-xhtml.epub': fetchBytes(sampleSharedXhtmlEpubUrl),
   // Password-protected PDF ("synapse-secret") for the in-tab unlock prompt (#201).
   '/preview/sample-protected.pdf': fetchBytes(sampleProtectedPdfUrl),
+  // Right-to-left Arabic EPUB, vertical-rl Japanese EPUB, and mixed RTL/LTR TXT (#249).
+  '/preview/sample-rtl.epub': fetchBytes(sampleRtlEpubUrl),
+  '/preview/sample-vertical.epub': fetchBytes(sampleVerticalEpubUrl),
+  '/preview/sample-rtl.txt': fetchBytes(sampleRtlTxtUrl),
 };
 
 export interface MemoryBackendOptions {

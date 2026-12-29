@@ -4047,3 +4047,255 @@ describe('EPUB chapter wheel, consecutive click, selection, and seam queue (#106
     }
   });
 });
+
+describe('EPUB RTL and vertical-rl paginated paging (#249)', () => {
+  it('pages forward and back using negative scrollLeft in RTL books, mirrors slide stage, and supports default rtlScrollType', async () => {
+    const frames: FrameRequestCallback[] = [];
+    let clock = 0;
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+      frames.push(cb);
+      return frames.length;
+    });
+    const cancelSpy = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => undefined);
+    const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => clock);
+    const nextSpy = vi.spyOn(fake.rendition, 'next');
+    const displaySpy = vi.spyOn(fake.rendition, 'display');
+
+    const prevPackaging = fake.book.packaging;
+    try {
+      fake.book.packaging = {
+        metadata: { direction: 'rtl', language: 'ar' },
+      } as typeof fake.book.packaging;
+
+      const pane = document.createElement('div');
+      pane.dataset.testid = 'epub-slide-pane';
+      const host = document.createElement('div');
+      pane.appendChild(host);
+      const curlHost = document.createElement('div');
+      vi.spyOn(curlHost, 'getBoundingClientRect').mockReturnValue({
+        left: 0,
+        top: 0,
+        right: 900,
+        bottom: 600,
+        width: 900,
+        height: 600,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      });
+      const container = document.createElement('div');
+      container.dir = 'rtl';
+      let rawScrollLeft = 0;
+      Object.defineProperty(container, 'clientWidth', { value: 640, configurable: true });
+      Object.defineProperty(container, 'offsetWidth', { value: 640, configurable: true });
+      Object.defineProperty(container, 'scrollWidth', { value: 1920, configurable: true });
+      Object.defineProperty(container, 'scrollLeft', {
+        get: () => rawScrollLeft,
+        set: (value: number) => {
+          // Simulate Chromium/WebKit RTL negative scrollLeft clamping to [-max, 0].
+          rawScrollLeft = Math.min(0, Math.max(-1280, value));
+        },
+        configurable: true,
+      });
+
+      const view1 = {
+        element: document.createElement('div'),
+        section: { index: 0, next: () => ({}) },
+      };
+      const views = { _views: [view1], length: 1, clear: vi.fn(), destroy: vi.fn() };
+      const manager: {
+        container: HTMLDivElement;
+        settings: {
+          direction: string;
+          axis: string;
+          rtlScrollType: 'default' | 'negative' | 'reverse';
+        };
+        layout: { delta: number; height: number };
+        views: typeof views;
+      } = {
+        container,
+        settings: { direction: 'rtl', axis: 'horizontal', rtlScrollType: 'negative' },
+        layout: { delta: 640, height: 600 },
+        views,
+      };
+      Reflect.set(fake.rendition, 'manager', manager);
+      fake.rendition.location = {
+        start: { href: 'chapter1.xhtml', cfi: 'epubcfi(/6/2!/4/2/1:0)' },
+      };
+
+      const chapterDoc = document.implementation.createHTMLDocument('');
+      chapterDoc.body.innerHTML = '<p>نص عربي</p>';
+      fake.state.contents = [
+        { document: chapterDoc, window, cfiFromRange: () => '', expand: vi.fn() },
+      ];
+
+      const handle = await openEpubDocument({ kind: 'bytes', bytes: new Uint8Array() }, host);
+      expect(handle.direction).toBe('rtl');
+      handle.setCurlElements?.({ curlHost, shadow: null });
+
+      // At chapter start (scrollLeft = 0): can go forward, cannot go back in place.
+      expect(handle.canTurnInPlace(1)).toBe(true);
+      expect(handle.canTurnInPlace(-1)).toBe(false);
+
+      // Animated slide forward in RTL enters from the LEFT (translateX(-900px)) and moves right.
+      const slideForward = handle.turnPage(1, { animate: true, transition: 'slide' });
+      expect(rawScrollLeft).toBe(-640);
+      expect(pane.style.transform).toBe('translateX(-900px)');
+      clock = 500;
+      frames.shift()?.(clock);
+      expect(await slideForward).toBe(true);
+      expect(rawScrollLeft).toBe(-640);
+      expect(handle.canTurnInPlace(1)).toBe(true);
+      expect(handle.canTurnInPlace(-1)).toBe(true);
+
+      // Instant turn forward to last spread (-1280), then back (-640 -> 0).
+      expect(await handle.turnPage(1, { animate: false })).toBe(true);
+      expect(rawScrollLeft).toBe(-1280);
+      expect(handle.canTurnInPlace(1)).toBe(false);
+      expect(handle.canTurnInPlace(-1)).toBe(true);
+
+      // Cross-chapter recovery when epub.js' RTL `next()` stalls on the same view.
+      nextSpy.mockClear();
+      displaySpy.mockClear();
+      displaySpy.mockResolvedValueOnce(undefined);
+      expect(await handle.turnPage(1, { animate: false })).toBe(true);
+      expect(nextSpy).toHaveBeenCalledTimes(1);
+      expect(displaySpy).toHaveBeenCalledWith('chapter2.xhtml');
+
+      // Back turns walk back to 0.
+      expect(await handle.turnPage(-1, { animate: false })).toBe(true);
+      expect(rawScrollLeft).toBe(-640);
+      expect(await handle.turnPage(-1, { animate: false })).toBe(true);
+      expect(rawScrollLeft).toBe(0);
+      expect(handle.canTurnInPlace(-1)).toBe(false);
+
+      // Scrub forward in RTL moves curlHost rightward (+150px) and commits to -640.
+      handle.beginScrub({ transition: 'slide', spread: false });
+      handle.scrubTo(150);
+      expect(curlHost.style.transform).toBe('translateX(150px)');
+      expect(rawScrollLeft).toBe(-640);
+      const commitScrub = handle.endScrub(1);
+      clock = 1000;
+      frames.shift()?.(clock);
+      await commitScrub;
+      expect(rawScrollLeft).toBe(-640);
+
+      // Legacy `rtlScrollType: 'default'` (start = maxPos = 1280, end = 0).
+      let defaultScrollLeft = 1280;
+      Object.defineProperty(container, 'scrollLeft', {
+        get: () => defaultScrollLeft,
+        set: (value: number) => {
+          defaultScrollLeft = Math.min(1280, Math.max(0, value));
+        },
+        configurable: true,
+      });
+      manager.settings.rtlScrollType = 'default';
+      expect(handle.canTurnInPlace(1)).toBe(true);
+      expect(handle.canTurnInPlace(-1)).toBe(false);
+      expect(await handle.turnPage(1, { animate: false })).toBe(true);
+      expect(defaultScrollLeft).toBe(640);
+      expect(await handle.turnPage(-1, { animate: false })).toBe(true);
+      expect(defaultScrollLeft).toBe(1280);
+
+      handle.destroy();
+    } finally {
+      fake.book.packaging = prevPackaging;
+      Reflect.set(fake.rendition, 'manager', undefined);
+      nextSpy.mockRestore();
+      displaySpy.mockRestore();
+      rafSpy.mockRestore();
+      cancelSpy.mockRestore();
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('pages vertical-rl chapters forward and back along scrollTop and lands on last page when crossing backward', async () => {
+    const prevSpy = vi.spyOn(fake.rendition, 'prev');
+    const prevPackaging = fake.book.packaging;
+    try {
+      fake.book.packaging = {
+        metadata: { direction: 'rtl', language: 'ja' },
+      } as typeof fake.book.packaging;
+
+      const container = document.createElement('div');
+      let rawScrollTop = 0;
+      Object.defineProperty(container, 'clientWidth', { value: 640, configurable: true });
+      Object.defineProperty(container, 'clientHeight', { value: 600, configurable: true });
+      Object.defineProperty(container, 'offsetHeight', { value: 600, configurable: true });
+      Object.defineProperty(container, 'scrollHeight', { value: 1800, configurable: true });
+      Object.defineProperty(container, 'scrollTop', {
+        get: () => rawScrollTop,
+        set: (value: number) => {
+          rawScrollTop = Math.min(1200, Math.max(0, value));
+        },
+        configurable: true,
+      });
+
+      interface MockView {
+        element: HTMLDivElement;
+        section: { index: number; prev?: () => unknown; next?: () => unknown };
+      }
+      const viewCh2: MockView = {
+        element: document.createElement('div'),
+        section: { index: 1, prev: () => ({}) },
+      };
+      const viewCh1: MockView = {
+        element: document.createElement('div'),
+        section: { index: 0, next: () => ({}) },
+      };
+      const views = {
+        _views: [viewCh2] as MockView[],
+        length: 1,
+        clear: vi.fn(),
+        destroy: vi.fn(),
+      };
+      Reflect.set(fake.rendition, 'manager', {
+        container,
+        writingMode: 'vertical-rl',
+        settings: { direction: 'rtl', axis: 'vertical', rtlScrollType: 'negative' },
+        // Deliberately differ `delta` (width) from `height` as epub.js does after `updateLayout()`.
+        layout: { delta: 640, height: 600 },
+        views,
+      });
+      fake.rendition.location = {
+        start: { href: 'chapter2.xhtml', cfi: 'epubcfi(/6/4!/4/2/1:0)' },
+      };
+
+      const host = document.createElement('div');
+      const handle = await openEpubDocument({ kind: 'bytes', bytes: new Uint8Array() }, host);
+
+      expect(handle.canTurnInPlace(1)).toBe(true);
+      expect(handle.canTurnInPlace(-1)).toBe(false);
+
+      // Forward and backward in-place along `scrollTop` by `layout.height` (600).
+      expect(await handle.turnPage(1, { animate: false })).toBe(true);
+      expect(rawScrollTop).toBe(600);
+      expect(handle.canTurnInPlace(-1)).toBe(true);
+      expect(await handle.turnPage(1, { animate: false })).toBe(true);
+      expect(rawScrollTop).toBe(1200);
+      expect(handle.canTurnInPlace(1)).toBe(false);
+
+      expect(await handle.turnPage(-1, { animate: false })).toBe(true);
+      expect(rawScrollTop).toBe(600);
+      expect(await handle.turnPage(-1, { animate: false })).toBe(true);
+      expect(rawScrollTop).toBe(0);
+      expect(handle.canTurnInPlace(-1)).toBe(false);
+
+      // Crossing backward from chapter 2 page 1 into chapter 1: epub.js leaves
+      // scrollTop at 0 on vertical axes, so the engine lands it on maxPos (1200).
+      prevSpy.mockImplementationOnce(async () => {
+        views._views = [viewCh1];
+        rawScrollTop = 0;
+      });
+      expect(await handle.turnPage(-1, { animate: false })).toBe(true);
+      expect(prevSpy).toHaveBeenCalledTimes(1);
+      expect(rawScrollTop).toBe(1200);
+
+      handle.destroy();
+    } finally {
+      fake.book.packaging = prevPackaging;
+      Reflect.set(fake.rendition, 'manager', undefined);
+      prevSpy.mockRestore();
+    }
+  });
+});

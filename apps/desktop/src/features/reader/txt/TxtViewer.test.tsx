@@ -3886,4 +3886,19 @@ describe('TxtViewer', () => {
       await runCase('error-then-ok');
     });
   });
+
+  it('sets dir="auto" on every rendered row for mixed RTL and LTR text (#249)', async () => {
+    const mixed = new TextEncoder().encode('هذا سطر عربي.\nשורה בעברית.\nEnglish line.\n');
+    const { store, documentId } = await setup(mixed);
+    render(<Harness store={store} documentId={documentId} />);
+    await segmentWith('هذا سطر عربي.');
+
+    const rows = Array.from(
+      document.querySelectorAll<HTMLElement>('[data-testid="txt-scroll"] [data-index]'),
+    );
+    expect(rows.length).toBeGreaterThanOrEqual(3);
+    for (const row of rows) {
+      expect(row).toHaveAttribute('dir', 'auto');
+    }
+  });
 });

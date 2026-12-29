@@ -93,15 +93,24 @@ interface ChapterView {
   destroy?: () => void;
 }
 
+export type EpubPageDirection = 'ltr' | 'rtl';
+
 /**
  * The parts of epub.js' default view manager a continuous page turn touches. The
- * strip is the container that holds the chapter's columns; `delta` is how far one
- * page turn moves it, and `views` is the collection whose `clear()` would empty
- * the strip before the next chapter has loaded.
+ * strip is the container that holds the chapter's columns; `delta` (or `height`
+ * for vertical writing modes) is how far one page turn moves it, and `views` is
+ * the collection whose `clear()` would empty the strip before the next chapter
+ * has loaded.
  */
 interface PaginatedManager {
   container: HTMLElement;
-  layout?: { delta?: number };
+  writingMode?: string;
+  settings?: {
+    direction?: string;
+    axis?: string;
+    rtlScrollType?: 'default' | 'negative' | 'reverse';
+  };
+  layout?: { delta?: number; height?: number };
   views?: {
     _views?: ChapterView[];
     length: number;
@@ -142,6 +151,8 @@ export interface EpubLocation {
    */
   chapterStart?: number;
   chapterEnd?: number;
+  /** Page progression direction of the book/chapter (`rtl` for Arabic/Hebrew/vertical-rl). */
+  direction?: EpubPageDirection;
 }
 
 export interface EpubFramePointerUp {
@@ -156,6 +167,7 @@ export interface EpubHandle {
   readonly toc: readonly EpubTocItem[];
   readonly isFixedLayout: boolean;
   readonly metadataTitle: string | null;
+  readonly direction?: EpubPageDirection;
   readonly chapterCount?: number;
   /** Searches one spine chapter (rendered or not) and returns CFI-anchored matches. */
   searchChapter?(
@@ -852,6 +864,10 @@ export async function openEpubDocument(
     book.packaging as unknown as { metadata?: { title?: unknown } } | undefined
   )?.metadata?.title;
   const metadataTitle = typeof rawMetadataTitle === 'string' ? rawMetadataTitle : null;
+  const rawMetadataDirection = (
+    book.packaging as unknown as { metadata?: { direction?: unknown } } | undefined
+  )?.metadata?.direction;
+  const metadataDirection: EpubPageDirection = rawMetadataDirection === 'rtl' ? 'rtl' : 'ltr';
   const isFixedLayout = metadataLayout === 'pre-paginated';
   let currentPreferences: ReadingPreferences = { ...initialPreferences };
 
@@ -1622,6 +1638,7 @@ export async function openEpubDocument(
       fraction: (chapterIndex + pageStart) / totalChapters,
       chapterStart: pageStart,
       chapterEnd: chapterFraction,
+      direction: currentPageDirection(),
       ...(displayed ? { page: displayed.page, totalPages: displayed.total } : {}),
     });
   };
@@ -1793,20 +1810,133 @@ export async function openEpubDocument(
    */
   const viewManager = () => (rendition as unknown as { manager?: PaginatedManager }).manager;
 
+  interface PaginatedStrip {
+    container: HTMLElement;
+    stride: number;
+    axis: 'horizontal' | 'vertical';
+    rtl: boolean;
+    rtlScrollType: 'default' | 'negative' | 'reverse';
+    viewportSpan: number;
+    scrollSpan: number;
+    maxPos: number;
+  }
+
+  /** Page progression direction, accounting for spine metadata and `vertical-rl` chapters. */
+  const currentPageDirection = (): EpubPageDirection => {
+    const manager = viewManager();
+    const managerDir = manager?.settings?.direction;
+    if (managerDir === 'rtl') return 'rtl';
+    if (manager?.writingMode === 'vertical-rl') return 'rtl';
+    if (managerDir === 'ltr') return 'ltr';
+    const renditionDir = (rendition as unknown as { settings?: { direction?: string } }).settings
+      ?.direction;
+    if (renditionDir === 'rtl') return 'rtl';
+    const container = manager?.container;
+    if (container && (container.dir === 'rtl' || container.style.direction === 'rtl')) {
+      return 'rtl';
+    }
+    return metadataDirection;
+  };
+
+  const isRtl = (): boolean => currentPageDirection() === 'rtl';
+
+  /** Visual screen direction for slide/curl animations (negated for RTL books). */
+  const visualDirection = (direction: TurnDirection): TurnDirection =>
+    isRtl() ? (direction > 0 ? -1 : 1) : direction;
+
   /**
-   * The strip epub.js lays a chapter out on: the whole chapter in CSS columns,
-   * stepped by `container.scrollLeft`. Sliding that offset instead of jumping it
-   * keeps the outgoing and incoming pages on screen together at full opacity,
-   * which is the whole difference between a page turn and a cut.
+   * The strip epub.js lays a chapter out on: CSS columns stepped along either
+   * `scrollLeft` (LTR positive, RTL negative/default) or `scrollTop` (`vertical-rl`).
+   * All turn math runs on a direction-free page offset `0..maxPos` and translates
+   * to the container's native scroll coordinate only at read/write boundaries.
    */
-  const strip = (): { container: HTMLElement; stride: number } | null => {
+  const strip = (): PaginatedStrip | null => {
     if (currentMode === 'scroll') return null;
     const manager = viewManager();
     const container = manager?.container;
-    if (!container || container.clientWidth <= 0) return null;
+    if (!container) return null;
+    const axis: 'horizontal' | 'vertical' =
+      manager?.settings?.axis === 'vertical' ? 'vertical' : 'horizontal';
+    if (axis === 'vertical') {
+      if (container.clientHeight <= 0) return null;
+      const stride = manager?.layout?.height || container.clientHeight;
+      if (stride <= 0) return null;
+      const viewportSpan = container.offsetHeight || container.clientHeight;
+      const scrollSpan = container.scrollHeight;
+      return {
+        container,
+        stride,
+        axis,
+        rtl: false,
+        rtlScrollType: 'negative',
+        viewportSpan,
+        scrollSpan,
+        maxPos: Math.max(0, scrollSpan - container.clientHeight),
+      };
+    }
+    if (container.clientWidth <= 0) return null;
     const stride = manager?.layout?.delta ?? container.clientWidth;
-    return stride > 0 ? { container, stride } : null;
+    if (stride <= 0) return null;
+    const rtl =
+      manager?.settings?.direction === 'rtl' ||
+      container.dir === 'rtl' ||
+      container.style.direction === 'rtl' ||
+      (manager?.settings?.direction === undefined && metadataDirection === 'rtl');
+    const rtlScrollType = manager?.settings?.rtlScrollType ?? 'negative';
+    const viewportSpan = container.offsetWidth || container.clientWidth;
+    const scrollSpan = container.scrollWidth;
+    return {
+      container,
+      stride,
+      axis,
+      rtl,
+      rtlScrollType,
+      viewportSpan,
+      scrollSpan,
+      maxPos: Math.max(0, scrollSpan - container.clientWidth),
+    };
   };
+
+  const readStripPos = (current: PaginatedStrip): number => {
+    if (current.axis === 'vertical') return Math.max(0, current.container.scrollTop);
+    if (!current.rtl) return current.container.scrollLeft;
+    if (current.rtlScrollType === 'default') {
+      return Math.max(0, current.maxPos - current.container.scrollLeft);
+    }
+    if (current.rtlScrollType === 'reverse') {
+      return Math.max(0, current.container.scrollLeft);
+    }
+    return Math.max(0, -current.container.scrollLeft);
+  };
+
+  const writeStripPos = (current: PaginatedStrip, pos: number): void => {
+    if (current.axis === 'vertical') {
+      current.container.scrollTop = Math.max(0, pos);
+      return;
+    }
+    if (!current.rtl) {
+      current.container.scrollLeft = pos;
+      return;
+    }
+    if (current.rtlScrollType === 'default') {
+      current.container.scrollLeft = Math.max(0, current.maxPos - pos);
+      return;
+    }
+    if (current.rtlScrollType === 'reverse') {
+      current.container.scrollLeft = Math.max(0, pos);
+      return;
+    }
+    current.container.scrollLeft = pos <= 0 ? 0 : -pos;
+  };
+
+  const stepStripPos = (
+    current: PaginatedStrip,
+    fromPos: number,
+    direction: TurnDirection,
+  ): number =>
+    direction > 0
+      ? Math.min(fromPos + current.stride, current.maxPos)
+      : Math.max(0, fromPos - current.stride);
 
   /**
    * The strip's own slide. It is driven from script rather than handed to
@@ -1900,7 +2030,7 @@ export async function openEpubDocument(
       }
       cancelStage();
       endSlideStage();
-      if (current && (!stage.seam || cancelling)) current.container.scrollLeft = landing;
+      if (current && (!stage.seam || cancelling)) writeStripPos(current, landing);
       if (cancelling) restoreScrubBaseLocation(scrubBaseCfi, scrubBaseLocation);
       else if (!stage.seam) syncCurrentCfiFromScroll();
       return;
@@ -1914,7 +2044,7 @@ export async function openEpubDocument(
       settlingSpringBack = false;
       if (moved) {
         const current = strip();
-        if (current) current.container.scrollLeft = scrubBase;
+        if (current) writeStripPos(current, scrubBase);
         restoreScrubBaseLocation(scrubBaseCfi, scrubBaseLocation);
       }
       return;
@@ -1924,7 +2054,7 @@ export async function openEpubDocument(
     if (!inFlight) return;
     const current = strip();
     if (current) {
-      current.container.scrollLeft = slideTarget;
+      writeStripPos(current, slideTarget);
       syncCurrentCfiFromScroll();
     }
   };
@@ -1934,15 +2064,16 @@ export async function openEpubDocument(
    * measure, leaving the margins of the same paper standing still; so the
    * outgoing page is mirrored across the page area and the live pane carries the
    * incoming one, and the two travel together. `offset` runs from 0 to
-   * `-direction * paneWidth`, which puts the seam between them at the page area's
+   * `-visual * paneWidth`, which puts the seam between them at the page area's
    * edges instead of at the text column's.
    */
   let slideStage: {
     direction: TurnDirection;
+    visual: TurnDirection;
     paneWidth: number;
     offset: number;
     surface: HTMLElement;
-    /** The strip position this stage lands on when it is settled or discarded. */
+    /** Direction-free strip position this stage lands on when settled or discarded. */
     landing: number;
     /** True when the turn crosses a chapter seam and awaits `rendition.next/prev`. */
     seam: boolean;
@@ -1959,7 +2090,7 @@ export async function openEpubDocument(
     if (stage === null) return;
     stage.offset = offset;
     if (curlHost) curlHost.style.transform = `translateX(${offset}px)`;
-    stage.surface.style.transform = `translateX(${stage.direction * stage.paneWidth + offset}px)`;
+    stage.surface.style.transform = `translateX(${stage.visual * stage.paneWidth + offset}px)`;
     // The pane's leading edge is the seam; a soft cast shadow reads as the page
     // edge passing over the outgoing paper. It fades in and out with the travel.
     const progress = Math.min(Math.abs(offset) / Math.max(stage.paneWidth, 1), 1);
@@ -1967,7 +2098,7 @@ export async function openEpubDocument(
     if (strength < 0.02) {
       stage.surface.style.boxShadow = '';
     } else {
-      const cast = -stage.direction * (10 + 14 * progress);
+      const cast = -stage.visual * (10 + 14 * progress);
       stage.surface.style.boxShadow = `${cast}px 0 24px -4px var(--page-turn-cast, rgba(20, 16, 12, 0.25))`;
     }
   };
@@ -2019,19 +2150,19 @@ export async function openEpubDocument(
     const surface = slideSurface();
     const isSeam = options?.seam ?? false;
     const advance = options?.advanceStrip ?? !isSeam;
-    const landing = advance
-      ? current.container.scrollLeft + direction * current.stride
-      : current.container.scrollLeft;
-    slideStage = { direction, paneWidth, offset: 0, surface, landing, seam: isSeam };
+    const visual = visualDirection(direction);
+    const currentPos = readStripPos(current);
+    const landing = advance ? stepStripPos(current, currentPos, direction) : currentPos;
+    slideStage = { direction, visual, paneWidth, offset: 0, surface, landing, seam: isSeam };
     mirror.style.transform = 'translateX(0px)';
     surface.style.boxShadow = '';
     // Keep the incoming pane above the outgoing mirror (`z-10`) and below the
     // page-turn chevrons (`z-20`) so its leading-edge seam shadow falls onto the
     // outgoing paper instead of being occluded behind it.
     surface.style.zIndex = '15';
-    surface.style.transform = `translateX(${direction * paneWidth}px)`;
+    surface.style.transform = `translateX(${visual * paneWidth}px)`;
     setStripHidden(isSeam);
-    if (advance) current.container.scrollLeft = landing;
+    if (advance) writeStripPos(current, landing);
     return paneWidth;
   };
 
@@ -2049,17 +2180,19 @@ export async function openEpubDocument(
     const current = strip();
     if (stage === null || !current) return false;
     const isSeam = options?.seam ?? false;
-    const landing = isSeam ? base : base + direction * current.stride;
+    const visual = visualDirection(direction);
+    const landing = isSeam ? base : stepStripPos(current, base, direction);
     stage.direction = direction;
+    stage.visual = visual;
     stage.offset = 0;
     stage.landing = landing;
     stage.seam = isSeam;
     setStripHidden(isSeam);
-    current.container.scrollLeft = landing;
+    writeStripPos(current, landing);
     if (curlHost) curlHost.style.transform = 'translateX(0px)';
     stage.surface.style.boxShadow = '';
     stage.surface.style.zIndex = '15';
-    stage.surface.style.transform = `translateX(${direction * stage.paneWidth}px)`;
+    stage.surface.style.transform = `translateX(${visual * stage.paneWidth}px)`;
     return true;
   };
 
@@ -2101,11 +2234,10 @@ export async function openEpubDocument(
         return;
       }
       cancelSlide();
-      const { container } = current;
       slideTarget = target;
-      const from = container.scrollLeft;
+      const from = readStripPos(current);
       if (prefersReducedMotion() || duration <= 0 || Math.abs(target - from) < 0.5) {
-        container.scrollLeft = target;
+        writeStripPos(current, target);
         resolve();
         return;
       }
@@ -2113,7 +2245,7 @@ export async function openEpubDocument(
       slideDone = resolve;
       const step = () => {
         const progress = Math.min((performance.now() - started) / duration, 1);
-        container.scrollLeft = from + (target - from) * easeOut(progress);
+        writeStripPos(current, from + (target - from) * easeOut(progress));
         if (progress < 1) {
           slideFrame = requestAnimationFrame(step);
         } else {
@@ -2125,7 +2257,7 @@ export async function openEpubDocument(
       slideFrame = requestAnimationFrame(step);
     });
 
-  /** Where the strip sat when the fingers landed; a cancelled scrub returns here. */
+  /** Direction-free offset where the strip sat when the fingers landed. */
   let scrubbing = false;
   let scrubMoved = false;
   let settlingSpringBack = false;
@@ -2135,15 +2267,15 @@ export async function openEpubDocument(
   let scrubTransition: PageTransition | undefined;
   let scrubSpread = false;
 
-  /** Whether the chapter has another page that way, as epub.js itself decides. */
+  /** Whether the chapter has another page that way, independent of LTR/RTL/vertical. */
   const canTurnInPlace = (direction: TurnDirection): boolean => {
     const current = strip();
     if (!current) return false;
-    const { container, stride } = current;
-    const base = scrubbing ? scrubBase : container.scrollLeft;
-    return direction > 0
-      ? base + container.offsetWidth + stride <= container.scrollWidth + 1
-      : base > 1;
+    const base = scrubbing ? scrubBase : readStripPos(current);
+    if (direction < 0) return base > 1;
+    return current.axis === 'vertical'
+      ? base + current.viewportSpan < current.scrollSpan - 1
+      : base + current.viewportSpan + current.stride <= current.scrollSpan + 1;
   };
 
   /**
@@ -2220,11 +2352,18 @@ export async function openEpubDocument(
       const held = seam.held;
       seam.held = [];
       const current = epoch === navigation ? strip() : null;
-      let finalScrollLeft: number | null = null;
+      let finalPos: number | null = null;
       try {
         if (current && held.length > 0) {
-          const { container, stride } = current;
-          const heldWidth = held.reduce((sum, view) => sum + (view.element?.offsetWidth ?? 0), 0);
+          const { stride, axis, scrollSpan } = current;
+          const heldSpan = held.reduce(
+            (sum, view) =>
+              sum +
+              (axis === 'vertical'
+                ? (view.element?.offsetHeight ?? 0)
+                : (view.element?.offsetWidth ?? 0)),
+            0,
+          );
           /*
            * The seam is a page turn too: the held chapter's last page is the
            * outgoing page, and the incoming chapter's first page is one stride
@@ -2239,19 +2378,22 @@ export async function openEpubDocument(
               return;
             }
             const stage = slideStage;
-            await animateSlideStage(-direction * paneWidth, PAGE_SLIDE_MS);
+            await animateSlideStage(
+              -(stage?.visual ?? visualDirection(direction)) * paneWidth,
+              PAGE_SLIDE_MS,
+            );
             if (slideStage === stage) endSlideStage();
           };
           if (direction > 0) {
-            const start = Math.max(0, heldWidth - stride);
-            container.scrollLeft = start;
-            finalScrollLeft = 0;
+            const start = Math.max(0, heldSpan - stride);
+            writeStripPos(current, start);
+            finalPos = 0;
             await slideSeam(start + stride);
           } else {
-            const incomingWidth = Math.max(0, container.scrollWidth - heldWidth);
-            container.scrollLeft = incomingWidth;
-            const target = Math.max(0, incomingWidth - stride);
-            finalScrollLeft = target;
+            const incomingSpan = Math.max(0, scrollSpan - heldSpan);
+            writeStripPos(current, incomingSpan);
+            const target = Math.max(0, incomingSpan - stride);
+            finalPos = target;
             await slideSeam(target);
           }
         }
@@ -2262,8 +2404,10 @@ export async function openEpubDocument(
           endSlideStage();
         }
         for (const view of held) destroyHeldView(view);
-        if (current && finalScrollLeft !== null && epoch === navigation) {
-          current.container.scrollLeft = finalScrollLeft;
+        if (current && finalPos !== null && epoch === navigation) {
+          // Re-measure strip after removing held views so `maxPos` reflects the new chapter.
+          const settledStrip = strip() ?? current;
+          writeStripPos(settledStrip, finalPos);
           (rendition as unknown as { reportLocation?: () => void }).reportLocation?.();
         }
       }
@@ -2304,7 +2448,7 @@ export async function openEpubDocument(
     }
     if (restoreBase) {
       const current = strip();
-      if (current) current.container.scrollLeft = scrubBase;
+      if (current) writeStripPos(current, scrubBase);
       restoreScrubBaseLocation(scrubBaseCfi, scrubBaseLocation);
     } else if (hadActiveCurl) {
       syncCurrentCfiFromScroll();
@@ -2339,7 +2483,7 @@ export async function openEpubDocument(
       const cancelAnim = animatePaperCurl({
         outgoing: params.captured ? curlHost : null,
         shadow: curlShadow,
-        direction: params.direction,
+        direction: visualDirection(params.direction),
         from: params.from,
         to: params.to,
         duration: params.duration,
@@ -2365,6 +2509,7 @@ export async function openEpubDocument(
     const current = strip();
     const container = current?.container ?? element;
     const scrollLeft = current?.container.scrollLeft ?? 0;
+    const scrollTop = current?.container.scrollTop ?? 0;
     const viewportWidth = current?.container.clientWidth ?? element.clientWidth;
     const viewportHeight = current?.container.clientHeight ?? element.clientHeight;
     const doc = curlHost.ownerDocument;
@@ -2376,7 +2521,9 @@ export async function openEpubDocument(
      * around the box is the mirror's own.
      */
     const hostBox = element.getBoundingClientRect();
+    const containerBox = container.getBoundingClientRect();
     const mirrorBox = curlHost.getBoundingClientRect();
+    const hasContainerBox = containerBox.width > 0 && containerBox.height > 0;
     const viewport = doc.createElement('div');
     viewport.dataset.testid = 'epub-mirror-viewport';
     viewport.style.position = 'absolute';
@@ -2389,17 +2536,38 @@ export async function openEpubDocument(
     curlHost.appendChild(viewport);
 
     for (const view of container.querySelectorAll<HTMLElement>('.epub-view')) {
-      const viewLeft = view.offsetLeft;
       const viewWidth = view.offsetWidth;
-      if (viewportWidth > 0 && viewWidth > 0) {
-        if (viewLeft + viewWidth <= scrollLeft - 1 || viewLeft >= scrollLeft + viewportWidth + 1) {
+      const viewBox = hasContainerBox ? view.getBoundingClientRect() : null;
+      let relativeLeft: number;
+      let relativeTop: number;
+      if (viewBox && viewBox.width > 0 && viewBox.height > 0) {
+        if (
+          viewBox.right <= containerBox.left - 1 ||
+          viewBox.left >= containerBox.right + 1 ||
+          viewBox.bottom <= containerBox.top - 1 ||
+          viewBox.top >= containerBox.bottom + 1
+        ) {
           continue;
         }
+        relativeLeft = viewBox.left - containerBox.left;
+        relativeTop = viewBox.top - containerBox.top;
+      } else {
+        const viewLeft = view.offsetLeft;
+        if (viewportWidth > 0 && viewWidth > 0) {
+          if (
+            viewLeft + viewWidth <= scrollLeft - 1 ||
+            viewLeft >= scrollLeft + viewportWidth + 1
+          ) {
+            continue;
+          }
+        }
+        relativeLeft = viewLeft - scrollLeft;
+        relativeTop = view.offsetTop - scrollTop;
       }
       const viewClone = doc.createElement('div');
       viewClone.style.position = 'absolute';
-      viewClone.style.top = `${view.offsetTop}px`;
-      viewClone.style.left = `${viewLeft - scrollLeft}px`;
+      viewClone.style.top = `${relativeTop}px`;
+      viewClone.style.left = `${relativeLeft}px`;
       viewClone.style.width = view.style.width || `${viewWidth}px`;
       viewClone.style.height = view.style.height || `${view.offsetHeight}px`;
       viewClone.style.overflow = 'hidden';
@@ -2572,6 +2740,44 @@ export async function openEpubDocument(
     return true;
   };
 
+  const crossChapter = (direction: TurnDirection): Promise<void> => {
+    const manager = viewManager();
+    const rtlOrVertical = isRtl() || manager?.settings?.axis === 'vertical';
+    const turnPromise = (direction > 0
+      ? rendition.next()
+      : rendition.prev()) as unknown as Promise<void>;
+    if (!rtlOrVertical) return turnPromise;
+    const beforeViews = manager?.views?._views ? [...manager.views._views] : null;
+    const beforeIndex = currentChapterIndex(direction);
+    return turnPromise.then(async () => {
+      if (destroyed) return;
+      const currentManager = viewManager();
+      const afterViews = currentManager?.views?._views;
+      // epub.js' RTL `next()` checks `scrollLeft - delta > -scrollWidth` with zero
+      // tolerance for fractional pixels, and its vertical `prev()` leaves scrollTop
+      // at 0. Recover cleanly when a cross-chapter turn stalls on the same view.
+      const stuckOnSameView =
+        beforeViews !== null &&
+        beforeViews.length > 0 &&
+        afterViews !== undefined &&
+        afterViews.length === beforeViews.length &&
+        afterViews.every((view, index) => view === beforeViews[index]);
+      if (stuckOnSameView && beforeIndex >= 0) {
+        const targetHref = spineItems[beforeIndex + direction]?.href;
+        if (targetHref !== undefined) {
+          await (rendition.display(targetHref) as unknown as Promise<void>);
+          if (destroyed) return;
+        }
+      }
+      if (direction < 0 && currentMode !== 'scroll') {
+        const landed = strip();
+        if (landed && (landed.axis === 'vertical' || stuckOnSameView)) {
+          writeStripPos(landed, landed.maxPos);
+        }
+      }
+    });
+  };
+
   const executeTurn = async (
     direction: TurnDirection,
     animate: boolean,
@@ -2649,15 +2855,9 @@ export async function openEpubDocument(
         const current = strip();
         if (current) {
           const captured = allowAnimation ? captureOutgoingSpread() : false;
-          if (captured) applyPaperCurl(curlHost, curlShadow, 0, direction, { spread });
-          const maxLeft = Math.max(
-            0,
-            current.container.scrollWidth - current.container.clientWidth,
-          );
-          current.container.scrollLeft =
-            direction > 0
-              ? Math.min(current.container.scrollLeft + current.stride, maxLeft)
-              : Math.max(0, current.container.scrollLeft - current.stride);
+          if (captured)
+            applyPaperCurl(curlHost, curlShadow, 0, visualDirection(direction), { spread });
+          writeStripPos(current, stepStripPos(current, readStripPos(current), direction));
           syncCurrentCfiFromScroll();
           if (!allowAnimation) return true;
           const token = Symbol('curl');
@@ -2676,10 +2876,10 @@ export async function openEpubDocument(
       }
       if (!canCrossChapter(direction)) return false;
       const captured = captureOutgoingSpread();
-      if (captured) applyPaperCurl(curlHost, curlShadow, 0, direction, { spread });
+      if (captured) applyPaperCurl(curlHost, curlShadow, 0, visualDirection(direction), { spread });
       seamEpoch = epoch;
       try {
-        await (direction > 0 ? rendition.next() : rendition.prev());
+        await crossChapter(direction);
       } catch (err) {
         if (seamEpoch === epoch) seamEpoch = null;
         if (epoch === navigation) {
@@ -2718,31 +2918,23 @@ export async function openEpubDocument(
           const paneWidth = beginSlideStage(direction);
           if (paneWidth !== null) {
             const stage = slideStage;
-            await animateSlideStage(-direction * paneWidth, PAGE_SLIDE_MS);
+            await animateSlideStage(
+              -(stage?.visual ?? visualDirection(direction)) * paneWidth,
+              PAGE_SLIDE_MS,
+            );
             // A newer turn may have taken the stage over; it owns the cleanup.
             if (slideStage === stage) endSlideStage();
             if (epoch !== navigation || destroyed) return false;
             syncCurrentCfiFromScroll();
             return true;
           }
-          const maxLeft = Math.max(
-            0,
-            current.container.scrollWidth - current.container.clientWidth,
-          );
-          const targetLeft =
-            direction > 0
-              ? Math.min(current.container.scrollLeft + current.stride, maxLeft)
-              : Math.max(0, current.container.scrollLeft - current.stride);
-          await slideStrip(targetLeft, PAGE_SLIDE_MS);
+          const targetPos = stepStripPos(current, readStripPos(current), direction);
+          await slideStrip(targetPos, PAGE_SLIDE_MS);
           if (epoch !== navigation || destroyed) return false;
           syncCurrentCfiFromScroll();
           return true;
         }
-        const maxLeft = Math.max(0, current.container.scrollWidth - current.container.clientWidth);
-        current.container.scrollLeft =
-          direction > 0
-            ? Math.min(current.container.scrollLeft + current.stride, maxLeft)
-            : Math.max(0, current.container.scrollLeft - current.stride);
+        writeStripPos(current, stepStripPos(current, readStripPos(current), direction));
         syncCurrentCfiFromScroll();
         return true;
       }
@@ -2758,7 +2950,7 @@ export async function openEpubDocument(
         curlHost.style.transform = 'translateX(0px)';
         seamEpoch = epoch;
         try {
-          await (direction > 0 ? rendition.next() : rendition.prev());
+          await crossChapter(direction);
         } catch (err) {
           if (seamEpoch === epoch) seamEpoch = null;
           if (epoch === navigation) {
@@ -2776,7 +2968,10 @@ export async function openEpubDocument(
           });
           if (stagedWidth !== null) {
             const stage = slideStage;
-            await animateSlideStage(-direction * stagedWidth, PAGE_SLIDE_MS);
+            await animateSlideStage(
+              -(stage?.visual ?? visualDirection(direction)) * stagedWidth,
+              PAGE_SLIDE_MS,
+            );
             if (slideStage === stage) endSlideStage();
             if (epoch !== navigation || destroyed) return false;
             syncCurrentCfiFromScroll();
@@ -2791,7 +2986,7 @@ export async function openEpubDocument(
     const settleSeam = animate && !prefersReducedMotion() ? armSeam() : null;
     seamEpoch = epoch;
     try {
-      await (direction > 0 ? rendition.next() : rendition.prev());
+      await crossChapter(direction);
     } catch (err) {
       if (!inDrain && epoch === navigation) clearPendingTurns();
       throw err;
@@ -2836,7 +3031,7 @@ export async function openEpubDocument(
         clearCurlStage();
         return;
       }
-      current.container.scrollLeft = base;
+      writeStripPos(current, base);
       const inPlaceCurl = committed !== null && committed === activeCurl.direction && inPlace;
       if (committed === null || committed !== activeCurl.direction) {
         const epoch = navigation;
@@ -2863,7 +3058,7 @@ export async function openEpubDocument(
       if (inPlaceCurl) {
         const epoch = navigation;
         setStripHidden(false);
-        current.container.scrollLeft = base + committed * current.stride;
+        writeStripPos(current, stepStripPos(current, base, committed));
         const token = Symbol('curl');
         curlRunToken = token;
         const completed = await runCurlAnimation({
@@ -2886,13 +3081,13 @@ export async function openEpubDocument(
         activeCurl.captured ? curlHost : null,
         curlShadow,
         activeCurl.progress,
-        committed,
+        visualDirection(committed),
         {
           spread: activeCurl.spread,
         },
       );
       try {
-        await (committed > 0 ? rendition.next() : rendition.prev());
+        await crossChapter(committed);
       } catch (err) {
         if (epoch === navigation) clearCurlStage();
         throw err;
@@ -2934,15 +3129,15 @@ export async function openEpubDocument(
         // A turn or navigation that arrived during the settle owns the page now.
         if (epoch !== navigation || slideStage !== stage || destroyed) return;
         settlingSpringBack = false;
-        current.container.scrollLeft = base;
+        writeStripPos(current, base);
         endSlideStage();
         restoreScrubBaseLocation(baseCfi, baseLocation);
         return;
       }
       if (!stage.seam) {
         const epoch = navigation;
-        stage.landing = base + stage.direction * current.stride;
-        await animateSlideStage(-stage.direction * stage.paneWidth, PAGE_SLIDE_MS);
+        stage.landing = stepStripPos(current, base, stage.direction);
+        await animateSlideStage(-stage.visual * stage.paneWidth, PAGE_SLIDE_MS);
         if (epoch !== navigation || slideStage !== stage || destroyed) return;
         endSlideStage();
         syncCurrentCfiFromScroll();
@@ -2952,7 +3147,7 @@ export async function openEpubDocument(
       // Keep the outgoing page visible where the fingers released until the next
       // chapter finishes loading so a slow parse never leaves a blank paper pane.
       try {
-        await (committed > 0 ? rendition.next() : rendition.prev());
+        await crossChapter(committed);
       } catch (err) {
         if (epoch === navigation && slideStage === stage) {
           cancelStage();
@@ -2962,10 +3157,11 @@ export async function openEpubDocument(
       }
       if (epoch !== navigation || slideStage !== stage || destroyed) return;
       setStripHidden(false);
-      stage.landing = current.container.scrollLeft;
+      const landed = strip();
+      stage.landing = landed ? readStripPos(landed) : 0;
       const progress = Math.min(Math.abs(stage.offset) / Math.max(stage.paneWidth, 1), 1);
       const duration = Math.max(120, Math.round((1 - progress) * PAGE_SLIDE_MS));
-      await animateSlideStage(-stage.direction * stage.paneWidth, duration);
+      await animateSlideStage(-stage.visual * stage.paneWidth, duration);
       if (epoch !== navigation || slideStage !== stage || destroyed) return;
       endSlideStage();
       syncCurrentCfiFromScroll();
@@ -2990,7 +3186,7 @@ export async function openEpubDocument(
     }
     if (inPlace) {
       const epoch = navigation;
-      await slideStrip(base + committed * current.stride, settleMs);
+      await slideStrip(stepStripPos(current, base, committed), settleMs);
       if (epoch === navigation && !destroyed && !scrubbing && !settlingSpringBack) {
         syncCurrentCfiFromScroll();
       }
@@ -3013,6 +3209,7 @@ export async function openEpubDocument(
     toc,
     isFixedLayout,
     metadataTitle,
+    direction: metadataDirection,
     chapterCount: spineItems.length,
     async searchChapter(chapterIndex, query, options) {
       if (query.trim() === '') return [];
@@ -3164,7 +3361,8 @@ export async function openEpubDocument(
       scrubbing = true;
       scrubMoved = false;
       settlingSpringBack = false;
-      scrubBase = strip()?.container.scrollLeft ?? 0;
+      const currentStrip = strip();
+      scrubBase = currentStrip ? readStripPos(currentStrip) : 0;
       const visible = readVisibleLocation();
       scrubBaseCfi = visible?.start.cfi ?? confirmedCfi;
       scrubBaseLocation = visible ?? confirmedLocation;
@@ -3193,7 +3391,7 @@ export async function openEpubDocument(
       if (scrubCurl) {
         if (displacement === 0) {
           scrubMoved = false;
-          current.container.scrollLeft = scrubBase;
+          writeStripPos(current, scrubBase);
           setStripHidden(false);
           resetPaperCurl(curlHost, curlShadow);
           if (curlHost) {
@@ -3209,16 +3407,16 @@ export async function openEpubDocument(
         scrubMoved = true;
         const dir: TurnDirection = displacement < 0 ? -1 : 1;
         if (!scrubCurl.captured) {
-          current.container.scrollLeft = scrubBase;
+          writeStripPos(current, scrubBase);
           scrubCurl.captured = captureOutgoingSpread();
         }
         if (scrubCurl.direction !== dir) {
-          current.container.scrollLeft = scrubBase;
+          writeStripPos(current, scrubBase);
           const seamTurn = !canTurnInPlace(dir);
           scrubCurl.seam = seamTurn;
           setStripHidden(seamTurn);
           if (!seamTurn) {
-            current.container.scrollLeft = scrubBase + dir * current.stride;
+            writeStripPos(current, stepStripPos(current, scrubBase, dir));
           }
           scrubCurl.direction = dir;
         }
@@ -3229,9 +3427,15 @@ export async function openEpubDocument(
           0.995,
         );
         scrubCurl.progress = progress;
-        applyPaperCurl(scrubCurl.captured ? curlHost : null, curlShadow, progress, dir, {
-          spread: scrubCurl.spread,
-        });
+        applyPaperCurl(
+          scrubCurl.captured ? curlHost : null,
+          curlShadow,
+          progress,
+          visualDirection(dir),
+          {
+            spread: scrubCurl.spread,
+          },
+        );
         return;
       }
 
@@ -3241,7 +3445,7 @@ export async function openEpubDocument(
           scrubMoved = false;
           if (slideStage !== null) {
             endSlideStage();
-            current.container.scrollLeft = scrubBase;
+            writeStripPos(current, scrubBase);
           }
           return;
         }
@@ -3249,30 +3453,29 @@ export async function openEpubDocument(
         const dir: TurnDirection = displacement < 0 ? -1 : 1;
         const seamTurn = !canTurnInPlace(dir);
         if (slideStage === null) {
-          current.container.scrollLeft = scrubBase;
+          writeStripPos(current, scrubBase);
           if (beginSlideStage(dir, { seam: seamTurn }) === null) {
-            current.container.scrollLeft = scrubBase + displacement;
+            writeStripPos(current, scrubBase + displacement);
             return;
           }
         } else if (slideStage.direction !== dir) {
           // The same outgoing page is on both sides of a reversal, so the mirror
           // already holds it; restage instead of cloning the chapter again.
-          current.container.scrollLeft = scrubBase;
+          writeStripPos(current, scrubBase);
           if (!restageSlideStage(dir, scrubBase, { seam: seamTurn })) {
             endSlideStage();
-            current.container.scrollLeft = scrubBase + displacement;
+            writeStripPos(current, scrubBase + displacement);
             return;
           }
         }
-        // The stage offset is the page's travel, which runs opposite the fingers:
-        // a forward swipe (positive displacement) pulls the incoming page in from
-        // the right, so its offset goes negative.
-        applySlideStage(-displacement);
+        // The stage offset is the page's travel, which runs opposite the fingers
+        // in LTR and with them in RTL (where forward enters from the left).
+        applySlideStage(isRtl() ? displacement : -displacement);
         return;
       }
 
       scrubMoved = displacement !== 0;
-      current.container.scrollLeft = scrubBase + displacement;
+      writeStripPos(current, scrubBase + displacement);
     },
     endScrub,
     async setReadingMode(mode) {

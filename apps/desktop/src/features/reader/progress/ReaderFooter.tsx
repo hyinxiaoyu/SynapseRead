@@ -34,6 +34,8 @@ export interface ScrubberModel {
   value: number;
   /** Spoken for the current position, e.g. "Chapter 11 of 23, 45%". */
   valueText: string;
+  /** Right-to-left books progress from the right edge (`0`) to the left (`1`). */
+  rtl?: boolean;
   ticks: readonly ScrubberTick[];
   /** Where search matches sit, as fractions `0..1`; drawn as amber ticks. */
   searchMarks?: readonly number[];
@@ -66,10 +68,13 @@ function ProgressScrubber({ model, disabled }: { model: ScrubberModel; disabled:
   const [dragging, setDragging] = useState(false);
   const [focused, setFocused] = useState(false);
 
+  const rtl = model.rtl === true;
+  const visualPct = (fraction: number) => (rtl ? (1 - fraction) * 100 : fraction * 100);
+
   const fractionAt = (clientX: number) => {
     const rect = trackRef.current?.getBoundingClientRect();
     if (!rect || rect.width <= 0) return model.value;
-    return clamp01((clientX - rect.left) / rect.width);
+    return clamp01(rtl ? (rect.right - clientX) / rect.width : (clientX - rect.left) / rect.width);
   };
 
   const onPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -95,10 +100,14 @@ function ProgressScrubber({ model, disabled }: { model: ScrubberModel; disabled:
     if (disabled || event.metaKey || event.ctrlKey || event.altKey) return;
     switch (event.key) {
       case 'ArrowRight':
+        model.onStepPage(rtl ? -1 : 1);
+        break;
+      case 'ArrowLeft':
+        model.onStepPage(rtl ? 1 : -1);
+        break;
       case 'ArrowUp':
         model.onStepPage(1);
         break;
-      case 'ArrowLeft':
       case 'ArrowDown':
         model.onStepPage(-1);
         break;
@@ -137,6 +146,7 @@ function ProgressScrubber({ model, disabled }: { model: ScrubberModel; disabled:
         aria-valuetext={model.valueText}
         aria-disabled={disabled || undefined}
         data-testid="progress-scrubber"
+        data-direction={rtl ? 'rtl' : 'ltr'}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
@@ -154,7 +164,10 @@ function ProgressScrubber({ model, disabled }: { model: ScrubberModel; disabled:
       >
         <div className="relative h-1 w-full rounded-full bg-current/20">
           <div
-            className="absolute inset-y-0 left-0 rounded-full bg-current/70"
+            className={cn(
+              'absolute inset-y-0 rounded-full bg-current/70',
+              rtl ? 'right-0' : 'left-0',
+            )}
             style={{ width: `${shown * 100}%` }}
           />
           {model.searchMarks?.map((position, index) => (
@@ -163,7 +176,7 @@ function ProgressScrubber({ model, disabled }: { model: ScrubberModel; disabled:
               aria-hidden="true"
               data-testid="progress-scrubber-search-mark"
               className="absolute top-1/2 h-3 w-0.5 -translate-y-1/2 rounded-full bg-amber-500/90"
-              style={{ left: `${clamp01(position) * 100}%` }}
+              style={{ left: `${visualPct(clamp01(position))}%` }}
             />
           ))}
           {model.ticks.map((tick) => (
@@ -172,13 +185,13 @@ function ProgressScrubber({ model, disabled }: { model: ScrubberModel; disabled:
               aria-hidden="true"
               data-testid="progress-scrubber-tick"
               className="absolute top-1/2 h-2.5 w-px -translate-y-1/2 bg-current/50"
-              style={{ left: `${tick.position * 100}%` }}
+              style={{ left: `${visualPct(tick.position)}%` }}
             />
           ))}
           <span
             aria-hidden="true"
             className="absolute top-1/2 size-3 -translate-1/2 rounded-full border border-current/40 bg-background shadow-sm"
-            style={{ left: `${shown * 100}%` }}
+            style={{ left: `${visualPct(shown)}%` }}
           />
         </div>
       </div>
@@ -187,7 +200,7 @@ function ProgressScrubber({ model, disabled }: { model: ScrubberModel; disabled:
           aria-hidden="true"
           data-testid="progress-scrubber-tooltip"
           className="pointer-events-none absolute bottom-full z-30 mb-1.5 max-w-64 -translate-x-1/2 truncate rounded-md border bg-background px-2 py-1 text-xs text-foreground shadow-md"
-          style={{ left: `clamp(4rem, ${tooltipAt * 100}%, calc(100% - 4rem))` }}
+          style={{ left: `clamp(4rem, ${visualPct(tooltipAt)}%, calc(100% - 4rem))` }}
         >
           {model.describe(tooltipAt)}
         </div>

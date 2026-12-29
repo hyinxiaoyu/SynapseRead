@@ -2462,6 +2462,7 @@ export function TxtViewer({
                     <div
                       key={item.key}
                       data-index={item.index}
+                      dir="auto"
                       ref={virtualizer.measureElement}
                       className="absolute top-0 left-0 min-h-[1lh] w-full break-words whitespace-pre-wrap"
                       style={{
