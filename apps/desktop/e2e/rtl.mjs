@@ -64,23 +64,42 @@ const waitForTurnToSettle = async (page) => {
 // Dispatch continuous swipe wheel streams inside one task (like `paging.mjs` and
 // `wheelPaging.mjs`): multi-step CDP `Input.dispatchMouseEvent` round trips can
 // outlast `SCRUB_IDLE_MS` (90 ms) on loaded runners and split the gesture into
-// sub-threshold (< 50 px) scrubs that each spring back.
+// sub-threshold (< 50 px) scrubs that each spring back. Returns event delivery,
+// synchronous stage state, and next-frame stage state for clear diagnostics.
 const dispatchEpubHorizontalSwipe = (page, deltas) =>
-  page.evaluate(`(() => {
+  page.evaluate(`(async () => {
     const viewer = ${visibleViewer};
     const host = ${visibleHost};
+    const container = ${scroller};
     const doc = host?.querySelector('iframe')?.contentDocument;
     const target = doc?.body ?? host;
     const WheelCtor = doc?.defaultView?.WheelEvent ?? WheelEvent;
+    const beforeScrollLeft = container?.scrollLeft ?? 0;
+    let preventedCount = 0;
     for (const deltaX of ${JSON.stringify(deltas)}) {
-      target?.dispatchEvent(
-        new WheelCtor('wheel', { deltaX, deltaY: 0, bubbles: true, cancelable: true }),
-      );
+      const event = new WheelCtor('wheel', { deltaX, deltaY: 0, bubbles: true, cancelable: true });
+      target?.dispatchEvent(event);
+      if (event.defaultPrevented) preventedCount += 1;
     }
-    const curlHost = viewer?.querySelector('[data-testid="epub-curl-host"]');
+    const readStage = () => {
+      const curlHost = viewer?.querySelector('[data-testid="epub-curl-host"]');
+      return {
+        scrollLeft: container?.scrollLeft ?? 0,
+        curlVisibility: curlHost?.style.visibility ?? null,
+        curlTransform: curlHost?.style.transform ?? null,
+      };
+    };
+    const sync = readStage();
+    const nextFrame = await new Promise((resolve) =>
+      requestAnimationFrame(() => resolve(readStage())),
+    );
     return {
-      curlVisibility: curlHost?.style.visibility ?? null,
-      curlTransform: curlHost?.style.transform ?? null,
+      reducedMotion: matchMedia('(prefers-reduced-motion: reduce)').matches,
+      dispatchedCount: ${deltas.length},
+      preventedCount,
+      beforeScrollLeft,
+      sync,
+      nextFrame,
     };
   })()`);
 
@@ -92,6 +111,11 @@ const pageAreaBox = (page) =>
   })()`);
 
 export async function rtlFlow(page) {
+  // Windows and macOS CI runners may enable OS "Reduce motion", which intentionally
+  // bypasses `epub-curl-host` slide staging. Match `paging.mjs` and `wheelPaging.mjs`
+  // by opting into animated transitions explicitly.
+  await page.emulateMedia([{ name: 'prefers-reduced-motion', value: 'no-preference' }]);
+
   // ---- 1. Horizontal RTL Arabic EPUB (Two Pages + Single Page + controls + bookmarks) ----
   await page.openUntil(`${visibleViewer} && ${titleIs('sample-rtl')}`, 'the RTL Arabic EPUB');
   await page.waitFor(
@@ -200,9 +224,24 @@ export async function rtlFlow(page) {
 
   // Mirrored continuous horizontal swipe: fingers right (deltaX < 0) scrubs rightward and
   // advances forward, fingers left (deltaX > 0) scrubs leftward and goes back.
+  const translateXOf = (transform) => {
+    const match =
+      typeof transform === 'string' ? transform.match(/translateX\((-?[\d.]+)px\)/) : null;
+    return match ? Number(match[1]) : null;
+  };
   const scrubForward = await dispatchEpubHorizontalSwipe(page, [-45, -45, -45, -45, -45, -45]);
   assert(
-    scrubForward.curlVisibility === 'visible' && scrubForward.curlTransform === 'translateX(270px)',
+    scrubForward.preventedCount === scrubForward.dispatchedCount,
+    `expected reader to handle every RTL forward swipe wheel event: ${JSON.stringify(scrubForward)}`,
+  );
+  const nextForwardX = translateXOf(scrubForward.nextFrame.curlTransform);
+  assert(
+    scrubForward.sync.curlVisibility === 'visible' &&
+      scrubForward.sync.curlTransform === 'translateX(270px)' &&
+      ((scrubForward.nextFrame.curlVisibility === 'visible' &&
+        nextForwardX !== null &&
+        nextForwardX >= 270) ||
+        scrubForward.nextFrame.scrollLeft < scrubForward.beforeScrollLeft),
     `expected RTL forward scrub to stage outgoing spread rightward: ${JSON.stringify(scrubForward)}`,
   );
   await waitForTurnToSettle(page);
@@ -211,10 +250,26 @@ export async function rtlFlow(page) {
     afterSwipeForward.scrollLeft < afterRightClick.scrollLeft,
     `swiping right (deltaX < 0) must advance forward in RTL: ${JSON.stringify({ afterRightClick, afterSwipeForward })}`,
   );
+  assert(
+    afterSwipeForward.pagesLeft !== null &&
+      afterRightClick.pagesLeft !== null &&
+      afterSwipeForward.pagesLeft < afterRightClick.pagesLeft,
+    `pages left must decrease after RTL forward swipe: ${JSON.stringify({ afterRightClick, afterSwipeForward })}`,
+  );
 
   const scrubBack = await dispatchEpubHorizontalSwipe(page, [45, 45, 45, 45, 45, 45]);
   assert(
-    scrubBack.curlVisibility === 'visible' && scrubBack.curlTransform === 'translateX(-270px)',
+    scrubBack.preventedCount === scrubBack.dispatchedCount,
+    `expected reader to handle every RTL backward swipe wheel event: ${JSON.stringify(scrubBack)}`,
+  );
+  const nextBackX = translateXOf(scrubBack.nextFrame.curlTransform);
+  assert(
+    scrubBack.sync.curlVisibility === 'visible' &&
+      scrubBack.sync.curlTransform === 'translateX(-270px)' &&
+      ((scrubBack.nextFrame.curlVisibility === 'visible' &&
+        nextBackX !== null &&
+        nextBackX <= -270) ||
+        scrubBack.nextFrame.scrollLeft > scrubBack.beforeScrollLeft),
     `expected RTL backward scrub to stage outgoing spread leftward: ${JSON.stringify(scrubBack)}`,
   );
   await waitForTurnToSettle(page);
