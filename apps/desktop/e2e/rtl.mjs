@@ -38,14 +38,17 @@ const waitForTurnToSettle = async (page) => {
   await page.evaluate('delete window.__rtlSettle');
   await page.waitFor(
     `(() => {
+      const viewer = ${visibleViewer};
       const container = ${scroller};
       const left = container?.scrollLeft ?? 0;
       const top = container?.scrollTop ?? 0;
       const views = ${visibleHost}?.querySelectorAll('iframe').length ?? 0;
-      const curlHidden = ${visibleViewer}?.querySelector('[data-testid="epub-curl-host"]')?.style.visibility !== 'visible';
+      const curlHidden = viewer?.querySelector('[data-testid="epub-curl-host"]')?.style.visibility !== 'visible';
+      const pane = viewer?.querySelector('[data-testid="epub-slide-pane"]');
+      const paneUntransformed = !pane || getComputedStyle(pane).transform === 'none';
       const now = performance.now();
       const state = (window.__rtlSettle ??= { left, top, views, since: now });
-      if (state.left !== left || state.top !== top || state.views !== views || !curlHidden) {
+      if (state.left !== left || state.top !== top || state.views !== views || !curlHidden || !paneUntransformed) {
         state.left = left;
         state.top = top;
         state.views = views;
@@ -57,6 +60,29 @@ const waitForTurnToSettle = async (page) => {
     'RTL EPUB turn to settle',
   );
 };
+
+// Dispatch continuous swipe wheel streams inside one task (like `paging.mjs` and
+// `wheelPaging.mjs`): multi-step CDP `Input.dispatchMouseEvent` round trips can
+// outlast `SCRUB_IDLE_MS` (90 ms) on loaded runners and split the gesture into
+// sub-threshold (< 50 px) scrubs that each spring back.
+const dispatchEpubHorizontalSwipe = (page, deltas) =>
+  page.evaluate(`(() => {
+    const viewer = ${visibleViewer};
+    const host = ${visibleHost};
+    const doc = host?.querySelector('iframe')?.contentDocument;
+    const target = doc?.body ?? host;
+    const WheelCtor = doc?.defaultView?.WheelEvent ?? WheelEvent;
+    for (const deltaX of ${JSON.stringify(deltas)}) {
+      target?.dispatchEvent(
+        new WheelCtor('wheel', { deltaX, deltaY: 0, bubbles: true, cancelable: true }),
+      );
+    }
+    const curlHost = viewer?.querySelector('[data-testid="epub-curl-host"]');
+    return {
+      curlVisibility: curlHost?.style.visibility ?? null,
+      curlTransform: curlHost?.style.transform ?? null,
+    };
+  })()`);
 
 const pageAreaBox = (page) =>
   page.evaluate(`(() => {
@@ -172,9 +198,13 @@ export async function rtlFlow(page) {
     `clicking right edge must go back in RTL: ${JSON.stringify({ afterArrowLeft, afterRightClick })}`,
   );
 
-  // Mirrored horizontal swipe: fingers right (deltaX < 0) goes forward, left (deltaX > 0) goes back.
-  const center = { x: (area.left + area.right) / 2, y: (area.top + area.bottom) / 2 };
-  await page.swipe(center, -45, { steps: 6, gapMs: 12 });
+  // Mirrored continuous horizontal swipe: fingers right (deltaX < 0) scrubs rightward and
+  // advances forward, fingers left (deltaX > 0) scrubs leftward and goes back.
+  const scrubForward = await dispatchEpubHorizontalSwipe(page, [-45, -45, -45, -45, -45, -45]);
+  assert(
+    scrubForward.curlVisibility === 'visible' && scrubForward.curlTransform === 'translateX(270px)',
+    `expected RTL forward scrub to stage outgoing spread rightward: ${JSON.stringify(scrubForward)}`,
+  );
   await waitForTurnToSettle(page);
   const afterSwipeForward = await page.evaluate(epubStateExpr);
   assert(
@@ -182,12 +212,34 @@ export async function rtlFlow(page) {
     `swiping right (deltaX < 0) must advance forward in RTL: ${JSON.stringify({ afterRightClick, afterSwipeForward })}`,
   );
 
-  await page.swipe(center, 45, { steps: 6, gapMs: 12 });
+  const scrubBack = await dispatchEpubHorizontalSwipe(page, [45, 45, 45, 45, 45, 45]);
+  assert(
+    scrubBack.curlVisibility === 'visible' && scrubBack.curlTransform === 'translateX(-270px)',
+    `expected RTL backward scrub to stage outgoing spread leftward: ${JSON.stringify(scrubBack)}`,
+  );
   await waitForTurnToSettle(page);
   const afterSwipeBack = await page.evaluate(epubStateExpr);
   assert(
-    afterSwipeBack.scrollLeft > afterSwipeForward.scrollLeft,
+    Math.abs(afterSwipeBack.scrollLeft - afterRightClick.scrollLeft) <= 2,
     `swiping left (deltaX > 0) must go back in RTL: ${JSON.stringify({ afterSwipeForward, afterSwipeBack })}`,
+  );
+
+  // Also verify single-shot Chromium CDP horizontal mouseWheel input through real hit-testing.
+  const center = { x: (area.left + area.right) / 2, y: (area.top + area.bottom) / 2 };
+  await page.swipe(center, -120, { steps: 1 });
+  await waitForTurnToSettle(page);
+  const afterWheelForward = await page.evaluate(epubStateExpr);
+  assert(
+    afterWheelForward.scrollLeft < afterSwipeBack.scrollLeft,
+    `discrete horizontal wheel right (deltaX < 0) must advance forward in RTL: ${JSON.stringify({ afterSwipeBack, afterWheelForward })}`,
+  );
+
+  await page.swipe(center, 120, { steps: 1 });
+  await waitForTurnToSettle(page);
+  const afterWheelBack = await page.evaluate(epubStateExpr);
+  assert(
+    Math.abs(afterWheelBack.scrollLeft - afterSwipeBack.scrollLeft) <= 2,
+    `discrete horizontal wheel left (deltaX > 0) must go back in RTL: ${JSON.stringify({ afterWheelForward, afterWheelBack })}`,
   );
 
   // Step forward with ArrowLeft all the way across the chapter boundary into Chapter 2.
