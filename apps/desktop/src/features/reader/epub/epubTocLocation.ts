@@ -25,12 +25,19 @@ export function flattenToc(items: readonly EpubTocItem[]): EpubTocItem[] {
   return items.flatMap((item) => [item, ...flattenToc(item.children)]);
 }
 
-const CONTAINER_LABEL_RE =
-  /^(?:part|volume|vol\.?|book|act)\b|第[一二三四五六七八九十百千万〇零\d]+[卷部篇册辑]|^(?:卷|部|篇)[一二三四五六七八九十百千万〇零\d]+/i;
-const CHAPTER_LABEL_RE =
-  /^(?:chapter|ch\.?|chap\.?)\b|第[一二三四五六七八九十百千万〇零\d]+[章回话幕]|^(?:章|回)[一二三四五六七八九十百千万〇零\d]+/i;
-const SUBSECTION_LABEL_RE =
-  /^(?:section|sec\.?|subsection|§)\b|^\d+\.\d+(?:\.\d+)*\b|第[一二三四五六七八九十百千万〇零\d]+小?节|^小?节\s*[\d一二三四五六七八九十]/i;
+const CN_NUM = '[一二三四五六七八九十百千万〇零\\d]+';
+const CONTAINER_LABEL_RE = new RegExp(
+  `^(?:part|volume|vol\\.?|book|act)\\b|第\\s*${CN_NUM}\\s*[卷部篇册辑]|^(?:卷|部|篇)\\s*${CN_NUM}`,
+  'i',
+);
+const CHAPTER_LABEL_RE = new RegExp(
+  `^(?:chapter|ch\\.?|chap\\.?)\\b|第\\s*${CN_NUM}\\s*[章回话幕]|^(?:章|回)\\s*${CN_NUM}`,
+  'i',
+);
+const SUBSECTION_LABEL_RE = new RegExp(
+  `^(?:section|sec\\.?|subsection|subsec\\.?|§)\\b|^\\d+\\.\\d+(?:\\.\\d+)*\\b|第\\s*${CN_NUM}(?:\\.\\d+)*\\s*小?节|^小?节\\s*${CN_NUM}(?:\\.\\d+)*`,
+  'i',
+);
 
 function hasLinkedDescendants(item: EpubTocItem): boolean {
   return flattenToc(item.children).some((child) => child.href.trim().length > 0);
@@ -58,11 +65,14 @@ function sameTocTarget(a: string, b: string): boolean {
   return sameChapter(a, b) && (extractFragment(a) ?? '') === (extractFragment(b) ?? '');
 }
 
+/**
+ * Only unlinked headings and cross-file wrappers prove a sibling level is a
+ * part/volume tier. Deeply nested same-file sections (`Chapter 1 -> 1.1 -> 1.1.1`)
+ * must not be treated as a volume tier for unrelated sibling chapters.
+ */
 function isStructuralContainer(item: EpubTocItem): boolean {
   return (
-    (item.href.trim().length === 0 && hasLinkedDescendants(item)) ||
-    hasCrossFileDescendant(item) ||
-    hasGrandchildren(item)
+    (item.href.trim().length === 0 && hasLinkedDescendants(item)) || hasCrossFileDescendant(item)
   );
 }
 
@@ -80,7 +90,9 @@ export interface CollectChapterTocOptions {
  *
  * Unwraps grouping containers — both unlinked (`href: ""`) and clickable volume/part
  * containers whose children are chapters (including chapters sharing one XHTML file) —
- * while keeping subsections nested inside a chapter subordinate to that chapter.
+ * while keeping subsections nested inside a chapter (even multi-level textbook sections
+ * such as `Chapter 1 -> Section 1.1 -> Subsection 1.1.1` alongside `Section 1.2`)
+ * subordinate to that chapter.
  */
 export function collectChapterTocItems(
   items: readonly EpubTocItem[],
@@ -108,16 +120,14 @@ export function collectChapterTocItems(
         walk(item.children, false);
         continue;
       }
-      if (hasGrandchildren(item)) {
-        walk(item.children, false);
-        continue;
-      }
 
+      // All linked descendants point into the same spine file as `item`.
       const childrenInFile = item.children.filter(
         (child) => child.href.trim().length > 0 && sameChapter(child.href, item.href),
       );
       if (childrenInFile.length < 2) {
-        // A single nested link into the same file is an inline subsection, not a split volume.
+        // A single nested branch in the same file (e.g. Chapter 1 -> Section 1.1 -> 1.1.1)
+        // stays inside its parent chapter rather than splitting the file.
         result.push(item);
         continue;
       }
@@ -133,11 +143,10 @@ export function collectChapterTocItems(
         CHAPTER_LABEL_RE.test(child.label.trim()),
       );
 
+      // Same-file chapter/subsection evidence takes precedence over depth (`hasGrandchildren`)
+      // and sibling heuristics so nested textbook sections never promote into chapter stops.
       let unwrap = false;
-      if (
-        siblingIsContainer ||
-        (firstChild !== undefined && sameTocTarget(item.href, firstChild.href))
-      ) {
+      if (firstChild !== undefined && sameTocTarget(item.href, firstChild.href)) {
         unwrap = true;
       } else if (childrenLookLikeSubsections && !parentIsContainer) {
         unwrap = false;
@@ -147,9 +156,12 @@ export function collectChapterTocItems(
         unwrap = false;
       } else if (proseBeforeFirstChildIds?.has(item.id)) {
         unwrap = false;
-      } else if (indexedParentIds?.has(item.id)) {
-        unwrap = true;
-      } else if (isRoot && nodes.length === 1 && spineCount === 1) {
+      } else if (
+        hasGrandchildren(item) ||
+        siblingIsContainer ||
+        indexedParentIds?.has(item.id) ||
+        (isRoot && nodes.length === 1 && spineCount === 1)
+      ) {
         unwrap = true;
       }
 
@@ -458,6 +470,12 @@ export interface ResolvedSpineTocEntry {
   /** Preorder index in `flattenToc(toc)`. */
   readonly tocOrder: number;
   readonly fragment: string | null;
+  /** Target DOM element for fragment entries in the indexed document (used for O(1) page rect reads). */
+  readonly targetElement: Element | null;
+  /** First readable non-whitespace point at or after this entry's target in the indexed document. */
+  readonly firstPointInOrAfter: TextPoint | null;
+  /** Last readable non-whitespace point strictly before this entry's target in the indexed document. */
+  readonly lastPointBefore: TextPoint | null;
   /** CFI of the fragment target element, or `null` for a file-level entry at doc start. */
   readonly startCfi: string | null;
   /** Counted characters from the start of the spine file before this entry's target. */
@@ -524,6 +542,9 @@ export function indexSpineTocEntries(
     item: EpubTocItem;
     tocOrder: number;
     fragment: string | null;
+    targetElement: Element | null;
+    firstPointInOrAfter: TextPoint | null;
+    lastPointBefore: TextPoint | null;
     startCfi: string | null;
     range: Range | null;
     countedOffset: number;
@@ -542,6 +563,9 @@ export function indexSpineTocEntries(
         item,
         tocOrder,
         fragment: null,
+        targetElement: null,
+        firstPointInOrAfter: null,
+        lastPointBefore: null,
         startCfi: null,
         range: null,
         countedOffset: 0,
@@ -565,6 +589,9 @@ export function indexSpineTocEntries(
       item,
       tocOrder,
       fragment,
+      targetElement: target,
+      firstPointInOrAfter: null,
+      lastPointBefore: null,
       startCfi,
       range,
       countedOffset: 0,
@@ -621,6 +648,9 @@ export function indexSpineTocEntries(
   const counter = new TextCounter();
   const nodeRange = chapterDoc.createRange();
   let cursor = 0;
+  let lastReadablePoint: TextPoint | null = null;
+  let firstDocumentPoint: TextPoint | null = null;
+  const awaitingFirstPoint: PendingEntry[] = [];
 
   forEachReadableText(chapterDoc, (node) => {
     if (cursor < fragmentEntries.length) {
@@ -636,6 +666,8 @@ export function indexSpineTocEntries(
           if (entry.range.compareBoundaryPoints(startToStart, nodeRange) <= 0) {
             entry.countedOffset = counter.characters;
             entry.cjkOffset = counter.cjk;
+            entry.lastPointBefore = lastReadablePoint;
+            awaitingFirstPoint.push(entry);
             cursor += 1;
           } else {
             break;
@@ -643,9 +675,24 @@ export function indexSpineTocEntries(
         } catch {
           entry.countedOffset = counter.characters;
           entry.cjkOffset = counter.cjk;
+          entry.lastPointBefore = lastReadablePoint;
+          awaitingFirstPoint.push(entry);
           cursor += 1;
         }
       }
+    }
+    const firstMatch = /\S/.exec(node.data);
+    if (firstMatch) {
+      const point: TextPoint = { node, offset: firstMatch.index };
+      firstDocumentPoint ??= point;
+      if (awaitingFirstPoint.length > 0) {
+        for (const entry of awaitingFirstPoint) entry.firstPointInOrAfter = point;
+        awaitingFirstPoint.length = 0;
+      }
+    }
+    const trimmedEnd = node.data.search(/\s*$/);
+    if (trimmedEnd > 0) {
+      lastReadablePoint = { node, offset: trimmedEnd - 1 };
     }
     counter.add(node.data);
   });
@@ -655,6 +702,7 @@ export function indexSpineTocEntries(
     if (entry) {
       entry.countedOffset = counter.characters;
       entry.cjkOffset = counter.cjk;
+      entry.lastPointBefore = lastReadablePoint;
     }
     cursor += 1;
   }
@@ -666,6 +714,9 @@ export function indexSpineTocEntries(
       isChapterLevel: chapterLevelIds.has(entry.item.id),
       tocOrder: entry.tocOrder,
       fragment: entry.fragment,
+      targetElement: entry.targetElement,
+      firstPointInOrAfter: entry.range === null ? firstDocumentPoint : entry.firstPointInOrAfter,
+      lastPointBefore: entry.lastPointBefore,
       startCfi: entry.startCfi,
       countedOffset: entry.countedOffset,
       cjkOffset: entry.cjkOffset,
@@ -1031,8 +1082,10 @@ export function findLastReadablePointBefore(doc: Document, boundary: Element): T
   const startToStart = doc.defaultView?.Range?.START_TO_START ?? 0;
   const nodeRange = doc.createRange();
   let last: TextPoint | null = null;
+  let pastBoundary = false;
 
   forEachReadableText(doc, (node) => {
+    if (pastBoundary) return;
     const trimmedEnd = node.data.search(/\s*$/);
     if (trimmedEnd <= 0) return;
     const lastIndex = trimmedEnd - 1;
@@ -1041,6 +1094,8 @@ export function findLastReadablePointBefore(doc: Document, boundary: Element): T
     try {
       if (nodeRange.compareBoundaryPoints(startToStart, boundaryRange) < 0) {
         last = { node, offset: lastIndex };
+      } else {
+        pastBoundary = true;
       }
     } catch {
       // Ignore detached nodes.

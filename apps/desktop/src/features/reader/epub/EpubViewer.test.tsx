@@ -4527,5 +4527,138 @@ describe('EpubViewer', () => {
         engine.chapters = originalChapters;
       }
     });
+
+    it('keeps nested textbook sections selectable in Contents while scrubber and Next Chapter count only Chapter 1 and Chapter 2 (#256)', async () => {
+      const originalChapters = engine.chapters;
+      engine.chapters = [
+        {
+          href: 'OEBPS/ch1.xhtml',
+          label: 'Chapter 1',
+          text: 'Chapter 1 text',
+          cfi: 'epubcfi(/6/2!/4/2/1:0)',
+        },
+        {
+          href: 'OEBPS/ch2.xhtml',
+          label: 'Chapter 2',
+          text: 'Chapter 2 text',
+          cfi: 'epubcfi(/6/4!/4/2/1:0)',
+        },
+      ];
+      engine.toc = [
+        {
+          id: 'ch1',
+          label: 'Chapter 1',
+          href: 'OEBPS/ch1.xhtml',
+          children: [
+            {
+              id: 's11',
+              label: 'Section 1.1',
+              href: 'OEBPS/ch1.xhtml#s11',
+              children: [
+                {
+                  id: 's111',
+                  label: 'Subsection 1.1.1',
+                  href: 'OEBPS/ch1.xhtml#s111',
+                  children: [],
+                },
+              ],
+            },
+            { id: 's12', label: 'Section 1.2', href: 'OEBPS/ch1.xhtml#s12', children: [] },
+          ],
+        },
+        { id: 'ch2', label: 'Chapter 2', href: 'OEBPS/ch2.xhtml', children: [] },
+      ];
+      engine.logicalChapters = [
+        {
+          index: 0,
+          spineIndex: 0,
+          spineHref: 'OEBPS/ch1.xhtml',
+          targetHref: 'OEBPS/ch1.xhtml',
+          tocId: 'ch1',
+          label: 'Chapter 1',
+          isSplitSpine: false,
+          subIndex: 0,
+          subCount: 1,
+          startFragment: null,
+          nextChapterFragment: null,
+          startCfi: null,
+          nextChapterStartCfi: null,
+          startCharOffset: 0,
+          endCharOffset: null,
+          startCjkOffset: 0,
+          endCjkOffset: null,
+          spineTotalChars: 4000,
+          spineTotalCjk: 0,
+        },
+        {
+          index: 1,
+          spineIndex: 1,
+          spineHref: 'OEBPS/ch2.xhtml',
+          targetHref: 'OEBPS/ch2.xhtml',
+          tocId: 'ch2',
+          label: 'Chapter 2',
+          isSplitSpine: false,
+          subIndex: 0,
+          subCount: 1,
+          startFragment: null,
+          nextChapterFragment: null,
+          startCfi: null,
+          nextChapterStartCfi: null,
+          startCharOffset: 0,
+          endCharOffset: null,
+          startCjkOffset: 0,
+          endCjkOffset: null,
+          spineTotalChars: 4000,
+          spineTotalCjk: 0,
+        },
+      ];
+
+      try {
+        const { store, documentId } = await setup();
+        render(<Harness store={store} documentId={documentId} />);
+        await opened();
+
+        act(() => {
+          engine.emitLocation({
+            cfi: 'epubcfi(/6/2!/4/6/1:0)',
+            href: 'OEBPS/ch1.xhtml',
+            page: 3,
+            totalPages: 8,
+            chapterIndex: 0,
+            totalChapters: 2,
+            bookProgress: 18,
+            fraction: 0.125,
+            chapterStart: 0.25,
+            chapterEnd: 0.375,
+            tocEntryId: 's111',
+            tocEntryLabel: 'Subsection 1.1.1',
+            tocChapterIndex: 0,
+            tocTotalChapters: 2,
+          });
+        });
+
+        // Scrubber shows only Chapter 1 of 2 with a single tick at Chapter 2 (50%).
+        const slider = screen.getByRole('slider', { name: 'Reading position' });
+        expect(slider).toHaveAttribute('aria-valuetext', 'Chapter 1 of 2, 18%');
+        expect(
+          screen.getAllByTestId('progress-scrubber-tick').map((t) => parseFloat(t.style.left)),
+        ).toEqual([50]);
+
+        // Contents highlights Subsection 1.1.1 and lets the reader select Section 1.2 directly.
+        fireEvent.keyDown(window, { key: '3', code: 'Digit3', altKey: true, metaKey: true });
+        expect(screen.getByRole('treeitem', { name: 'Subsection 1.1.1' })).toHaveAttribute(
+          'aria-current',
+          'location',
+        );
+        fireEvent.click(screen.getByRole('treeitem', { name: 'Section 1.2' }));
+        expect(engine.displayed.at(-1)).toBe('OEBPS/ch1.xhtml#s12');
+
+        // Next Chapter from Section 1.1 / Subsection 1.1.1 jumps straight to Chapter 2, not Section 1.2.
+        fireEvent.keyDown(window, { key: 'ArrowDown', code: 'ArrowDown', altKey: true });
+        expect(engine.displayed.at(-1)).toBe('OEBPS/ch2.xhtml');
+      } finally {
+        engine.chapters = originalChapters;
+      }
+    });
   });
 });

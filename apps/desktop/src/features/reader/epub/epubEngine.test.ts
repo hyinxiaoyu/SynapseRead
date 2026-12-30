@@ -4938,4 +4938,153 @@ describe('EPUB shared-XHTML chapters and nested section tracking (#256)', () => 
       fake.spineItems.splice(0, fake.spineItems.length, ...prevSpineItems);
     }
   });
+
+  it('caches split-chapter boundary text points on the rendered document so repeated page turns do not rescan the spine (#256)', async () => {
+    const prevToc = fake.book.navigation.toc;
+    const prevSpineGet = fake.book.spine.get;
+    const prevSpineItems = [...fake.spineItems];
+
+    const paragraphs = (prefix: string, count: number) =>
+      Array.from({ length: count }, (_, i) => `<p>${prefix} paragraph ${i + 1}.</p>`).join('');
+    const bigDoc = document.implementation.createHTMLDocument('Large Shared');
+    bigDoc.body.innerHTML = `
+      <section id="ch1"><h1>Chapter 1</h1>${paragraphs('Ch1', 120)}</section>
+      <section id="ch2"><h1>Chapter 2</h1>${paragraphs('Ch2', 120)}</section>
+      <section id="ch3"><h1>Chapter 3</h1>${paragraphs('Ch3', 120)}</section>
+    `;
+
+    const cfiById: Record<string, string> = {
+      ch1: 'epubcfi(/6/2!/4/2[ch1])',
+      ch2: 'epubcfi(/6/2!/4/4[ch2])',
+      ch3: 'epubcfi(/6/2!/4/6[ch3])',
+    };
+    const rangeForCfi = (doc: Document, cfi: string): Range | null => {
+      const id = [...cfi.matchAll(/\[([^\]]+)\]/g)].at(-1)?.[1];
+      const el = id ? doc.getElementById(id) : null;
+      if (!el) return null;
+      const range = doc.createRange();
+      range.setStart(el, 0);
+      range.setEnd(el, 0);
+      return range;
+    };
+    const bigSection = {
+      index: 0,
+      href: 'big.xhtml',
+      document: bigDoc,
+      contents: bigDoc.body,
+      load: async () => bigDoc.documentElement,
+      unload: () => undefined,
+      cfiFromElement: (el: Element) => cfiById[el.id] ?? cfiById.ch1!,
+      cfiFromRange: () => cfiById.ch1!,
+    };
+
+    fake.spineItems.splice(0, fake.spineItems.length, bigSection);
+    fake.book.navigation.toc = [
+      { id: 'c1', label: 'Chapter 1', href: 'big.xhtml#ch1', subitems: [] },
+      { id: 'c2', label: 'Chapter 2', href: 'big.xhtml#ch2', subitems: [] },
+      { id: 'c3', label: 'Chapter 3', href: 'big.xhtml#ch3', subitems: [] },
+    ] as never;
+    fake.book.spine.get = ((target?: string | number) => {
+      if (target === 0 || target === undefined) return bigSection;
+      if (
+        typeof target === 'string' &&
+        (target.startsWith('big.xhtml') || target.startsWith('epubcfi(/6/2'))
+      ) {
+        return bigSection;
+      }
+      return null;
+    }) as typeof fake.book.spine.get;
+
+    let pageWidth = 100;
+    const origGetClientRects = Range.prototype.getClientRects;
+    Range.prototype.getClientRects = function (this: Range) {
+      const el =
+        this.startContainer.nodeType === Node.ELEMENT_NODE
+          ? (this.startContainer as Element)
+          : this.startContainer.parentElement;
+      const id = el?.closest('section[id]')?.id ?? 'ch1';
+      const isEnd = this.startContainer.textContent?.includes('120.') ?? false;
+      const starts: Record<string, number> = { ch1: 10, ch2: 1010, ch3: 2010 };
+      const ends: Record<string, number> = { ch1: 950, ch2: 1950, ch3: 2950 };
+      const left = isEnd ? (ends[id] ?? 10) : (starts[id] ?? 10);
+      return [new DOMRect(left, 0, 10, 16)] as unknown as DOMRectList;
+    };
+    const manager = {
+      container: document.createElement('div'),
+      settings: { axis: 'horizontal', direction: 'ltr' },
+      layout: { pageWidth, delta: 200 },
+    };
+    Reflect.set(fake.rendition, 'manager', manager);
+
+    try {
+      const handle = await openEpubDocument(
+        { kind: 'bytes', bytes: new Uint8Array() },
+        document.createElement('div'),
+        'spread',
+        DEFAULT_READING_PREFERENCES,
+        2,
+      );
+      fake.state.contents = [
+        {
+          document: bigDoc,
+          window,
+          cfiFromRange: () => cfiById.ch1!,
+          expand: vi.fn<() => void>(),
+          range: (cfi: string) => rangeForCfi(bigDoc, cfi),
+        } as never,
+      ];
+
+      const seen: { page?: number; totalPages?: number }[] = [];
+      handle.onLocation((loc) => seen.push(loc));
+      const walkerSpy = vi.spyOn(bigDoc, 'createTreeWalker');
+
+      // Initial relocation indexes the rendered document once.
+      fake.state.listeners.relocated?.({
+        start: {
+          href: 'big.xhtml',
+          cfi: cfiById.ch1!,
+          index: 0,
+          displayed: { page: 1, total: 30 },
+        },
+        end: { cfi: cfiById.ch1! },
+      });
+      expect(seen.at(-1)).toMatchObject({ page: 1, totalPages: 10 });
+      const scansAfterInitial = walkerSpy.mock.calls.length;
+      expect(scansAfterInitial).toBeGreaterThan(0);
+
+      // Repeated page turns inside Chapter 1 and Chapter 2 must NOT create any new TreeWalker scans.
+      for (const page of [2, 3, 4, 5, 6, 7, 8, 9, 10]) {
+        fake.state.listeners.relocated?.({
+          start: { href: 'big.xhtml', cfi: cfiById.ch1!, index: 0, displayed: { page, total: 30 } },
+          end: { cfi: cfiById.ch1! },
+        });
+      }
+      expect(seen.at(-1)).toMatchObject({ page: 10, totalPages: 10 });
+      expect(walkerSpy).toHaveBeenCalledTimes(scansAfterInitial);
+
+      // Layout change (e.g. font size / resize halving pageWidth -> doubling pages) recomputes fresh
+      // page counts from the cached TextPoints without rescanning the DOM.
+      pageWidth = 50;
+      manager.layout.pageWidth = pageWidth;
+      fake.state.listeners.relocated?.({
+        start: {
+          href: 'big.xhtml',
+          cfi: cfiById.ch1!,
+          index: 0,
+          displayed: { page: 3, total: 60 },
+        },
+        end: { cfi: cfiById.ch1! },
+      });
+      expect(seen.at(-1)).toMatchObject({ page: 3, totalPages: 20 });
+      expect(walkerSpy).toHaveBeenCalledTimes(scansAfterInitial);
+
+      handle.destroy();
+    } finally {
+      Range.prototype.getClientRects = origGetClientRects;
+      Reflect.set(fake.rendition, 'manager', undefined);
+      fake.book.navigation.toc = prevToc;
+      fake.book.spine.get = prevSpineGet;
+      fake.spineItems.splice(0, fake.spineItems.length, ...prevSpineItems);
+    }
+  });
 });

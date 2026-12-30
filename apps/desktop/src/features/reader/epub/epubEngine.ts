@@ -1900,11 +1900,22 @@ export async function openEpubDocument(
     let tocChapterEnd: number | undefined;
     if (logicalChapter?.isSplitSpine) {
       if (displayed && displayed.total > 0 && chapterDoc && currentMode !== 'scroll') {
-        const startEl =
+        const startEntry =
           logicalChapter.startFragment !== null
+            ? (indexed?.entries.find((entry) => entry.item.id === logicalChapter.tocId) ??
+              indexed?.entries.find((entry) => entry.fragment === logicalChapter.startFragment))
+            : undefined;
+        const startEl =
+          startEntry?.targetElement ??
+          (logicalChapter.startFragment !== null
             ? findFragmentTarget(chapterDoc, logicalChapter.startFragment)
-            : null;
-        const startPoint = startEl ? findFirstReadablePointInOrAfter(chapterDoc, startEl) : null;
+            : null);
+        const startPoint =
+          startEntry !== undefined
+            ? startEntry.firstPointInOrAfter
+            : startEl
+              ? findFirstReadablePointInOrAfter(chapterDoc, startEl)
+              : null;
         const chStartPage =
           logicalChapter.startFragment !== null
             ? (pageOfPosition(chapterDoc, startPoint, startEl, displayed.total) ?? 1)
@@ -1912,8 +1923,18 @@ export async function openEpubDocument(
 
         let chEndPage = displayed.total;
         if (logicalChapter.nextChapterFragment !== null) {
-          const nextEl = findFragmentTarget(chapterDoc, logicalChapter.nextChapterFragment);
-          const endPoint = nextEl ? findLastReadablePointBefore(chapterDoc, nextEl) : null;
+          const nextEntry = indexed?.entries.find(
+            (entry) => entry.fragment === logicalChapter.nextChapterFragment,
+          );
+          const nextEl =
+            nextEntry?.targetElement ??
+            findFragmentTarget(chapterDoc, logicalChapter.nextChapterFragment);
+          const endPoint =
+            nextEntry !== undefined
+              ? nextEntry.lastPointBefore
+              : nextEl
+                ? findLastReadablePointBefore(chapterDoc, nextEl)
+                : null;
           const endPointPage = endPoint
             ? pageOfPosition(chapterDoc, endPoint, null, displayed.total)
             : null;

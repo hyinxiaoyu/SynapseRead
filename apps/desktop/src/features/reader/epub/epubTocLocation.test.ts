@@ -561,4 +561,129 @@ describe('epubTocLocation shared-file chapters & indexing (#256)', () => {
       ['Main Findings', false],
     ]);
   });
+
+  it('keeps deeply nested textbook sections out of chapter navigation even in mixed-depth TOCs (#256)', () => {
+    // 1. English 3-level textbook chapter (Chapter 1 -> Section 1.1 -> Subsection 1.1.1, plus Section 1.2).
+    const englishNestedToc: EpubTocItem[] = [
+      {
+        id: 'ch1',
+        label: 'Chapter 1',
+        href: 'ch1.xhtml',
+        children: [
+          {
+            id: 's11',
+            label: 'Section 1.1',
+            href: 'ch1.xhtml#s11',
+            children: [
+              { id: 's111', label: 'Subsection 1.1.1', href: 'ch1.xhtml#s111', children: [] },
+            ],
+          },
+          { id: 's12', label: 'Section 1.2', href: 'ch1.xhtml#s12', children: [] },
+        ],
+      },
+      { id: 'ch2', label: 'Chapter 2', href: 'ch2.xhtml', children: [] },
+    ];
+    const ch1Doc = createXhtmlDoc(`
+      <h1>Chapter 1</h1>
+      <h2 id="s11">Section 1.1</h2>
+      <p>Section 1.1 intro.</p>
+      <h3 id="s111">Subsection 1.1.1</h3>
+      <p>Deep subsection body.</p>
+      <h2 id="s12">Section 1.2</h2>
+      <p>Second section body.</p>
+    `);
+    const indexedCh1 = indexSpineTocEntries(englishNestedToc, 'OEBPS/ch1.xhtml', ch1Doc);
+    const englishChapters = buildLogicalChapters(
+      ['OEBPS/ch1.xhtml', 'OEBPS/ch2.xhtml'],
+      englishNestedToc,
+      new Map([[0, indexedCh1]]),
+    );
+    expect(englishChapters.map((c) => [c.label, c.targetHref, c.isSplitSpine])).toEqual([
+      ['Chapter 1', 'OEBPS/ch1.xhtml', false],
+      ['Chapter 2', 'OEBPS/ch2.xhtml', false],
+    ]);
+    // Contents still resolves the deep subsection at the reading position.
+    expect(
+      resolveEpubPositionTocEntry({
+        toc: englishNestedToc,
+        chapterHref: 'OEBPS/ch1.xhtml',
+        document: ch1Doc,
+        positionRange: rangeForText(ch1Doc, 'Deep subsection body'),
+        failClosed: false,
+      })?.id,
+    ).toBe('s111');
+
+    // 2. Chinese 3-level textbook chapter with spaces and dotted numbers (第 1 章 -> 第 1.1 节 -> 第 1.1.1 小节, 第 1.2 节).
+    const chineseNestedToc: EpubTocItem[] = [
+      {
+        id: 'c1',
+        label: '第 1 章',
+        href: 'ch1.xhtml',
+        children: [
+          {
+            id: 'c11',
+            label: '第 1.1 节',
+            href: 'ch1.xhtml#s11',
+            children: [
+              { id: 'c111', label: '第 1.1.1 小节', href: 'ch1.xhtml#s111', children: [] },
+            ],
+          },
+          { id: 'c12', label: '第 1.2 节', href: 'ch1.xhtml#s12', children: [] },
+        ],
+      },
+      { id: 'c2', label: '第 2 章', href: 'ch2.xhtml', children: [] },
+    ];
+    const chineseChapters = buildLogicalChapters(
+      ['OEBPS/ch1.xhtml', 'OEBPS/ch2.xhtml'],
+      chineseNestedToc,
+      new Map(),
+    );
+    expect(chineseChapters.map((c) => [c.label, c.isSplitSpine])).toEqual([
+      ['第 1 章', false],
+      ['第 2 章', false],
+    ]);
+
+    // 3. Mixed-depth TOC: linked Part I container (cross-file shared chapters) alongside a sibling
+    //    Chapter 3 that has 3-level nested sections; siblingIsContainer must NOT split Chapter 3.
+    const mixedToc: EpubTocItem[] = [
+      {
+        id: 'part1',
+        label: 'Part I',
+        href: 'part1.xhtml',
+        children: [
+          { id: 'ch1', label: 'Chapter 1', href: 'shared.xhtml#ch1', children: [] },
+          { id: 'ch2', label: 'Chapter 2', href: 'shared.xhtml#ch2', children: [] },
+        ],
+      },
+      {
+        id: 'ch3',
+        label: 'Chapter 3',
+        href: 'ch3.xhtml',
+        children: [
+          {
+            id: 's31',
+            label: 'Section 3.1',
+            href: 'ch3.xhtml#s31',
+            children: [
+              { id: 's311', label: 'Subsection 3.1.1', href: 'ch3.xhtml#s311', children: [] },
+            ],
+          },
+          { id: 's32', label: 'Section 3.2', href: 'ch3.xhtml#s32', children: [] },
+        ],
+      },
+      { id: 'ch4', label: 'Chapter 4', href: 'ch4.xhtml', children: [] },
+    ];
+    const mixedChapters = buildLogicalChapters(
+      ['OEBPS/part1.xhtml', 'OEBPS/shared.xhtml', 'OEBPS/ch3.xhtml', 'OEBPS/ch4.xhtml'],
+      mixedToc,
+      new Map(),
+    );
+    expect(mixedChapters.map((c) => [c.label, c.targetHref, c.isSplitSpine])).toEqual([
+      ['Part I', 'OEBPS/part1.xhtml', false],
+      ['Chapter 1', 'OEBPS/shared.xhtml#ch1', true],
+      ['Chapter 2', 'OEBPS/shared.xhtml#ch2', true],
+      ['Chapter 3', 'OEBPS/ch3.xhtml', false],
+      ['Chapter 4', 'OEBPS/ch4.xhtml', false],
+    ]);
+  });
 });
