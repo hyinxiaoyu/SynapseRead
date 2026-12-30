@@ -4299,3 +4299,255 @@ describe('EPUB RTL and vertical-rl paginated paging (#249)', () => {
     }
   });
 });
+
+describe('EPUB Two Pages relayout reading anchor preservation (#255)', () => {
+  beforeEach(() => {
+    fake.state.displays = [];
+    fake.state.resizes = [];
+    fake.state.pending = [];
+    fake.state.contents = [];
+    fake.state.views = [];
+    fake.state.spineHooks = [];
+    fake.state.renditionHooks = [];
+    fake.state.listeners = {};
+    fake.rendition.location = undefined;
+  });
+
+  it('preserves the reading anchor across repeated resizes, typography changes, column switches, mode switches, and native onResized without drifting back', async () => {
+    const host = document.createElement('div');
+    Object.defineProperty(host, 'clientWidth', { value: 1160, configurable: true });
+    Object.defineProperty(host, 'clientHeight', { value: 900, configurable: true });
+
+    const anchorCfi = 'epubcfi(/6/2!/4/50/1:0)';
+    const shiftedSpreadStart1 = 'epubcfi(/6/2!/4/42/1:0)';
+    const shiftedSpreadStart2 = 'epubcfi(/6/2!/4/38/1:0)';
+    const shiftedSpreadEnd = 'epubcfi(/6/2!/4/58/1:0)';
+
+    const handle = await openEpubDocument(
+      { kind: 'bytes', bytes: new Uint8Array() },
+      host,
+      'spread',
+      DEFAULT_READING_PREFERENCES,
+      2,
+    );
+    const reported: string[] = [];
+    handle.onLocation((location) => {
+      reported.push(location.cfi);
+    });
+
+    // Land at `anchorCfi` via user navigation (e.g. after turning pages).
+    const initialLoc = {
+      start: {
+        href: 'chapter1.xhtml',
+        cfi: anchorCfi,
+        index: 0,
+        displayed: { page: 5, total: 10 },
+      },
+      end: { cfi: shiftedSpreadEnd },
+    };
+    fake.rendition.location = initialLoc;
+    fake.state.listeners.relocated?.(initialLoc);
+    expect(reported.at(-1)).toBe(anchorCfi);
+
+    // 1. Sidebar toggle triggers resize -> epub.js aligns spread earlier to `shiftedSpreadStart1`.
+    fake.state.resizes = [];
+    handle.resize(860, 900);
+    expect(fake.state.resizes.at(-1)).toEqual([860, 900, anchorCfi]);
+    const shiftedLoc1 = {
+      start: {
+        href: 'chapter1.xhtml',
+        cfi: shiftedSpreadStart1,
+        index: 0,
+        displayed: { page: 5, total: 12 },
+      },
+      end: { cfi: shiftedSpreadEnd },
+    };
+    fake.rendition.location = shiftedLoc1;
+    fake.state.listeners.relocated?.(shiftedLoc1);
+    // Saved cursor / location listener AND rendition.location.start.cfi stay on `anchorCfi`.
+    expect(reported.at(-1)).toBe(anchorCfi);
+    expect(fake.rendition.location?.start.cfi).toBe(anchorCfi);
+
+    // 2. Second resize (closing sidebar) and native `resized` event still pass `anchorCfi`.
+    fake.state.resizes = [];
+    fake.state.listeners.resized?.();
+    handle.resize(1160, 900);
+    expect(fake.state.resizes.at(-1)).toEqual([1160, 900, anchorCfi]);
+    const shiftedLoc2 = {
+      start: {
+        href: 'chapter1.xhtml',
+        cfi: shiftedSpreadStart2,
+        index: 0,
+        displayed: { page: 4, total: 10 },
+      },
+      end: { cfi: shiftedSpreadEnd },
+    };
+    fake.rendition.location = shiftedLoc2;
+    fake.state.listeners.relocated?.(shiftedLoc2);
+    expect(reported.at(-1)).toBe(anchorCfi);
+
+    // 3. Bigger Text -> Smaller Text passes `anchorCfi` both times.
+    fake.state.resizes = [];
+    fake.state.displays = [];
+    const bigger = handle.setPreferences({ ...DEFAULT_READING_PREFERENCES, fontSize: 120 });
+    expect(fake.state.resizes.at(-1)).toEqual([1160, 900, anchorCfi]);
+    expect(fake.state.displays.at(-1)).toBe(anchorCfi);
+    while (fake.state.pending.length > 0) fake.settle(fake.state.pending[0]?.target);
+    await bigger;
+    fake.state.listeners.relocated?.(shiftedLoc1);
+    expect(reported.at(-1)).toBe(anchorCfi);
+
+    fake.state.displays = [];
+    const smaller = handle.setPreferences({ ...DEFAULT_READING_PREFERENCES, fontSize: 100 });
+    expect(fake.state.displays.at(-1)).toBe(anchorCfi);
+    while (fake.state.pending.length > 0) fake.settle(fake.state.pending[0]?.target);
+    await smaller;
+
+    // 4. Two Pages -> Single Page -> Two Pages keeps `anchorCfi` throughout.
+    Reflect.set(fake.rendition, 'currentLocation', () => shiftedLoc2);
+    fake.state.displays = [];
+    const toSingle = handle.setReadingMode('paged');
+    while (fake.state.pending.length > 0) fake.settle(fake.state.pending[0]?.target);
+    await toSingle;
+    expect(fake.state.displays).toContain(anchorCfi);
+    expect(reported.at(-1)).toBe(anchorCfi);
+
+    fake.state.displays = [];
+    const toSpread = handle.setReadingMode('spread');
+    while (fake.state.pending.length > 0) fake.settle(fake.state.pending[0]?.target);
+    await toSpread;
+    expect(fake.state.displays).toContain(anchorCfi);
+    expect(reported.at(-1)).toBe(anchorCfi);
+
+    // 5. Column switch 2 -> 1 -> 2 also keeps `anchorCfi`.
+    fake.state.displays = [];
+    const toOneCol = handle.setColumns(1);
+    while (fake.state.pending.length > 0) fake.settle(fake.state.pending[0]?.target);
+    await toOneCol;
+    expect(fake.state.displays).toContain(anchorCfi);
+    fake.state.listeners.relocated?.(shiftedLoc1);
+    expect(reported.at(-1)).toBe(anchorCfi);
+
+    fake.state.displays = [];
+    const toTwoCols = handle.setColumns(2);
+    while (fake.state.pending.length > 0) fake.settle(fake.state.pending[0]?.target);
+    await toTwoCols;
+    expect(fake.state.displays).toContain(anchorCfi);
+
+    Reflect.set(fake.rendition, 'currentLocation', undefined);
+    handle.destroy();
+  });
+
+  it('moves the reading anchor on page turns, cross-chapter navigation, and Scroll-mode scrolling, while keeping it on cancelled scrubs', async () => {
+    const host = document.createElement('div');
+    const strip = document.createElement('div');
+    strip.className = 'epub-container';
+    let scrollLeft = 0;
+    Object.defineProperty(host, 'clientWidth', { value: 1160, configurable: true });
+    Object.defineProperty(host, 'clientHeight', { value: 900, configurable: true });
+    Object.defineProperty(strip, 'clientWidth', { value: 1160, configurable: true });
+    Object.defineProperty(strip, 'offsetWidth', { value: 1160, configurable: true });
+    Object.defineProperty(strip, 'scrollWidth', { value: 3480, configurable: true });
+    Object.defineProperty(strip, 'scrollLeft', {
+      get: () => scrollLeft,
+      set: (value: number) => {
+        scrollLeft = value;
+      },
+      configurable: true,
+    });
+    host.appendChild(strip);
+
+    const anchorCfi = 'epubcfi(/6/2!/4/50/1:0)';
+    const shiftedStartCfi = 'epubcfi(/6/2!/4/42/1:0)';
+    const nextPageCfi = 'epubcfi(/6/2!/4/60/1:0)';
+    const scrolledCfi = 'epubcfi(/6/2!/4/70/1:0)';
+    const ch2Cfi = 'epubcfi(/6/4!/4/2/1:0)';
+
+    const managerListeners: Record<string, (() => void)[]> = {};
+    Reflect.set(fake.rendition, 'manager', {
+      container: strip,
+      layout: { delta: 1160, divisor: 2 },
+      views: { _views: [{ section: { index: 0 } }] },
+      on: (event: string, listener: () => void) => {
+        (managerListeners[event] ??= []).push(listener);
+      },
+      off: (event: string, listener: () => void) => {
+        managerListeners[event] = (managerListeners[event] ?? []).filter((fn) => fn !== listener);
+      },
+    });
+
+    const visibleLoc = () => ({
+      start: {
+        href: 'chapter1.xhtml',
+        cfi: scrollLeft > 0 ? nextPageCfi : shiftedStartCfi,
+        index: 0,
+        displayed: { page: scrollLeft > 0 ? 6 : 5, total: 10 },
+      },
+      end: { cfi: 'epubcfi(/6/2!/4/68/1:0)' },
+    });
+    Reflect.set(fake.rendition, 'currentLocation', visibleLoc);
+
+    const handle = await openEpubDocument(
+      { kind: 'bytes', bytes: new Uint8Array() },
+      host,
+      'spread',
+      DEFAULT_READING_PREFERENCES,
+      2,
+    );
+    const reported: string[] = [];
+    handle.onLocation((location) => reported.push(location.cfi));
+
+    // Start at `anchorCfi`, then relayout shifts spread start to `shiftedStartCfi`.
+    fake.state.listeners.relocated?.({
+      start: { href: 'chapter1.xhtml', cfi: anchorCfi, index: 0 },
+      end: { cfi: 'epubcfi(/6/2!/4/58/1:0)' },
+    });
+    handle.resize(900, 900);
+    fake.state.listeners.relocated?.(visibleLoc());
+    expect(reported.at(-1)).toBe(anchorCfi);
+
+    // 1. A cancelled scrub must preserve `anchorCfi`, not regress to `shiftedStartCfi`.
+    handle.beginScrub({ transition: 'fade', spread: true });
+    handle.scrubTo(100);
+    await handle.endScrub(null);
+    expect(reported.at(-1)).toBe(anchorCfi);
+    fake.state.resizes = [];
+    handle.resize(1160, 900);
+    expect(fake.state.resizes.at(-1)?.[2]).toBe(anchorCfi);
+
+    // 2. An explicit page turn moves the reading anchor to `nextPageCfi`.
+    expect(await handle.turnPage(1, { animate: false, transition: 'none', spread: true })).toBe(
+      true,
+    );
+    expect(reported.at(-1)).toBe(nextPageCfi);
+    fake.state.resizes = [];
+    handle.resize(900, 900);
+    expect(fake.state.resizes.at(-1)?.[2]).toBe(nextPageCfi);
+
+    // 3. Switch to Scroll mode: anchor stays `nextPageCfi` until user actually scrolls.
+    const toScroll = handle.setReadingMode('scroll');
+    while (fake.state.pending.length > 0) fake.settle(fake.state.pending[0]?.target);
+    await toScroll;
+    expect(reported.at(-1)).toBe(nextPageCfi);
+
+    // User scrolls in Scroll mode -> manager emits `scrolled`, then `relocated` moves anchor.
+    for (const listener of managerListeners.scrolled ?? []) listener();
+    fake.state.listeners.relocated?.({
+      start: { href: 'chapter1.xhtml', cfi: scrolledCfi, index: 0 },
+      end: { cfi: scrolledCfi },
+    });
+    expect(reported.at(-1)).toBe(scrolledCfi);
+
+    // 4. Cross-chapter relocation drops any stale Chapter 1 anchor.
+    handle.resize(900, 900);
+    fake.state.listeners.relocated?.({
+      start: { href: 'chapter2.xhtml', cfi: ch2Cfi, index: 1 },
+      end: { cfi: ch2Cfi },
+    });
+    expect(reported.at(-1)).toBe(ch2Cfi);
+
+    Reflect.set(fake.rendition, 'manager', undefined);
+    Reflect.set(fake.rendition, 'currentLocation', undefined);
+    handle.destroy();
+  });
+});

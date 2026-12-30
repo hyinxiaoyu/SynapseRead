@@ -1385,4 +1385,183 @@ async function focusModeFlow(page, visibleViewer) {
       'Jump to this excerpt (Shared Chapters Fixture · Chapter Two: Departure)',
     `unexpected Inspector jump label for shared-XHTML EPUB: ${sharedInspectorJump}`,
   );
+
+  // Two Pages relayout anchor stability (#255): toggling sidebar, MindMap, Focus Mode,
+  // font size, window size, or Single Page must keep the reader's first paragraph on
+  // screen and restore the exact spread (and saved reading position) when toggled back.
+  const unevenTitle = `document.querySelector('[data-testid="unified-toolbar"] [data-testid="reader-toolbar-title"]')?.dataset.documentStem === 'sample-uneven'`;
+  // `sample-uneven` was already opened while cycling to `sample-shared-xhtml`; activate its tab
+  // directly (skipping `sample-protected.pdf`, which waits on a password prompt).
+  const hasUnevenTab = await page.evaluate(
+    `!!document.querySelector('[aria-label="Open documents"] [data-document-stem="sample-uneven"]')`,
+  );
+  if (hasUnevenTab) {
+    await page.evaluate(
+      `document.querySelector('[aria-label="Open documents"] [data-document-stem="sample-uneven"] [role="tab"]')?.click()`,
+    );
+    await page.waitFor(`${visibleHost} && ${unevenTitle}`, 'the uneven EPUB tab to activate');
+  } else {
+    await page.openUntil(`${visibleHost} && ${unevenTitle}`, 'the uneven EPUB for #255');
+  }
+  const inspectorStillOpen = await page.evaluate(
+    `document.getElementById('inspector').getBoundingClientRect().width > 0`,
+  );
+  if (inspectorStillOpen) await page.clickButton('Hide inspector');
+  const mindmapStillOpen = await page.evaluate(
+    `document.getElementById('mindmap').getBoundingClientRect().width > 0`,
+  );
+  if (mindmapStillOpen) await page.clickButton('Hide MindMap');
+  await page.clickButton('Two pages');
+  await page.waitFor(
+    `${visibleViewer}?.dataset.readingMode === 'spread' && Number(${visibleViewer}?.dataset.columns) === 2`,
+    'Two Pages spread mode for #255',
+  );
+  await page.showSidebarTab('Table of Contents');
+  await page.clickTreeItem('Chapter Three');
+  await page.waitFor(chapterIs('Chapter Three'), 'Chapter Three of sample-uneven.epub');
+  await page.hideSidebar();
+  await page.waitForReaderLayout();
+
+  const readVisibleParagraphs = async () =>
+    page.evaluate(`(() => {
+      const host = ${visibleHost};
+      const container = host?.querySelector('.epub-container');
+      const iframe = host?.querySelector('iframe');
+      const doc = iframe?.contentDocument;
+      if (!container || !iframe || !doc) return { all: [], firstStarting: null };
+      const cRect = container.getBoundingClientRect();
+      const iRect = iframe.getBoundingClientRect();
+      const all = [];
+      let firstStarting = null;
+      for (const p of doc.querySelectorAll('p')) {
+        const r = p.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) continue;
+        const left = iRect.left + r.left;
+        const right = iRect.left + r.right;
+        const top = iRect.top + r.top;
+        const bottom = iRect.top + r.bottom;
+        if (
+          right > cRect.left + 2 &&
+          left < cRect.right - 2 &&
+          bottom > cRect.top + 2 &&
+          top < cRect.bottom - 2
+        ) {
+          const text = (p.textContent ?? '').trim();
+          if (!text) continue;
+          all.push(text);
+          if (firstStarting === null && left >= cRect.left - 2) {
+            firstStarting = text;
+          }
+        }
+      }
+      return { all, firstStarting };
+    })()`);
+
+  // Turn four spreads forward into Chapter Three so the reader is mid-chapter.
+  for (let turn = 0; turn < 4; turn += 1) {
+    const before = await page.evaluate(`${scroller}?.scrollLeft ?? 0`);
+    await page.press('ArrowRight');
+    await page.waitFor(
+      `(${scroller}?.scrollLeft ?? 0) > ${before}`,
+      `Two Pages turn ${turn + 1} into Chapter Three`,
+    );
+  }
+  await page.waitForReaderLayout();
+
+  const initialSpread = await readVisibleParagraphs();
+  const anchorParagraph = initialSpread.firstStarting ?? initialSpread.all[0];
+  assert(
+    typeof anchorParagraph === 'string' && /^Paragraph \d+ of Chapter Three/.test(anchorParagraph),
+    `expected numbered Chapter Three paragraph after 4 turns, got: ${JSON.stringify(initialSpread)}`,
+  );
+
+  const expectAnchorOnScreen = async (label) => {
+    await page.waitForReaderLayout();
+    const current = await readVisibleParagraphs();
+    assert(
+      current.all.includes(anchorParagraph),
+      `${label}: expected "${anchorParagraph}" to remain on screen, got ${JSON.stringify(current.all.slice(0, 4))}`,
+    );
+    return current;
+  };
+
+  const expectOriginalSpreadRestored = async (label) => {
+    const current = await expectAnchorOnScreen(label);
+    assert(
+      current.firstStarting === anchorParagraph,
+      `${label}: expected original spread starting at "${anchorParagraph}", got "${current.firstStarting}"`,
+    );
+  };
+
+  // 1. Toggle the sidebar three full round trips.
+  for (let trip = 1; trip <= 3; trip += 1) {
+    await page.showSidebarTab('Table of Contents');
+    await expectAnchorOnScreen(`sidebar open #${trip}`);
+    await page.hideSidebar();
+    await expectOriginalSpreadRestored(`sidebar close #${trip}`);
+  }
+
+  // 2. Toggle MindMap and Inspector on and off.
+  await page.clickButton('Show MindMap');
+  await expectAnchorOnScreen('MindMap open');
+  await page.clickButton('Hide MindMap');
+  await expectOriginalSpreadRestored('MindMap close');
+  await page.clickButton('Show inspector');
+  await expectAnchorOnScreen('Inspector open');
+  await page.clickButton('Hide inspector');
+  await expectOriginalSpreadRestored('Inspector close');
+
+  // 3. Enter and exit Focus Mode.
+  await page.clickButton('Enter focus mode');
+  await expectAnchorOnScreen('Focus Mode on');
+  await page.mouse('mouseMoved', 200, 2);
+  await page.clickButton('Exit focus mode');
+  await expectOriginalSpreadRestored('Focus Mode off');
+
+  // 4. Bigger Text then Smaller Text.
+  await page.clickButton('Reading appearance');
+  await page.waitFor(
+    `document.querySelector('[data-testid="appearance-popover"]')`,
+    'appearance popover for #255',
+  );
+  await page.clickButton('Increase font size');
+  await expectAnchorOnScreen('Bigger Text');
+  await page.clickButton('Decrease font size');
+  await expectOriginalSpreadRestored('Smaller Text back to original');
+  await page.press('Escape');
+
+  // 5. Window resize narrower and back.
+  await page.setViewport(1120, 820);
+  await expectAnchorOnScreen('window resize narrower');
+  await page.resetViewport();
+  await expectOriginalSpreadRestored('window resize restored');
+
+  // 6. Two Pages -> Single Page -> Two Pages.
+  await page.clickButton('Single page');
+  await page.waitFor(`${visibleViewer}?.dataset.readingMode === 'paged'`, 'Single Page for #255');
+  await expectAnchorOnScreen('Two Pages -> Single Page');
+  await page.clickButton('Two pages');
+  await page.waitFor(
+    `${visibleViewer}?.dataset.readingMode === 'spread' && Number(${visibleViewer}?.dataset.columns) === 2`,
+    'back to Two Pages for #255',
+  );
+  await expectOriginalSpreadRestored('Single Page -> Two Pages');
+
+  // 7. Saved reading position survives closing and reopening the tab after relayouts.
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  await page.evaluate(
+    `document.querySelector('[aria-label="Open documents"] [data-document-stem="sample-uneven"] button[aria-label^="Close"]')?.click()`,
+  );
+  await page.waitFor(`!(${unevenTitle})`, 'sample-uneven tab to close');
+  await page.clickButton('Recent documents');
+  await page.waitFor(
+    `!!document.querySelector('[data-testid="recent-documents-menu"] [data-testid="recent-document-item"][data-document-stem="sample-uneven"]')`,
+    'sample-uneven in Recent documents',
+  );
+  await page.evaluate(
+    `document.querySelector('[data-testid="recent-documents-menu"] [data-testid="recent-document-item"][data-document-stem="sample-uneven"]')?.click()`,
+  );
+  await page.waitFor(`${visibleHost} && ${unevenTitle}`, 'sample-uneven reopened');
+  await page.waitFor(chapterIs('Chapter Three'), 'sample-uneven reopened in Chapter Three');
+  await expectOriginalSpreadRestored('reopened tab at saved reading anchor');
 }
