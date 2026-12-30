@@ -374,4 +374,191 @@ describe('epubTocLocation shared-file chapters & indexing (#256)', () => {
     expect(firstInCh2?.node.data).toBe('Chapter 2');
     expect(firstInCh2?.offset).toBe(0);
   });
+
+  it('unwraps clickable Volume/Part containers whose child chapters share an XHTML file while keeping chapter subsections unsplit', () => {
+    // 1. Clickable Volume pointing into the same XHTML file shared by its two chapters,
+    //    with a nested subsection inside Chapter 1 and a second volume in another file.
+    const volumeToc: EpubTocItem[] = [
+      {
+        id: 'vol1',
+        label: '第一卷',
+        href: 'vol1.xhtml#vol1',
+        children: [
+          {
+            id: 'ch1',
+            label: '第一章',
+            href: 'vol1.xhtml#ch1',
+            children: [{ id: 's11', label: '1.1 小节', href: 'vol1.xhtml#s11', children: [] }],
+          },
+          { id: 'ch2', label: '第二章', href: 'vol1.xhtml#ch2', children: [] },
+        ],
+      },
+      { id: 'vol2', label: '第二卷', href: 'vol2.xhtml', children: [] },
+    ];
+    const vol1Doc = createXhtmlDoc(`
+      <section id="vol1">
+        <h1>第一卷</h1>
+        <section id="ch1">
+          <h2>第一章</h2>
+          <p>第一章开篇内容。</p>
+          <h3 id="s11">1.1 小节</h3>
+          <p>小节正文。</p>
+        </section>
+        <section id="ch2">
+          <h2>第二章</h2>
+          <p>第二章正文。</p>
+        </section>
+      </section>
+    `);
+
+    // Even before DOM indexing, clickable 第一卷 unwraps to 第一章 and 第二章 (and NOT 1.1 小节).
+    const unindexed = buildLogicalChapters(
+      ['OEBPS/vol1.xhtml', 'OEBPS/vol2.xhtml'],
+      volumeToc,
+      new Map(),
+    );
+    expect(unindexed.map((c) => [c.label, c.targetHref, c.nextChapterFragment])).toEqual([
+      ['第一章', 'OEBPS/vol1.xhtml#ch1', 'ch2'],
+      ['第二章', 'OEBPS/vol1.xhtml#ch2', null],
+      ['第二卷', 'OEBPS/vol2.xhtml', null],
+    ]);
+
+    const indexedVol1 = indexSpineTocEntries(
+      volumeToc,
+      'OEBPS/vol1.xhtml',
+      vol1Doc,
+      (el) => `cfi:${el.id}`,
+    );
+    const indexed = buildLogicalChapters(
+      ['OEBPS/vol1.xhtml', 'OEBPS/vol2.xhtml'],
+      volumeToc,
+      new Map([[0, indexedVol1]]),
+    );
+    expect(indexed.map((c) => [c.label, c.targetHref, c.nextChapterFragment])).toEqual([
+      ['第一章', 'OEBPS/vol1.xhtml#ch1', 'ch2'],
+      ['第二章', 'OEBPS/vol1.xhtml#ch2', null],
+      ['第二卷', 'OEBPS/vol2.xhtml', null],
+    ]);
+    expect(indexed[0]?.isSplitSpine).toBe(true);
+    expect(indexed[1]?.isSplitSpine).toBe(true);
+    expect(indexed[2]?.isSplitSpine).toBe(false);
+
+    // 2. Clickable Volume pointing to its own cover file while chapters share another XHTML file.
+    const crossFileVolToc: EpubTocItem[] = [
+      {
+        id: 'vol1',
+        label: '第一卷',
+        href: 'vol1-cover.xhtml',
+        children: [
+          { id: 'ch1', label: '第一章', href: 'chapters.xhtml#ch1', children: [] },
+          { id: 'ch2', label: '第二章', href: 'chapters.xhtml#ch2', children: [] },
+        ],
+      },
+    ];
+    const crossFileChapters = buildLogicalChapters(
+      ['OEBPS/vol1-cover.xhtml', 'OEBPS/chapters.xhtml'],
+      crossFileVolToc,
+      new Map(),
+    );
+    expect(crossFileChapters.map((c) => [c.label, c.targetHref, c.nextChapterFragment])).toEqual([
+      ['第一卷', 'OEBPS/vol1-cover.xhtml', null],
+      ['第一章', 'OEBPS/chapters.xhtml#ch1', 'ch2'],
+      ['第二章', 'OEBPS/chapters.xhtml#ch2', null],
+    ]);
+
+    // 3. Clickable Volume whose href duplicates its first chapter's href (no label cue needed).
+    const sameHrefVolToc: EpubTocItem[] = [
+      {
+        id: 'v1',
+        label: 'Opening Arc',
+        href: 'arc1.xhtml#a1',
+        children: [
+          { id: 'c1', label: 'Dawn', href: 'arc1.xhtml#a1', children: [] },
+          { id: 'c2', label: 'Dusk', href: 'arc1.xhtml#a2', children: [] },
+        ],
+      },
+      { id: 'v2', label: 'Closing Arc', href: 'arc2.xhtml', children: [] },
+    ];
+    const sameHrefChapters = buildLogicalChapters(
+      ['OEBPS/arc1.xhtml', 'OEBPS/arc2.xhtml'],
+      sameHrefVolToc,
+      new Map(),
+    );
+    expect(sameHrefChapters.map((c) => [c.label, c.targetHref, c.nextChapterFragment])).toEqual([
+      ['Dawn', 'OEBPS/arc1.xhtml#a1', 'a2'],
+      ['Dusk', 'OEBPS/arc1.xhtml#a2', null],
+      ['Closing Arc', 'OEBPS/arc2.xhtml', null],
+    ]);
+
+    // 4. Chapters with 2+ inline subsections MUST NOT be split (with or without intro prose).
+    const textbookToc: EpubTocItem[] = [
+      {
+        id: 'ch1',
+        label: 'Chapter 1',
+        href: 'ch1.xhtml',
+        children: [
+          { id: 's11', label: 'Section 1.1', href: 'ch1.xhtml#s11', children: [] },
+          { id: 's12', label: 'Section 1.2', href: 'ch1.xhtml#s12', children: [] },
+        ],
+      },
+      {
+        id: 'ch2',
+        label: '第二章',
+        href: 'ch2.xhtml',
+        children: [
+          { id: 's21', label: '第一节', href: 'ch2.xhtml#s21', children: [] },
+          { id: 's22', label: '第二节', href: 'ch2.xhtml#s22', children: [] },
+        ],
+      },
+    ];
+    const ch1NoIntroDoc = createXhtmlDoc(`
+      <h1>Chapter 1</h1>
+      <h2 id="s11">Section 1.1</h2><p>First section prose.</p>
+      <h2 id="s12">Section 1.2</h2><p>Second section prose.</p>
+    `);
+    const indexedCh1 = indexSpineTocEntries(textbookToc, 'OEBPS/ch1.xhtml', ch1NoIntroDoc);
+    const textbookChapters = buildLogicalChapters(
+      ['OEBPS/ch1.xhtml', 'OEBPS/ch2.xhtml'],
+      textbookToc,
+      new Map([[0, indexedCh1]]),
+    );
+    expect(textbookChapters.map((c) => [c.label, c.isSplitSpine])).toEqual([
+      ['Chapter 1', false],
+      ['第二章', false],
+    ]);
+
+    // 5. Generic-titled chapter with intro prose before its 2 inline subsections stays unsplit.
+    const genericChapterToc: EpubTocItem[] = [
+      {
+        id: 'intro',
+        label: 'Introduction',
+        href: 'intro.xhtml',
+        children: [
+          { id: 'bg', label: 'Background', href: 'intro.xhtml#bg', children: [] },
+          { id: 'scope', label: 'Scope', href: 'intro.xhtml#scope', children: [] },
+        ],
+      },
+      { id: 'body', label: 'Main Findings', href: 'body.xhtml', children: [] },
+    ];
+    const introWithProseDoc = createXhtmlDoc(`
+      <h1>Introduction</h1>
+      <p>Opening overview paragraph before the first subsection.</p>
+      <h2 id="bg">Background</h2><p>Background text.</p>
+      <h2 id="scope">Scope</h2><p>Scope text.</p>
+    `);
+    const indexedIntro = indexSpineTocEntries(
+      genericChapterToc,
+      'OEBPS/intro.xhtml',
+      introWithProseDoc,
+    );
+    const genericChapters = buildLogicalChapters(
+      ['OEBPS/intro.xhtml', 'OEBPS/body.xhtml'],
+      genericChapterToc,
+      new Map([[0, indexedIntro]]),
+    );
+    expect(genericChapters.map((c) => [c.label, c.isSplitSpine])).toEqual([
+      ['Introduction', false],
+      ['Main Findings', false],
+    ]);
+  });
 });

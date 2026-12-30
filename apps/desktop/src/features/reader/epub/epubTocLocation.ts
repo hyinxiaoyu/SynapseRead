@@ -25,20 +25,143 @@ export function flattenToc(items: readonly EpubTocItem[]): EpubTocItem[] {
   return items.flatMap((item) => [item, ...flattenToc(item.children)]);
 }
 
+const CONTAINER_LABEL_RE =
+  /^(?:part|volume|vol\.?|book|act)\b|第[一二三四五六七八九十百千万〇零\d]+[卷部篇册辑]|^(?:卷|部|篇)[一二三四五六七八九十百千万〇零\d]+/i;
+const CHAPTER_LABEL_RE =
+  /^(?:chapter|ch\.?|chap\.?)\b|第[一二三四五六七八九十百千万〇零\d]+[章回话幕]|^(?:章|回)[一二三四五六七八九十百千万〇零\d]+/i;
+const SUBSECTION_LABEL_RE =
+  /^(?:section|sec\.?|subsection|§)\b|^\d+\.\d+(?:\.\d+)*\b|第[一二三四五六七八九十百千万〇零\d]+小?节|^小?节\s*[\d一二三四五六七八九十]/i;
+
+function hasLinkedDescendants(item: EpubTocItem): boolean {
+  return flattenToc(item.children).some((child) => child.href.trim().length > 0);
+}
+
+function hasCrossFileDescendant(item: EpubTocItem): boolean {
+  if (item.href.trim().length === 0) return false;
+  return flattenToc(item.children).some(
+    (child) => child.href.trim().length > 0 && !sameChapter(child.href, item.href),
+  );
+}
+
+function hasSameFileDescendant(item: EpubTocItem): boolean {
+  if (item.href.trim().length === 0) return false;
+  return flattenToc(item.children).some(
+    (child) => child.href.trim().length > 0 && sameChapter(child.href, item.href),
+  );
+}
+
+function hasGrandchildren(item: EpubTocItem): boolean {
+  return item.children.some((child) => hasLinkedDescendants(child));
+}
+
+function sameTocTarget(a: string, b: string): boolean {
+  return sameChapter(a, b) && (extractFragment(a) ?? '') === (extractFragment(b) ?? '');
+}
+
+function isStructuralContainer(item: EpubTocItem): boolean {
+  return (
+    (item.href.trim().length === 0 && hasLinkedDescendants(item)) ||
+    hasCrossFileDescendant(item) ||
+    hasGrandchildren(item)
+  );
+}
+
+export interface CollectChapterTocOptions {
+  /** Total spine files in the book, used to detect a single-file root wrapper. */
+  spineCount?: number;
+  /** Parent TOC item ids known to have non-heading prose before their first child in the same file. */
+  proseBeforeFirstChildIds?: ReadonlySet<string>;
+  /** Parent TOC item ids whose spine file has been DOM-indexed. */
+  indexedParentIds?: ReadonlySet<string>;
+}
+
 /**
- * Top-level chapter entries in the TOC. Grouping containers without an `href`
- * (such as an unlinked "Part I" heading) unwrap to their chapter children,
- * while subsections nested under a linked chapter stay subordinate to it.
+ * Chapter-level entries in the TOC.
+ *
+ * Unwraps grouping containers — both unlinked (`href: ""`) and clickable volume/part
+ * containers whose children are chapters (including chapters sharing one XHTML file) —
+ * while keeping subsections nested inside a chapter subordinate to that chapter.
  */
-export function collectChapterTocItems(items: readonly EpubTocItem[]): EpubTocItem[] {
+export function collectChapterTocItems(
+  items: readonly EpubTocItem[],
+  options: CollectChapterTocOptions = {},
+): EpubTocItem[] {
+  const { spineCount, proseBeforeFirstChildIds, indexedParentIds } = options;
   const result: EpubTocItem[] = [];
-  for (const item of items) {
-    if (item.href.trim().length > 0) {
-      result.push(item);
-    } else if (item.children.length > 0) {
-      result.push(...collectChapterTocItems(item.children));
+
+  const walk = (nodes: readonly EpubTocItem[], isRoot: boolean) => {
+    const siblingIsContainer = nodes.some(isStructuralContainer);
+    for (const item of nodes) {
+      const hasHref = item.href.trim().length > 0;
+      if (!hasHref) {
+        if (item.children.length > 0) walk(item.children, false);
+        continue;
+      }
+      if (!hasLinkedDescendants(item)) {
+        result.push(item);
+        continue;
+      }
+      if (hasCrossFileDescendant(item)) {
+        // Keep the volume/part cover page for its own spine file when none of its
+        // descendants share that file, then collect chapter entries from its children.
+        if (!hasSameFileDescendant(item)) result.push(item);
+        walk(item.children, false);
+        continue;
+      }
+      if (hasGrandchildren(item)) {
+        walk(item.children, false);
+        continue;
+      }
+
+      const childrenInFile = item.children.filter(
+        (child) => child.href.trim().length > 0 && sameChapter(child.href, item.href),
+      );
+      if (childrenInFile.length < 2) {
+        // A single nested link into the same file is an inline subsection, not a split volume.
+        result.push(item);
+        continue;
+      }
+
+      const firstChild = childrenInFile[0];
+      const parentLabel = item.label.trim();
+      const parentIsContainer = CONTAINER_LABEL_RE.test(parentLabel);
+      const parentIsChapter = CHAPTER_LABEL_RE.test(parentLabel);
+      const childrenLookLikeSubsections = childrenInFile.every((child) =>
+        SUBSECTION_LABEL_RE.test(child.label.trim()),
+      );
+      const childrenLookLikeChapters = childrenInFile.every((child) =>
+        CHAPTER_LABEL_RE.test(child.label.trim()),
+      );
+
+      let unwrap = false;
+      if (
+        siblingIsContainer ||
+        (firstChild !== undefined && sameTocTarget(item.href, firstChild.href))
+      ) {
+        unwrap = true;
+      } else if (childrenLookLikeSubsections && !parentIsContainer) {
+        unwrap = false;
+      } else if (parentIsContainer || childrenLookLikeChapters) {
+        unwrap = true;
+      } else if (parentIsChapter) {
+        unwrap = false;
+      } else if (proseBeforeFirstChildIds?.has(item.id)) {
+        unwrap = false;
+      } else if (indexedParentIds?.has(item.id)) {
+        unwrap = true;
+      } else if (isRoot && nodes.length === 1 && spineCount === 1) {
+        unwrap = true;
+      }
+
+      if (unwrap) {
+        walk(item.children, false);
+      } else {
+        result.push(item);
+      }
     }
-  }
+  };
+
+  walk(items, true);
   return result;
 }
 
@@ -347,6 +470,41 @@ export interface IndexedSpineToc {
   readonly entries: readonly ResolvedSpineTocEntry[];
   readonly totalChars: number;
   readonly totalCjk: number;
+  /** Parent TOC item ids in this file that have non-heading body prose before their first child. */
+  readonly proseBeforeFirstChildIds: ReadonlySet<string>;
+  /** Parent TOC item ids in this file with 2+ same-file children that were DOM-checked. */
+  readonly indexedParentIds: ReadonlySet<string>;
+}
+
+function isInsideHeading(node: Node): boolean {
+  const element = node.nodeType === 1 ? (node as Element) : node.parentElement;
+  return Boolean(element?.closest('h1, h2, h3, h4, h5, h6, header'));
+}
+
+function hasNonHeadingProseBetween(
+  doc: Document,
+  startRange: Range | null,
+  endRange: Range,
+): boolean {
+  const startToStart = doc.defaultView?.Range?.START_TO_START ?? 0;
+  const nodeRange = doc.createRange();
+  let found = false;
+
+  forEachReadableText(doc, (node) => {
+    if (found) return;
+    if (!/\S/.test(node.data) || isInsideHeading(node)) return;
+    nodeRange.setStart(node, 0);
+    nodeRange.setEnd(node, 0);
+    try {
+      if (startRange && startRange.compareBoundaryPoints(startToStart, nodeRange) > 0) return;
+      if (nodeRange.compareBoundaryPoints(startToStart, endRange) < 0) {
+        found = true;
+      }
+    } catch {
+      // Ignore detached nodes.
+    }
+  });
+  return found;
 }
 
 /**
@@ -360,12 +518,10 @@ export function indexSpineTocEntries(
   cfiFromElement?: (element: Element) => string | null,
 ): IndexedSpineToc {
   const flat = flattenToc(toc);
-  const chapterLevelIds = new Set(collectChapterTocItems(toc).map((item) => item.id));
   const startToStart = chapterDoc.defaultView?.Range?.START_TO_START ?? 0;
 
   interface PendingEntry {
     item: EpubTocItem;
-    isChapterLevel: boolean;
     tocOrder: number;
     fragment: string | null;
     startCfi: string | null;
@@ -375,15 +531,15 @@ export function indexSpineTocEntries(
   }
 
   const pending: PendingEntry[] = [];
+  const rangeById = new Map<string, Range | null>();
   for (let tocOrder = 0; tocOrder < flat.length; tocOrder += 1) {
     const item = flat[tocOrder];
     if (!item || !sameChapter(item.href, chapterHref) || item.label.trim().length === 0) continue;
-    const isChapterLevel = chapterLevelIds.has(item.id);
     const fragment = extractFragment(item.href);
     if (fragment === null) {
+      rangeById.set(item.id, null);
       pending.push({
         item,
-        isChapterLevel,
         tocOrder,
         fragment: null,
         startCfi: null,
@@ -403,17 +559,51 @@ export function indexSpineTocEntries(
         startCfi = null;
       }
     }
+    const range = createTargetStartRange(chapterDoc, target);
+    rangeById.set(item.id, range);
     pending.push({
       item,
-      isChapterLevel,
       tocOrder,
       fragment,
       startCfi,
-      range: createTargetStartRange(chapterDoc, target),
+      range,
       countedOffset: 0,
       cjkOffset: 0,
     });
   }
+
+  const proseBeforeFirstChildIds = new Set<string>();
+  const indexedParentIds = new Set<string>();
+  for (const item of flat) {
+    if (!sameChapter(item.href, chapterHref) || item.children.length < 2) continue;
+    const sameFileChildRanges: Range[] = [];
+    for (const child of item.children) {
+      if (!sameChapter(child.href, chapterHref)) continue;
+      const childRange = rangeById.get(child.id);
+      if (childRange) sameFileChildRanges.push(childRange);
+    }
+    if (sameFileChildRanges.length < 2) continue;
+    sameFileChildRanges.sort((a, b) => {
+      try {
+        return a.compareBoundaryPoints(startToStart, b);
+      } catch {
+        return 0;
+      }
+    });
+    const firstChildRange = sameFileChildRanges[0];
+    if (!firstChildRange) continue;
+    indexedParentIds.add(item.id);
+    const parentRange = rangeById.get(item.id) ?? null;
+    if (hasNonHeadingProseBetween(chapterDoc, parentRange, firstChildRange)) {
+      proseBeforeFirstChildIds.add(item.id);
+    }
+  }
+
+  const chapterLevelIds = new Set(
+    collectChapterTocItems(toc, { proseBeforeFirstChildIds, indexedParentIds }).map(
+      (item) => item.id,
+    ),
+  );
 
   pending.sort((a, b) => {
     if (a.range === null && b.range === null) return a.tocOrder - b.tocOrder;
@@ -473,7 +663,7 @@ export function indexSpineTocEntries(
   return {
     entries: pending.map((entry) => ({
       item: entry.item,
-      isChapterLevel: entry.isChapterLevel,
+      isChapterLevel: chapterLevelIds.has(entry.item.id),
       tocOrder: entry.tocOrder,
       fragment: entry.fragment,
       startCfi: entry.startCfi,
@@ -482,6 +672,8 @@ export function indexSpineTocEntries(
     })),
     totalChars: total.characters,
     totalCjk: total.cjk,
+    proseBeforeFirstChildIds,
+    indexedParentIds,
   };
 }
 
@@ -557,7 +749,18 @@ export function buildLogicalChapters(
   toc: readonly EpubTocItem[],
   indexedBySpine: ReadonlyMap<number, IndexedSpineToc>,
 ): EpubLogicalChapter[] {
-  const chapterItems = collectChapterTocItems(toc);
+  const proseBeforeFirstChildIds = new Set<string>();
+  const indexedParentIds = new Set<string>();
+  for (const indexed of indexedBySpine.values()) {
+    for (const id of indexed.proseBeforeFirstChildIds) proseBeforeFirstChildIds.add(id);
+    for (const id of indexed.indexedParentIds) indexedParentIds.add(id);
+  }
+  const chapterItems = collectChapterTocItems(toc, {
+    spineCount: spineHrefs.length,
+    proseBeforeFirstChildIds,
+    indexedParentIds,
+  });
+  const chapterItemIds = new Set(chapterItems.map((item) => item.id));
   const flatItems = flattenToc(toc);
   const chapters: EpubLogicalChapter[] = [];
   let inheritedTitle: string | null = null;
@@ -568,7 +771,7 @@ export function buildLogicalChapters(
     const indexed = indexedBySpine.get(spineIndex);
 
     if (indexed) {
-      const chapterEntries = indexed.entries.filter((entry) => entry.isChapterLevel);
+      const chapterEntries = indexed.entries.filter((entry) => chapterItemIds.has(entry.item.id));
       if (chapterEntries.length >= 2) {
         const subCount = chapterEntries.length;
         for (let subIndex = 0; subIndex < subCount; subIndex += 1) {

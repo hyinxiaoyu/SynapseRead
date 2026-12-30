@@ -4767,4 +4767,175 @@ describe('EPUB shared-XHTML chapters and nested section tracking (#256)', () => 
       fake.spineItems.splice(0, fake.spineItems.length, ...prevSpineItems);
     }
   });
+
+  it('splits chapters under a clickable Volume container sharing one XHTML file without splitting chapter subsections (#256)', async () => {
+    const prevToc = fake.book.navigation.toc;
+    const prevSpineGet = fake.book.spine.get;
+    const prevSpineItems = [...fake.spineItems];
+
+    const vol1Doc = document.implementation.createHTMLDocument('Volume 1');
+    vol1Doc.body.innerHTML = `
+      <section id="vol1">
+        <h1>第一卷</h1>
+        <section id="ch1">
+          <h2>第一章</h2>
+          <p>第一章正文。</p>
+          <h3 id="s11">1.1 小节</h3>
+          <p>小节内容。</p>
+        </section>
+        <section id="ch2">
+          <h2>第二章</h2>
+          <p>第二章正文。</p>
+        </section>
+      </section>
+    `;
+    const vol2Doc = document.implementation.createHTMLDocument('Volume 2');
+    vol2Doc.body.innerHTML = '<section id="vol2"><h1>第二卷</h1><p>第二卷正文。</p></section>';
+
+    const cfiById: Record<string, string> = {
+      vol1: 'epubcfi(/6/2!/4/2[vol1])',
+      ch1: 'epubcfi(/6/2!/4/2[vol1]/4[ch1])',
+      s11: 'epubcfi(/6/2!/4/2[vol1]/4[ch1]/6[s11])',
+      ch2: 'epubcfi(/6/2!/4/2[vol1]/6[ch2])',
+      vol2: 'epubcfi(/6/4!/4/2[vol2])',
+    };
+    const cfiForRange = (range: Range): string => {
+      const container = range.startContainer;
+      const el =
+        container.nodeType === Node.ELEMENT_NODE ? (container as Element) : container.parentElement;
+      const id = el?.closest('[id]')?.id ?? 'ch1';
+      return `${cfiById[id] ?? cfiById.ch1}/1:${range.startOffset}`;
+    };
+    const rangeForCfi = (doc: Document, cfi: string): Range | null => {
+      const id = [...cfi.matchAll(/\[([^\]]+)\]/g)].at(-1)?.[1];
+      if (!id) return null;
+      const el = doc.getElementById(id);
+      if (!el) return null;
+      const range = doc.createRange();
+      range.setStart(el, 0);
+      range.setEnd(el, 0);
+      return range;
+    };
+
+    const vol1Section = {
+      index: 0,
+      href: 'vol1.xhtml',
+      document: vol1Doc,
+      contents: vol1Doc.body,
+      load: async () => vol1Doc.documentElement,
+      unload: () => undefined,
+      cfiFromElement: (el: Element) => cfiById[el.id] ?? cfiById.vol1!,
+      cfiFromRange: cfiForRange,
+    };
+    const vol2Section = {
+      index: 1,
+      href: 'vol2.xhtml',
+      document: vol2Doc,
+      contents: vol2Doc.body,
+      load: async () => vol2Doc.documentElement,
+      unload: () => undefined,
+      cfiFromElement: (el: Element) => cfiById[el.id] ?? cfiById.vol2!,
+      cfiFromRange: cfiForRange,
+    };
+
+    fake.spineItems.splice(0, fake.spineItems.length, vol1Section, vol2Section);
+    fake.book.navigation.toc = [
+      {
+        id: 'vol1',
+        label: '第一卷',
+        href: 'vol1.xhtml',
+        subitems: [
+          {
+            id: 'ch1',
+            label: '第一章',
+            href: 'vol1.xhtml#ch1',
+            subitems: [{ id: 's11', label: '1.1 小节', href: 'vol1.xhtml#s11', subitems: [] }],
+          },
+          { id: 'ch2', label: '第二章', href: 'vol1.xhtml#ch2', subitems: [] },
+        ],
+      },
+      { id: 'vol2', label: '第二卷', href: 'vol2.xhtml', subitems: [] },
+    ] as never;
+    fake.book.spine.get = ((target?: string | number) => {
+      if (target === 0 || target === undefined) return vol1Section;
+      if (target === 1) return vol2Section;
+      if (typeof target === 'string') {
+        if (target.startsWith('vol1.xhtml') || target.startsWith('epubcfi(/6/2'))
+          return vol1Section;
+        if (target.startsWith('vol2.xhtml') || target.startsWith('epubcfi(/6/4'))
+          return vol2Section;
+      }
+      return null;
+    }) as typeof fake.book.spine.get;
+
+    try {
+      const handle = await openEpubDocument(
+        { kind: 'bytes', bytes: new Uint8Array() },
+        document.createElement('div'),
+        'spread',
+        DEFAULT_READING_PREFERENCES,
+        2,
+      );
+
+      expect(
+        handle.logicalChapters?.map((c) => [c.label, c.targetHref, c.nextChapterFragment]),
+      ).toEqual([
+        ['第一章', 'vol1.xhtml#ch1', 'ch2'],
+        ['第二章', 'vol1.xhtml#ch2', null],
+        ['第二卷', 'vol2.xhtml', null],
+      ]);
+
+      fake.state.contents = [
+        {
+          document: vol1Doc,
+          window,
+          cfiFromRange: cfiForRange,
+          expand: vi.fn<() => void>(),
+          range: (cfi: string) => rangeForCfi(vol1Doc, cfi),
+        } as never,
+      ];
+
+      const locations: {
+        tocEntryId?: string | null;
+        tocEntryLabel?: string | null;
+        tocChapterIndex?: number;
+        tocTotalChapters?: number;
+      }[] = [];
+      handle.onLocation((loc) => locations.push(loc));
+
+      // Inside 1.1 小节: Contents marks the subsection, while chapter count stays 1 of 3 (第一章).
+      const jumpS11 = handle.display('vol1.xhtml#s11');
+      fake.rendition.location = { start: { href: 'vol1.xhtml', cfi: cfiById.s11! } };
+      fake.state.pending.shift()?.resolve();
+      await jumpS11;
+      fake.state.listeners.relocated?.({
+        start: {
+          href: 'vol1.xhtml',
+          cfi: cfiById.s11!,
+          index: 0,
+          displayed: { page: 2, total: 10 },
+        },
+        end: { cfi: cfiById.s11! },
+      });
+
+      expect(locations.at(-1)?.tocEntryId).toBe('s11');
+      expect(locations.at(-1)?.tocEntryLabel).toBe('1.1 小节');
+      expect(locations.at(-1)?.tocChapterIndex).toBe(0);
+      expect(locations.at(-1)?.tocTotalChapters).toBe(3);
+
+      // End of 第一章 jumps before `#ch2` (still inside `#ch1`), not to the end of `vol1.xhtml`.
+      fake.state.displays = [];
+      const endJump = handle.displayChapterEndBefore?.(0, 'ch2');
+      await vi.waitFor(() => expect(fake.state.pending.length).toBeGreaterThan(0));
+      fake.state.pending.shift()?.resolve();
+      await endJump;
+      expect(fake.state.displays.at(-1)).toContain('ch1');
+
+      handle.destroy();
+    } finally {
+      fake.book.navigation.toc = prevToc;
+      fake.book.spine.get = prevSpineGet;
+      fake.spineItems.splice(0, fake.spineItems.length, ...prevSpineItems);
+    }
+  });
 });

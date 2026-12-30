@@ -127,6 +127,7 @@ import {
   openEpubDocument,
 } from './epubEngine';
 import {
+  collectChapterTocItems,
   findLogicalChapterForSpineFraction,
   flattenToc,
   resolveEpubFallbackChapterLabel,
@@ -222,7 +223,7 @@ function chapterTicks(
   if (!hasSplitSpine) {
     if (count <= 1) return [];
     const starts = new Map<number, string>();
-    for (const item of handle.toc) {
+    for (const item of collectChapterTocItems(handle.toc, { spineCount: count })) {
       const index = handle.spineIndexOf(item.href);
       if (index > 0 && !starts.has(index)) starts.set(index, item.label);
     }
@@ -237,6 +238,7 @@ function chapterTicks(
 
   const ticks: { position: number; label: string }[] = [];
   for (const chapter of logicalChapters) {
+    if (chapter.index === 0) continue;
     if (chapter.tocId === null && handle.toc.length > 0) continue;
     const within = chapter.isSplitSpine
       ? chapter.spineTotalChars !== null && chapter.spineTotalChars > 0

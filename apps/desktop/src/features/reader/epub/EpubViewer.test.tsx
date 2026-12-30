@@ -4388,5 +4388,144 @@ describe('EpubViewer', () => {
         engine.chapters = originalChapters;
       }
     });
+
+    it('steps into the second chapter and stops at chapter end when a clickable Volume wraps two chapters in one XHTML file (#256)', async () => {
+      const originalChapters = engine.chapters;
+      engine.chapters = [
+        {
+          href: 'OEBPS/vol1.xhtml',
+          label: '第一卷',
+          text: 'Volume 1 text',
+          cfi: 'epubcfi(/6/2!/4/2/1:0)',
+        },
+        {
+          href: 'OEBPS/vol2.xhtml',
+          label: '第二卷',
+          text: 'Volume 2 text',
+          cfi: 'epubcfi(/6/4!/4/2/1:0)',
+        },
+      ];
+      engine.toc = [
+        {
+          id: 'vol1',
+          label: '第一卷',
+          href: 'OEBPS/vol1.xhtml',
+          children: [
+            { id: 'ch1', label: '第一章', href: 'OEBPS/vol1.xhtml#ch1', children: [] },
+            { id: 'ch2', label: '第二章', href: 'OEBPS/vol1.xhtml#ch2', children: [] },
+          ],
+        },
+        { id: 'vol2', label: '第二卷', href: 'OEBPS/vol2.xhtml', children: [] },
+      ];
+      engine.logicalChapters = [
+        {
+          index: 0,
+          spineIndex: 0,
+          spineHref: 'OEBPS/vol1.xhtml',
+          targetHref: 'OEBPS/vol1.xhtml#ch1',
+          tocId: 'ch1',
+          label: '第一章',
+          isSplitSpine: true,
+          subIndex: 0,
+          subCount: 2,
+          startFragment: 'ch1',
+          nextChapterFragment: 'ch2',
+          startCfi: 'epubcfi(/6/2!/4/4)',
+          nextChapterStartCfi: 'epubcfi(/6/2!/4/6)',
+          startCharOffset: 3,
+          endCharOffset: 2000,
+          startCjkOffset: 3,
+          endCjkOffset: 2000,
+          spineTotalChars: 4000,
+          spineTotalCjk: 4000,
+        },
+        {
+          index: 1,
+          spineIndex: 0,
+          spineHref: 'OEBPS/vol1.xhtml',
+          targetHref: 'OEBPS/vol1.xhtml#ch2',
+          tocId: 'ch2',
+          label: '第二章',
+          isSplitSpine: true,
+          subIndex: 1,
+          subCount: 2,
+          startFragment: 'ch2',
+          nextChapterFragment: null,
+          startCfi: 'epubcfi(/6/2!/4/6)',
+          nextChapterStartCfi: null,
+          startCharOffset: 2000,
+          endCharOffset: 4000,
+          startCjkOffset: 2000,
+          endCjkOffset: 4000,
+          spineTotalChars: 4000,
+          spineTotalCjk: 4000,
+        },
+        {
+          index: 2,
+          spineIndex: 1,
+          spineHref: 'OEBPS/vol2.xhtml',
+          targetHref: 'OEBPS/vol2.xhtml',
+          tocId: 'vol2',
+          label: '第二卷',
+          isSplitSpine: false,
+          subIndex: 0,
+          subCount: 1,
+          startFragment: null,
+          nextChapterFragment: null,
+          startCfi: null,
+          nextChapterStartCfi: null,
+          startCharOffset: 0,
+          endCharOffset: null,
+          startCjkOffset: 0,
+          endCjkOffset: null,
+          spineTotalChars: 4000,
+          spineTotalCjk: 4000,
+        },
+      ];
+
+      try {
+        const { store, documentId } = await setup();
+        render(<Harness store={store} documentId={documentId} />);
+        await opened();
+
+        act(() => {
+          engine.emitLocation({
+            cfi: 'epubcfi(/6/2!/4/4/1:0)',
+            href: 'OEBPS/vol1.xhtml',
+            page: 1,
+            totalPages: 5,
+            chapterIndex: 0,
+            totalChapters: 2,
+            bookProgress: 10,
+            fraction: 0.05,
+            chapterStart: 0.05,
+            chapterEnd: 0.1,
+            tocEntryId: 'ch1',
+            tocEntryLabel: '第一章',
+            tocChapterIndex: 0,
+            tocTotalChapters: 3,
+            tocChapterEnd: 0.2,
+          });
+        });
+
+        // Scrubber counts 3 chapters and places ticks only for 第二章 (25%) and 第二卷 (50%), not a leading edge tick for 第一章.
+        const slider = screen.getByRole('slider', { name: 'Reading position' });
+        expect(slider).toHaveAttribute('aria-valuetext', 'Chapter 1 of 3, 10%');
+        expect(
+          screen.getAllByTestId('progress-scrubber-tick').map((t) => parseFloat(t.style.left)),
+        ).toEqual([25, 50]);
+
+        // Next Chapter goes to 第二章 inside the same file (never skips straight to 第二卷).
+        fireEvent.keyDown(window, { key: 'ArrowDown', code: 'ArrowDown', altKey: true });
+        expect(engine.displayed.at(-1)).toBe('OEBPS/vol1.xhtml#ch2');
+
+        // End stays at the end of 第一章 (before `#ch2`), never jumping to the end of vol1.xhtml.
+        fireEvent.keyDown(window, { key: 'End', code: 'End' });
+        expect(engine.displayedEndBefore.at(-1)).toEqual([0, 'ch2']);
+        expect(engine.displayedFractions).toEqual([]);
+      } finally {
+        engine.chapters = originalChapters;
+      }
+    });
   });
 });
