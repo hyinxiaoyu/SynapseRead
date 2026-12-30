@@ -105,6 +105,8 @@ export type EpubPageDirection = 'ltr' | 'rtl';
 interface PaginatedManager {
   container: HTMLElement;
   writingMode?: string;
+  on?: (event: string, listener: () => void) => void;
+  off?: (event: string, listener: () => void) => void;
   settings?: {
     direction?: string;
     axis?: string;
@@ -898,10 +900,41 @@ export async function openEpubDocument(
 
   let currentMode: EpubReadingMode = initialMode;
   let currentColumns: 1 | 2 = initialColumns;
+  /**
+   * Reading anchor moved only by user navigation (page turns, jumps, committed
+   * scrubs, and scrolling in Scroll mode). Relayouts re-display this anchor
+   * without letting Two Pages spread rounding pull it backwards (#255).
+   */
   let currentCfi: string | undefined;
+  let currentAnchorHref: string | undefined;
+  /** When true, relayout `relocated` reports preserve `currentCfi` within the same chapter. */
+  let preserveAnchor = false;
   /** Last location confirmed as visible; never seeded with an unconfirmed jump target. */
   let confirmedCfi: string | undefined;
+  let confirmedAnchorHref: string | undefined;
+  let confirmedPreserveAnchor = false;
   let confirmedLocation: Location | undefined;
+
+  const anchorHrefOf = (cfi: string): string | undefined => {
+    const bySpine = book.spine.get(cfi)?.href;
+    if (bySpine) return bySpine;
+    if (cfi === currentCfi && currentAnchorHref !== undefined) return currentAnchorHref;
+    try {
+      const parsed = new EpubCFI(cfi);
+      if (Number.isInteger(parsed.spinePos) && parsed.spinePos >= 0) {
+        return spineItems[parsed.spinePos]?.href;
+      }
+    } catch {
+      return undefined;
+    }
+    return undefined;
+  };
+
+  const lockReadingAnchor = (target: string | undefined) => {
+    if (target !== undefined && target.startsWith('epubcfi(')) {
+      preserveAnchor = true;
+    }
+  };
 
   const rendition = book.renderTo(element, {
     flow: MODE_FLOW[currentMode],
@@ -1600,7 +1633,7 @@ export async function openEpubDocument(
     }
     reportSelection({ cfiRange, text, range, document: contents.document ?? null }, false);
   });
-  const emitRelocated = (location: Location) => {
+  const emitRelocated = (location: Location, updateAnchor = false) => {
     clearCodeBlockHover();
     for (const contents of contentsList()) {
       syncCodeBlockTabStops(contents);
@@ -1608,9 +1641,39 @@ export async function openEpubDocument(
     // An uncommitted scrub or spring-back moves the hidden strip ahead of commit;
     // keep the reported location on the resting page until the turn settles.
     if (scrubbing || settlingSpringBack) return;
-    currentCfi = location.start.cfi;
-    confirmedCfi = location.start.cfi;
-    confirmedLocation = location;
+    const anchorHref =
+      !updateAnchor &&
+      preserveAnchor &&
+      currentCfi !== undefined &&
+      currentCfi.startsWith('epubcfi(')
+        ? anchorHrefOf(currentCfi)
+        : undefined;
+    const keepingAnchor =
+      anchorHref !== undefined &&
+      (anchorHref === location.start.href ||
+        isSpinePath({ href: anchorHref }, location.start.href));
+    const effectiveCfi =
+      keepingAnchor && currentCfi !== undefined ? currentCfi : location.start.cfi;
+    if (!keepingAnchor) {
+      preserveAnchor = false;
+      currentCfi = effectiveCfi;
+      currentAnchorHref = location.start.href;
+    } else if (renditionState().location?.start?.cfi !== effectiveCfi) {
+      // epub.js' `onResized`, `flow`, and `spread` fall back to
+      // `rendition.location.start.cfi` when no explicit CFI is passed; keep it
+      // on the preserved reading anchor so native window resizes do not drift
+      // back to the spread start (#255).
+      Reflect.set(rendition, 'location', {
+        ...location,
+        start: { ...location.start, cfi: effectiveCfi },
+      });
+    }
+    confirmedCfi = effectiveCfi;
+    confirmedAnchorHref = location.start.href;
+    confirmedPreserveAnchor = keepingAnchor;
+    confirmedLocation = keepingAnchor
+      ? ({ ...location, start: { ...location.start, cfi: effectiveCfi } } as Location)
+      : location;
     const displayed = location.start.displayed;
     const totalChapters = Math.max(spineItems.length, 1);
     const rawIndex =
@@ -1629,7 +1692,7 @@ export async function openEpubDocument(
         ? Math.min(Math.max((displayed.page - 1) / displayed.total, 0), 1)
         : 0;
     locationListener({
-      cfi: location.start.cfi,
+      cfi: effectiveCfi,
       ...(location.end?.cfi !== undefined ? { endCfi: location.end.cfi } : {}),
       href: location.start.href,
       chapterIndex,
@@ -1643,7 +1706,10 @@ export async function openEpubDocument(
     });
   };
 
-  rendition.on('relocated', emitRelocated);
+  rendition.on('relocated', (location: Location) => emitRelocated(location));
+  rendition.on('resized', () => {
+    lockReadingAnchor(pendingTarget ?? currentCfi);
+  });
 
   const contentsList = () => rendition.getContents() as unknown as Contents[];
 
@@ -1716,10 +1782,16 @@ export async function openEpubDocument(
     clearCurlStage();
     const resolved = resolveTarget(target);
     const previousCfi = currentCfi;
+    const previousAnchorHref = currentAnchorHref;
+    const previousPreserveAnchor = preserveAnchor;
     const previousLocation = renditionState().location;
     const epoch = beginNavigation();
-    if (resolved !== undefined) currentCfi = resolved;
     const wanted = resolved === undefined ? undefined : book.spine.get(resolved)?.href;
+    if (resolved !== undefined) {
+      currentCfi = resolved;
+      currentAnchorHref = wanted;
+    }
+    preserveAnchor = resolved !== undefined && resolved.startsWith('epubcfi(');
     // epub.js' resize path clears all views and re-displays `this.location.start.cfi`
     // only when `this.location && this.location.start` is truthy (`onResized`). Seeding
     // `location` with the destination ahead of `reportLocation()` keeps a resize during
@@ -1756,6 +1828,8 @@ export async function openEpubDocument(
       // Never retain an unconfirmed target CFI after a failed display (#121).
       if (epoch === navigation) {
         currentCfi = previousCfi;
+        currentAnchorHref = previousAnchorHref;
+        preserveAnchor = previousPreserveAnchor;
         Reflect.set(rendition, 'location', previousLocation);
       }
       throw err;
@@ -1809,6 +1883,23 @@ export async function openEpubDocument(
    * when this engine is created: every use asks for it again.
    */
   const viewManager = () => (rendition as unknown as { manager?: PaginatedManager }).manager;
+  let scrollManager: PaginatedManager | undefined;
+  const onManagerScrolled = () => {
+    // In Scroll mode, user scrolling moves the reading anchor; in paginated
+    // modes, epub.js' internal scrollTo calls during relayout must not.
+    if (currentMode === 'scroll' && !scrubbing && !settlingSpringBack) {
+      preserveAnchor = false;
+    }
+  };
+  const attachManagerScrollListener = () => {
+    const manager = viewManager();
+    if (!manager || manager === scrollManager) return;
+    scrollManager?.off?.('scrolled', onManagerScrolled);
+    scrollManager = manager;
+    manager.on?.('scrolled', onManagerScrolled);
+  };
+  attachManagerScrollListener();
+  rendition.on('started', attachManagerScrollListener);
 
   interface PaginatedStrip {
     container: HTMLElement;
@@ -1986,24 +2077,43 @@ export async function openEpubDocument(
     }
   };
 
-  const syncCurrentCfiFromScroll = () => {
+  const syncCurrentCfiFromScroll = (updateAnchor = true) => {
+    if (updateAnchor) preserveAnchor = false;
     const located = readVisibleLocation();
     if (located) {
-      currentCfi = located.start.cfi;
+      if (updateAnchor) {
+        currentCfi = located.start.cfi;
+        currentAnchorHref = located.start.href;
+      }
       Reflect.set(rendition, 'location', located);
-      emitRelocated(located);
+      emitRelocated(located, updateAnchor);
     }
     reportLocation();
   };
 
-  const restoreScrubBaseLocation = (baseCfi: string | undefined, baseLocation: unknown) => {
+  const restoreScrubBaseLocation = (
+    baseCfi: string | undefined,
+    baseLocation: unknown,
+    basePreserveAnchor = false,
+    baseAnchorHref?: string,
+  ) => {
     // Prefer the actually visible location after spring-back; fall back to the
     // confirmed location captured before the scrub (never an unconfirmed jump target).
+    preserveAnchor = basePreserveAnchor;
     const visible = readVisibleLocation();
     const resolvedLocation =
       visible ?? (isReportedLocation(baseLocation) ? baseLocation : confirmedLocation);
-    const resolvedCfi = resolvedLocation?.start.cfi ?? baseCfi ?? confirmedCfi;
-    if (resolvedCfi !== undefined) currentCfi = resolvedCfi;
+    const resolvedCfi =
+      basePreserveAnchor && baseCfi !== undefined
+        ? baseCfi
+        : (resolvedLocation?.start.cfi ?? baseCfi ?? confirmedCfi);
+    if (resolvedCfi !== undefined) {
+      currentCfi = resolvedCfi;
+      currentAnchorHref =
+        basePreserveAnchor && baseAnchorHref !== undefined
+          ? baseAnchorHref
+          : (resolvedLocation?.start.href ?? confirmedAnchorHref);
+    }
     if (resolvedLocation !== undefined) {
       Reflect.set(rendition, 'location', resolvedLocation);
       emitRelocated(resolvedLocation);
@@ -2031,8 +2141,16 @@ export async function openEpubDocument(
       cancelStage();
       endSlideStage();
       if (current && (!stage.seam || cancelling)) writeStripPos(current, landing);
-      if (cancelling) restoreScrubBaseLocation(scrubBaseCfi, scrubBaseLocation);
-      else if (!stage.seam) syncCurrentCfiFromScroll();
+      if (cancelling) {
+        restoreScrubBaseLocation(
+          scrubBaseCfi,
+          scrubBaseLocation,
+          scrubBasePreserveAnchor,
+          scrubBaseAnchorHref,
+        );
+      } else if (!stage.seam) {
+        syncCurrentCfiFromScroll();
+      }
       return;
     }
     const inFlight = slideFrame !== 0 || slideDone !== null;
@@ -2045,7 +2163,12 @@ export async function openEpubDocument(
       if (moved) {
         const current = strip();
         if (current) writeStripPos(current, scrubBase);
-        restoreScrubBaseLocation(scrubBaseCfi, scrubBaseLocation);
+        restoreScrubBaseLocation(
+          scrubBaseCfi,
+          scrubBaseLocation,
+          scrubBasePreserveAnchor,
+          scrubBaseAnchorHref,
+        );
       }
       return;
     }
@@ -2263,6 +2386,8 @@ export async function openEpubDocument(
   let settlingSpringBack = false;
   let scrubBase = 0;
   let scrubBaseCfi: string | undefined;
+  let scrubBaseAnchorHref: string | undefined;
+  let scrubBasePreserveAnchor = false;
   let scrubBaseLocation: unknown;
   let scrubTransition: PageTransition | undefined;
   let scrubSpread = false;
@@ -2449,7 +2574,12 @@ export async function openEpubDocument(
     if (restoreBase) {
       const current = strip();
       if (current) writeStripPos(current, scrubBase);
-      restoreScrubBaseLocation(scrubBaseCfi, scrubBaseLocation);
+      restoreScrubBaseLocation(
+        scrubBaseCfi,
+        scrubBaseLocation,
+        scrubBasePreserveAnchor,
+        scrubBaseAnchorHref,
+      );
     } else if (hadActiveCurl) {
       syncCurrentCfiFromScroll();
     }
@@ -3018,6 +3148,8 @@ export async function openEpubDocument(
     const spread = scrubSpread;
     const base = scrubBase;
     const baseCfi = scrubBaseCfi;
+    const baseAnchorHref = scrubBaseAnchorHref;
+    const basePreserveAnchor = scrubBasePreserveAnchor;
     const baseLocation = scrubBaseLocation;
     const inPlace = committed !== null && canTurnInPlace(committed);
     scrubbing = false;
@@ -3051,7 +3183,7 @@ export async function openEpubDocument(
         if (!completed || epoch !== navigation || destroyed || scrubbing) return;
         settlingSpringBack = false;
         setStripHidden(false);
-        restoreScrubBaseLocation(baseCfi, baseLocation);
+        restoreScrubBaseLocation(baseCfi, baseLocation, basePreserveAnchor, baseAnchorHref);
         return;
       }
       const duration = Math.max(120, Math.round((1 - activeCurl.progress) * PAGE_CURL_MS));
@@ -3131,7 +3263,7 @@ export async function openEpubDocument(
         settlingSpringBack = false;
         writeStripPos(current, base);
         endSlideStage();
-        restoreScrubBaseLocation(baseCfi, baseLocation);
+        restoreScrubBaseLocation(baseCfi, baseLocation, basePreserveAnchor, baseAnchorHref);
         return;
       }
       if (!stage.seam) {
@@ -3180,7 +3312,7 @@ export async function openEpubDocument(
       await slideStrip(base, springMs);
       if (epoch === navigation && !destroyed && !scrubbing && settlingSpringBack) {
         settlingSpringBack = false;
-        restoreScrubBaseLocation(baseCfi, baseLocation);
+        restoreScrubBaseLocation(baseCfi, baseLocation, basePreserveAnchor, baseAnchorHref);
       }
       return;
     }
@@ -3364,7 +3496,12 @@ export async function openEpubDocument(
       const currentStrip = strip();
       scrubBase = currentStrip ? readStripPos(currentStrip) : 0;
       const visible = readVisibleLocation();
-      scrubBaseCfi = visible?.start.cfi ?? confirmedCfi;
+      const basePreserved = confirmedPreserveAnchor && confirmedCfi !== undefined;
+      scrubBasePreserveAnchor = basePreserved;
+      scrubBaseCfi = basePreserved ? confirmedCfi : (visible?.start.cfi ?? confirmedCfi);
+      scrubBaseAnchorHref = basePreserved
+        ? confirmedAnchorHref
+        : (visible?.start.href ?? confirmedAnchorHref);
       scrubBaseLocation = visible ?? confirmedLocation;
       scrubTransition = options?.transition;
       scrubSpread = options?.spread ?? false;
@@ -3490,6 +3627,7 @@ export async function openEpubDocument(
       const target = pendingTarget ?? currentCfi;
       const wanted = target === undefined ? undefined : book.spine.get(target)?.href;
       pendingTarget = target;
+      lockReadingAnchor(target);
       // Clear `location` while changing flow, spread, and stage size so
       // `rendition.flow` and `onResized` do not enqueue stale displays first.
       Reflect.set(rendition, 'location', undefined);
@@ -3507,11 +3645,12 @@ export async function openEpubDocument(
           : undefined,
       );
       try {
-        await (rendition.display(target) as unknown as Promise<void>).catch(
-          () => rendition.display() as unknown as Promise<void>,
-        );
+        await (rendition.display(target) as unknown as Promise<void>).catch(() => {
+          preserveAnchor = false;
+          return rendition.display() as unknown as Promise<void>;
+        });
         if (epoch === navigation && !destroyed) {
-          syncCurrentCfiFromScroll();
+          syncCurrentCfiFromScroll(false);
           await settled();
         }
       } finally {
@@ -3531,9 +3670,10 @@ export async function openEpubDocument(
       const after = spreadFor(currentMode, columns);
       if (before === after) return;
       clearCodeBlockHover();
+      const target = pendingTarget ?? currentCfi;
+      lockReadingAnchor(target);
       // epub.js re-lays out on resize and returns to the current location then.
       rendition.spread(after, 0);
-      const target = pendingTarget ?? currentCfi;
       if (element.clientWidth > 0 && element.clientHeight > 0) {
         resizeTo(element.clientWidth, element.clientHeight, target);
       }
@@ -3578,6 +3718,8 @@ export async function openEpubDocument(
         }
       }
       if (typographyChanged && !isFixedLayout) {
+        const target = pendingTarget ?? currentCfi;
+        lockReadingAnchor(target);
         // `manager.resize` early-returns when the host dimensions did not change
         // (such as a font-size change inside a fixed page width), so expand live
         // views explicitly to reflow iframe bounds and re-place highlight marks.
@@ -3594,7 +3736,6 @@ export async function openEpubDocument(
         }
         if (element.clientWidth > 0 && element.clientHeight > 0) {
           clearPendingTurns();
-          const target = pendingTarget ?? currentCfi;
           resizeTo(element.clientWidth, element.clientHeight, target);
           if (target && currentMode !== 'scroll') {
             const epoch = beginNavigation();
@@ -3683,7 +3824,9 @@ export async function openEpubDocument(
       clearPendingTurns();
       settleSlide();
       clearCurlStage();
-      resizeTo(width, height, pendingTarget ?? currentCfi);
+      const target = pendingTarget ?? currentCfi;
+      lockReadingAnchor(target);
+      resizeTo(width, height, target);
     },
     onSelection(listener) {
       selectionListener = listener;
@@ -3740,6 +3883,8 @@ export async function openEpubDocument(
       ownerDoc.removeEventListener('focusin', onOwnerFocusIn);
       cancelSlide();
       clearCurlStage();
+      scrollManager?.off?.('scrolled', onManagerScrolled);
+      scrollManager = undefined;
       // The seam hold shadows one method on the manager; leave it as we found it.
       if (seamViews && clearViews) seamViews.clear = clearViews;
       // A view epub.js has already thrown away took its document with it; the rest
