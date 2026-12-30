@@ -4551,3 +4551,220 @@ describe('EPUB Two Pages relayout reading anchor preservation (#255)', () => {
     handle.destroy();
   });
 });
+
+describe('EPUB shared-XHTML chapters and nested section tracking (#256)', () => {
+  it('resolves TOC entry, logical chapter, fragment navigation anchor, search titles, and chapter end boundary', async () => {
+    const sharedHtml = `
+      <section id="ch1"><h1>Chapter 1</h1><p>Alpha opening paragraph.</p></section>
+      <section id="ch2"><h1>Chapter 2</h1><p>Beta middle paragraph.</p></section>
+      <section id="ch3"><h1>Chapter 3</h1><p>Gamma target paragraph.</p><h2 id="s32">Section 3.2</h2><p>Delta subsection paragraph.</p></section>
+      <section id="ch4"><h1>Chapter 4</h1><p>Omega final paragraph.</p></section>
+    `;
+    const prevToc = fake.book.navigation.toc;
+    const prevSpineGet = fake.book.spine.get;
+    const prevSpineItems = [...fake.spineItems];
+
+    const sharedDoc = document.implementation.createHTMLDocument('Shared');
+    sharedDoc.body.innerHTML = sharedHtml;
+    const cfiByElementId: Record<string, string> = {
+      ch1: 'epubcfi(/6/2!/4/2[ch1])',
+      ch2: 'epubcfi(/6/2!/4/4[ch2])',
+      ch3: 'epubcfi(/6/2!/4/6[ch3])',
+      s32: 'epubcfi(/6/2!/4/6[ch3]/6[s32])',
+      ch4: 'epubcfi(/6/2!/4/8[ch4])',
+    };
+    const rangeCfi = (range: Range): string => {
+      const container = range.startContainer;
+      const el =
+        container.nodeType === Node.ELEMENT_NODE ? (container as Element) : container.parentElement;
+      const section = el?.closest('[id]');
+      const id = section?.id ?? 'ch1';
+      return `${cfiByElementId[id] ?? 'epubcfi(/6/2!/4/2)'}/1:${range.startOffset}`;
+    };
+    const rangeForCfi = (doc: Document, cfi: string): Range | null => {
+      const id = [...cfi.matchAll(/\[([^\]]+)\]/g)].at(-1)?.[1];
+      if (!id) return null;
+      const el = doc.getElementById(id);
+      if (!el) return null;
+      const range = doc.createRange();
+      range.setStart(el, 0);
+      range.setEnd(el, 0);
+      return range;
+    };
+
+    const sharedSection = {
+      index: 0,
+      href: 'text.xhtml',
+      document: sharedDoc,
+      contents: sharedDoc.body,
+      load: async () => sharedDoc.documentElement,
+      unload: () => undefined,
+      cfiFromElement: (el: Element) => cfiByElementId[el.id] ?? 'epubcfi(/6/2!/4/2)',
+      cfiFromRange: rangeCfi,
+    };
+
+    fake.spineItems.splice(0, fake.spineItems.length, sharedSection);
+    fake.book.navigation.toc = [
+      { id: 't1', label: 'Chapter 1', href: 'text.xhtml#ch1', subitems: [] },
+      { id: 't2', label: 'Chapter 2', href: 'text.xhtml#ch2', subitems: [] },
+      {
+        id: 't3',
+        label: 'Chapter 3',
+        href: 'text.xhtml#ch3',
+        subitems: [{ id: 't32', label: 'Section 3.2', href: 'text.xhtml#s32', subitems: [] }],
+      },
+      { id: 't4', label: 'Chapter 4', href: 'text.xhtml#ch4', subitems: [] },
+    ] as never;
+    fake.book.spine.get = ((target?: string | number) => {
+      if (target === 0 || target === undefined) return sharedSection;
+      if (
+        typeof target === 'string' &&
+        (target.startsWith('text.xhtml') || target.startsWith('epubcfi(/6/2'))
+      ) {
+        return sharedSection;
+      }
+      return null;
+    }) as typeof fake.book.spine.get;
+
+    // Mock multi-column horizontal layout geometry so chapter-scoped page counts are exercised.
+    // 40 pages total (pageWidth = 100): ch1 = p1..10, ch2 = p11..20, ch3 = p21..30, ch4 = p31..40.
+    const leftBySection: Record<string, number> = { ch1: 10, ch2: 1010, ch3: 2010, ch4: 3010 };
+    const lastLeftBySection: Record<string, number> = { ch1: 950, ch2: 1950, ch3: 2950, ch4: 3950 };
+    const origGetClientRects = Range.prototype.getClientRects;
+    Range.prototype.getClientRects = function (this: Range) {
+      const el =
+        this.startContainer.nodeType === Node.ELEMENT_NODE
+          ? (this.startContainer as Element)
+          : this.startContainer.parentElement;
+      const section = el?.closest('section[id]');
+      const id = section?.id ?? 'ch1';
+      const isLast = this.startContainer.textContent?.includes('Delta') || this.startOffset > 10;
+      const left = isLast ? (lastLeftBySection[id] ?? 10) : (leftBySection[id] ?? 10);
+      return [new DOMRect(left, 0, 10, 16)] as unknown as DOMRectList;
+    };
+    Reflect.set(fake.rendition, 'manager', {
+      container: document.createElement('div'),
+      settings: { axis: 'horizontal', direction: 'ltr' },
+      layout: { pageWidth: 100, delta: 200 },
+    });
+
+    try {
+      const handle = await openEpubDocument(
+        { kind: 'bytes', bytes: new Uint8Array() },
+        document.createElement('div'),
+        'spread',
+        DEFAULT_READING_PREFERENCES,
+        2,
+      );
+
+      expect(handle.logicalChapters?.map((c) => c.label)).toEqual([
+        'Chapter 1',
+        'Chapter 2',
+        'Chapter 3',
+        'Chapter 4',
+      ]);
+
+      // Put the shared document into rendered contents with a working `range(cfi)` helper.
+      fake.state.contents = [
+        {
+          document: sharedDoc,
+          window,
+          cfiFromRange: rangeCfi,
+          expand: vi.fn<() => void>(),
+          range: (cfi: string) => rangeForCfi(sharedDoc, cfi),
+        } as never,
+      ];
+
+      const locations: {
+        cfi: string;
+        tocEntryId?: string | null;
+        tocEntryLabel?: string | null;
+        tocChapterIndex?: number;
+        tocTotalChapters?: number;
+        page?: number;
+        totalPages?: number;
+        tocChapterEnd?: number;
+      }[] = [];
+      handle.onLocation((loc) => locations.push(loc));
+
+      // Jump to Chapter 3 via `#ch3` even if epub.js reports an earlier spread start (page 20 in Ch2).
+      const jumpCh3 = handle.display('text.xhtml#ch3');
+      fake.rendition.location = { start: { href: 'text.xhtml', cfi: 'epubcfi(/6/2!/4/4[ch2])' } };
+      fake.state.pending.shift()?.resolve();
+      await jumpCh3;
+      fake.state.listeners.relocated?.({
+        start: {
+          href: 'text.xhtml',
+          cfi: 'epubcfi(/6/2!/4/4[ch2])',
+          index: 0,
+          displayed: { page: 23, total: 40 },
+        },
+        end: { cfi: 'epubcfi(/6/2!/4/6[ch3]/4/1:10)' },
+      });
+
+      const atCh3 = locations.at(-1);
+      expect(atCh3?.cfi).toBe('epubcfi(/6/2!/4/6[ch3])');
+      expect(atCh3?.tocEntryId).toBe('t3');
+      expect(atCh3?.tocEntryLabel).toBe('Chapter 3');
+      expect(atCh3?.tocChapterIndex).toBe(2);
+      expect(atCh3?.tocTotalChapters).toBe(4);
+      // Chapter 3 spans pages 21..30 (10 pages); displayed page 23 is page 3 of 10 in Chapter 3.
+      expect(atCh3?.page).toBe(3);
+      expect(atCh3?.totalPages).toBe(10);
+      expect(atCh3?.tocChapterEnd).toBeCloseTo(0.3);
+
+      // Paging into nested Section 3.2 updates active TOC entry while keeping Chapter 3 of 4.
+      fake.state.listeners.relocated?.({
+        start: {
+          href: 'text.xhtml',
+          cfi: 'epubcfi(/6/2!/4/6[ch3]/6[s32])',
+          index: 0,
+          displayed: { page: 26, total: 40 },
+        },
+        end: { cfi: 'epubcfi(/6/2!/4/6[ch3]/6[s32])' },
+      });
+      // Because preserveAnchor locked `#ch3`, simulate a user turn clearing preserveAnchor by displaying `#s32`.
+      const jumpS32 = handle.display('text.xhtml#s32');
+      fake.state.pending.shift()?.resolve();
+      await jumpS32;
+      fake.state.listeners.relocated?.({
+        start: {
+          href: 'text.xhtml',
+          cfi: 'epubcfi(/6/2!/4/6[ch3]/6[s32])',
+          index: 0,
+          displayed: { page: 26, total: 40 },
+        },
+        end: { cfi: 'epubcfi(/6/2!/4/6[ch3]/6[s32])' },
+      });
+      const atS32 = locations.at(-1);
+      expect(atS32?.tocEntryId).toBe('t32');
+      expect(atS32?.tocEntryLabel).toBe('Section 3.2');
+      expect(atS32?.tocChapterIndex).toBe(2);
+      expect(atS32?.tocTotalChapters).toBe(4);
+
+      // Search inside the shared XHTML file labels every match with its own chapter/section.
+      const gammaMatches = await handle.searchChapter?.(0, 'Gamma target');
+      expect(gammaMatches?.[0]?.locationLabel).toBe('Chapter 3');
+      const deltaMatches = await handle.searchChapter?.(0, 'Delta subsection');
+      expect(deltaMatches?.[0]?.locationLabel).toBe('Section 3.2');
+      const omegaMatches = await handle.searchChapter?.(0, 'Omega final');
+      expect(omegaMatches?.[0]?.locationLabel).toBe('Chapter 4');
+
+      // `displayChapterEndBefore` targets the last character inside Chapter 3 (before `#ch4`).
+      fake.state.displays = [];
+      const endJump = handle.displayChapterEndBefore?.(0, 'ch4');
+      await vi.waitFor(() => expect(fake.state.pending.length).toBeGreaterThan(0));
+      fake.state.pending.shift()?.resolve();
+      await endJump;
+      expect(fake.state.displays.at(-1)).toContain('ch3');
+
+      handle.destroy();
+    } finally {
+      Range.prototype.getClientRects = origGetClientRects;
+      Reflect.set(fake.rendition, 'manager', undefined);
+      fake.book.navigation.toc = prevToc;
+      fake.book.spine.get = prevSpineGet;
+      fake.spineItems.splice(0, fake.spineItems.length, ...prevSpineItems);
+    }
+  });
+});

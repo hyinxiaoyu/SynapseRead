@@ -26,6 +26,7 @@ import {
   type EpubFramePointerUp,
   type EpubInternalLink,
   type EpubLocation,
+  type EpubLogicalChapter,
   type EpubReadingMode,
   type EpubSearchMatch,
   type EpubSelection,
@@ -106,12 +107,19 @@ const engine = vi.hoisted(() => ({
   resolveCfiTextGate: null as (() => Promise<void>) | null,
   resolveCfiTextCalls: 0,
   searchChapterCalls: 0,
+  logicalChapters: null as readonly EpubLogicalChapter[] | null,
+  resolveTocEntryForCfi: null as
+    ((cfi: string, chapterHref: string) => EpubTocItem | null | undefined) | null,
+  displayedEndBefore: [] as [number, string][],
 }));
 
 vi.mock('./epubEngine', () => ({
   openEpubDocument: vi.fn(async () => ({
     get toc() {
       return engine.toc;
+    },
+    get logicalChapters() {
+      return engine.logicalChapters ?? undefined;
     },
     get isFixedLayout() {
       return engine.isFixedLayout;
@@ -171,6 +179,13 @@ vi.mock('./epubEngine', () => ({
       engine.displayedFractions.push([index, fraction]);
       engine.displayed.push(engine.chapters[index]?.href);
       await engine.gate;
+    },
+    async displayChapterEndBefore(spineIndex: number, nextFragment: string) {
+      engine.displayedEndBefore.push([spineIndex, nextFragment]);
+      await engine.gate;
+    },
+    resolveTocEntryForCfi(cfi: string, chapterHref: string) {
+      return engine.resolveTocEntryForCfi?.(cfi, chapterHref);
     },
     next: engine.next,
     previous: engine.previous,
@@ -405,6 +420,9 @@ describe('EpubViewer', () => {
     engine.resolveCfiTextGate = null;
     engine.resolveCfiTextCalls = 0;
     engine.searchChapterCalls = 0;
+    engine.logicalChapters = null;
+    engine.resolveTocEntryForCfi = null;
+    engine.displayedEndBefore = [];
     engine.inPlace = true;
     engine.turnResult = true;
     engine.hasSelection = false;
@@ -4117,6 +4135,258 @@ describe('EpubViewer', () => {
       expect(engine.next).toHaveBeenCalledTimes(3);
       fireEvent.keyDown(scrubber, { key: 'ArrowRight' });
       expect(engine.previous).toHaveBeenCalledTimes(2);
+    });
+
+    it('tracks shared-XHTML chapters across toolbar, Contents, bookmarks, highlights, footer, scrubber, and chapter shortcuts (#256)', async () => {
+      const originalChapters = engine.chapters;
+      engine.chapters = [
+        {
+          href: 'OEBPS/text.xhtml',
+          label: 'Chapter 1',
+          text: 'Shared text',
+          cfi: 'epubcfi(/6/2!/4/2/1:0)',
+        },
+      ];
+      engine.toc = [
+        { id: 'ch1', label: 'Chapter 1', href: 'OEBPS/text.xhtml#ch1', children: [] },
+        { id: 'ch2', label: 'Chapter 2', href: 'OEBPS/text.xhtml#ch2', children: [] },
+        {
+          id: 'ch3',
+          label: 'Chapter 3',
+          href: 'OEBPS/text.xhtml#ch3',
+          children: [
+            { id: 's32', label: 'Section 3.2', href: 'OEBPS/text.xhtml#s32', children: [] },
+          ],
+        },
+        { id: 'ch4', label: 'Chapter 4', href: 'OEBPS/text.xhtml#ch4', children: [] },
+      ];
+      engine.logicalChapters = [
+        {
+          index: 0,
+          spineIndex: 0,
+          spineHref: 'OEBPS/text.xhtml',
+          targetHref: 'OEBPS/text.xhtml#ch1',
+          tocId: 'ch1',
+          label: 'Chapter 1',
+          isSplitSpine: true,
+          subIndex: 0,
+          subCount: 4,
+          startFragment: 'ch1',
+          nextChapterFragment: 'ch2',
+          startCfi: 'epubcfi(/6/2!/4/2)',
+          nextChapterStartCfi: 'epubcfi(/6/2!/4/4)',
+          startCharOffset: 0,
+          endCharOffset: 3900,
+          startCjkOffset: 0,
+          endCjkOffset: 0,
+          spineTotalChars: 15600,
+          spineTotalCjk: 0,
+        },
+        {
+          index: 1,
+          spineIndex: 0,
+          spineHref: 'OEBPS/text.xhtml',
+          targetHref: 'OEBPS/text.xhtml#ch2',
+          tocId: 'ch2',
+          label: 'Chapter 2',
+          isSplitSpine: true,
+          subIndex: 1,
+          subCount: 4,
+          startFragment: 'ch2',
+          nextChapterFragment: 'ch3',
+          startCfi: 'epubcfi(/6/2!/4/4)',
+          nextChapterStartCfi: 'epubcfi(/6/2!/4/6)',
+          startCharOffset: 3900,
+          endCharOffset: 7800,
+          startCjkOffset: 0,
+          endCjkOffset: 0,
+          spineTotalChars: 15600,
+          spineTotalCjk: 0,
+        },
+        {
+          index: 2,
+          spineIndex: 0,
+          spineHref: 'OEBPS/text.xhtml',
+          targetHref: 'OEBPS/text.xhtml#ch3',
+          tocId: 'ch3',
+          label: 'Chapter 3',
+          isSplitSpine: true,
+          subIndex: 2,
+          subCount: 4,
+          startFragment: 'ch3',
+          nextChapterFragment: 'ch4',
+          startCfi: 'epubcfi(/6/2!/4/6)',
+          nextChapterStartCfi: 'epubcfi(/6/2!/4/8)',
+          startCharOffset: 7800,
+          endCharOffset: 11700,
+          startCjkOffset: 0,
+          endCjkOffset: 0,
+          spineTotalChars: 15600,
+          spineTotalCjk: 0,
+        },
+        {
+          index: 3,
+          spineIndex: 0,
+          spineHref: 'OEBPS/text.xhtml',
+          targetHref: 'OEBPS/text.xhtml#ch4',
+          tocId: 'ch4',
+          label: 'Chapter 4',
+          isSplitSpine: true,
+          subIndex: 3,
+          subCount: 4,
+          startFragment: 'ch4',
+          nextChapterFragment: null,
+          startCfi: 'epubcfi(/6/2!/4/8)',
+          nextChapterStartCfi: null,
+          startCharOffset: 11700,
+          endCharOffset: 15600,
+          startCjkOffset: 0,
+          endCjkOffset: 0,
+          spineTotalChars: 15600,
+          spineTotalCjk: 0,
+        },
+      ];
+      engine.measure = vi.fn(async () => ({ characters: 15600, cjk: 0 }));
+      engine.resolveTocEntryForCfi = (cfi) => {
+        if (cfi.includes('/4/6')) return engine.toc[2];
+        if (cfi.includes('/4/4')) return engine.toc[1];
+        return engine.toc[0];
+      };
+
+      try {
+        const { store, documentId } = await setup();
+        store.getState().setSelection({
+          documentId,
+          anchor: {
+            format: 'epub',
+            cfiRange: 'epubcfi(/6/2!/4/2/2,/1:0,/1:5)',
+            chapterHref: 'OEBPS/text.xhtml',
+          },
+          text: 'Ch1 quote',
+          imagePng: null,
+        });
+        await store.getState().createAnnotationFromSelection();
+        store.getState().setSelection({
+          documentId,
+          anchor: {
+            format: 'epub',
+            cfiRange: 'epubcfi(/6/2!/4/6/2,/1:0,/1:5)',
+            chapterHref: 'OEBPS/text.xhtml',
+          },
+          text: 'Ch3 quote',
+          imagePng: null,
+        });
+        await store.getState().createAnnotationFromSelection();
+        store.getState().setSelection(null);
+
+        render(<Harness store={store} documentId={documentId} />);
+        await opened();
+
+        act(() => {
+          engine.emitLocation({
+            cfi: 'epubcfi(/6/2!/4/6/2/1:0)',
+            href: 'OEBPS/text.xhtml',
+            page: 3,
+            totalPages: 12,
+            chapterIndex: 0,
+            totalChapters: 1,
+            bookProgress: 52,
+            fraction: 0.52,
+            chapterStart: 0.52,
+            chapterEnd: 0.56,
+            tocEntryId: 'ch3',
+            tocEntryLabel: 'Chapter 3',
+            tocChapterIndex: 2,
+            tocTotalChapters: 4,
+            tocChapterEnd: 3 / 12,
+          });
+        });
+
+        expect(screen.getByTestId('reader-toolbar-subtitle')).toHaveTextContent('Chapter 3');
+        const slider = screen.getByRole('slider', { name: 'Reading position' });
+        expect(slider).toHaveAttribute('aria-valuetext', 'Chapter 3 of 4, 52%');
+
+        // 3 chapter ticks at 25%, 50%, 75%.
+        const ticks = screen.getAllByTestId('progress-scrubber-tick');
+        expect(ticks.map((t) => parseFloat(t.style.left))).toEqual([25, 50, 75]);
+
+        // Scrubber hover at 60% names Chapter 3.
+        vi.spyOn(slider, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 200, 20));
+        fireEvent.pointerMove(slider, { clientX: 120 });
+        expect(screen.getByTestId('progress-scrubber-tooltip')).toHaveTextContent(
+          'Chapter 3 · 60%',
+        );
+
+        // Pages left and minutes left are scoped to Chapter 3 (3,900 chars, 75% left = ~2 min).
+        const readout = screen.getByTestId('reader-footer-readout');
+        expect(readout).toHaveTextContent('9 pages left in chapter');
+        await waitFor(() => expect(engine.measure).toHaveBeenCalledOnce());
+        fireEvent.click(readout);
+        expect(readout).toHaveTextContent('About 2 minutes left in chapter');
+
+        // Contents marks Chapter 3, and advancing into nested Section 3.2 marks Section 3.2.
+        fireEvent.keyDown(window, { key: '3', code: 'Digit3', altKey: true, metaKey: true });
+        expect(screen.getByRole('treeitem', { name: 'Chapter 3' })).toHaveAttribute(
+          'aria-current',
+          'location',
+        );
+
+        // Bookmark saves as "Chapter 3 · Page 3".
+        fireEvent.click(screen.getByTestId('toggle-bookmark-button'));
+        await waitFor(() =>
+          expect(selectBookmarks(store.getState().bookmarks, documentId)[0]?.label).toBe(
+            'Chapter 3 · Page 3',
+          ),
+        );
+
+        // Highlights & Notes groups Chapter 1 and Chapter 3 highlights separately.
+        fireEvent.click(screen.getByRole('tab', { name: 'Highlights & Notes' }));
+        const groups = screen
+          .getAllByTestId('annotation-group')
+          .map((el) => el.textContent?.trim());
+        expect(groups).toEqual(['Chapter 1', 'Chapter 3']);
+
+        // Next/Previous chapter commands move within the shared file; Home/End stay in Chapter 3.
+        expect(commandState('go.nextChapter')?.enabled).toBe(true);
+        expect(commandState('go.previousChapter')?.enabled).toBe(true);
+        fireEvent.keyDown(window, { key: 'ArrowDown', code: 'ArrowDown', altKey: true });
+        expect(engine.displayed.at(-1)).toBe('OEBPS/text.xhtml#ch4');
+        fireEvent.keyDown(window, { key: 'ArrowUp', code: 'ArrowUp', altKey: true });
+        expect(engine.displayed.at(-1)).toBe('OEBPS/text.xhtml#ch2');
+        fireEvent.keyDown(window, { key: 'Home', code: 'Home' });
+        expect(engine.displayed.at(-1)).toBe('OEBPS/text.xhtml#ch3');
+        fireEvent.keyDown(window, { key: 'End', code: 'End' });
+        expect(engine.displayedEndBefore.at(-1)).toEqual([0, 'ch4']);
+
+        // Nested section entry updates Contents aria-current and toolbar subtitle.
+        fireEvent.click(screen.getByRole('tab', { name: 'Table of Contents' }));
+        act(() => {
+          engine.emitLocation({
+            cfi: 'epubcfi(/6/2!/4/6/8/1:0)',
+            href: 'OEBPS/text.xhtml',
+            page: 8,
+            totalPages: 12,
+            chapterIndex: 0,
+            totalChapters: 1,
+            bookProgress: 65,
+            fraction: 0.65,
+            chapterStart: 0.65,
+            chapterEnd: 0.69,
+            tocEntryId: 's32',
+            tocEntryLabel: 'Section 3.2',
+            tocChapterIndex: 2,
+            tocTotalChapters: 4,
+            tocChapterEnd: 8 / 12,
+          });
+        });
+        expect(screen.getByTestId('reader-toolbar-subtitle')).toHaveTextContent('Section 3.2');
+        expect(screen.getByRole('treeitem', { name: 'Section 3.2' })).toHaveAttribute(
+          'aria-current',
+          'location',
+        );
+      } finally {
+        engine.chapters = originalChapters;
+      }
     });
   });
 });

@@ -1,3 +1,5 @@
+import { forEachReadableText, TextCounter } from './textWeights';
+
 export interface EpubTocItem {
   id: string;
   label: string;
@@ -23,6 +25,23 @@ export function flattenToc(items: readonly EpubTocItem[]): EpubTocItem[] {
   return items.flatMap((item) => [item, ...flattenToc(item.children)]);
 }
 
+/**
+ * Top-level chapter entries in the TOC. Grouping containers without an `href`
+ * (such as an unlinked "Part I" heading) unwrap to their chapter children,
+ * while subsections nested under a linked chapter stay subordinate to it.
+ */
+export function collectChapterTocItems(items: readonly EpubTocItem[]): EpubTocItem[] {
+  const result: EpubTocItem[] = [];
+  for (const item of items) {
+    if (item.href.trim().length > 0) {
+      result.push(item);
+    } else if (item.children.length > 0) {
+      result.push(...collectChapterTocItems(item.children));
+    }
+  }
+  return result;
+}
+
 export function extractFragment(href: string): string | null {
   const hashIndex = href.indexOf('#');
   if (hashIndex === -1) return null;
@@ -38,7 +57,7 @@ function safeDecodeUriComponent(value: string): string {
   }
 }
 
-function findFragmentTarget(doc: Document, rawFragment: string): Element | null {
+export function findFragmentTarget(doc: Document, rawFragment: string): Element | null {
   const decoded = safeDecodeUriComponent(rawFragment);
   const byId =
     doc.getElementById(decoded) ??
@@ -51,7 +70,7 @@ function findFragmentTarget(doc: Document, rawFragment: string): Element | null 
   return null;
 }
 
-function createTargetStartRange(doc: Document, target: Element): Range {
+export function createTargetStartRange(doc: Document, target: Element): Range {
   const range = doc.createRange();
   if (target.parentNode && target !== doc.documentElement) {
     range.selectNode(target);
@@ -61,16 +80,160 @@ function createTargetStartRange(doc: Document, target: Element): Range {
   return range;
 }
 
-function uniqueFileLevelLabel(entries: readonly EpubTocItem[]): string | null {
+function uniqueFileLevelEntry(entries: readonly EpubTocItem[]): EpubTocItem | null {
   const labels = new Set<string>();
+  let chosen: EpubTocItem | null = null;
   for (const entry of entries) {
     if (extractFragment(entry.href) !== null) continue;
     const trimmed = entry.label.trim();
-    if (trimmed.length > 0) labels.add(trimmed);
+    if (trimmed.length > 0) {
+      labels.add(trimmed);
+      chosen ??= entry;
+    }
   }
   if (labels.size !== 1) return null;
-  const [only] = labels;
-  return only ?? null;
+  return chosen;
+}
+
+function firstFileLevelEntry(entries: readonly EpubTocItem[]): EpubTocItem | null {
+  for (const entry of entries) {
+    if (extractFragment(entry.href) === null && entry.label.trim().length > 0) {
+      return entry;
+    }
+  }
+  return null;
+}
+
+interface ResolvedDomTocEntry {
+  item: EpubTocItem;
+  order: number;
+  /** `null` represents a file-level TOC entry at document start. */
+  range: Range | null;
+}
+
+function resolveFileDomTocEntries(
+  toc: readonly EpubTocItem[],
+  chapterHref: string,
+  liveDoc: Document,
+  failClosed: boolean,
+): { entries: ResolvedDomTocEntry[]; failedClosed: boolean; matches: EpubTocItem[] } {
+  const matches = flattenToc(toc).filter(
+    (item) => sameChapter(item.href, chapterHref) && item.label.trim().length > 0,
+  );
+  if (matches.length === 0) {
+    return { entries: [], failedClosed: false, matches };
+  }
+
+  const startToStart = liveDoc.defaultView?.Range?.START_TO_START ?? 0;
+  const resolved: ResolvedDomTocEntry[] = [];
+  for (let index = 0; index < matches.length; index += 1) {
+    const item = matches[index];
+    if (!item) continue;
+    const fragment = extractFragment(item.href);
+    if (fragment === null) {
+      resolved.push({ item, order: index, range: null });
+      continue;
+    }
+    const target = findFragmentTarget(liveDoc, fragment);
+    if (!target) {
+      if (failClosed) {
+        return { entries: [], failedClosed: true, matches };
+      }
+      continue;
+    }
+    resolved.push({
+      item,
+      order: index,
+      range: createTargetStartRange(liveDoc, target),
+    });
+  }
+
+  resolved.sort((a, b) => {
+    if (a.range === null && b.range === null) return a.order - b.order;
+    if (a.range === null) return -1;
+    if (b.range === null) return 1;
+    try {
+      const cmp = a.range.compareBoundaryPoints(startToStart, b.range);
+      return cmp !== 0 ? cmp : a.order - b.order;
+    } catch {
+      return a.order - b.order;
+    }
+  });
+
+  return { entries: resolved, failedClosed: false, matches };
+}
+
+export interface ResolveEpubPositionTocEntryOptions {
+  toc: readonly EpubTocItem[];
+  chapterHref: string;
+  document: Document | null;
+  positionRange: Range | null;
+  /**
+   * When true, fail closed to a unique file-level entry if any `#fragment` target
+   * in this file cannot be found in the DOM (used by #125 excerpt attribution).
+   * When false, ignore missing fragment targets so valid sibling entries still resolve.
+   */
+  failClosed?: boolean;
+}
+
+/**
+ * Resolves the active TOC entry (at any depth) for a DOM position inside `chapterHref`.
+ *
+ * Returns:
+ * - `undefined` when the TOC has no entries pointing to `chapterHref`.
+ * - `EpubTocItem` for the last entry (in DOM order, breaking ties by TOC order) whose
+ *   target sits at or before `positionRange`.
+ * - `null` when the file has fragment-targeted entries and either `positionRange` lies
+ *   before the first fragment (with no file-level entry) or fragment resolution failed.
+ */
+export function resolveEpubPositionTocEntry({
+  toc,
+  chapterHref,
+  document,
+  positionRange,
+  failClosed = false,
+}: ResolveEpubPositionTocEntryOptions): EpubTocItem | null | undefined {
+  const matches = flattenToc(toc).filter(
+    (item) => sameChapter(item.href, chapterHref) && item.label.trim().length > 0,
+  );
+  if (matches.length === 0) return undefined;
+
+  const hasFragments = matches.some((item) => extractFragment(item.href) !== null);
+  if (!hasFragments) {
+    return failClosed ? uniqueFileLevelEntry(matches) : firstFileLevelEntry(matches);
+  }
+
+  const liveDoc =
+    document && positionRange && positionRange.startContainer.ownerDocument === document
+      ? document
+      : null;
+  if (!liveDoc || !positionRange) {
+    return failClosed ? uniqueFileLevelEntry(matches) : firstFileLevelEntry(matches);
+  }
+
+  const { entries, failedClosed } = resolveFileDomTocEntries(toc, chapterHref, liveDoc, failClosed);
+  if (failedClosed) {
+    return uniqueFileLevelEntry(matches);
+  }
+
+  const startToStart = liveDoc.defaultView?.Range?.START_TO_START ?? 0;
+  let chosen: EpubTocItem | null = null;
+  for (const entry of entries) {
+    if (entry.range === null) {
+      chosen = entry.item;
+      continue;
+    }
+    try {
+      if (entry.range.compareBoundaryPoints(startToStart, positionRange) <= 0) {
+        chosen = entry.item;
+      } else {
+        break;
+      }
+    } catch {
+      return failClosed ? uniqueFileLevelEntry(matches) : firstFileLevelEntry(matches);
+    }
+  }
+  return chosen;
 }
 
 export interface ResolveEpubSelectionChapterLabelOptions {
@@ -97,84 +260,15 @@ export function resolveEpubSelectionChapterLabel({
   document,
   selectionRange,
 }: ResolveEpubSelectionChapterLabelOptions): string | null | undefined {
-  const matches = flattenToc(toc).filter(
-    (item) => sameChapter(item.href, chapterHref) && item.label.trim().length > 0,
-  );
-  if (matches.length === 0) return undefined;
-
-  const hasFragments = matches.some((item) => extractFragment(item.href) !== null);
-  if (!hasFragments) {
-    return uniqueFileLevelLabel(matches);
-  }
-
-  const liveDoc =
-    document && selectionRange && selectionRange.startContainer.ownerDocument === document
-      ? document
-      : null;
-  if (!liveDoc || !selectionRange) {
-    return uniqueFileLevelLabel(matches);
-  }
-
-  const startToStart = liveDoc.defaultView?.Range?.START_TO_START ?? 0;
-
-  interface ResolvedEntry {
-    label: string;
-    order: number;
-    /** `null` represents a file-level TOC entry at document start. */
-    range: Range | null;
-  }
-
-  const resolved: ResolvedEntry[] = [];
-  for (let index = 0; index < matches.length; index += 1) {
-    const item = matches[index];
-    if (!item) continue;
-    const fragment = extractFragment(item.href);
-    if (fragment === null) {
-      resolved.push({ label: item.label.trim(), order: index, range: null });
-      continue;
-    }
-    const target = findFragmentTarget(liveDoc, fragment);
-    if (!target) {
-      // Fail closed if any fragment target in this shared XHTML cannot be resolved, so
-      // an excerpt from a later chapter is never misattributed to an earlier one.
-      return uniqueFileLevelLabel(matches);
-    }
-    resolved.push({
-      label: item.label.trim(),
-      order: index,
-      range: createTargetStartRange(liveDoc, target),
-    });
-  }
-
-  resolved.sort((a, b) => {
-    if (a.range === null && b.range === null) return a.order - b.order;
-    if (a.range === null) return -1;
-    if (b.range === null) return 1;
-    try {
-      const cmp = a.range.compareBoundaryPoints(startToStart, b.range);
-      return cmp !== 0 ? cmp : a.order - b.order;
-    } catch {
-      return a.order - b.order;
-    }
+  const entry = resolveEpubPositionTocEntry({
+    toc,
+    chapterHref,
+    document,
+    positionRange: selectionRange,
+    failClosed: true,
   });
-
-  let chosen: string | null = null;
-  for (const entry of resolved) {
-    if (entry.range === null) {
-      chosen = entry.label;
-      continue;
-    }
-    try {
-      if (entry.range.compareBoundaryPoints(startToStart, selectionRange) <= 0) {
-        chosen = entry.label;
-      } else {
-        break;
-      }
-    } catch {
-      return uniqueFileLevelLabel(matches);
-    }
-  }
-  return chosen;
+  if (entry === undefined) return undefined;
+  return entry ? entry.label.trim() : null;
 }
 
 /**
@@ -195,4 +289,590 @@ export function resolveEpubFallbackChapterLabel(
   });
   if (fromToc !== undefined) return fromToc;
   return spineIndex >= 0 ? spineTitles[spineIndex]?.trim() || `Chapter ${spineIndex + 1}` : null;
+}
+
+/**
+ * Builds a fast per-match TOC label lookup for a single spine document so search
+ * walks TOC targets once instead of re-querying the DOM per hit (#256).
+ */
+export function createSearchTocLabelResolver(
+  toc: readonly EpubTocItem[],
+  chapterHref: string,
+  chapterDoc: Document,
+): (range: Range) => string | null | undefined {
+  const { entries, matches } = resolveFileDomTocEntries(toc, chapterHref, chapterDoc, false);
+  if (matches.length === 0) return () => undefined;
+  const fallback = firstFileLevelEntry(matches)?.label.trim() ?? null;
+  if (entries.length === 0) return () => fallback;
+
+  const startToStart = chapterDoc.defaultView?.Range?.START_TO_START ?? 0;
+  return (range: Range) => {
+    let chosen: string | null = null;
+    for (const entry of entries) {
+      if (entry.range === null) {
+        chosen = entry.item.label.trim();
+        continue;
+      }
+      try {
+        if (entry.range.compareBoundaryPoints(startToStart, range) <= 0) {
+          chosen = entry.item.label.trim();
+        } else {
+          break;
+        }
+      } catch {
+        return fallback;
+      }
+    }
+    return chosen ?? fallback;
+  };
+}
+
+/** One TOC entry resolved inside its spine file, in DOM order (#256). */
+export interface ResolvedSpineTocEntry {
+  readonly item: EpubTocItem;
+  /** True when this entry is a chapter-level TOC item (from `collectChapterTocItems`). */
+  readonly isChapterLevel: boolean;
+  /** Preorder index in `flattenToc(toc)`. */
+  readonly tocOrder: number;
+  readonly fragment: string | null;
+  /** CFI of the fragment target element, or `null` for a file-level entry at doc start. */
+  readonly startCfi: string | null;
+  /** Counted characters from the start of the spine file before this entry's target. */
+  readonly countedOffset: number;
+  /** CJK characters from the start of the spine file before this entry's target. */
+  readonly cjkOffset: number;
+}
+
+export interface IndexedSpineToc {
+  readonly entries: readonly ResolvedSpineTocEntry[];
+  readonly totalChars: number;
+  readonly totalCjk: number;
+}
+
+/**
+ * Resolves all TOC entries pointing into `chapterHref` in a single text-counter walk,
+ * returning their DOM-ordered positions, counted character offsets, and optional CFIs.
+ */
+export function indexSpineTocEntries(
+  toc: readonly EpubTocItem[],
+  chapterHref: string,
+  chapterDoc: Document,
+  cfiFromElement?: (element: Element) => string | null,
+): IndexedSpineToc {
+  const flat = flattenToc(toc);
+  const chapterLevelIds = new Set(collectChapterTocItems(toc).map((item) => item.id));
+  const startToStart = chapterDoc.defaultView?.Range?.START_TO_START ?? 0;
+
+  interface PendingEntry {
+    item: EpubTocItem;
+    isChapterLevel: boolean;
+    tocOrder: number;
+    fragment: string | null;
+    startCfi: string | null;
+    range: Range | null;
+    countedOffset: number;
+    cjkOffset: number;
+  }
+
+  const pending: PendingEntry[] = [];
+  for (let tocOrder = 0; tocOrder < flat.length; tocOrder += 1) {
+    const item = flat[tocOrder];
+    if (!item || !sameChapter(item.href, chapterHref) || item.label.trim().length === 0) continue;
+    const isChapterLevel = chapterLevelIds.has(item.id);
+    const fragment = extractFragment(item.href);
+    if (fragment === null) {
+      pending.push({
+        item,
+        isChapterLevel,
+        tocOrder,
+        fragment: null,
+        startCfi: null,
+        range: null,
+        countedOffset: 0,
+        cjkOffset: 0,
+      });
+      continue;
+    }
+    const target = findFragmentTarget(chapterDoc, fragment);
+    if (!target) continue;
+    let startCfi: string | null = null;
+    if (cfiFromElement) {
+      try {
+        startCfi = cfiFromElement(target);
+      } catch {
+        startCfi = null;
+      }
+    }
+    pending.push({
+      item,
+      isChapterLevel,
+      tocOrder,
+      fragment,
+      startCfi,
+      range: createTargetStartRange(chapterDoc, target),
+      countedOffset: 0,
+      cjkOffset: 0,
+    });
+  }
+
+  pending.sort((a, b) => {
+    if (a.range === null && b.range === null) return a.tocOrder - b.tocOrder;
+    if (a.range === null) return -1;
+    if (b.range === null) return 1;
+    try {
+      const cmp = a.range.compareBoundaryPoints(startToStart, b.range);
+      return cmp !== 0 ? cmp : a.tocOrder - b.tocOrder;
+    } catch {
+      return a.tocOrder - b.tocOrder;
+    }
+  });
+
+  const fragmentEntries = pending.filter((entry) => entry.range !== null);
+  const counter = new TextCounter();
+  const nodeRange = chapterDoc.createRange();
+  let cursor = 0;
+
+  forEachReadableText(chapterDoc, (node) => {
+    if (cursor < fragmentEntries.length) {
+      nodeRange.setStart(node, 0);
+      nodeRange.setEnd(node, 0);
+      while (cursor < fragmentEntries.length) {
+        const entry = fragmentEntries[cursor];
+        if (!entry?.range) {
+          cursor += 1;
+          continue;
+        }
+        try {
+          if (entry.range.compareBoundaryPoints(startToStart, nodeRange) <= 0) {
+            entry.countedOffset = counter.characters;
+            entry.cjkOffset = counter.cjk;
+            cursor += 1;
+          } else {
+            break;
+          }
+        } catch {
+          entry.countedOffset = counter.characters;
+          entry.cjkOffset = counter.cjk;
+          cursor += 1;
+        }
+      }
+    }
+    counter.add(node.data);
+  });
+
+  while (cursor < fragmentEntries.length) {
+    const entry = fragmentEntries[cursor];
+    if (entry) {
+      entry.countedOffset = counter.characters;
+      entry.cjkOffset = counter.cjk;
+    }
+    cursor += 1;
+  }
+
+  const total = counter.result();
+  return {
+    entries: pending.map((entry) => ({
+      item: entry.item,
+      isChapterLevel: entry.isChapterLevel,
+      tocOrder: entry.tocOrder,
+      fragment: entry.fragment,
+      startCfi: entry.startCfi,
+      countedOffset: entry.countedOffset,
+      cjkOffset: entry.cjkOffset,
+    })),
+    totalChars: total.characters,
+    totalCjk: total.cjk,
+  };
+}
+
+/**
+ * Resolves the active TOC entry for `cfi` using cached per-spine TOC entries.
+ * Returns `undefined` when no entries were indexed for the file, or `null` when `cfi`
+ * sits before the first fragment entry with no file-level entry.
+ */
+export function resolveTocEntryByCfi(
+  entries: readonly ResolvedSpineTocEntry[],
+  cfi: string,
+  compareCfi: (one: string, two: string) => number,
+): EpubTocItem | null | undefined {
+  if (entries.length === 0) return undefined;
+  let chosen: EpubTocItem | null = null;
+  for (const entry of entries) {
+    if (entry.startCfi === null) {
+      chosen = entry.item;
+      continue;
+    }
+    try {
+      if (compareCfi(entry.startCfi, cfi) <= 0) {
+        chosen = entry.item;
+      } else {
+        break;
+      }
+    } catch {
+      continue;
+    }
+  }
+  return chosen;
+}
+
+/** A logical chapter in book order: one per spine file, or split when multiple chapters share a file (#256). */
+export interface EpubLogicalChapter {
+  readonly index: number;
+  readonly spineIndex: number;
+  readonly spineHref: string;
+  /** Target passed to `display()` (e.g. `OEBPS/text.xhtml#ch3` or `OEBPS/chapter2.xhtml`). */
+  readonly targetHref: string;
+  /** TOC item id when this chapter corresponds to a TOC entry. */
+  readonly tocId: string | null;
+  readonly label: string;
+  /** True when this chapter shares its spine file with at least one other logical chapter. */
+  readonly isSplitSpine: boolean;
+  /** 0-based index among logical chapters sharing `spineIndex`. */
+  readonly subIndex: number;
+  /** Total logical chapters sharing `spineIndex`. */
+  readonly subCount: number;
+  readonly startFragment: string | null;
+  readonly nextChapterFragment: string | null;
+  readonly startCfi: string | null;
+  readonly nextChapterStartCfi: string | null;
+  readonly startCharOffset: number;
+  readonly endCharOffset: number | null;
+  readonly startCjkOffset: number;
+  readonly endCjkOffset: number | null;
+  readonly spineTotalChars: number | null;
+  readonly spineTotalCjk: number | null;
+}
+
+/**
+ * Builds the book's logical chapter sequence.
+ *
+ * - A spine file with 2+ chapter-level TOC entries is split into one logical chapter
+ *   per entry (in DOM order once indexed, or TOC order beforehand).
+ * - A spine file with 0 or 1 chapter-level TOC entry remains one logical chapter,
+ *   preserving existing behavior for one-chapter-per-file books, front matter, and
+ *   books without Contents.
+ */
+export function buildLogicalChapters(
+  spineHrefs: readonly string[],
+  toc: readonly EpubTocItem[],
+  indexedBySpine: ReadonlyMap<number, IndexedSpineToc>,
+): EpubLogicalChapter[] {
+  const chapterItems = collectChapterTocItems(toc);
+  const flatItems = flattenToc(toc);
+  const chapters: EpubLogicalChapter[] = [];
+  let inheritedTitle: string | null = null;
+
+  for (let spineIndex = 0; spineIndex < spineHrefs.length; spineIndex += 1) {
+    const spineHref = spineHrefs[spineIndex];
+    if (spineHref === undefined) continue;
+    const indexed = indexedBySpine.get(spineIndex);
+
+    if (indexed) {
+      const chapterEntries = indexed.entries.filter((entry) => entry.isChapterLevel);
+      if (chapterEntries.length >= 2) {
+        const subCount = chapterEntries.length;
+        for (let subIndex = 0; subIndex < subCount; subIndex += 1) {
+          const entry = chapterEntries[subIndex];
+          if (!entry) continue;
+          const nextEntry = chapterEntries[subIndex + 1];
+          const label = entry.item.label.trim() || `Chapter ${chapters.length + 1}`;
+          inheritedTitle = label;
+          chapters.push({
+            index: chapters.length,
+            spineIndex,
+            spineHref,
+            targetHref: entry.fragment !== null ? `${spineHref}#${entry.fragment}` : spineHref,
+            tocId: entry.item.id,
+            label,
+            isSplitSpine: true,
+            subIndex,
+            subCount,
+            startFragment: entry.fragment,
+            nextChapterFragment: nextEntry?.fragment ?? null,
+            startCfi: entry.startCfi,
+            nextChapterStartCfi: nextEntry?.startCfi ?? null,
+            startCharOffset: entry.countedOffset,
+            endCharOffset: nextEntry ? nextEntry.countedOffset : indexed.totalChars,
+            startCjkOffset: entry.cjkOffset,
+            endCjkOffset: nextEntry ? nextEntry.cjkOffset : indexed.totalCjk,
+            spineTotalChars: indexed.totalChars,
+            spineTotalCjk: indexed.totalCjk,
+          });
+        }
+        continue;
+      }
+      const single = chapterEntries[0] ?? indexed.entries[0];
+      const label = single?.item.label.trim() || inheritedTitle || `Chapter ${chapters.length + 1}`;
+      if (single?.item.label.trim()) inheritedTitle = single.item.label.trim();
+      chapters.push({
+        index: chapters.length,
+        spineIndex,
+        spineHref,
+        targetHref: spineHref,
+        tocId: single?.item.id ?? null,
+        label,
+        isSplitSpine: false,
+        subIndex: 0,
+        subCount: 1,
+        startFragment: null,
+        nextChapterFragment: null,
+        startCfi: null,
+        nextChapterStartCfi: null,
+        startCharOffset: 0,
+        endCharOffset: null,
+        startCjkOffset: 0,
+        endCjkOffset: null,
+        spineTotalChars: indexed.totalChars,
+        spineTotalCjk: indexed.totalCjk,
+      });
+      continue;
+    }
+
+    const matchingTop = chapterItems.filter(
+      (item) => sameChapter(item.href, spineHref) && item.label.trim().length > 0,
+    );
+    if (matchingTop.length >= 2) {
+      const subCount = matchingTop.length;
+      for (let subIndex = 0; subIndex < subCount; subIndex += 1) {
+        const item = matchingTop[subIndex];
+        if (!item) continue;
+        const nextItem = matchingTop[subIndex + 1];
+        const startFragment = extractFragment(item.href);
+        const nextFragment = nextItem ? extractFragment(nextItem.href) : null;
+        const label = item.label.trim();
+        inheritedTitle = label;
+        chapters.push({
+          index: chapters.length,
+          spineIndex,
+          spineHref,
+          targetHref: startFragment !== null ? `${spineHref}#${startFragment}` : spineHref,
+          tocId: item.id,
+          label,
+          isSplitSpine: true,
+          subIndex,
+          subCount,
+          startFragment,
+          nextChapterFragment: nextFragment,
+          startCfi: null,
+          nextChapterStartCfi: null,
+          startCharOffset: 0,
+          endCharOffset: null,
+          startCjkOffset: 0,
+          endCjkOffset: null,
+          spineTotalChars: null,
+          spineTotalCjk: null,
+        });
+      }
+      continue;
+    }
+
+    const single =
+      matchingTop[0] ??
+      flatItems.find((item) => sameChapter(item.href, spineHref) && item.label.trim().length > 0);
+    const label = single?.label.trim() || inheritedTitle || `Chapter ${chapters.length + 1}`;
+    if (single?.label.trim()) inheritedTitle = single.label.trim();
+    chapters.push({
+      index: chapters.length,
+      spineIndex,
+      spineHref,
+      targetHref: spineHref,
+      tocId: single?.id ?? null,
+      label,
+      isSplitSpine: false,
+      subIndex: 0,
+      subCount: 1,
+      startFragment: null,
+      nextChapterFragment: null,
+      startCfi: null,
+      nextChapterStartCfi: null,
+      startCharOffset: 0,
+      endCharOffset: null,
+      startCjkOffset: 0,
+      endCjkOffset: null,
+      spineTotalChars: null,
+      spineTotalCjk: null,
+    });
+  }
+
+  return chapters;
+}
+
+/** Finds the active logical chapter for a position inside `spineIndex`. */
+export function findLogicalChapterForPosition(
+  chapters: readonly EpubLogicalChapter[],
+  spineIndex: number,
+  options: {
+    cfi?: string | undefined;
+    compareCfi?: ((one: string, two: string) => number) | undefined;
+    document?: Document | null | undefined;
+    positionRange?: Range | null | undefined;
+  } = {},
+): EpubLogicalChapter | null {
+  const inSpine = chapters.filter((chapter) => chapter.spineIndex === spineIndex);
+  if (inSpine.length === 0) return null;
+  if (inSpine.length === 1) return inSpine[0] ?? null;
+
+  const { document: doc, positionRange, cfi, compareCfi } = options;
+  if (doc && positionRange && positionRange.startContainer.ownerDocument === doc) {
+    const startToStart = doc.defaultView?.Range?.START_TO_START ?? 0;
+    let chosen: EpubLogicalChapter | null = null;
+    for (const chapter of inSpine) {
+      if (chapter.startFragment === null) {
+        chosen = chapter;
+        continue;
+      }
+      const target = findFragmentTarget(doc, chapter.startFragment);
+      if (!target) continue;
+      const targetRange = createTargetStartRange(doc, target);
+      try {
+        if (targetRange.compareBoundaryPoints(startToStart, positionRange) <= 0) {
+          chosen = chapter;
+        } else {
+          break;
+        }
+      } catch {
+        continue;
+      }
+    }
+    if (chosen) return chosen;
+  }
+
+  if (cfi && compareCfi) {
+    let chosen: EpubLogicalChapter | null = null;
+    for (const chapter of inSpine) {
+      if (chapter.startCfi === null) {
+        chosen = chapter;
+        continue;
+      }
+      try {
+        if (compareCfi(chapter.startCfi, cfi) <= 0) {
+          chosen = chapter;
+        } else {
+          break;
+        }
+      } catch {
+        continue;
+      }
+    }
+    if (chosen) return chosen;
+  }
+
+  return inSpine[0] ?? null;
+}
+
+/** Finds the logical chapter covering a `within` (`0..1`) fraction of `spineIndex`. */
+export function findLogicalChapterForSpineFraction(
+  chapters: readonly EpubLogicalChapter[],
+  spineIndex: number,
+  within: number,
+): EpubLogicalChapter | null {
+  const inSpine = chapters.filter((chapter) => chapter.spineIndex === spineIndex);
+  if (inSpine.length === 0) return null;
+  if (inSpine.length === 1) return inSpine[0] ?? null;
+
+  const clamped = Math.min(Math.max(within, 0), 1);
+  const first = inSpine[0];
+  if (first && first.spineTotalChars !== null && first.spineTotalChars > 0) {
+    const targetChar = clamped * first.spineTotalChars;
+    let chosen = first;
+    for (const chapter of inSpine) {
+      if (chapter.startCharOffset <= targetChar) chosen = chapter;
+      else break;
+    }
+    return chosen;
+  }
+
+  const index = Math.min(Math.floor(clamped * inSpine.length), inSpine.length - 1);
+  return inSpine[index] ?? first ?? null;
+}
+
+export interface TextPoint {
+  readonly node: Text;
+  readonly offset: number;
+}
+
+/**
+ * First non-whitespace readable character at or after `target` in `doc`.
+ * Used to locate where a fragment-anchored chapter visually begins in multi-column layout.
+ */
+export function findFirstReadablePointInOrAfter(doc: Document, target: Element): TextPoint | null {
+  const targetRange = createTargetStartRange(doc, target);
+  const startToStart = doc.defaultView?.Range?.START_TO_START ?? 0;
+  const nodeRange = doc.createRange();
+  let found: TextPoint | null = null;
+
+  forEachReadableText(doc, (node) => {
+    if (found) return;
+    const match = /\S/.exec(node.data);
+    if (!match) return;
+    nodeRange.setStart(node, match.index);
+    nodeRange.setEnd(node, match.index + 1);
+    try {
+      if (targetRange.compareBoundaryPoints(startToStart, nodeRange) <= 0) {
+        found = { node, offset: match.index };
+      }
+    } catch {
+      // Ignore detached nodes.
+    }
+  });
+  return found;
+}
+
+/**
+ * Last non-whitespace readable character strictly before `boundary` in `doc`.
+ * Used for `End` (`go.chapterEnd`) and for locating the last page of a chapter
+ * before the next chapter begins in the same XHTML file (#256).
+ */
+export function findLastReadablePointBefore(doc: Document, boundary: Element): TextPoint | null {
+  const boundaryRange = createTargetStartRange(doc, boundary);
+  const startToStart = doc.defaultView?.Range?.START_TO_START ?? 0;
+  const nodeRange = doc.createRange();
+  let last: TextPoint | null = null;
+
+  forEachReadableText(doc, (node) => {
+    const trimmedEnd = node.data.search(/\s*$/);
+    if (trimmedEnd <= 0) return;
+    const lastIndex = trimmedEnd - 1;
+    nodeRange.setStart(node, lastIndex);
+    nodeRange.setEnd(node, lastIndex + 1);
+    try {
+      if (nodeRange.compareBoundaryPoints(startToStart, boundaryRange) < 0) {
+        last = { node, offset: lastIndex };
+      }
+    } catch {
+      // Ignore detached nodes.
+    }
+  });
+  return last;
+}
+
+/** Counted character offset of `positionRange`'s start inside `doc`. */
+export function countedOffsetAtRange(doc: Document, positionRange: Range): number {
+  const startToStart = doc.defaultView?.Range?.START_TO_START ?? 0;
+  const counter = new TextCounter();
+  const nodeRange = doc.createRange();
+  let done = false;
+
+  forEachReadableText(doc, (node) => {
+    if (done) return;
+    if (node === positionRange.startContainer) {
+      const limit = Math.min(Math.max(positionRange.startOffset, 0), node.data.length);
+      for (let i = 0; i < limit; i += 1) counter.step(node.data.charCodeAt(i));
+      done = true;
+      return;
+    }
+    nodeRange.setStart(node, 0);
+    nodeRange.setEnd(node, 0);
+    try {
+      if (nodeRange.compareBoundaryPoints(startToStart, positionRange) >= 0) {
+        done = true;
+        return;
+      }
+    } catch {
+      return;
+    }
+    counter.add(node.data);
+  });
+
+  return counter.characters;
 }
