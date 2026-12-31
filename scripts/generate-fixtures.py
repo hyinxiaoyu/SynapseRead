@@ -506,7 +506,13 @@ and &lt;img src=x onerror=alert(1)&gt; stay text.</p></aside>"""),
 
 
 def build_shared_xhtml_epub():
-    """Two chapters inside one XHTML file targeted by #fragment TOC entries (#125)."""
+    """Four chapters (and a nested section) inside one XHTML file targeted by #fragment TOC entries (#125, #256)."""
+    def filler(prefix, count):
+        return "".join(
+            f"<p>{prefix} paragraph {n:02d} carries enough narrative prose across multiple lines to fill several paginated columns and spreads inside the shared XHTML document, ensuring chapter and section boundaries land on distinct pages.</p>\n"
+            for n in range(1, count + 1)
+        )
+
     files = {
         "META-INF/container.xml": """<?xml version="1.0"?>
 <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
@@ -529,15 +535,29 @@ def build_shared_xhtml_epub():
         "OEBPS/nav.xhtml": note_chapter("Contents", """<nav epub:type="toc"><ol>
 <li><a href="chapter1.xhtml#arrival">Chapter One: Arrival</a></li>
 <li><a href="chapter1.xhtml#departure">Chapter Two: Departure</a></li>
+<li><a href="chapter1.xhtml#crossing">Chapter Three: Crossing</a>
+<ol><li><a href="chapter1.xhtml#open-sea">Section 3.2: Open Sea</a></li></ol></li>
+<li><a href="chapter1.xhtml#landfall">Chapter Four: Landfall</a></li>
 </ol></nav>"""),
-        "OEBPS/chapter1.xhtml": note_chapter("Shared Chapters", """<section id="arrival">
+        "OEBPS/chapter1.xhtml": note_chapter("Shared Chapters", f"""<section id="arrival">
 <h1>Chapter One: Arrival</h1>
 <p>Arrival harbor passage opens the first chapter inside the shared file.</p>
-</section>
+{filler("Arrival", 30)}</section>
 <section id="departure">
 <h1>Chapter Two: Departure</h1>
 <p>Departure voyage passage opens the second chapter inside the same file.</p>
-</section>"""),
+{filler("Departure", 30)}</section>
+<section id="crossing">
+<h1>Chapter Three: Crossing</h1>
+<p>Crossing passage begins the third chapter inside the shared file.</p>
+{filler("Crossing", 24)}<h2 id="open-sea">Section 3.2: Open Sea</h2>
+<p>Open sea passage opens the nested subsection inside chapter three.</p>
+{filler("Open sea", 28)}<p>Final crossing passage concludes chapter three before landfall.</p>
+</section>
+<section id="landfall">
+<h1>Chapter Four: Landfall</h1>
+<p>Landfall beacon passage opens the fourth chapter inside the shared file.</p>
+{filler("Landfall", 30)}</section>"""),
     }
     write_epub(OUT / "sample-shared-xhtml.epub", files)
 

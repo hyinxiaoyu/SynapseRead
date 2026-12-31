@@ -1319,8 +1319,11 @@ async function focusModeFlow(page, visibleViewer) {
   await toggleFocusFullScreen(page);
   await page.press('Escape');
 
-  // Shared-XHTML EPUB fixture (#125): two chapters in one XHTML file targeted by `#fragment`
-  // TOC entries must attribute each excerpt to its own chapter on the card, jump label, and Inspector.
+  // Shared-XHTML EPUB fixture (#125, #256): four chapters (plus a nested section) in one
+  // XHTML file targeted by `#fragment` TOC entries must drive excerpt attribution, toolbar
+  // subtitle, Contents active marker, bookmarks, Highlights & Notes groups, search result
+  // titles, chapter-scoped footer/scrubber progress, and chapter navigation (`⌥↓`/`⌥↑`/`Home`/`End`).
+  const ALT = 1;
   const sharedTitle = `document.querySelector('[data-testid="unified-toolbar"] [data-testid="reader-toolbar-title"]')?.dataset.documentStem === 'sample-shared-xhtml'`;
   await page.openUntil(`${visibleHost} && ${sharedTitle}`, 'the shared-XHTML EPUB');
   await page.waitFor(
@@ -1328,6 +1331,15 @@ async function focusModeFlow(page, visibleViewer) {
     'shared-XHTML EPUB metadata title',
   );
   await page.waitFor(chapterIs('Chapter One: Arrival'), 'shared-XHTML chapters to render');
+  await page.waitFor(chapterNamed('Chapter One: Arrival'), 'shared-XHTML subtitle Chapter One');
+  await page.waitFor(
+    `/^Chapter 1 of 4, \\d+%$/.test(${visibleViewer}?.querySelector('[role="slider"]')?.getAttribute('aria-valuetext') ?? '')`,
+    'shared-XHTML scrubber Chapter 1 of 4',
+  );
+  await page.waitFor(
+    `${visibleViewer}?.querySelectorAll('[data-testid="progress-scrubber-tick"]').length === 3`,
+    'shared-XHTML scrubber has 3 chapter ticks',
+  );
 
   // Ensure MindMap is visible so card faces can be verified directly.
   const mindmapClosed = await page.evaluate(
@@ -1336,6 +1348,15 @@ async function focusModeFlow(page, visibleViewer) {
   if (mindmapClosed) await page.clickButton('Show MindMap');
 
   await excerpt(page, 'Arrival harbor passage');
+
+  // Next Chapter (`⌥↓`) moves within the shared file from Chapter One to Chapter Two.
+  await page.press('ArrowDown', 'ArrowDown', ALT);
+  await page.waitFor(chapterNamed('Chapter Two: Departure'), '⌥↓ to move to Chapter Two');
+  await page.waitFor(
+    `/^Chapter 2 of 4, \\d+%$/.test(${visibleViewer}?.querySelector('[role="slider"]')?.getAttribute('aria-valuetext') ?? '')`,
+    'shared-XHTML scrubber Chapter 2 of 4 after ⌥↓',
+  );
+  await page.waitForReaderLayout();
   await excerpt(page, 'Departure voyage passage');
 
   const sharedSources = await page.evaluate(`(() => {
@@ -1384,6 +1405,144 @@ async function focusModeFlow(page, visibleViewer) {
     sharedInspectorJump ===
       'Jump to this excerpt (Shared Chapters Fixture · Chapter Two: Departure)',
     `unexpected Inspector jump label for shared-XHTML EPUB: ${sharedInspectorJump}`,
+  );
+
+  // Hide MindMap and Inspector so the reader has full width for Two Pages chapter checks (#256).
+  await page.clickButton('Hide inspector');
+  await page.clickButton('Hide MindMap');
+  await page.clickButton('Two pages');
+  await page.waitFor(
+    `${visibleViewer}?.dataset.readingMode === 'spread' && Number(${visibleViewer}?.dataset.columns) === 2`,
+    'Two Pages spread mode for shared-XHTML #256',
+  );
+
+  // Select Chapter Three in Contents and verify subtitle, aria-current, scrubber, and chapter-scoped pages left.
+  await page.showSidebarTab('Table of Contents');
+  await page.clickTreeItem('Chapter Three: Crossing');
+  await page.waitFor(chapterNamed('Chapter Three: Crossing'), 'subtitle to show Chapter Three');
+  await page.waitFor(
+    `${visibleViewer}?.querySelector('[data-testid="reader-toc"] [aria-current="location"]')?.getAttribute('aria-label') === 'Chapter Three: Crossing'`,
+    'Contents aria-current to mark Chapter Three',
+  );
+  await page.waitFor(
+    `/^Chapter 3 of 4, \\d+%$/.test(${visibleViewer}?.querySelector('[role="slider"]')?.getAttribute('aria-valuetext') ?? '')`,
+    'scrubber aria-valuetext to say Chapter 3 of 4',
+  );
+
+  // Ensure the footer readout is on "remaining" so we can verify chapter-scoped page counts.
+  await page.evaluate(`(() => {
+    const readout = ${visibleViewer}?.querySelector('[data-testid="reader-footer-readout"]');
+    for (let i = 0; i < 4 && readout && readout.getAttribute('data-readout') !== 'remaining'; i += 1) {
+      readout.click();
+    }
+  })()`);
+  const ch3Remaining = await page.evaluate(
+    `${visibleViewer}?.querySelector('[data-testid="reader-footer-readout"]')?.textContent ?? ''`,
+  );
+  const ch3PagesLeftMatch = /(\d+) pages? left in chapter/.exec(ch3Remaining);
+  assert(
+    ch3PagesLeftMatch !== null && Number(ch3PagesLeftMatch[1]) < 12,
+    `expected Chapter Three pages left to count only Chapter Three (not the rest of the file), got: ${ch3Remaining}`,
+  );
+
+  // Bookmark in Chapter Three must be labelled under Chapter Three.
+  await page.evaluate(
+    `document.querySelector('[data-testid="unified-toolbar"] [data-testid="toggle-bookmark-button"]')?.click()`,
+  );
+  await page.waitFor(
+    `document.querySelector('[data-testid="unified-toolbar"] [data-testid="toggle-bookmark-button"]')?.getAttribute('aria-pressed') === 'true'`,
+    'Chapter Three bookmark pressed',
+  );
+  await page.showSidebarTab('Bookmarks');
+  await page.waitFor(
+    `[...${visibleViewer}.querySelectorAll('[data-testid="bookmark-label"]')].some((e) => e.textContent?.startsWith('Chapter Three: Crossing'))`,
+    'Chapter Three bookmark label',
+  );
+
+  // Highlight a passage in Chapter Three and verify Highlights & Notes groups it under Chapter Three.
+  await page.hideSidebar();
+  await page.waitForReaderLayout();
+  const ch3Points = await textPoints(page, 'Crossing passage begins');
+  await page.drag(ch3Points.start, ch3Points.end);
+  await page.clickButton('Yellow highlight');
+  await page.showSidebarTab('Highlights & Notes');
+  await page.waitFor(
+    `(() => {
+      const groups = [...${visibleViewer}.querySelectorAll('[data-testid="annotation-group"]')].map((e) => e.textContent?.trim());
+      return (
+        groups.includes('Chapter One: Arrival') &&
+        groups.includes('Chapter Two: Departure') &&
+        groups.includes('Chapter Three: Crossing') &&
+        groups.indexOf('Chapter One: Arrival') < groups.indexOf('Chapter Two: Departure') &&
+        groups.indexOf('Chapter Two: Departure') < groups.indexOf('Chapter Three: Crossing')
+      );
+    })()`,
+    'Highlights & Notes to group Chapter One, Two, and Three separately in book order',
+  );
+
+  // Search results in shared-XHTML file must carry each match's chapter title.
+  // The sidebar is already open, so search results take over its view automatically.
+  await page.setInputValue('[data-testid="search-input"]', 'Landfall beacon passage');
+  await page.waitFor(statusIs('1 of 1'), 'shared-XHTML search for Chapter Four passage');
+  await page.waitFor(
+    `${visibleViewer}?.querySelector('[data-testid="search-result-location"]')?.textContent === 'Chapter Four: Landfall'`,
+    'search result in shared-XHTML to be titled Chapter Four: Landfall',
+  );
+  await page.leaveSearch();
+
+  // Return to Chapter Three and page forward past Section 3.2: Open Sea; Contents must mark it.
+  await page.showSidebarTab('Table of Contents');
+  await page.clickTreeItem('Chapter Three: Crossing');
+  await page.waitFor(chapterNamed('Chapter Three: Crossing'), 'back on Chapter Three');
+  await page.waitForReaderLayout();
+  // Return keyboard focus to the reader host so ArrowRight turns pages instead of navigating the TOC tree.
+  await page.evaluate(`${visibleHost}?.focus()`);
+  let sawOpenSea = false;
+  for (let turn = 0; turn < 12; turn += 1) {
+    await page.press('ArrowRight');
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    const currentToc = await page.evaluate(
+      `${visibleViewer}?.querySelector('[data-testid="reader-toc"] [aria-current="location"]')?.getAttribute('aria-label') ?? null`,
+    );
+    if (currentToc === 'Section 3.2: Open Sea') {
+      sawOpenSea = true;
+      break;
+    }
+  }
+  assert(
+    sawOpenSea,
+    'expected Contents aria-current to advance to nested Section 3.2: Open Sea when paging past its heading',
+  );
+
+  // Home returns to start of Chapter Three; End moves to end of Chapter Three without entering Chapter Four.
+  await page.hideSidebar();
+  await page.press('Home');
+  await page.waitFor(
+    chapterNamed('Chapter Three: Crossing'),
+    'Home to return to Chapter Three start',
+  );
+  await page.press('End');
+  await page.waitFor(
+    `(() => {
+      const sub = document.querySelector('[data-testid="unified-toolbar"] [data-testid="reader-toolbar-subtitle"]')?.textContent ?? '';
+      const slider = ${visibleViewer}?.querySelector('[role="slider"]')?.getAttribute('aria-valuetext') ?? '';
+      return sub !== 'Chapter Four: Landfall' && /^Chapter 3 of 4, \\d+%$/.test(slider);
+    })()`,
+    'End to stay at end of Chapter Three without spilling into Chapter Four',
+  );
+
+  // ⌥↓ moves from Chapter Three to Chapter Four, and ⌥↑ returns to Chapter Three.
+  await page.press('ArrowDown', 'ArrowDown', ALT);
+  await page.waitFor(chapterNamed('Chapter Four: Landfall'), '⌥↓ to move to Chapter Four');
+  await page.waitFor(
+    `/^Chapter 4 of 4, \\d+%$/.test(${visibleViewer}?.querySelector('[role="slider"]')?.getAttribute('aria-valuetext') ?? '')`,
+    'scrubber Chapter 4 of 4 after ⌥↓',
+  );
+  await page.press('ArrowUp', 'ArrowUp', ALT);
+  await page.waitFor(chapterNamed('Chapter Three: Crossing'), '⌥↑ to return to Chapter Three');
+  await page.waitFor(
+    `/^Chapter 3 of 4, \\d+%$/.test(${visibleViewer}?.querySelector('[role="slider"]')?.getAttribute('aria-valuetext') ?? '')`,
+    'scrubber Chapter 3 of 4 after ⌥↑',
   );
 
   // Two Pages relayout anchor stability (#255): toggling sidebar, MindMap, Focus Mode,
