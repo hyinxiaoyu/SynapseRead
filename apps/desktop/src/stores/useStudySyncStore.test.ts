@@ -1728,6 +1728,14 @@ describe('useStudySyncStore', () => {
         expect((await backend.getReadingPreferences()).pageTransition).toBe(pageTransition);
       }
 
+      // Bilingual translation visibility persists across reopens (#273).
+      expect(state().readingPreferences.showEpubTranslation).toBe(true);
+      await state().updateReadingPreferences({ showEpubTranslation: false });
+      expect(state().readingPreferences.showEpubTranslation).toBe(false);
+      const reopenedAfterToggle = createStudySyncStore(backend);
+      await reopenedAfterToggle.getState().initialize();
+      expect(reopenedAfterToggle.getState().readingPreferences.showEpubTranslation).toBe(false);
+
       // Rapid consecutive updates (e.g. font size then page width) serialize cleanly
       // so an earlier in-flight write never resets a later choice.
       const firstWrite = state().updateReadingPreferences({ fontSize: 170 });

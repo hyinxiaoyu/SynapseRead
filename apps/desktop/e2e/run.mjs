@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { anchorDriftFlow } from './anchorDrift.mjs';
 import { consecutiveClicksFlow } from './consecutiveClicks.mjs';
 import { epubFlow } from './epub.mjs';
+import { epubBilingualFlow } from './epubBilingual.mjs';
 import { epubCodeBlocksFlow } from './epubCodeBlocks.mjs';
 import { epubProgressFlow } from './epubProgress.mjs';
 import { goToFlow } from './goTo.mjs';
@@ -51,6 +52,7 @@ const FLOWS = {
   'pdf-rotated-nav': pdfRotatedNavigationFlow,
   'pdf-zoom': pdfZoomFlow,
   epub: epubFlow,
+  'epub-bilingual': epubBilingualFlow,
   'epub-code-blocks': epubCodeBlocksFlow,
   'epub-progress': epubProgressFlow,
   keyboard: keyboardFlow,

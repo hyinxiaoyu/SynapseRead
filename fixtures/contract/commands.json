@@ -66,6 +66,7 @@
         "view.rotateRight",
         "separator",
         "view.appearance",
+        "view.toggleTranslation",
         "view.markup",
         "separator",
         "view.immersive",
@@ -178,6 +179,7 @@
     "view.rotateLeft": { "title": "Rotate Left", "shortcut": "CmdOrCtrl+L" },
     "view.rotateRight": { "title": "Rotate Right", "shortcut": "CmdOrCtrl+R" },
     "view.appearance": { "title": "Appearance…" },
+    "view.toggleTranslation": { "title": "Show Translation", "shortcut": "Alt+CmdOrCtrl+T" },
     "view.markup": { "title": "Show Markup Toolbar", "shortcut": "Shift+CmdOrCtrl+A" },
     "view.immersive": { "title": "Enter Focus Mode", "shortcut": "Shift+CmdOrCtrl+F" },
     "view.fullScreen": {

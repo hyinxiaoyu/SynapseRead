@@ -676,6 +676,77 @@ def build_rtl_txt():
     (OUT / "sample-rtl.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def build_bilingual_epub():
+    """Minimal spec-compliant EPUB 3 stacked bilingual fixture (#271, #275).
+
+    Declares two distinct <dc:language> entries (en primary, zh-Hans secondary)
+    and pairs headings, paragraphs, list items, blockquotes, plus <pre>, <ruby>,
+    and a footnote anchor.
+    """
+    def bi_chapter(title, body):
+        return f"""<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" lang="en" xml:lang="en">
+<head><title>{title}</title><link rel="stylesheet" type="text/css" href="style.css"/></head>
+<body>{body}</body></html>
+"""
+
+    ch1_body = """<h1 id="ch1-en">Chapter One: Dual Reading</h1>
+<h1 id="ch1-zh" xml:lang="zh-Hans" lang="zh-Hans">第一章：双语阅读</h1>
+<p id="p1-en">The luminous orbital beacon guides ships across the silent strait.<a id="ref1" epub:type="noteref" href="#fn1">1</a></p>
+<p id="p1-zh" class="authored-zh" xml:lang="zh-Hans" lang="zh-Hans">明亮的轨道信标指引船只穿越寂静的海峡。</p>
+<p id="p2-en">A second original sentence with ruby annotation <ruby>漢字<rp>(</rp><rt>かんじ</rt><rp>)</rp></ruby> stays intact.</p>
+<p id="p2-zh" xml:lang="zh-Hans" lang="zh-Hans">包含注音符号的第二段译文保持自然间距。</p>
+<blockquote id="q-en"><p>Knowledge grows clearest when two voices sit side by side.</p></blockquote>
+<blockquote id="q-zh" xml:lang="zh-Hans" lang="zh-Hans"><p>当两种语言并肩呈现时，理解会更加清晰。</p></blockquote>
+<ul>
+<li id="li1-en">First original bullet point.</li>
+<li id="li1-zh" xml:lang="zh-Hans" lang="zh-Hans">第一条译文要点。</li>
+</ul>
+<pre id="code-sample"><code>const mode = "bilingual";</code></pre>
+<aside id="fn1" epub:type="footnote"><p>Footnote explanation for bilingual testing.</p></aside>"""
+
+    ch2_body = """<h1 id="ch2-en">Chapter Two: Harbor Notes</h1>
+<h1 id="ch2-zh" xml:lang="zh-Hans" lang="zh-Hans">第二章：港口札记</h1>
+<p id="c2p1-en">Second chapter harbor lanterns shimmer above the pier.</p>
+<p id="c2p1-zh" xml:lang="zh-Hans" lang="zh-Hans">第二章港口译文灯火在码头上空闪烁。</p>"""
+
+    files = {
+        "META-INF/container.xml": """<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+</rootfiles></container>
+""",
+        "OEBPS/content.opf": """<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+<dc:identifier id="id">synapseread-bilingual-fixture</dc:identifier>
+<dc:title>Bilingual Study Reader</dc:title>
+<dc:language>en</dc:language>
+<dc:language>zh-Hans</dc:language>
+<meta property="dcterms:modified">2026-01-01T00:00:00Z</meta></metadata>
+<manifest>
+<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+<item id="ch1" href="chapter1.xhtml" media-type="application/xhtml+xml"/>
+<item id="ch2" href="chapter2.xhtml" media-type="application/xhtml+xml"/>
+<item id="css" href="style.css" media-type="text/css"/>
+</manifest>
+<spine><itemref idref="ch1"/><itemref idref="ch2"/></spine>
+</package>
+""",
+        "OEBPS/style.css": "p { margin-bottom: 16px; }\np.authored-zh { color: #222222; }\n",
+        "OEBPS/nav.xhtml": bi_chapter(
+            "Contents",
+            """<nav xmlns:epub="http://www.idpf.org/2007/ops" epub:type="toc"><ol>
+<li><a href="chapter1.xhtml">Chapter One: Dual Reading</a></li>
+<li><a href="chapter2.xhtml">Chapter Two: Harbor Notes</a></li>
+</ol></nav>""",
+        ),
+        "OEBPS/chapter1.xhtml": bi_chapter("Chapter One: Dual Reading", ch1_body),
+        "OEBPS/chapter2.xhtml": bi_chapter("Chapter Two: Harbor Notes", ch2_body),
+    }
+    write_epub(OUT / "sample-bilingual.epub", files)
+
+
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / "sample.pdf").write_bytes(build_pdf())
@@ -689,6 +760,7 @@ def main():
     build_rtl_epub()
     build_vertical_epub()
     build_rtl_txt()
+    build_bilingual_epub()
 
 
 if __name__ == "__main__":

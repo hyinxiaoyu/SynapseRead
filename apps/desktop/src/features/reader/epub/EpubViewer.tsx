@@ -1,4 +1,4 @@
-import { BookOpen, FileText, PanelLeft, ScrollText } from 'lucide-react';
+import { BookOpen, FileText, Languages, PanelLeft, ScrollText } from 'lucide-react';
 import {
   type CSSProperties,
   startTransition,
@@ -466,6 +466,10 @@ export function EpubViewer({
   const markup = useMarkupToolbar();
   const [error, setError] = useState<string | null>(null);
   const [missedJump, setMissedJump] = useState(false);
+  const [hiddenTranslationRevealNonce, setHiddenTranslationRevealNonce] = useState<number | null>(
+    null,
+  );
+  const hiddenRevealSeqRef = useRef(0);
   // Taken once: the store feeds every cursor report back through this prop.
   const [initialCursor] = useState(() => asEpubAnchor(document.lastCursorAnchor));
   const [initialJump] = useState(jumpRequest);
@@ -570,6 +574,15 @@ export function EpubViewer({
         }
         opened = engine;
         setPageDirection(engine.direction ?? 'ltr');
+        engine.onHiddenTranslationRevealed?.((revealed) => {
+          if (cancelled) return;
+          if (revealed) {
+            hiddenRevealSeqRef.current += 1;
+            setHiddenTranslationRevealNonce(hiddenRevealSeqRef.current);
+          } else {
+            setHiddenTranslationRevealNonce(null);
+          }
+        });
 
         const metadataTitle = normalizeMetadataTitle(engine.metadataTitle);
         if (metadataTitle) {
@@ -710,6 +723,7 @@ export function EpubViewer({
       flushCursor();
       restored.current = false;
       flushCursorRef.current = () => undefined;
+      setHiddenTranslationRevealNonce(null);
       opened?.destroy();
     };
     // Only the file matters: `document` changes each time the cursor is reported.
@@ -907,7 +921,11 @@ export function EpubViewer({
     runSearch: runEpubSearch,
     onNavigateToMatch: navigateToSearchMatch,
     findSearchStart,
-    searchRevision: Boolean(handle),
+    searchRevision: handle
+      ? handle.isBilingual
+        ? effectivePreferences.showEpubTranslation
+        : true
+      : false,
   });
 
   const activeSearchMatch = search.activeMatch;
@@ -2245,6 +2263,12 @@ export function EpubViewer({
         run: () => updatePreferences({ epubReadingMode: 'scroll' }),
         enabled: ready,
       },
+      'view.toggleTranslation': {
+        run: () =>
+          updatePreferences({ showEpubTranslation: !effectivePreferences.showEpubTranslation }),
+        enabled: ready && Boolean(handle?.isBilingual),
+        title: effectivePreferences.showEpubTranslation ? 'Hide Translation' : 'Show Translation',
+      },
       'go.previousPage': {
         run: () => turnPage(-1),
         enabled: ready && expandedCodeBlock === null,
@@ -2341,6 +2365,23 @@ export function EpubViewer({
               scrolled={!paged}
               disabled={!handle}
             />
+            {handle?.isBilingual && (
+              <ToolbarButton
+                icon={Languages}
+                label={
+                  effectivePreferences.showEpubTranslation ? 'Hide Translation' : 'Show Translation'
+                }
+                command="view.toggleTranslation"
+                pressed={effectivePreferences.showEpubTranslation}
+                testId="epub-translation-toggle"
+                disabled={!handle}
+                onClick={() =>
+                  updatePreferences({
+                    showEpubTranslation: !effectivePreferences.showEpubTranslation,
+                  })
+                }
+              />
+            )}
             <MarkupToggleButton
               visible={markup.visible}
               highlightMode={annotationsController.highlightMode}
@@ -2440,6 +2481,23 @@ export function EpubViewer({
             onReturnFocus={() => hostRef.current?.focus({ preventScroll: true })}
           />
           <ReaderPopoverLayer hidden={chromeHidden}>
+            {hiddenTranslationRevealNonce !== null && !effectivePreferences.showEpubTranslation && (
+              <ReaderNotice
+                key={`hidden-translation-revealed-${hiddenTranslationRevealNonce}`}
+                tone="info"
+                testId="hidden-translation-revealed-notice"
+                onDismiss={() => setHiddenTranslationRevealNonce(null)}
+                action={{
+                  label: 'Show translation',
+                  onClick: () => {
+                    setHiddenTranslationRevealNonce(null);
+                    updatePreferences({ showEpubTranslation: true });
+                  },
+                }}
+              >
+                Translation was temporarily shown for this passage.
+              </ReaderNotice>
+            )}
             {missedJump && (
               <ReaderNotice tone="warning" onDismiss={() => setMissedJump(false)}>
                 That excerpt could not be found in this book. The file may have changed.
