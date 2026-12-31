@@ -698,16 +698,96 @@ const isSecondaryElement = (el: Element): boolean =>
   el.getAttribute(BILINGUAL_ATTR) === 'secondary' ||
   el.closest(`[${BILINGUAL_ATTR}="secondary"]`) !== null;
 
-const hasVisiblePrimaryText = (chapterDoc: Document, el: Element): boolean => {
+const NON_RENDERED_ANCESTOR_SELECTOR = 'head, style, script, noscript, template, [hidden]';
+
+/**
+ * True when `el` sits inside a non-rendered subtree (`[hidden]`, `display: none`,
+ * `content-visibility: hidden`, closed `<details>`, or metadata tags) whose
+ * descendants can never paint regardless of their own styles.
+ */
+function isSubtreeUnrendered(el: Element, chapterDoc: Document): boolean {
+  if (el.closest(NON_RENDERED_ANCESTOR_SELECTOR) !== null) return true;
+  const closedDetails = el.closest('details:not([open])');
+  if (closedDetails !== null) {
+    const summary = el.closest('summary');
+    if (summary === null || summary.parentElement !== closedDetails) return true;
+  }
+  const view = chapterDoc.defaultView;
+  for (let cur: Element | null = el; cur; cur = cur.parentElement) {
+    if (view) {
+      const style = view.getComputedStyle(cur);
+      if (style.display === 'none' || style.getPropertyValue('content-visibility') === 'hidden') {
+        return true;
+      }
+    } else {
+      const inline = (cur as HTMLElement).style;
+      const display = inline?.display?.trim().toLowerCase();
+      const contentVis = inline?.getPropertyValue?.('content-visibility')?.trim().toLowerCase();
+      if (display === 'none' || contentVis === 'hidden') return true;
+    }
+    if (cur === chapterDoc.body || cur === chapterDoc.documentElement) break;
+  }
+  return false;
+}
+
+/**
+ * True when `el` is actually rendered and visible (not hidden by `[hidden]`,
+ * `display: none`, `content-visibility: hidden`, `visibility: hidden`/`collapse`,
+ * or a closed `<details>`).
+ */
+function isElementRenderedVisible(el: Element, chapterDoc: Document): boolean {
+  if (isSubtreeUnrendered(el, chapterDoc)) return false;
+  const view = chapterDoc.defaultView;
+  if (view) {
+    const vis = view.getComputedStyle(el).visibility;
+    return vis !== 'hidden' && vis !== 'collapse';
+  }
+  // Detached/JSDOM fallback when `defaultView` is unavailable: resolve inherited
+  // inline `visibility` from `el` up to `body`.
+  for (let cur: Element | null = el; cur; cur = cur.parentElement) {
+    const vis = (cur as HTMLElement).style?.visibility?.trim().toLowerCase();
+    if (vis) return vis !== 'hidden' && vis !== 'collapse';
+    if (cur === chapterDoc.body || cur === chapterDoc.documentElement) break;
+  }
+  return true;
+}
+
+/**
+ * Finds the first rendered, visible primary-language text point inside `el`,
+ * skipping secondary blocks, hidden elements, hidden inline spans, and zero-box
+ * text runs when live layout metrics are available.
+ */
+function findFirstVisiblePrimaryTextPoint(
+  chapterDoc: Document,
+  el: Element,
+): { node: Text; offset: number } | null {
+  if (isSubtreeUnrendered(el, chapterDoc)) return null;
+  const bodyRect = chapterDoc.body?.getBoundingClientRect?.();
+  const hasLiveLayout = bodyRect !== undefined && bodyRect.width > 0 && bodyRect.height > 0;
   const walker = chapterDoc.createTreeWalker(el, NodeFilter.SHOW_TEXT);
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
     const text = node as Text;
-    if (!text.data.trim()) continue;
-    if (text.parentElement?.closest(`[${BILINGUAL_ATTR}="secondary"]`) !== null) continue;
-    return true;
+    const firstNonSpace = text.data.search(/\S/);
+    if (firstNonSpace < 0) continue;
+    const parent = text.parentElement;
+    if (!parent) continue;
+    if (parent.closest(`[${BILINGUAL_ATTR}="secondary"]`) !== null) continue;
+    if (!isElementRenderedVisible(parent, chapterDoc)) continue;
+    if (hasLiveLayout) {
+      const range = chapterDoc.createRange();
+      const trimmedEnd = text.data.trimEnd().length;
+      range.setStart(text, firstNonSpace);
+      range.setEnd(text, Math.max(firstNonSpace + 1, trimmedEnd));
+      const rects = Array.from(range.getClientRects());
+      if (!rects.some((rect) => rect.width > 0 && rect.height > 0)) continue;
+    }
+    return { node: text, offset: firstNonSpace };
   }
-  return false;
-};
+  return null;
+}
+
+const hasVisiblePrimaryText = (chapterDoc: Document, el: Element): boolean =>
+  findFirstVisiblePrimaryTextPoint(chapterDoc, el) !== null;
 
 function findFallbackPrimaryBlock(secondaryBlock: Element, chapterDoc: Document): Element | null {
   const pairRole = secondaryBlock.getAttribute(BILINGUAL_PAIR_ATTR);
@@ -1426,16 +1506,11 @@ export async function openEpubDocument(
     chapterDoc: Document,
     el: Element,
   ): string | null => {
-    const walker = chapterDoc.createTreeWalker(el, NodeFilter.SHOW_TEXT);
-    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-      const text = node as Text;
-      if (!text.data.trim()) continue;
-      if (text.parentElement?.closest(`[${BILINGUAL_ATTR}="secondary"]`) !== null) continue;
+    const point = findFirstVisiblePrimaryTextPoint(chapterDoc, el);
+    if (point) {
       const range = chapterDoc.createRange();
-      const offset = text.data.search(/\S/);
-      const at = offset >= 0 ? offset : 0;
-      range.setStart(text, at);
-      range.setEnd(text, at);
+      range.setStart(point.node, point.offset);
+      range.setEnd(point.node, point.offset);
       try {
         if (typeof contents?.cfiFromRange === 'function') {
           const cfi = contents.cfiFromRange(range);
@@ -1448,7 +1523,6 @@ export async function openEpubDocument(
       } catch {
         // Fall through to element-level CFI.
       }
-      break;
     }
     return cfiOfElement(section, chapterDoc, el);
   };
@@ -4522,7 +4596,7 @@ export async function openEpubDocument(
         if (element.clientWidth > 0 && element.clientHeight > 0) {
           clearPendingTurns();
           resizeTo(element.clientWidth, element.clientHeight, target);
-          if (target && currentMode !== 'scroll') {
+          if (target && (currentMode !== 'scroll' || translationChanged)) {
             const epoch = beginNavigation();
             pendingTarget = target;
             return (rendition.display(target) as unknown as Promise<void>)

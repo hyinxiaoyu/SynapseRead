@@ -705,10 +705,26 @@ def build_bilingual_epub():
 <pre id="code-sample"><code>const mode = "bilingual";</code></pre>
 <aside id="fn1" epub:type="footnote"><p>Footnote explanation for bilingual testing.</p></aside>"""
 
-    ch2_body = """<h1 id="ch2-en">Chapter Two: Harbor Notes</h1>
+    ch2_leading = "".join(
+        f"<p>Harbor log entry {n} records the steady tide, lantern watch, and wind heading across the outer breakwater.</p>\n"
+        f'<p xml:lang="zh-Hans" lang="zh-Hans">港口日志第{n}条记录了外防波堤一带稳定的潮汐、灯火值守与风向变化。</p>\n'
+        for n in range(1, 22)
+    )
+    ch2_trailing = "".join(
+        f"<p>Evening ledger note {n} documents moored vessels and calm water along the inner quay.</p>\n"
+        f'<p xml:lang="zh-Hans" lang="zh-Hans">傍晚账簿第{n}条记录了内码头停泊船只与平静水面。</p>\n'
+        for n in range(1, 14)
+    )
+    ch2_body = f"""<h1 id="ch2-en">Chapter Two: Harbor Notes</h1>
 <h1 id="ch2-zh" xml:lang="zh-Hans" lang="zh-Hans">第二章：港口札记</h1>
 <p id="c2p1-en">Second chapter harbor lanterns shimmer above the pier.</p>
-<p id="c2p1-zh" xml:lang="zh-Hans" lang="zh-Hans">第二章港口译文灯火在码头上空闪烁。</p>"""
+<p id="c2p1-zh" xml:lang="zh-Hans" lang="zh-Hans">第二章港口译文灯火在码头上空闪烁。</p>
+{ch2_leading}<p id="c2-anchor-en"><span class="sr-hidden">Hidden inline prefix </span>Mid-chapter anchor original paragraph stays in viewport when hiding translation.</p>
+<aside id="c2-hidden-attr-note" hidden="hidden">Hidden editor note between original and translation.</aside>
+<p id="c2-hidden-css-note" class="css-hidden-note">CSS hidden editor note between original and translation.</p>
+<p id="c2-hidden-vis-note" class="vis-hidden-note">Visibility hidden editor note between original and translation.</p>
+<p id="c2-anchor-zh" xml:lang="zh-Hans" lang="zh-Hans">中段译文锚点用于验证隐藏译文时保持对应原文在视口内。</p>
+{ch2_trailing}"""
 
     files = {
         "META-INF/container.xml": """<?xml version="1.0"?>
@@ -733,7 +749,12 @@ def build_bilingual_epub():
 <spine><itemref idref="ch1"/><itemref idref="ch2"/></spine>
 </package>
 """,
-        "OEBPS/style.css": "p { margin-bottom: 16px; }\np.authored-zh { color: #222222; }\n",
+        "OEBPS/style.css": (
+            "p { margin-bottom: 16px; }\n"
+            "p.authored-zh { color: #222222; }\n"
+            ".css-hidden-note, .sr-hidden { display: none; }\n"
+            ".vis-hidden-note { visibility: hidden; }\n"
+        ),
         "OEBPS/nav.xhtml": bi_chapter(
             "Contents",
             """<nav xmlns:epub="http://www.idpf.org/2007/ops" epub:type="toc"><ol>

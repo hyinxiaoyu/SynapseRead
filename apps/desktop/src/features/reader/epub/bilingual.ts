@@ -223,6 +223,7 @@ export function markBilingualChapter(chapter: Document, info: BilingualBookInfo)
 
   const classifyDirectChild = (child: Element): ChildKind => {
     if (child.getAttribute(BILINGUAL_ATTR) === 'secondary') return 'secondary';
+    if (child.hasAttribute('hidden')) return 'other';
     const tag = child.localName.toLowerCase();
     if (!SECONDARY_BLOCK_TAGS.has(tag)) return 'other';
     // A wrapper container that already holds marked secondary descendants is a

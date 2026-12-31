@@ -5427,6 +5427,85 @@ describe('EPUB 3 stacked bilingual mode (#274)', () => {
     }
   });
 
+  it('skips hidden editor notes and hidden inline spans when resolving fallback primary CFI on hide', async () => {
+    const restore = withFakeOpf(BILINGUAL_OPF);
+    const host = document.createElement('div');
+    Object.defineProperty(host, 'clientWidth', { value: 800, configurable: true });
+    Object.defineProperty(host, 'clientHeight', { value: 600, configurable: true });
+
+    try {
+      const handle = await openEpubDocument(
+        { kind: 'bytes', bytes: new Uint8Array() },
+        host,
+        'paged',
+        DEFAULT_READING_PREFERENCES,
+        1,
+      );
+
+      const chapterDoc = document.implementation.createHTMLDocument('');
+      chapterDoc.body.innerHTML = `
+        <p id="p-en"><span id="hidden-span" style="display: none">Hidden prefix </span>Visible primary text.</p>
+        <aside id="hidden-attr" hidden>Editor note with hidden attribute.</aside>
+        <p id="hidden-display" style="display: none">Editor note with display none.</p>
+        <p id="hidden-visibility" style="visibility: hidden">Editor note with visibility hidden.</p>
+        <p id="p-zh" xml:lang="zh-Hans" lang="zh-Hans">译文段落内容。</p>
+      `;
+      for (const hook of fake.state.spineHooks) hook(chapterDoc);
+      const pEn = chapterDoc.getElementById('p-en')!;
+      const hiddenSpan = chapterDoc.getElementById('hidden-span')!;
+      const pZh = chapterDoc.getElementById('p-zh')!;
+
+      const visibleTextCfi = 'epubcfi(/6/2!/4/2/2:0)';
+      const hiddenSpanCfi = 'epubcfi(/6/2!/4/2/1/1:0)';
+      const hiddenNoteCfi = 'epubcfi(/6/2!/4/4/1:0)';
+      const secondaryCfi = 'epubcfi(/6/2!/4/10/1:0)';
+
+      const contents = {
+        document: chapterDoc,
+        window,
+        range: (cfi: string) => {
+          const range = chapterDoc.createRange();
+          const targetNode = cfi === secondaryCfi ? pZh.firstChild! : pEn.lastChild!;
+          range.setStart(targetNode, 0);
+          range.setEnd(targetNode, 2);
+          return range;
+        },
+        cfiFromRange: (range: Range) => {
+          if (hiddenSpan.contains(range.startContainer)) return hiddenSpanCfi;
+          if (pEn.contains(range.startContainer)) return visibleTextCfi;
+          return hiddenNoteCfi;
+        },
+        expand: vi.fn<() => void>(),
+      };
+      fake.spineItems[0]!.document = chapterDoc;
+      fake.state.contents = [contents as never];
+      fake.rendition.location = { start: { href: 'chapter1.xhtml', cfi: secondaryCfi } };
+      for (const hook of fake.state.renditionHooks) hook(contents as never);
+
+      fake.state.listeners.relocated?.({
+        start: { href: 'chapter1.xhtml', cfi: secondaryCfi, index: 0 },
+      });
+
+      fake.state.displays = [];
+      fake.state.resizes = [];
+      const togglePromise = handle.setPreferences({
+        ...DEFAULT_READING_PREFERENCES,
+        showEpubTranslation: false,
+      });
+      while (fake.state.pending.length > 0) {
+        fake.state.pending.shift()?.resolve();
+      }
+      await togglePromise;
+
+      expect(fake.state.resizes.at(-1)?.[2]).toBe(visibleTextCfi);
+      expect(fake.state.displays.at(-1)).toBe(visibleTextCfi);
+
+      handle.destroy();
+    } finally {
+      restore();
+    }
+  });
+
   it('temporarily reveals a hidden secondary block on jump and clears on navigating away', async () => {
     const restore = withFakeOpf(BILINGUAL_OPF);
     try {

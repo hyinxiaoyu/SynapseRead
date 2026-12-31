@@ -321,12 +321,87 @@ export async function epubBilingualFlow(page) {
     'Show translation action to restore all translations and close notice',
   );
 
-  // ---- 5. Global toggle persists across closing and reopening the book ------
+  // ---- 5. Hiding translation from a secondary anchor skips hidden notes -----
+  // Switch to paginated Single page mode, jump directly onto a mid-chapter
+  // secondary paragraph that has hidden editor notes between it and its original
+  // paragraph (plus a hidden inline prefix inside the original), then toggle
+  // translations off and verify the visible original paragraph stays in viewport.
+  await page.clickButton('Hide MindMap');
+  await page.clickButton('Single page');
+  await page.waitFor(
+    `document.querySelector('[data-testid="epub-viewer"][data-reading-mode="paged"]')`,
+    'Single page mode for safe relayout anchor check',
+  );
+  await page.waitForReaderLayout();
+
+  await page.setInputValue('[data-testid="search-input"]', '中段译文锚点');
+  await page.waitFor(
+    `document.querySelector('[data-testid="unified-toolbar"] [data-testid="search-status"]')?.textContent === '1 of 1'`,
+    'Find jump to mid-chapter secondary anchor',
+  );
+  await page.waitFor(
+    `Boolean(${frameDocument}?.getElementById('c2-anchor-zh'))`,
+    'Chapter Two rendered at mid-chapter secondary anchor',
+  );
+  await page.setInputValue('[data-testid="search-input"]', '');
+  await page.waitForReaderLayout();
+
+  const isElementInViewport = (id) => `(() => {
+    const host = ${visibleHost};
+    const container = host?.querySelector('.epub-container');
+    const iframe = host?.querySelector('iframe');
+    const doc = iframe?.contentDocument;
+    const el = doc?.getElementById(${JSON.stringify(id)});
+    if (!container || !iframe || !el) return false;
+    const cRect = container.getBoundingClientRect();
+    const iRect = iframe.getBoundingClientRect();
+    const rects = [...el.getClientRects()].filter((r) => r.width > 0 && r.height > 0);
+    return rects.some((r) => {
+      const left = iRect.left + r.left;
+      const right = iRect.left + r.right;
+      const top = iRect.top + r.top;
+      const bottom = iRect.top + r.bottom;
+      return (
+        right > cRect.left + 2 &&
+        left < cRect.right - 2 &&
+        bottom > cRect.top + 2 &&
+        top < cRect.bottom - 2
+      );
+    });
+  })()`;
+
+  await page.waitFor(
+    isElementInViewport('c2-anchor-zh'),
+    'mid-chapter secondary anchor to be visible in viewport before hiding',
+  );
+  const beforeHideScrollLeft = await page.evaluate(
+    `${visibleHost}?.querySelector('.epub-container')?.scrollLeft ?? 0`,
+  );
+  assert(
+    beforeHideScrollLeft > 0,
+    `expected mid-chapter secondary anchor past page 1, got scrollLeft=${beforeHideScrollLeft}`,
+  );
+
+  // Toggle translations OFF while anchored on the secondary paragraph.
   await page.evaluate(`document.querySelector('[data-testid="epub-translation-toggle"]')?.click()`);
   await page.waitFor(
-    `getComputedStyle(${frameDocument}.getElementById('p1-zh')).display === 'none'`,
-    'translations hidden before reopen check',
+    `getComputedStyle(${frameDocument}.getElementById('c2-anchor-zh')).display === 'none'`,
+    'mid-chapter secondary anchor hidden after toggle off',
   );
+  await page.waitForReaderLayout();
+  await page.waitFor(
+    isElementInViewport('c2-anchor-en'),
+    'corresponding visible original paragraph to remain in viewport after hiding translation',
+  );
+  const afterHideScrollLeft = await page.evaluate(
+    `${visibleHost}?.querySelector('.epub-container')?.scrollLeft ?? 0`,
+  );
+  assert(
+    afterHideScrollLeft > 0,
+    `expected original anchor to stay past page 1 (not reset to top), got scrollLeft=${afterHideScrollLeft}`,
+  );
+
+  // ---- 6. Global toggle persists across closing and reopening the book ------
   await page.evaluate(
     `document.querySelector('[aria-label="Open documents"] [data-document-stem="sample-bilingual"] button[aria-label^="Close"]')?.click()`,
   );
