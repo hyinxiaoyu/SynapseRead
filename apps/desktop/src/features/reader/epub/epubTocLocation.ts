@@ -462,7 +462,7 @@ export function createSearchTocLabelResolver(
   };
 }
 
-/** One TOC entry resolved inside its spine file, in DOM order (#256). */
+/** One TOC entry resolved inside its spine file, in DOM order (#256). Pure metadata only — no DOM references. */
 export interface ResolvedSpineTocEntry {
   readonly item: EpubTocItem;
   /** True when this entry is a chapter-level TOC item (from `collectChapterTocItems`). */
@@ -470,18 +470,28 @@ export interface ResolvedSpineTocEntry {
   /** Preorder index in `flattenToc(toc)`. */
   readonly tocOrder: number;
   readonly fragment: string | null;
-  /** Target DOM element for fragment entries in the indexed document (used for O(1) page rect reads). */
-  readonly targetElement: Element | null;
-  /** First readable non-whitespace point at or after this entry's target in the indexed document. */
-  readonly firstPointInOrAfter: TextPoint | null;
-  /** Last readable non-whitespace point strictly before this entry's target in the indexed document. */
-  readonly lastPointBefore: TextPoint | null;
   /** CFI of the fragment target element, or `null` for a file-level entry at doc start. */
   readonly startCfi: string | null;
   /** Counted characters from the start of the spine file before this entry's target. */
   readonly countedOffset: number;
   /** CJK characters from the start of the spine file before this entry's target. */
   readonly cjkOffset: number;
+}
+
+/**
+ * Document-bound DOM boundary points for one TOC entry.
+ * Must only be stored in a `WeakMap<Document, ...>` keyed by the rendered document so
+ * unloaded chapters are never retained by book-wide indexes (#256).
+ */
+export interface SpineTocDomBoundary {
+  readonly targetElement: Element | null;
+  readonly firstPointInOrAfter: TextPoint | null;
+  readonly lastPointBefore: TextPoint | null;
+}
+
+export interface SpineDomBoundaryCache {
+  readonly byTocId: ReadonlyMap<string, SpineTocDomBoundary>;
+  readonly byFragment: ReadonlyMap<string, SpineTocDomBoundary>;
 }
 
 export interface IndexedSpineToc {
@@ -527,14 +537,15 @@ function hasNonHeadingProseBetween(
 
 /**
  * Resolves all TOC entries pointing into `chapterHref` in a single text-counter walk,
- * returning their DOM-ordered positions, counted character offsets, and optional CFIs.
+ * returning both the pure DOM-free `index` (safe to retain book-wide) and document-scoped
+ * DOM `boundaries` (to be kept only in a `WeakMap<Document, SpineDomBoundaryCache>`).
  */
-export function indexSpineTocEntries(
+export function indexSpineTocWithDomBoundaries(
   toc: readonly EpubTocItem[],
   chapterHref: string,
   chapterDoc: Document,
   cfiFromElement?: (element: Element) => string | null,
-): IndexedSpineToc {
+): { readonly index: IndexedSpineToc; readonly boundaries: SpineDomBoundaryCache } {
   const flat = flattenToc(toc);
   const startToStart = chapterDoc.defaultView?.Range?.START_TO_START ?? 0;
 
@@ -707,25 +718,54 @@ export function indexSpineTocEntries(
     cursor += 1;
   }
 
-  const total = counter.result();
-  return {
-    entries: pending.map((entry) => ({
+  const byTocId = new Map<string, SpineTocDomBoundary>();
+  const byFragment = new Map<string, SpineTocDomBoundary>();
+  const entries: ResolvedSpineTocEntry[] = [];
+  for (const entry of pending) {
+    entries.push({
       item: entry.item,
       isChapterLevel: chapterLevelIds.has(entry.item.id),
       tocOrder: entry.tocOrder,
       fragment: entry.fragment,
-      targetElement: entry.targetElement,
-      firstPointInOrAfter: entry.range === null ? firstDocumentPoint : entry.firstPointInOrAfter,
-      lastPointBefore: entry.lastPointBefore,
       startCfi: entry.startCfi,
       countedOffset: entry.countedOffset,
       cjkOffset: entry.cjkOffset,
-    })),
-    totalChars: total.characters,
-    totalCjk: total.cjk,
-    proseBeforeFirstChildIds,
-    indexedParentIds,
+    });
+    const boundary: SpineTocDomBoundary = {
+      targetElement: entry.targetElement,
+      firstPointInOrAfter: entry.range === null ? firstDocumentPoint : entry.firstPointInOrAfter,
+      lastPointBefore: entry.lastPointBefore,
+    };
+    byTocId.set(entry.item.id, boundary);
+    if (entry.fragment !== null && !byFragment.has(entry.fragment)) {
+      byFragment.set(entry.fragment, boundary);
+    }
+  }
+
+  const total = counter.result();
+  return {
+    index: {
+      entries,
+      totalChars: total.characters,
+      totalCjk: total.cjk,
+      proseBeforeFirstChildIds,
+      indexedParentIds,
+    },
+    boundaries: { byTocId, byFragment },
   };
+}
+
+/**
+ * Resolves all TOC entries pointing into `chapterHref` in a single text-counter walk,
+ * returning pure DOM-free metadata (positions, counted character offsets, and optional CFIs).
+ */
+export function indexSpineTocEntries(
+  toc: readonly EpubTocItem[],
+  chapterHref: string,
+  chapterDoc: Document,
+  cfiFromElement?: (element: Element) => string | null,
+): IndexedSpineToc {
+  return indexSpineTocWithDomBoundaries(toc, chapterHref, chapterDoc, cfiFromElement).index;
 }
 
 /**

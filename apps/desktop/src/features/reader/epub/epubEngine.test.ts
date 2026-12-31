@@ -5087,4 +5087,125 @@ describe('EPUB shared-XHTML chapters and nested section tracking (#256)', () => 
       fake.spineItems.splice(0, fake.spineItems.length, ...prevSpineItems);
     }
   });
+
+  it('retains only DOM-free metadata when indexing background chapters and unloads temporary documents (#256)', async () => {
+    const prevToc = fake.book.navigation.toc;
+    const prevSpineGet = fake.book.spine.get;
+    const prevSpineItems = [...fake.spineItems];
+
+    const makeBackgroundSection = (index: number, href: string, html: string) => {
+      const section: {
+        index: number;
+        href: string;
+        document?: Document;
+        contents?: Element;
+        unloadCount: number;
+        load: () => Promise<Element>;
+        unload: () => void;
+        cfiFromElement: (el: Element) => string;
+        cfiFromRange: () => string;
+      } = {
+        index,
+        href,
+        unloadCount: 0,
+        load: async () => {
+          const doc = document.implementation.createHTMLDocument(href);
+          doc.body.innerHTML = html;
+          section.document = doc;
+          return doc.documentElement;
+        },
+        unload: () => {
+          section.unloadCount += 1;
+          delete section.document;
+          delete section.contents;
+        },
+        cfiFromElement: (el: Element) => `epubcfi(/6/${(index + 1) * 2}!/4/${el.id})`,
+        cfiFromRange: () => `epubcfi(/6/${(index + 1) * 2}!/4/2)`,
+      };
+      return section;
+    };
+
+    const s0 = makeBackgroundSection(
+      0,
+      'file1.xhtml',
+      '<section id="a"><h1>Ch A</h1><p>Alpha text.</p></section><section id="b"><h1>Ch B</h1><p>Beta text.</p></section>',
+    );
+    const s1 = makeBackgroundSection(
+      1,
+      'file2.xhtml',
+      '<section id="c"><h1>Ch C</h1><p>Gamma text.</p></section><section id="d"><h1>Ch D</h1><p>Delta text.</p></section>',
+    );
+    const s2 = makeBackgroundSection(
+      2,
+      'file3.xhtml',
+      '<section id="e"><h1>Ch E</h1><p>Epsilon text.</p></section>',
+    );
+
+    fake.spineItems.splice(0, fake.spineItems.length, s0, s1, s2);
+    fake.book.navigation.toc = [
+      { id: 't-a', label: 'Ch A', href: 'file1.xhtml#a', subitems: [] },
+      { id: 't-b', label: 'Ch B', href: 'file1.xhtml#b', subitems: [] },
+      { id: 't-c', label: 'Ch C', href: 'file2.xhtml#c', subitems: [] },
+      { id: 't-d', label: 'Ch D', href: 'file2.xhtml#d', subitems: [] },
+      { id: 't-e', label: 'Ch E', href: 'file3.xhtml#e', subitems: [] },
+    ] as never;
+    fake.book.spine.get = ((target?: string | number) => {
+      if (target === 0 || target === 'file1.xhtml') return s0;
+      if (target === 1 || target === 'file2.xhtml') return s1;
+      if (target === 2 || target === 'file3.xhtml') return s2;
+      return null;
+    }) as typeof fake.book.spine.get;
+
+    try {
+      const handle = await openEpubDocument(
+        { kind: 'bytes', bytes: new Uint8Array() },
+        document.createElement('div'),
+        'spread',
+        DEFAULT_READING_PREFERENCES,
+        2,
+      );
+
+      // Background measurement and fragment TOC indexing load and unload each temporary document.
+      // "Ch A" (4) + "Alpha text." (11) + "Ch B" (4) + "Beta text." (10) = 29 characters.
+      expect(await handle.measureChapter?.(0)).toEqual({ characters: 29, cjk: 0 });
+      await handle.indexFragmentToc?.();
+
+      expect(s0.unloadCount).toBe(1);
+      expect(s1.unloadCount).toBe(1);
+      expect(s2.unloadCount).toBe(1);
+      expect(s0.document).toBeUndefined();
+      expect(s1.document).toBeUndefined();
+      expect(s2.document).toBeUndefined();
+
+      // Retained logical chapters carry CFIs and character offsets without holding any DOM Node or Range.
+      expect(handle.logicalChapters?.map((c) => [c.label, c.startCfi, c.endCharOffset])).toEqual([
+        ['Ch A', 'epubcfi(/6/2!/4/a)', 15],
+        ['Ch B', 'epubcfi(/6/2!/4/b)', 29],
+        ['Ch C', 'epubcfi(/6/4!/4/c)', 15],
+        ['Ch D', 'epubcfi(/6/4!/4/d)', 30],
+        ['Ch E', null, null],
+      ]);
+
+      const seen = new Set<unknown>();
+      const assertNoNodes = (value: unknown) => {
+        if (value === null || value === undefined || typeof value !== 'object') return;
+        if (seen.has(value)) return;
+        seen.add(value);
+        expect(value instanceof Node).toBe(false);
+        expect(value instanceof Range).toBe(false);
+        if (Array.isArray(value)) {
+          for (const item of value) assertNoNodes(item);
+        } else {
+          for (const entry of Object.values(value)) assertNoNodes(entry);
+        }
+      };
+      assertNoNodes(handle.logicalChapters);
+
+      handle.destroy();
+    } finally {
+      fake.book.navigation.toc = prevToc;
+      fake.book.spine.get = prevSpineGet;
+      fake.spineItems.splice(0, fake.spineItems.length, ...prevSpineItems);
+    }
+  });
 });

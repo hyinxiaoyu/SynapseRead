@@ -68,9 +68,11 @@ import {
   flattenToc,
   type IndexedSpineToc,
   indexSpineTocEntries,
+  indexSpineTocWithDomBoundaries,
   resolveEpubPositionTocEntry,
   resolveEpubSelectionChapterLabel,
   resolveTocEntryByCfi,
+  type SpineDomBoundaryCache,
 } from './epubTocLocation';
 import { isNoteRef, noteTextAt } from './linkPeekText';
 import { sanitizeChapter } from './sanitizeChapter';
@@ -942,8 +944,10 @@ export async function openEpubDocument(
   };
 
   const spineHrefs = spineItems.map((item) => item.href);
+  /** Book-wide per-spine TOC metadata (IDs, CFIs, character counts only — zero DOM references). */
   const indexedTocBySpine = new Map<number, IndexedSpineToc>();
-  const indexedDocCache = new WeakMap<Document, IndexedSpineToc>();
+  /** Document-scoped DOM boundary cache; GC'd automatically whenever a chapter document unloads. */
+  const docBoundariesCache = new WeakMap<Document, SpineDomBoundaryCache>();
   let logicalChaptersCache = buildLogicalChapters(spineHrefs, toc, indexedTocBySpine);
   let tocIndexListener: () => void = () => undefined;
   let pendingFragmentTarget: { href: string; fragment: string } | undefined;
@@ -966,25 +970,48 @@ export async function openEpubDocument(
     return null;
   };
 
+  /**
+   * Indexes `spineIndex` from `chapterDoc`.
+   *
+   * - Stores ONLY pure DOM-free metadata in `indexedTocBySpine` so unloaded background
+   *   sections can always be garbage-collected.
+   * - When `cacheDomBoundaries` is true (for the live rendered document), stores boundary
+   *   `TextPoint`s exclusively in `docBoundariesCache` (`WeakMap<Document, ...>`), avoiding
+   *   full-spine DOM rescans on repeated page turns without retaining unloaded documents.
+   */
   const ensureSpineTocIndexed = (
     spineIndex: number,
     section: LoadableSection | null | undefined,
     chapterDoc: Document | null | undefined,
-  ): IndexedSpineToc | null => {
+    cacheDomBoundaries = false,
+  ): { index: IndexedSpineToc; boundaries: SpineDomBoundaryCache | null } | null => {
     if (spineIndex < 0 || spineIndex >= spineHrefs.length || !chapterDoc) return null;
-    const cachedForDoc = indexedDocCache.get(chapterDoc);
-    if (cachedForDoc && indexedTocBySpine.get(spineIndex) === cachedForDoc) {
-      return cachedForDoc;
+    const existingIndex = indexedTocBySpine.get(spineIndex);
+    const existingBoundaries = docBoundariesCache.get(chapterDoc) ?? null;
+    if (existingIndex && (!cacheDomBoundaries || existingBoundaries !== null)) {
+      return { index: existingIndex, boundaries: existingBoundaries };
     }
     const spineHref = spineHrefs[spineIndex] ?? '';
-    const indexed = indexSpineTocEntries(toc, spineHref, chapterDoc, (el) =>
+    if (cacheDomBoundaries) {
+      const { index, boundaries } = indexSpineTocWithDomBoundaries(
+        toc,
+        spineHref,
+        chapterDoc,
+        (el) => cfiOfElement(section, chapterDoc, el),
+      );
+      docBoundariesCache.set(chapterDoc, boundaries);
+      indexedTocBySpine.set(spineIndex, index);
+      logicalChaptersCache = buildLogicalChapters(spineHrefs, toc, indexedTocBySpine);
+      tocIndexListener();
+      return { index, boundaries };
+    }
+    const index = indexSpineTocEntries(toc, spineHref, chapterDoc, (el) =>
       cfiOfElement(section, chapterDoc, el),
     );
-    indexedDocCache.set(chapterDoc, indexed);
-    indexedTocBySpine.set(spineIndex, indexed);
+    indexedTocBySpine.set(spineIndex, index);
     logicalChaptersCache = buildLogicalChapters(spineHrefs, toc, indexedTocBySpine);
     tocIndexListener();
-    return indexed;
+    return { index, boundaries: null };
   };
 
   const safeCompareCfi = (one: string, two: string): number => new EpubCFI().compare(one, two);
@@ -1864,7 +1891,9 @@ export async function openEpubDocument(
       ? ({ ...location, start: { ...location.start, cfi: effectiveCfi } } as Location)
       : location;
 
-    const indexed = ensureSpineTocIndexed(chapterIndex, section, chapterDoc);
+    const indexedResult = ensureSpineTocIndexed(chapterIndex, section, chapterDoc, true);
+    const indexed = indexedResult?.index ?? null;
+    const docBoundaries = indexedResult?.boundaries ?? null;
     const positionRange = rangeFromCfi(effectiveCfi, activeContents, chapterDoc);
     let resolvedTocEntry = resolveEpubPositionTocEntry({
       toc,
@@ -1900,19 +1929,20 @@ export async function openEpubDocument(
     let tocChapterEnd: number | undefined;
     if (logicalChapter?.isSplitSpine) {
       if (displayed && displayed.total > 0 && chapterDoc && currentMode !== 'scroll') {
-        const startEntry =
+        const startBoundary =
           logicalChapter.startFragment !== null
-            ? (indexed?.entries.find((entry) => entry.item.id === logicalChapter.tocId) ??
-              indexed?.entries.find((entry) => entry.fragment === logicalChapter.startFragment))
+            ? ((logicalChapter.tocId !== null
+                ? docBoundaries?.byTocId.get(logicalChapter.tocId)
+                : undefined) ?? docBoundaries?.byFragment.get(logicalChapter.startFragment))
             : undefined;
         const startEl =
-          startEntry?.targetElement ??
+          startBoundary?.targetElement ??
           (logicalChapter.startFragment !== null
             ? findFragmentTarget(chapterDoc, logicalChapter.startFragment)
             : null);
         const startPoint =
-          startEntry !== undefined
-            ? startEntry.firstPointInOrAfter
+          startBoundary !== undefined
+            ? startBoundary.firstPointInOrAfter
             : startEl
               ? findFirstReadablePointInOrAfter(chapterDoc, startEl)
               : null;
@@ -1923,15 +1953,13 @@ export async function openEpubDocument(
 
         let chEndPage = displayed.total;
         if (logicalChapter.nextChapterFragment !== null) {
-          const nextEntry = indexed?.entries.find(
-            (entry) => entry.fragment === logicalChapter.nextChapterFragment,
-          );
+          const nextBoundary = docBoundaries?.byFragment.get(logicalChapter.nextChapterFragment);
           const nextEl =
-            nextEntry?.targetElement ??
+            nextBoundary?.targetElement ??
             findFragmentTarget(chapterDoc, logicalChapter.nextChapterFragment);
           const endPoint =
-            nextEntry !== undefined
-              ? nextEntry.lastPointBefore
+            nextBoundary !== undefined
+              ? nextBoundary.lastPointBefore
               : nextEl
                 ? findLastReadablePointBefore(chapterDoc, nextEl)
                 : null;
@@ -3767,9 +3795,9 @@ export async function openEpubDocument(
       withSection(
         index,
         (section, chapterDoc) => {
-          const indexed = ensureSpineTocIndexed(index, section, chapterDoc);
-          return indexed
-            ? { characters: indexed.totalChars, cjk: indexed.totalCjk }
+          const result = ensureSpineTocIndexed(index, section, chapterDoc, false);
+          return result
+            ? { characters: result.index.totalChars, cjk: result.index.totalCjk }
             : countText(chapterDoc);
         },
         null,
@@ -3804,7 +3832,7 @@ export async function openEpubDocument(
         await withSection(
           index,
           (section, chapterDoc) => {
-            ensureSpineTocIndexed(index, section, chapterDoc);
+            ensureSpineTocIndexed(index, section, chapterDoc, false);
             return null;
           },
           null,
@@ -4275,6 +4303,7 @@ export async function openEpubDocument(
         blockedFrameGestureTimer = null;
       }
       clearPendingTurns();
+      indexedTocBySpine.clear();
       tocIndexListener = () => undefined;
       framePointerUpListener = () => undefined;
       codeBlockHoverListener = () => undefined;

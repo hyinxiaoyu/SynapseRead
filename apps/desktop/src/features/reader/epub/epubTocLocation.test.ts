@@ -9,6 +9,7 @@ import {
   findLogicalChapterForPosition,
   findLogicalChapterForSpineFraction,
   indexSpineTocEntries,
+  indexSpineTocWithDomBoundaries,
   resolveEpubFallbackChapterLabel,
   resolveEpubPositionTocEntry,
   resolveEpubSelectionChapterLabel,
@@ -685,5 +686,78 @@ describe('epubTocLocation shared-file chapters & indexing (#256)', () => {
       ['Chapter 3', 'OEBPS/ch3.xhtml', false],
       ['Chapter 4', 'OEBPS/ch4.xhtml', false],
     ]);
+  });
+
+  it('keeps DOM Node and Range references out of IndexedSpineToc and logical chapters while providing separate document-scoped boundaries (#256)', () => {
+    const assertNoDomReferences = (root: unknown) => {
+      const seen = new Set<unknown>();
+      const walk = (value: unknown) => {
+        if (value === null || value === undefined || typeof value !== 'object') return;
+        if (seen.has(value)) return;
+        seen.add(value);
+        expect(value instanceof Node).toBe(false);
+        expect(value instanceof Range).toBe(false);
+        if (Array.isArray(value)) {
+          for (const item of value) walk(item);
+        } else if (value instanceof Set) {
+          for (const item of value) walk(item);
+        } else if (value instanceof Map) {
+          for (const [k, v] of value) {
+            walk(k);
+            walk(v);
+          }
+        } else {
+          for (const entry of Object.values(value)) walk(entry);
+        }
+      };
+      walk(root);
+    };
+
+    const toc: EpubTocItem[] = [
+      { id: 'c1', label: 'Chapter 1', href: 'part1.xhtml#ch1', children: [] },
+      { id: 'c2', label: 'Chapter 2', href: 'part1.xhtml#ch2', children: [] },
+      { id: 'c3', label: 'Chapter 3', href: 'part2.xhtml#ch3', children: [] },
+      { id: 'c4', label: 'Chapter 4', href: 'part2.xhtml#ch4', children: [] },
+    ];
+    const doc1 = createXhtmlDoc(`
+      <section id="ch1"><h1>Chapter 1</h1><p>First passage ends here.</p></section>
+      <section id="ch2"><h1>Chapter 2</h1><p>Second passage begins here.</p></section>
+    `);
+    const doc2 = createXhtmlDoc(`
+      <section id="ch3"><h1>Chapter 3</h1><p>Third passage ends here.</p></section>
+      <section id="ch4"><h1>Chapter 4</h1><p>Fourth passage begins here.</p></section>
+    `);
+
+    const pure1 = indexSpineTocEntries(toc, 'OEBPS/part1.xhtml', doc1, (el) => `cfi:${el.id}`);
+    const withBounds2 = indexSpineTocWithDomBoundaries(
+      toc,
+      'OEBPS/part2.xhtml',
+      doc2,
+      (el) => `cfi:${el.id}`,
+    );
+
+    assertNoDomReferences(pure1);
+    assertNoDomReferences(withBounds2.index);
+
+    const chapters = buildLogicalChapters(
+      ['OEBPS/part1.xhtml', 'OEBPS/part2.xhtml'],
+      toc,
+      new Map([
+        [0, pure1],
+        [1, withBounds2.index],
+      ]),
+    );
+    assertNoDomReferences(chapters);
+
+    // Document-scoped boundaries still carry live boundary TextPoints for the active document.
+    expect(withBounds2.boundaries.byTocId.get('c3')?.targetElement).toBe(
+      doc2.getElementById('ch3'),
+    );
+    expect(withBounds2.boundaries.byFragment.get('ch4')?.lastPointBefore?.node.data).toBe(
+      'Third passage ends here.',
+    );
+    expect(withBounds2.boundaries.byFragment.get('ch4')?.firstPointInOrAfter?.node.data).toBe(
+      'Chapter 4',
+    );
   });
 });
