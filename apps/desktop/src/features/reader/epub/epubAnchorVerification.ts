@@ -88,7 +88,12 @@ export async function findEpubReanchorSuggestion(
   ): Promise<{ match: EpubSearchMatch; matchedText: string; exact: boolean } | null> => {
     for (const chapterIndex of chapterOrder) {
       if (isCancelled()) return null;
-      const matches = await handle.searchChapter?.(chapterIndex, excerptText, options);
+      // Always search the whole book including hidden bilingual translations so
+      // highlights made inside translations still get re-anchoring suggestions (#285).
+      const matches = await handle.searchChapter?.(chapterIndex, excerptText, {
+        ...options,
+        includeHiddenBilingual: true,
+      });
       if (isCancelled()) return null;
       for (const candidate of matches ?? []) {
         if (isCancelled()) return null;

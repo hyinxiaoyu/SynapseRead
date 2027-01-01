@@ -1337,6 +1337,7 @@ mod tests {
                 hidden_from_recent_at: None,
                 path_detached_at: None,
                 display_title: Some("The Design of Reading Tools".to_owned()),
+                epub_bilingual_swapped: false,
                 is_managed_copy: false,
             },
             Document {
@@ -1353,6 +1354,7 @@ mod tests {
                 hidden_from_recent_at: None,
                 path_detached_at: None,
                 display_title: None,
+                epub_bilingual_swapped: false,
                 is_managed_copy: false,
             },
         ];

@@ -18,6 +18,20 @@ export interface SectionTextCount {
    * alphabetic ones.
    */
   cjk: number;
+  /**
+   * Optional primary-only counts for bilingual chapters when translations are
+   * hidden (#284). Omitted for monolingual chapters.
+   */
+  primaryCharacters?: number;
+  primaryCjk?: number;
+}
+
+/** Cached book-level bilingual detection summary stored alongside text weights (#277). */
+export interface CachedBilingualSummary {
+  readonly isBilingual: boolean;
+  readonly primary: string | null;
+  readonly secondary: readonly string[];
+  readonly matchLevel: 'primary' | 'script' | 'region';
 }
 
 export interface TextWeights {
@@ -25,6 +39,7 @@ export interface TextWeights {
   /** Where each section starts, in characters from the start of the book. */
   readonly starts: readonly number[];
   readonly total: number;
+  readonly bilingual?: CachedBilingualSummary;
 }
 
 const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu;
@@ -164,14 +179,34 @@ export function rawOffsetOfCounted(text: string, target: number): number {
  */
 const weightOf = (count: SectionTextCount) => Math.max(count.characters, 1);
 
-export function buildTextWeights(sections: readonly SectionTextCount[]): TextWeights {
+export function buildTextWeights(
+  sections: readonly SectionTextCount[],
+  bilingual?: CachedBilingualSummary,
+): TextWeights {
   const starts: number[] = [];
   let total = 0;
   for (const section of sections) {
     starts.push(total);
     total += weightOf(section);
   }
-  return { sections, starts, total };
+  return bilingual !== undefined
+    ? { sections, starts, total, bilingual }
+    : { sections, starts, total };
+}
+
+/**
+ * Selects the character count to use for "minutes left in chapter" (#284):
+ * total text when translations are shown or the chapter is monolingual, or
+ * primary-only text when translations are hidden.
+ */
+export function sectionCountForMinutes(
+  count: SectionTextCount,
+  hideTranslation: boolean,
+): SectionTextCount {
+  if (hideTranslation && count.primaryCharacters !== undefined && count.primaryCjk !== undefined) {
+    return { characters: count.primaryCharacters, cjk: count.primaryCjk };
+  }
+  return { characters: count.characters, cjk: count.cjk };
 }
 
 const clamp01 = (value: number) => Math.min(Math.max(value, 0), 1);
@@ -322,11 +357,12 @@ export async function measureBook(
 }
 
 /**
- * Version of the section counting rules (`TextCounter`, `isSpace`, `CJK`, and
- * `forEachReadableText`). Bump this whenever any of those rules change so old
- * cached section weights are treated as misses rather than mixing metrics (#68).
+ * Version of the section counting rules (`TextCounter`, `isSpace`, `CJK`,
+ * `forEachReadableText`, and bilingual primary/secondary splitting #284).
+ * Bump this whenever any of those rules change so old cached section weights
+ * are treated as misses rather than mixing metrics (#68).
  */
-export const TEXT_WEIGHT_RULES_VERSION = 1;
+export const TEXT_WEIGHT_RULES_VERSION = 2;
 
 /**
  * Outer map storage key (`synapseread.epubTextWeights.v1`); per-entry counting
@@ -336,13 +372,35 @@ const CACHE_KEY = 'synapseread.epubTextWeights.v1';
 /** Enough for a reader's current shelf; each entry is a few bytes per chapter. */
 const CACHE_LIMIT = 40;
 
+type CachedSectionTuple = [number, number] | [number, number, number, number];
+
 interface CachedBookEntry {
   at: number;
   rules?: number;
-  sections: [number, number][];
+  sections: CachedSectionTuple[];
+  bilingual?: CachedBilingualSummary;
 }
 
 type CachedBooks = Record<string, CachedBookEntry>;
+
+function cacheEntryKey(fileHash: string, swapped: boolean): string {
+  return swapped ? `${fileHash}:swapped` : fileHash;
+}
+
+function isValidCachedBilingual(value: unknown): value is CachedBilingualSummary {
+  if (!value || typeof value !== 'object') return false;
+  const candidate = value as Record<string, unknown>;
+  if (typeof candidate['isBilingual'] !== 'boolean') return false;
+  if (candidate['primary'] !== null && typeof candidate['primary'] !== 'string') return false;
+  if (
+    !Array.isArray(candidate['secondary']) ||
+    !candidate['secondary'].every((item) => typeof item === 'string')
+  ) {
+    return false;
+  }
+  const level = candidate['matchLevel'];
+  return level === 'primary' || level === 'script' || level === 'region';
+}
 
 function readCache(): CachedBooks {
   try {
@@ -367,15 +425,18 @@ export function readCachedWeights(
   fileHash: string,
   sectionCount: number,
   now = Date.now(),
+  swapped = false,
 ): TextWeights | null {
   const books = readCache();
-  const entry = books[fileHash];
+  const key = cacheEntryKey(fileHash, swapped);
+  const entry = books[key];
   if (!entry || entry.rules !== TEXT_WEIGHT_RULES_VERSION) return null;
   const sections = entry.sections;
   if (!Array.isArray(sections) || sections.length !== sectionCount) return null;
   const counts: SectionTextCount[] = [];
-  for (const pair of sections) {
-    const [characters, cjk] = Array.isArray(pair) ? pair : [];
+  for (const tuple of sections) {
+    if (!Array.isArray(tuple) || (tuple.length !== 2 && tuple.length !== 4)) return null;
+    const [characters, cjk, primaryCharacters, primaryCjk] = tuple;
     if (
       typeof characters !== 'number' ||
       typeof cjk !== 'number' ||
@@ -386,25 +447,51 @@ export function readCachedWeights(
     ) {
       return null;
     }
-    counts.push({ characters, cjk });
+    if (tuple.length === 4) {
+      if (
+        typeof primaryCharacters !== 'number' ||
+        typeof primaryCjk !== 'number' ||
+        !Number.isFinite(primaryCharacters) ||
+        !Number.isFinite(primaryCjk) ||
+        primaryCharacters < 0 ||
+        primaryCjk < 0
+      ) {
+        return null;
+      }
+      counts.push({ characters, cjk, primaryCharacters, primaryCjk });
+    } else {
+      counts.push({ characters, cjk });
+    }
   }
+  const bilingual = isValidCachedBilingual(entry.bilingual) ? entry.bilingual : undefined;
   try {
-    books[fileHash] = { ...entry, at: now };
+    books[key] = { ...entry, at: now };
     globalThis.localStorage?.setItem(CACHE_KEY, JSON.stringify(books));
   } catch {
     // Storage can be full or read-only; the validated hit is still usable.
   }
-  return buildTextWeights(counts);
+  return buildTextWeights(counts, bilingual);
 }
 
 /** Remembers a measured book, dropping the least recently used past the limit. */
-export function writeCachedWeights(fileHash: string, weights: TextWeights, now = Date.now()): void {
+export function writeCachedWeights(
+  fileHash: string,
+  weights: TextWeights,
+  now = Date.now(),
+  swapped = false,
+): void {
   try {
     const books = readCache();
-    books[fileHash] = {
+    const key = cacheEntryKey(fileHash, swapped);
+    books[key] = {
       at: now,
       rules: TEXT_WEIGHT_RULES_VERSION,
-      sections: weights.sections.map((count) => [count.characters, count.cjk]),
+      sections: weights.sections.map((count): CachedSectionTuple =>
+        count.primaryCharacters !== undefined && count.primaryCjk !== undefined
+          ? [count.characters, count.cjk, count.primaryCharacters, count.primaryCjk]
+          : [count.characters, count.cjk],
+      ),
+      ...(weights.bilingual !== undefined ? { bilingual: weights.bilingual } : {}),
     };
     const kept = Object.entries(books)
       .sort(([, one], [, two]) => (two.at ?? 0) - (one.at ?? 0))

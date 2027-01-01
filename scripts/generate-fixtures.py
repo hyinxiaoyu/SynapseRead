@@ -692,7 +692,7 @@ def build_bilingual_epub():
 
     ch1_body = """<h1 id="ch1-en">Chapter One: Dual Reading</h1>
 <h1 id="ch1-zh" xml:lang="zh-Hans" lang="zh-Hans">第一章：双语阅读</h1>
-<p id="p1-en">The luminous orbital beacon guides ships across the silent strait.<a id="ref1" epub:type="noteref" href="#fn1">1</a></p>
+<p id="p1-en">The luminous orbital beacon guides ships across the silent strait.<a id="ref1" epub:type="noteref" href="#fn1">1</a><a id="ref-trans" epub:type="noteref" href="#fn-trans">2</a></p>
 <p id="p1-zh" class="authored-zh" xml:lang="zh-Hans" lang="zh-Hans">明亮的轨道信标指引船只穿越寂静的海峡。</p>
 <p id="p2-en">A second original sentence with ruby annotation <ruby>漢字<rp>(</rp><rt>かんじ</rt><rp>)</rp></ruby> stays intact.</p>
 <p id="p2-zh" xml:lang="zh-Hans" lang="zh-Hans">包含注音符号的第二段译文保持自然间距。</p>
@@ -721,8 +721,24 @@ def build_bilingual_epub():
 <tr><th>术语</th><th>作用</th></tr>
 <tr><td>信标</td><td>引导船只</td></tr>
 </table>
+<div id="dark-callout" class="dark-callout">
+<p id="dark-callout-en">Dark box note stays legible in every theme.</p>
+<p id="dark-callout-zh" xml:lang="zh-Hans" lang="zh-Hans">深色提示框中的译文在所有主题下都保持清晰可读。</p>
+</div>
+<table id="dark-header-tbl">
+<thead>
+<tr>
+<th id="dark-th-en" class="dark-th">Signal</th>
+<th id="dark-th-zh" class="dark-th" xml:lang="zh-Hans" lang="zh-Hans">信号</th>
+</tr>
+</thead>
+<tbody>
+<tr><td>Beacon</td><td xml:lang="zh-Hans" lang="zh-Hans">信标</td></tr>
+</tbody>
+</table>
 <pre id="code-sample"><code>const mode = "bilingual";</code></pre>
-<aside id="fn1" epub:type="footnote"><p>Footnote explanation for bilingual testing.</p></aside>"""
+<aside id="fn1" epub:type="footnote"><p>Footnote explanation for bilingual testing.</p><p xml:lang="zh-Hans" lang="zh-Hans">用于双语测试的脚注译文。</p></aside>
+<aside id="fn-trans" epub:type="footnote" xml:lang="zh-Hans" lang="zh-Hans"><p>译者注：仅在译文中出现的说明。</p></aside>"""
 
     ch2_leading = "".join(
         f"<p>Harbor log entry {n} records the steady tide, lantern watch, and wind heading across the outer breakwater.</p>\n"
@@ -774,6 +790,8 @@ def build_bilingual_epub():
         "OEBPS/style.css": (
             "p { margin-bottom: 16px; }\n"
             "p.authored-zh { color: #222222; }\n"
+            ".dark-callout { background-color: #1b2a4a; color: #ffffff; padding: 12px; }\n"
+            ".dark-th { background-color: #1b2a4a; color: #ffffff; }\n"
             ".css-hidden-note, .sr-hidden { display: none; }\n"
             ".vis-hidden-note { visibility: hidden; }\n"
         ),

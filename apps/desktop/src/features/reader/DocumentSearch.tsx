@@ -83,6 +83,8 @@ export type DocumentSearchOutcome<TMatch> =
       matches: readonly TMatch[];
       truncated?: boolean;
       textCoverage?: DocumentSearchTextCoverage;
+      /** Matches found inside hidden bilingual translations (#285). */
+      hiddenMatchCount?: number;
     };
 
 export type RunDocumentSearch<TMatch> = (
@@ -110,6 +112,11 @@ export interface UseDocumentSearchOptions<TMatch extends DocumentSearchResultIte
    * may compare positions.
    */
   findSearchStart?: (matches: readonly TMatch[]) => number;
+  /**
+   * Called when `searchRevision` changes; returning `true` causes the refreshed
+   * search to jump to the first match (used by Find's "Show translation" action, #285).
+   */
+  consumeAutoNavigateOnRevision?: () => boolean;
 }
 
 export interface DocumentSearchController<TMatch extends DocumentSearchResultItem> {
@@ -125,6 +132,8 @@ export interface DocumentSearchController<TMatch extends DocumentSearchResultIte
   results: readonly TMatch[];
   truncated: boolean;
   textCoverage: DocumentSearchTextCoverage | null;
+  /** Number of matches found in hidden bilingual translations on the completed search (#285). */
+  hiddenMatchCount: number;
   activeIndex: number;
   activeMatch: TMatch | null;
   focusSearch: () => void;
@@ -149,6 +158,7 @@ export function useDocumentSearch<TMatch extends DocumentSearchResultItem>({
   searchRevision,
   debounceMs = SEARCH_DEBOUNCE_MS,
   findSearchStart,
+  consumeAutoNavigateOnRevision,
 }: UseDocumentSearchOptions<TMatch>): DocumentSearchController<TMatch> {
   const [focusNonce, setFocusNonce] = useState(0);
   const [query, setQueryState] = useState('');
@@ -159,6 +169,7 @@ export function useDocumentSearch<TMatch extends DocumentSearchResultItem>({
   const [results, setResults] = useState<readonly TMatch[]>([]);
   const [truncated, setTruncated] = useState(false);
   const [textCoverage, setTextCoverage] = useState<DocumentSearchTextCoverage | null>(null);
+  const [hiddenMatchCount, setHiddenMatchCount] = useState(0);
   const [activeIndex, setActiveIndex] = useState(-1);
 
   const abortRef = useRef<AbortController | null>(null);
@@ -170,6 +181,7 @@ export function useDocumentSearch<TMatch extends DocumentSearchResultItem>({
     runSearch,
     onNavigateToMatch,
     findSearchStart,
+    consumeAutoNavigateOnRevision,
     query,
     caseSensitive,
     wholeWord,
@@ -182,6 +194,7 @@ export function useDocumentSearch<TMatch extends DocumentSearchResultItem>({
       runSearch,
       onNavigateToMatch,
       findSearchStart,
+      consumeAutoNavigateOnRevision,
       query,
       caseSensitive,
       wholeWord,
@@ -230,6 +243,7 @@ export function useDocumentSearch<TMatch extends DocumentSearchResultItem>({
         setResults([]);
         setTruncated(false);
         setTextCoverage(null);
+        setHiddenMatchCount(0);
         setActiveIndex(-1);
         return;
       }
@@ -242,6 +256,7 @@ export function useDocumentSearch<TMatch extends DocumentSearchResultItem>({
       setResults([]);
       setTruncated(false);
       setTextCoverage(null);
+      setHiddenMatchCount(0);
       setActiveIndex(-1);
 
       const isCurrent = () => !controller.signal.aborted && runIdRef.current === runId;
@@ -272,8 +287,10 @@ export function useDocumentSearch<TMatch extends DocumentSearchResultItem>({
           const matches = 'matches' in outcome ? outcome.matches : outcome;
           const isTruncated = 'matches' in outcome && Boolean(outcome.truncated);
           const coverage = 'matches' in outcome ? (outcome.textCoverage ?? null) : null;
+          const hidden = 'matches' in outcome ? (outcome.hiddenMatchCount ?? 0) : 0;
           setTruncated(isTruncated);
           setTextCoverage(coverage);
+          setHiddenMatchCount(hidden);
           show(matches, true);
           if (matches.length === 0) setActiveIndex(-1);
           setStatus('done');
@@ -283,6 +300,7 @@ export function useDocumentSearch<TMatch extends DocumentSearchResultItem>({
           abortRef.current = null;
           setTruncated(false);
           setTextCoverage(null);
+          setHiddenMatchCount(0);
           // Keep any matches already streamed via onProgress so partial results are not lost.
           setStatus('error');
         });
@@ -319,6 +337,7 @@ export function useDocumentSearch<TMatch extends DocumentSearchResultItem>({
       setResults([]);
       setTruncated(false);
       setTextCoverage(null);
+      setHiddenMatchCount(0);
       setActiveIndex(-1);
       debounceRef.current = window.setTimeout(() => {
         debounceRef.current = null;
@@ -433,8 +452,9 @@ export function useDocumentSearch<TMatch extends DocumentSearchResultItem>({
     if (prevRevision.current === searchRevision) return;
     prevRevision.current = searchRevision;
     if (latestRef.current.query.trim() === '' || debounceRef.current !== null) return;
+    const autoNavigate = latestRef.current.consumeAutoNavigateOnRevision?.() ?? false;
     const timer = window.setTimeout(() => {
-      executeSearch(latestRef.current.query, matchOptions(), false);
+      executeSearch(latestRef.current.query, matchOptions(), autoNavigate);
     }, 0);
     return () => window.clearTimeout(timer);
   }, [executeSearch, matchOptions, searchRevision]);
@@ -462,6 +482,7 @@ export function useDocumentSearch<TMatch extends DocumentSearchResultItem>({
     results,
     truncated,
     textCoverage,
+    hiddenMatchCount,
     activeIndex,
     activeMatch,
     focusSearch,
@@ -483,11 +504,19 @@ export function formatPagesWithoutText(count: number): string {
   return count === 1 ? '1 page has no text' : `${count} pages have no text`;
 }
 
+export function formatHiddenTranslationMatches(count: number): string {
+  return `${count} in hidden translation`;
+}
+
 export function searchStatusLabel(
   search: Pick<
     DocumentSearchController<DocumentSearchResultItem>,
     'active' | 'status' | 'results' | 'activeIndex'
-  > & { truncated?: boolean; textCoverage?: DocumentSearchTextCoverage | null },
+  > & {
+    truncated?: boolean;
+    textCoverage?: DocumentSearchTextCoverage | null;
+    hiddenMatchCount?: number;
+  },
 ): string {
   if (!search.active) return '';
   const count = search.results.length;
@@ -510,17 +539,22 @@ export function searchStatusLabel(
         coverage && coverage.pagesWithoutText > 0 && !hasNoSearchableText
           ? coverage.pagesWithoutText
           : 0;
+      const hiddenCount = search.hiddenMatchCount ?? 0;
       if (count === 0) {
         if (hasNoSearchableText) return 'No searchable text in this PDF';
         if (partialNoTextCount > 0) {
           return `No matches · ${formatPagesWithoutText(partialNoTextCount)}`;
         }
+        if (hiddenCount > 0) {
+          return `No matches · ${formatHiddenTranslationMatches(hiddenCount)}`;
+        }
         return 'No matches';
       }
       const base = search.truncated ? `${position}+` : position;
-      return partialNoTextCount > 0
-        ? `${base} · ${formatPagesWithoutText(partialNoTextCount)}`
-        : base;
+      if (partialNoTextCount > 0) {
+        return `${base} · ${formatPagesWithoutText(partialNoTextCount)}`;
+      }
+      return hiddenCount > 0 ? `${base} · ${formatHiddenTranslationMatches(hiddenCount)}` : base;
     }
   }
 }
@@ -536,6 +570,7 @@ export function ToolbarSearchField<TMatch extends DocumentSearchResultItem>({
   disabled = false,
   onReturnFocus,
   onShowResults,
+  onShowHiddenMatches,
 }: {
   search: DocumentSearchController<TMatch>;
   disabled?: boolean;
@@ -543,6 +578,8 @@ export function ToolbarSearchField<TMatch extends DocumentSearchResultItem>({
   onReturnFocus?: () => void;
   /** Opens the Navigator on this search's results. */
   onShowResults?: () => void;
+  /** Reveals hidden bilingual translations and jumps to a match (#285). */
+  onShowHiddenMatches?: () => void;
 }) {
   const inputRef = useRef<HTMLInputElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -564,8 +601,13 @@ export function ToolbarSearchField<TMatch extends DocumentSearchResultItem>({
   const hasResults = search.results.length > 0;
   const searching = search.status === 'searching';
   const statusText = searchStatusLabel(search);
+  const hasHiddenMatches =
+    search.active && search.status === 'done' && (search.hiddenMatchCount ?? 0) > 0;
   const hasCoverageNotice =
-    search.active && search.status === 'done' && (search.textCoverage?.pagesWithoutText ?? 0) > 0;
+    (search.active &&
+      search.status === 'done' &&
+      (search.textCoverage?.pagesWithoutText ?? 0) > 0) ||
+    hasHiddenMatches;
 
   const onInputKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
     if (event.key === 'Enter') {
@@ -599,7 +641,8 @@ export function ToolbarSearchField<TMatch extends DocumentSearchResultItem>({
         data-command="edit.find edit.findNext edit.findPrevious edit.useSelectionForFind"
         className={cn(
           'absolute inset-y-0 right-0 flex w-full items-center rounded-md border bg-background text-xs text-foreground transition-[width] duration-150 focus-within:z-20 focus-within:w-72 focus-within:shadow-md focus-within:ring-2 focus-within:ring-ring motion-reduce:transition-none',
-          hasCoverageNotice && 'w-80 focus-within:w-96',
+          hasCoverageNotice && !hasHiddenMatches && 'w-80 focus-within:w-96',
+          hasHiddenMatches && 'w-[28rem] focus-within:w-[32rem]',
           disabled && 'opacity-50',
         )}
       >
@@ -681,6 +724,17 @@ export function ToolbarSearchField<TMatch extends DocumentSearchResultItem>({
         >
           {statusText}
         </span>
+        {hasHiddenMatches && onShowHiddenMatches && (
+          <button
+            type="button"
+            data-testid="search-show-translation"
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={onShowHiddenMatches}
+            className="mx-0.5 shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap text-primary outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            Show translation
+          </button>
+        )}
         {search.active && (
           <>
             {onShowResults && (
@@ -752,15 +806,19 @@ export function ToolbarSearchField<TMatch extends DocumentSearchResultItem>({
 export function SearchResultsList<TMatch extends DocumentSearchResultItem>({
   search,
   grouped,
+  onShowHiddenMatches,
 }: {
   search: DocumentSearchController<TMatch>;
   /** Group consecutive matches under their location (chapter, page). */
   grouped: boolean;
+  /** Reveals hidden bilingual translations and jumps to a match (#285). */
+  onShowHiddenMatches?: () => void;
 }) {
   const roving = useRovingList(search.results.length);
   const searching = search.status === 'searching';
   const count = search.results.length;
   const coverage = search.status === 'done' ? search.textCoverage : null;
+  const hiddenCount = search.status === 'done' ? (search.hiddenMatchCount ?? 0) : 0;
   const noSearchableText = Boolean(
     coverage && coverage.totalPages > 0 && coverage.pagesWithoutText >= coverage.totalPages,
   );
@@ -828,6 +886,25 @@ export function SearchResultsList<TMatch extends DocumentSearchResultItem>({
             No matches ({formatPagesWithoutText(partialNoTextCount)}). Check the spelling, or adjust
             Match Case, Whole Word, or Match Diacritics in the search field’s menu.
           </p>
+        ) : hiddenCount > 0 ? (
+          <div
+            data-testid="search-results-hidden-translation"
+            className="flex flex-col items-start gap-2 px-3 py-3 text-[13px] text-muted-foreground"
+          >
+            <p>No matches · {formatHiddenTranslationMatches(hiddenCount)}.</p>
+            {onShowHiddenMatches && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                data-testid="search-results-show-translation"
+                className="h-7 px-2.5 text-xs"
+                onClick={onShowHiddenMatches}
+              >
+                Show translation
+              </Button>
+            )}
+          </div>
         ) : (
           <p className="px-3 py-3 text-[13px] text-muted-foreground">
             No matches. Check the spelling, or adjust Match Case, Whole Word, or Match Diacritics in
@@ -844,6 +921,24 @@ export function SearchResultsList<TMatch extends DocumentSearchResultItem>({
               Search did not finish. Showing {count} {count === 1 ? 'match' : 'matches'} found
               before it failed.
             </p>
+          )}
+          {hiddenCount > 0 && !searching && (
+            <div
+              data-testid="search-results-hidden-translation"
+              className="flex items-center justify-between gap-2 border-b bg-muted/40 px-3 py-1.5 text-[11px] text-muted-foreground"
+            >
+              <span>{formatHiddenTranslationMatches(hiddenCount)}.</span>
+              {onShowHiddenMatches && (
+                <button
+                  type="button"
+                  data-testid="search-results-show-translation"
+                  onClick={onShowHiddenMatches}
+                  className="shrink-0 font-medium text-primary hover:underline"
+                >
+                  Show translation
+                </button>
+              )}
+            </div>
           )}
           {partialNoTextCount > 0 && !searching && (
             <p

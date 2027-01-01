@@ -477,6 +477,10 @@ export interface ResolvedSpineTocEntry {
   readonly countedOffset: number;
   /** CJK characters from the start of the spine file before this entry's target. */
   readonly cjkOffset: number;
+  /** Primary-only counted characters before this entry's target when bilingual (#284). */
+  readonly primaryCountedOffset?: number;
+  /** Primary-only CJK characters before this entry's target when bilingual (#284). */
+  readonly primaryCjkOffset?: number;
 }
 
 /**
@@ -499,6 +503,9 @@ export interface IndexedSpineToc {
   readonly entries: readonly ResolvedSpineTocEntry[];
   readonly totalChars: number;
   readonly totalCjk: number;
+  /** Primary-only counts when this chapter contains marked secondary translations (#284). */
+  readonly primaryChars?: number;
+  readonly primaryCjk?: number;
   /** Parent TOC item ids in this file that have non-heading body prose before their first child. */
   readonly proseBeforeFirstChildIds: ReadonlySet<string>;
   /** Parent TOC item ids in this file with 2+ same-file children that were DOM-checked. */
@@ -561,6 +568,8 @@ export function indexSpineTocWithDomBoundaries(
     range: Range | null;
     countedOffset: number;
     cjkOffset: number;
+    primaryCountedOffset: number;
+    primaryCjkOffset: number;
   }
 
   const pending: PendingEntry[] = [];
@@ -582,6 +591,8 @@ export function indexSpineTocWithDomBoundaries(
         range: null,
         countedOffset: 0,
         cjkOffset: 0,
+        primaryCountedOffset: 0,
+        primaryCjkOffset: 0,
       });
       continue;
     }
@@ -608,6 +619,8 @@ export function indexSpineTocWithDomBoundaries(
       range,
       countedOffset: 0,
       cjkOffset: 0,
+      primaryCountedOffset: 0,
+      primaryCjkOffset: 0,
     });
   }
 
@@ -658,6 +671,8 @@ export function indexSpineTocWithDomBoundaries(
 
   const fragmentEntries = pending.filter((entry) => entry.range !== null);
   const counter = new TextCounter();
+  const primaryCounter = new TextCounter();
+  const hasSecondary = chapterDoc.body?.querySelector(`[${BILINGUAL_ATTR}="secondary"]`) !== null;
   const nodeRange = chapterDoc.createRange();
   let cursor = 0;
   let lastReadablePoint: TextPoint | null = null;
@@ -678,6 +693,8 @@ export function indexSpineTocWithDomBoundaries(
           if (entry.range.compareBoundaryPoints(startToStart, nodeRange) <= 0) {
             entry.countedOffset = counter.characters;
             entry.cjkOffset = counter.cjk;
+            entry.primaryCountedOffset = primaryCounter.characters;
+            entry.primaryCjkOffset = primaryCounter.cjk;
             entry.lastPointBefore = lastReadablePoint;
             awaitingFirstPoint.push(entry);
             cursor += 1;
@@ -687,6 +704,8 @@ export function indexSpineTocWithDomBoundaries(
         } catch {
           entry.countedOffset = counter.characters;
           entry.cjkOffset = counter.cjk;
+          entry.primaryCountedOffset = primaryCounter.characters;
+          entry.primaryCjkOffset = primaryCounter.cjk;
           entry.lastPointBefore = lastReadablePoint;
           awaitingFirstPoint.push(entry);
           cursor += 1;
@@ -707,6 +726,9 @@ export function indexSpineTocWithDomBoundaries(
       lastReadablePoint = { node, offset: trimmedEnd - 1 };
     }
     counter.add(node.data);
+    if (hasSecondary && node.parentElement?.closest(`[${BILINGUAL_ATTR}="secondary"]`) === null) {
+      primaryCounter.add(node.data);
+    }
   });
 
   while (cursor < fragmentEntries.length) {
@@ -714,6 +736,8 @@ export function indexSpineTocWithDomBoundaries(
     if (entry) {
       entry.countedOffset = counter.characters;
       entry.cjkOffset = counter.cjk;
+      entry.primaryCountedOffset = primaryCounter.characters;
+      entry.primaryCjkOffset = primaryCounter.cjk;
       entry.lastPointBefore = lastReadablePoint;
     }
     cursor += 1;
@@ -731,6 +755,12 @@ export function indexSpineTocWithDomBoundaries(
       startCfi: entry.startCfi,
       countedOffset: entry.countedOffset,
       cjkOffset: entry.cjkOffset,
+      ...(hasSecondary
+        ? {
+            primaryCountedOffset: entry.primaryCountedOffset,
+            primaryCjkOffset: entry.primaryCjkOffset,
+          }
+        : {}),
     });
     const boundary: SpineTocDomBoundary = {
       targetElement: entry.targetElement,
@@ -744,11 +774,15 @@ export function indexSpineTocWithDomBoundaries(
   }
 
   const total = counter.result();
+  const primaryTotal = hasSecondary ? primaryCounter.result() : null;
   return {
     index: {
       entries,
       totalChars: total.characters,
       totalCjk: total.cjk,
+      ...(primaryTotal !== null
+        ? { primaryChars: primaryTotal.characters, primaryCjk: primaryTotal.cjk }
+        : {}),
       proseBeforeFirstChildIds,
       indexedParentIds,
     },
@@ -823,6 +857,10 @@ export interface EpubLogicalChapter {
   readonly endCharOffset: number | null;
   readonly startCjkOffset: number;
   readonly endCjkOffset: number | null;
+  readonly primaryStartCharOffset?: number;
+  readonly primaryEndCharOffset?: number | null;
+  readonly primaryStartCjkOffset?: number;
+  readonly primaryEndCjkOffset?: number | null;
   readonly spineTotalChars: number | null;
   readonly spineTotalCjk: number | null;
 }
@@ -890,6 +928,18 @@ export function buildLogicalChapters(
             endCharOffset: nextEntry ? nextEntry.countedOffset : indexed.totalChars,
             startCjkOffset: entry.cjkOffset,
             endCjkOffset: nextEntry ? nextEntry.cjkOffset : indexed.totalCjk,
+            ...(indexed.primaryChars !== undefined && indexed.primaryCjk !== undefined
+              ? {
+                  primaryStartCharOffset: entry.primaryCountedOffset ?? 0,
+                  primaryEndCharOffset: nextEntry
+                    ? (nextEntry.primaryCountedOffset ?? 0)
+                    : indexed.primaryChars,
+                  primaryStartCjkOffset: entry.primaryCjkOffset ?? 0,
+                  primaryEndCjkOffset: nextEntry
+                    ? (nextEntry.primaryCjkOffset ?? 0)
+                    : indexed.primaryCjk,
+                }
+              : {}),
             spineTotalChars: indexed.totalChars,
             spineTotalCjk: indexed.totalCjk,
           });

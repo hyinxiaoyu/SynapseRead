@@ -154,6 +154,11 @@ export function createTauriBackend(): StudyBackend {
         displayTitle,
         expectedFileHash,
       }),
+    setDocumentBilingualSwapped: (documentId, swapped) =>
+      invoke<StudyDocument>('set_document_bilingual_swapped', {
+        documentId,
+        swapped,
+      }),
     verifyDocumentSource: (documentId) =>
       invoke<DocumentSourceStatus>('verify_document_source', { documentId }),
     relinkDocument: (documentId, confirmInPlace, duplicateLayoutResolution) =>

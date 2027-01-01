@@ -331,6 +331,17 @@ pub fn set_document_display_title(
 }
 
 #[tauri::command]
+pub fn set_document_bilingual_swapped(
+    document_id: String,
+    swapped: bool,
+    state: State<'_, AppState>,
+) -> IpcResult<Document> {
+    Ok(state
+        .database()?
+        .set_document_bilingual_swapped(&document_id, swapped)?)
+}
+
+#[tauri::command]
 pub fn get_workspace_session(state: State<'_, AppState>) -> IpcResult<WorkspaceSession> {
     Ok(state.database()?.get_workspace_session()?)
 }

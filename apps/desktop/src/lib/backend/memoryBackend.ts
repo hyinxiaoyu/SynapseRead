@@ -986,6 +986,19 @@ export function createMemoryBackendWithPreview({
       return updated;
     },
 
+    async setDocumentBilingualSwapped(documentId, swapped) {
+      const existing = require(documents, documentId, 'document');
+      if (existing.format !== 'epub') {
+        throw new Error('bilingual language swap applies to EPUB documents only');
+      }
+      const updated: StudyDocument = {
+        ...existing,
+        epubBilingualSwapped: swapped,
+      };
+      documents.set(documentId, updated);
+      return updated;
+    },
+
     async verifyDocumentSource(documentId) {
       const existing = require(documents, documentId, 'document');
       if (existing.pathDetachedAt) {

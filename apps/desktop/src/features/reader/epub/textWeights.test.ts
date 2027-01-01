@@ -12,6 +12,7 @@ import {
   minutesLeftText,
   rawOffsetOfCounted,
   readCachedWeights,
+  sectionCountForMinutes,
   type SectionTextCount,
   TEXT_WEIGHT_RULES_VERSION,
   TextCounter,
@@ -201,11 +202,41 @@ describe('cached weights', () => {
     mix(domCounter.cjk);
 
     const digest = fnv.toString(16).padStart(8, '0');
-    expect(TEXT_WEIGHT_RULES_VERSION).toBe(1);
+    expect(TEXT_WEIGHT_RULES_VERSION).toBe(2);
     expect(
       digest,
       'Counting rules changed; bump TEXT_WEIGHT_RULES_VERSION and update this digest.',
-    ).toBe('ec4f7ddc');
+    ).toBe('675487bf');
+  });
+
+  it('caches bilingual split counts and summary separately for normal and swapped modes (#277, #284)', () => {
+    const sections = [
+      { characters: 1000, cjk: 300, primaryCharacters: 700, primaryCjk: 0 },
+      { characters: 200, cjk: 0 },
+    ];
+    const bilingual = {
+      isBilingual: true,
+      primary: 'en',
+      secondary: ['zh'],
+      matchLevel: 'primary' as const,
+    };
+    writeCachedWeights('hash-bi', buildTextWeights(sections, bilingual), 100, false);
+    const restored = readCachedWeights('hash-bi', 2, 200, false);
+    expect(restored?.sections).toEqual(sections);
+    expect(restored?.bilingual).toEqual(bilingual);
+    expect(readCachedWeights('hash-bi', 2, 200, true)).toBeNull();
+
+    const swappedSections = [
+      { characters: 1000, cjk: 300, primaryCharacters: 300, primaryCjk: 300 },
+      { characters: 200, cjk: 0 },
+    ];
+    writeCachedWeights('hash-bi', buildTextWeights(swappedSections, bilingual), 300, true);
+    expect(readCachedWeights('hash-bi', 2, 400, true)?.sections).toEqual(swappedSections);
+    expect(readCachedWeights('hash-bi', 2, 400, false)?.sections).toEqual(sections);
+
+    expect(sectionCountForMinutes(sections[0]!, false)).toEqual({ characters: 1000, cjk: 300 });
+    expect(sectionCountForMinutes(sections[0]!, true)).toEqual({ characters: 700, cjk: 0 });
+    expect(sectionCountForMinutes(sections[1]!, true)).toEqual({ characters: 200, cjk: 0 });
   });
 });
 

@@ -144,4 +144,79 @@ describe('readable author colors', () => {
       AA_TEXT,
     );
   });
+
+  it('rescues bilingual translations inside dark callouts and table headers in Light, Sepia, and Dark while keeping page translations muted (#283)', () => {
+    const doc = chapter(`
+      <p id="page-orig">Normal page original.</p>
+      <p id="page-trans" data-synapse-bilingual="secondary">Normal page translation.</p>
+      <div class="callout" style="background-color: #1b2a4a; color: #ffffff">
+        <p id="box-orig">Original note in dark box.</p>
+        <p id="box-trans" data-synapse-bilingual="secondary">Dark box translation.</p>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th id="th-orig" style="background-color: #1b2a4a; color: #ffffff">Header</th>
+            <th id="th-trans" style="background-color: #1b2a4a; color: #ffffff" data-synapse-bilingual="secondary">表头</th>
+          </tr>
+        </thead>
+      </table>
+      <p id="author-light-only" style="color: #888888">Low-contrast publisher caption</p>
+    `);
+
+    const biStyle = doc.createElement('style');
+    doc.head.appendChild(biStyle);
+
+    for (const theme of ['light', 'sepia', 'dark'] as const) {
+      const palette = PAGE_PALETTES[theme];
+      biStyle.textContent = `[data-synapse-bilingual="secondary"] { color: ${palette.secondaryText} !important; }`;
+      doc.documentElement.removeAttribute('data-synapse-color-theme');
+      applyReadableAuthorColors(doc, theme);
+
+      // Normal page translation keeps the theme's muted secondaryText token.
+      expect(contrastRatio(colorOf(doc, '#page-trans'), palette.background)).toBeGreaterThanOrEqual(
+        AA_TEXT,
+      );
+      expect(doc.querySelector('#page-trans')?.hasAttribute('data-synapse-readable-color')).toBe(
+        false,
+      );
+
+      // Translations on dark callout and dark table header reach >= 4.5:1 in every theme;
+      // in Light and Sepia where the muted color fails on navy, they adopt the box original white.
+      if (theme === 'light' || theme === 'sepia') {
+        expect(colorOf(doc, '#box-trans')).toBe('rgb(255, 255, 255)');
+        expect(colorOf(doc, '#th-trans')).toBe('rgb(255, 255, 255)');
+      }
+      expect(contrastRatio(colorOf(doc, '#box-trans'), '#1b2a4a')).toBeGreaterThanOrEqual(AA_TEXT);
+      expect(contrastRatio(colorOf(doc, '#th-trans'), '#1b2a4a')).toBeGreaterThanOrEqual(AA_TEXT);
+
+      // Light leaves publisher's own non-translation colors untouched.
+      if (theme === 'light') {
+        expect(colorOf(doc, '#author-light-only')).toBe('rgb(136, 136, 136)');
+      }
+    }
+
+    // Hiding translations (removing muted rule + re-auditing in Light) leaves no stale inline overrides.
+    biStyle.textContent = '';
+    doc.documentElement.removeAttribute('data-synapse-color-theme');
+    applyReadableAuthorColors(doc, 'light');
+    expect(doc.querySelectorAll('[data-synapse-readable-color]')).toHaveLength(0);
+  });
+
+  it('gives Sepia a light ink option on dark author boxes and never lowers contrast (#283)', () => {
+    const doc = chapter(`
+      <div style="background-color: #1b2a4a">
+        <p id="dark-on-navy" style="color: #433422">Unreadable brown on navy</p>
+        <p id="mid-on-navy" style="color: #778899">Mid grey on navy</p>
+      </div>
+    `);
+
+    applyReadableAuthorColors(doc, 'sepia');
+
+    expect(contrastRatio(colorOf(doc, '#dark-on-navy'), '#1b2a4a')).toBeGreaterThanOrEqual(AA_TEXT);
+    expect(contrastRatio(colorOf(doc, '#mid-on-navy'), '#1b2a4a')).toBeGreaterThanOrEqual(
+      contrastRatio('#778899', '#1b2a4a'),
+    );
+    expect(contrastRatio(colorOf(doc, '#mid-on-navy'), '#1b2a4a')).toBeGreaterThanOrEqual(AA_TEXT);
+  });
 });
