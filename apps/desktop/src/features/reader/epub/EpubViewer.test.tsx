@@ -56,6 +56,7 @@ const engine = vi.hoisted(() => ({
     },
   ],
   displayed: [] as (string | undefined)[],
+  displayCalls: [] as { target: string | undefined; revealHiddenTranslation?: boolean }[],
   highlighted: new Map<string, string>(),
   highlightStyles: new Map<string, string>(),
   noted: new Set<string>(),
@@ -167,9 +168,15 @@ vi.mock('./epubEngine', () => ({
       }
       return null;
     },
-    async display(target?: string) {
+    async display(target?: string, options?: { revealHiddenTranslation?: boolean }) {
       if (target && target === engine.failCfi) throw new Error('no such location');
       engine.displayed.push(target);
+      engine.displayCalls.push({
+        target,
+        ...(options?.revealHiddenTranslation === undefined
+          ? {}
+          : { revealHiddenTranslation: options.revealHiddenTranslation }),
+      });
       await engine.gate;
     },
     // Stands in for `EpubCFI.compare`: the fixture's CFIs sort in book order.
@@ -410,6 +417,7 @@ describe('EpubViewer', () => {
       { id: 'toc-2', label: 'Two', href: 'OEBPS/chapter2.xhtml', children: [] },
     ];
     engine.displayed = [];
+    engine.displayCalls = [];
     engine.isBilingual = false;
     engine.emitHiddenTranslationRevealed = () => undefined;
     engine.direction = 'ltr';
@@ -679,6 +687,7 @@ describe('EpubViewer', () => {
     view.unmount();
 
     engine.displayed = [];
+    engine.displayCalls = [];
     const reopened = await reopen(backend);
     const update = vi.spyOn(backend, 'updateDocumentCursor');
     render(<Harness store={reopened} documentId={documentId} />);
@@ -705,6 +714,7 @@ describe('EpubViewer', () => {
     view.unmount();
 
     engine.displayed = [];
+    engine.displayCalls = [];
     engine.failCfi = FAR_CFI;
     const reopened = await reopen(backend);
     render(<Harness store={reopened} documentId={documentId} />);
@@ -4747,6 +4757,56 @@ describe('EpubViewer', () => {
         expect(store.getState().readingPreferences.showEpubTranslation).toBe(true),
       );
       expect(screen.queryByTestId('hidden-translation-revealed-notice')).not.toBeInTheDocument();
+    });
+
+    it('passes revealHiddenTranslation=false for reopen and history Back/Forward, and allows reveal for TOC/links (#280)', async () => {
+      engine.isBilingual = true;
+      const { backend, store, documentId } = await setup();
+      await backend.updateDocumentCursor(documentId, {
+        format: 'epub',
+        cfiRange: FAR_CFI,
+        chapterHref: 'OEBPS/chapter2.xhtml',
+      });
+      const reopened = await reopen(backend);
+      render(<Harness store={reopened} documentId={documentId} />);
+      await opened();
+
+      // Reopen passes revealHiddenTranslation: false.
+      expect(engine.displayCalls[0]).toEqual({
+        target: FAR_CFI,
+        revealHiddenTranslation: false,
+      });
+
+      // Emit a rendered location, then jump via TOC (explicit jump -> default reveal allowed).
+      act(() => engine.emitLocation({ cfi: FAR_CFI, href: 'OEBPS/chapter2.xhtml' }));
+      fireEvent.click(screen.getByTestId('sidebar-toggle'));
+      fireEvent.click(screen.getByRole('treeitem', { name: 'One' }));
+      await waitFor(() =>
+        expect(engine.displayCalls.at(-1)).toEqual({
+          target: 'OEBPS/chapter1.xhtml',
+        }),
+      );
+
+      // Back navigation passes revealHiddenTranslation: false.
+      act(() => engine.emitLocation({ cfi: CFI, href: 'OEBPS/chapter1.xhtml' }));
+      fireEvent.keyDown(window, { key: '[', metaKey: true });
+      await waitFor(() =>
+        expect(engine.displayCalls.at(-1)).toEqual({
+          target: FAR_CFI,
+          revealHiddenTranslation: false,
+        }),
+      );
+
+      // Forward navigation also passes revealHiddenTranslation: false.
+      act(() => engine.emitLocation({ cfi: FAR_CFI, href: 'OEBPS/chapter2.xhtml' }));
+      fireEvent.keyDown(window, { key: ']', metaKey: true });
+      await waitFor(() =>
+        expect(engine.displayCalls.at(-1)).toEqual({
+          target: CFI,
+          revealHiddenTranslation: false,
+        }),
+      );
+      void store;
     });
   });
 });

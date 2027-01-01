@@ -5636,4 +5636,303 @@ describe('EPUB 3 stacked bilingual mode (#274)', () => {
       restore();
     }
   });
+
+  it('keeps a temporarily revealed block in layout on in-chapter page turns and scrubs, closing only the notice (#278)', async () => {
+    const restore = withFakeOpf(BILINGUAL_OPF);
+    try {
+      const container = document.createElement('div');
+      Object.defineProperty(container, 'clientWidth', { value: 600, configurable: true });
+      Object.defineProperty(container, 'offsetWidth', { value: 600, configurable: true });
+      Object.defineProperty(container, 'scrollWidth', { value: 1800, configurable: true });
+      Object.defineProperty(container, 'scrollLeft', {
+        value: 0,
+        writable: true,
+        configurable: true,
+      });
+      Reflect.set(fake.rendition, 'manager', { container, layout: { delta: 600 } });
+
+      const handle = await openEpubDocument(
+        { kind: 'bytes', bytes: new Uint8Array() },
+        document.createElement('div'),
+        'paged',
+        { ...DEFAULT_READING_PREFERENCES, showEpubTranslation: false },
+        1,
+      );
+      const events: boolean[] = [];
+      handle.onHiddenTranslationRevealed?.((revealed) => events.push(revealed));
+
+      const chapterDoc = document.implementation.createHTMLDocument('');
+      chapterDoc.body.innerHTML = `
+        <p id="p-en">Primary sentence.</p>
+        <p id="p-zh" xml:lang="zh-Hans" lang="zh-Hans">被隐藏的译文句子。</p>
+      `;
+      for (const hook of fake.state.spineHooks) hook(chapterDoc);
+      const pEn = chapterDoc.getElementById('p-en')!;
+      const pZh = chapterDoc.getElementById('p-zh')!;
+      const primaryCfi = 'epubcfi(/6/2!/4/2/1:0)';
+      const secondaryCfi = 'epubcfi(/6/2!/4/4/1:4)';
+      const expandSpy = vi.fn<() => void>();
+      const contents = {
+        document: chapterDoc,
+        window,
+        range: (cfi: string) => {
+          const range = chapterDoc.createRange();
+          const targetNode = cfi === secondaryCfi ? pZh.firstChild! : pEn.firstChild!;
+          range.setStart(targetNode, 0);
+          range.setEnd(targetNode, 2);
+          return range;
+        },
+        cfiFromRange: () => primaryCfi,
+        expand: expandSpy,
+      };
+      fake.spineItems[0]!.document = chapterDoc;
+      fake.state.contents = [contents as never];
+      fake.rendition.location = { start: { href: 'chapter1.xhtml', cfi: primaryCfi } };
+
+      const jump = handle.display(secondaryCfi);
+      fake.state.pending.shift()?.resolve();
+      await jump;
+      expect(pZh.getAttribute('data-synapse-bilingual-revealed')).toBe('true');
+      expect(events).toEqual([true]);
+
+      expandSpy.mockClear();
+      // In-chapter page turn dismisses the notice WITHOUT collapsing pZh or calling expand().
+      const turned = await handle.turnPage(1, { animate: false, transition: 'none' });
+      expect(turned).toBe(true);
+      expect(events).toEqual([true, false]);
+      expect(pZh.getAttribute('data-synapse-bilingual-revealed')).toBe('true');
+      expect(expandSpy).not.toHaveBeenCalled();
+      expect(container.scrollLeft).toBe(600);
+
+      // Same for committed scrub after a fresh jump.
+      const jump2 = handle.display(secondaryCfi);
+      fake.state.pending.shift()?.resolve();
+      await jump2;
+      expect(events).toEqual([true, false, true]);
+      container.scrollLeft = 0;
+      handle.beginScrub({ transition: 'none' });
+      handle.scrubTo(-200);
+      await handle.endScrub(1);
+      expect(events).toEqual([true, false, true, false]);
+      expect(pZh.getAttribute('data-synapse-bilingual-revealed')).toBe('true');
+
+      handle.destroy();
+    } finally {
+      restore();
+    }
+  });
+
+  it('never reveals hidden translations for approximate navigation (reopen, Back/Forward, Go to %, End) while revealing #fragment links (#280)', async () => {
+    const restore = withFakeOpf(BILINGUAL_OPF);
+    const prevSpineItems = [...fake.spineItems];
+    const prevSpineGet = fake.book.spine.get;
+
+    try {
+      const handle = await openEpubDocument(
+        { kind: 'bytes', bytes: new Uint8Array() },
+        document.createElement('div'),
+        'spread',
+        { ...DEFAULT_READING_PREFERENCES, showEpubTranslation: false },
+        2,
+      );
+      const events: boolean[] = [];
+      handle.onHiddenTranslationRevealed?.((revealed) => events.push(revealed));
+
+      const chapterDoc = document.implementation.createHTMLDocument('');
+      chapterDoc.body.innerHTML = `
+        <h1 id="ch1-en">Chapter One</h1>
+        <h1 id="ch1-zh" xml:lang="zh-Hans" lang="zh-Hans">第一章</h1>
+        <p id="p1-en">First original paragraph.</p>
+        <p id="p1-zh" xml:lang="zh-Hans" lang="zh-Hans">第一段译文。</p>
+      `;
+      for (const hook of fake.state.spineHooks) hook(chapterDoc);
+      const p1En = chapterDoc.getElementById('p1-en')!;
+      const p1Zh = chapterDoc.getElementById('p1-zh')!;
+      const ch1Zh = chapterDoc.getElementById('ch1-zh')!;
+      const primaryCfi = 'epubcfi(/6/2!/4/6/1:0)';
+      const secondaryCfi = 'epubcfi(/6/2!/4/8/1:0)';
+
+      const section = {
+        href: 'chapter1.xhtml',
+        document: chapterDoc,
+        contents: chapterDoc.documentElement,
+        load: async () => chapterDoc.documentElement,
+        unload: () => undefined,
+        cfiFromRange: (range: Range) =>
+          range.startContainer === p1Zh.firstChild ? secondaryCfi : primaryCfi,
+      };
+      fake.spineItems.splice(0, fake.spineItems.length, section as never);
+      fake.book.spine.get = ((target?: string | number) => {
+        if (target === 0 || target === 'chapter1.xhtml') return section;
+        if (typeof target === 'string' && target.startsWith('chapter1.xhtml#')) return section;
+        if (typeof target === 'string' && target.startsWith('epubcfi(')) return section;
+        return null;
+      }) as typeof fake.book.spine.get;
+
+      const contents = {
+        document: chapterDoc,
+        window,
+        range: (cfi: string) => {
+          const range = chapterDoc.createRange();
+          const targetNode = cfi === secondaryCfi ? p1Zh.firstChild! : p1En.firstChild!;
+          range.setStart(targetNode, 0);
+          range.setEnd(targetNode, 2);
+          return range;
+        },
+        cfiFromRange: () => primaryCfi,
+        expand: vi.fn<() => void>(),
+      };
+
+      // 1. displayChapterFraction(0, 1) (End / Go to 100%) skips hidden secondary text and never reveals.
+      fake.state.contents = [contents as never];
+      fake.rendition.location = { start: { href: 'chapter1.xhtml', cfi: primaryCfi } };
+      const endJump = handle.displayChapterFraction(0, 1);
+      await vi.waitFor(() => expect(fake.state.pending.length).toBeGreaterThan(0));
+      fake.state.pending.shift()?.resolve();
+      await endJump;
+      expect(fake.state.displays.at(-1)).toBe(primaryCfi);
+      expect(p1Zh.getAttribute('data-synapse-bilingual-revealed')).toBeNull();
+      expect(events).toEqual([]);
+
+      // 2. Reopening / Back / Forward onto a saved secondary CFI with revealHiddenTranslation: false
+      //    redirects to the fallback original paragraph without revealing or notifying.
+      const reopen = handle.display(secondaryCfi, { revealHiddenTranslation: false });
+      fake.state.pending.shift()?.resolve();
+      await reopen;
+      expect(fake.state.displays.at(-1)).toBe(primaryCfi);
+      expect(p1Zh.getAttribute('data-synapse-bilingual-revealed')).toBeNull();
+      expect(events).toEqual([]);
+
+      // 3. Explicit #fragment link / TOC entry into a hidden translation reveals it and fires notice.
+      const fragmentJump = handle.display('chapter1.xhtml#ch1-zh');
+      expect(ch1Zh.getAttribute('data-synapse-bilingual-revealed')).toBe('true');
+      expect(events).toEqual([true]);
+      fake.state.pending.shift()?.resolve();
+      await fragmentJump;
+
+      handle.destroy();
+    } finally {
+      fake.book.spine.get = prevSpineGet;
+      fake.spineItems.splice(0, fake.spineItems.length, ...prevSpineItems);
+      restore();
+    }
+  });
+
+  it('anchors back to the same shared list item original (not chapter end) when hiding or reopening an inline <br>-separated translation', async () => {
+    const restore = withFakeOpf(BILINGUAL_OPF);
+    const prevSpineItems = [...fake.spineItems];
+    const prevSpineGet = fake.book.spine.get;
+
+    try {
+      const handle = await openEpubDocument(
+        { kind: 'bytes', bytes: new Uint8Array() },
+        document.createElement('div'),
+        'paged',
+        { ...DEFAULT_READING_PREFERENCES, showEpubTranslation: false },
+        1,
+      );
+      const events: boolean[] = [];
+      handle.onHiddenTranslationRevealed?.((revealed) => events.push(revealed));
+
+      const chapterDoc = document.implementation.createHTMLDocument('');
+      chapterDoc.body.innerHTML = `
+        <p id="intro-en">Intro paragraph.</p>
+        <p id="intro-zh" xml:lang="zh-Hans" lang="zh-Hans">开篇译文。</p>
+        <ul>
+          <li id="shared-li">Shared item original.<br id="shared-br"/><span id="shared-zh" xml:lang="zh-Hans" lang="zh-Hans">共享条目译文。</span></li>
+        </ul>
+        <table>
+          <tr>
+            <td id="cell-en">English cell</td>
+            <td id="cell-zh-wrap"><span id="cell-zh" xml:lang="zh-Hans" lang="zh-Hans">中文单元格</span></td>
+          </tr>
+        </table>
+        <p id="last-en">Trailing final paragraph at chapter end.</p>
+        <p id="last-zh" xml:lang="zh-Hans" lang="zh-Hans">章末译文。</p>
+      `;
+      for (const hook of fake.state.spineHooks) hook(chapterDoc);
+
+      const sharedLi = chapterDoc.getElementById('shared-li')!;
+      const sharedZh = chapterDoc.getElementById('shared-zh')!;
+      const cellEn = chapterDoc.getElementById('cell-en')!;
+      const cellZh = chapterDoc.getElementById('cell-zh')!;
+      const lastEn = chapterDoc.getElementById('last-en')!;
+
+      const sharedOrigCfi = 'epubcfi(/6/2!/4/6/2/1:0)';
+      const sharedZhCfi = 'epubcfi(/6/2!/4/6/2/4/1:0)';
+      const cellEnCfi = 'epubcfi(/6/2!/4/8/2/2/2/1:0)';
+      const cellZhCfi = 'epubcfi(/6/2!/4/8/2/2/4/2/1:0)';
+      const lastEnCfi = 'epubcfi(/6/2!/4/10/1:0)';
+
+      const cfiForRange = (range: Range): string => {
+        if (range.startContainer === sharedLi.firstChild) return sharedOrigCfi;
+        if (range.startContainer === cellEn.firstChild) return cellEnCfi;
+        if (range.startContainer === lastEn.firstChild) return lastEnCfi;
+        return 'epubcfi(/6/2!/4/2/1:0)';
+      };
+
+      const section = {
+        href: 'chapter1.xhtml',
+        document: chapterDoc,
+        contents: chapterDoc.documentElement,
+        load: async () => chapterDoc.documentElement,
+        unload: () => undefined,
+        cfiFromRange: cfiForRange,
+      };
+      fake.spineItems.splice(0, fake.spineItems.length, section as never);
+      fake.book.spine.get = ((target?: string | number) => {
+        if (target === 0 || target === 'chapter1.xhtml') return section;
+        if (typeof target === 'string' && target.startsWith('chapter1.xhtml#')) return section;
+        if (typeof target === 'string' && target.startsWith('epubcfi(')) return section;
+        return null;
+      }) as typeof fake.book.spine.get;
+
+      const contents = {
+        document: chapterDoc,
+        window,
+        range: (cfi: string) => {
+          const range = chapterDoc.createRange();
+          const targetNode =
+            cfi === sharedZhCfi
+              ? sharedZh.firstChild!
+              : cfi === cellZhCfi
+                ? cellZh.firstChild!
+                : sharedLi.firstChild!;
+          range.setStart(targetNode, 0);
+          range.setEnd(targetNode, 2);
+          return range;
+        },
+        cfiFromRange: cfiForRange,
+        expand: vi.fn<() => void>(),
+      };
+      fake.state.contents = [contents as never];
+      fake.rendition.location = { start: { href: 'chapter1.xhtml', cfi: sharedOrigCfi } };
+
+      // 1. Reopening onto a saved inline translation inside a shared <li> resolves to the
+      //    same <li>'s visible original text, NOT to the chapter's last paragraph.
+      const reopenShared = handle.display(sharedZhCfi, { revealHiddenTranslation: false });
+      fake.state.pending.shift()?.resolve();
+      await reopenShared;
+      expect(fake.state.displays.at(-1)).toBe(sharedOrigCfi);
+      expect(fake.state.displays.at(-1)).not.toBe(lastEnCfi);
+      expect(sharedZh.getAttribute('data-synapse-bilingual-revealed')).toBeNull();
+      expect(events).toEqual([]);
+
+      // 2. Reopening onto a whole-cell inline translation (`<td><span lang>…</span></td>`)
+      //    resolves to the sibling primary `<td>`, NOT chapter end.
+      const reopenCell = handle.display(cellZhCfi, { revealHiddenTranslation: false });
+      fake.state.pending.shift()?.resolve();
+      await reopenCell;
+      expect(fake.state.displays.at(-1)).toBe(cellEnCfi);
+      expect(fake.state.displays.at(-1)).not.toBe(lastEnCfi);
+      expect(cellZh.getAttribute('data-synapse-bilingual-revealed')).toBeNull();
+      expect(events).toEqual([]);
+
+      handle.destroy();
+    } finally {
+      fake.book.spine.get = prevSpineGet;
+      fake.spineItems.splice(0, fake.spineItems.length, ...prevSpineItems);
+      restore();
+    }
+  });
 });

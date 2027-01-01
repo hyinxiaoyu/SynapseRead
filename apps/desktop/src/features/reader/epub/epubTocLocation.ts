@@ -1,3 +1,4 @@
+import { BILINGUAL_ATTR } from './bilingual';
 import { forEachReadableText, TextCounter } from './textWeights';
 
 export interface EpubTocItem {
@@ -1117,15 +1118,23 @@ export function findFirstReadablePointInOrAfter(doc: Document, target: Element):
  * Used for `End` (`go.chapterEnd`) and for locating the last page of a chapter
  * before the next chapter begins in the same XHTML file (#256).
  */
-export function findLastReadablePointBefore(doc: Document, boundary: Element): TextPoint | null {
+export function findLastReadablePointBefore(
+  doc: Document,
+  boundary: Element,
+  options?: { skipHiddenBilingual?: boolean },
+): TextPoint | null {
   const boundaryRange = createTargetStartRange(doc, boundary);
   const startToStart = doc.defaultView?.Range?.START_TO_START ?? 0;
   const nodeRange = doc.createRange();
+  const skipSecondary = options?.skipHiddenBilingual === true;
   let last: TextPoint | null = null;
   let pastBoundary = false;
 
   forEachReadableText(doc, (node) => {
     if (pastBoundary) return;
+    if (skipSecondary && node.parentElement?.closest(`[${BILINGUAL_ATTR}="secondary"]`) !== null) {
+      return;
+    }
     const trimmedEnd = node.data.search(/\s*$/);
     if (trimmedEnd <= 0) return;
     const lastIndex = trimmedEnd - 1;
