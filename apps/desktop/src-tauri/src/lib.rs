@@ -63,6 +63,7 @@ macro_rules! build_invoke_handler {
             commands::db::restore_document_to_recent,
             commands::db::delete_managed_document_copy,
             commands::db::set_document_display_title,
+            commands::db::set_document_bilingual_swapped,
             commands::db::get_workspace_session,
             commands::db::save_workspace_session,
             commands::db::verify_document_source,

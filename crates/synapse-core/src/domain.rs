@@ -257,6 +257,10 @@ pub struct Document {
     /// PDF `Info.Title`), keeping the filename stem in `title` untouched.
     #[serde(default)]
     pub display_title: Option<String>,
+    /// Per-book toggle to swap detected original and translation languages in
+    /// bilingual EPUBs (#277).
+    #[serde(default)]
+    pub epub_bilingual_swapped: bool,
     /// Derived at read time: `true` when `file_path` lives inside SynapseRead's
     /// managed library (`<app-data>/library/`), such as a LAN-synced copy (#225).
     #[serde(default)]

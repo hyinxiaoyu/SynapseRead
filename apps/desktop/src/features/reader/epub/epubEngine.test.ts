@@ -5316,7 +5316,7 @@ describe('EPUB 3 stacked bilingual mode (#274)', () => {
       restore();
     }
 
-    // Reflowable bilingual OPF
+    // Reflowable bilingual EPUB with repeated alternating chapter pairs (#277)
     fake.state.spineHooks = [];
     fake.state.renditionHooks = [];
     delete fake.spineItems[0]?.document;
@@ -5326,13 +5326,35 @@ describe('EPUB 3 stacked bilingual mode (#274)', () => {
         { kind: 'bytes', bytes: new Uint8Array() },
         document.createElement('div'),
       );
+      // Toggle stays off until a chapter actually marks translations (#277).
+      expect(handle.isBilingual).toBe(false);
+      const bilingualEvents: boolean[] = [];
+      handle.onBilingualChange?.((next) => bilingualEvents.push(next));
+
+      const chapterDoc = document.implementation.createHTMLDocument('');
+      chapterDoc.body.innerHTML = `
+        <p id="p1-en">First original sentence.</p>
+        <p id="p1-zh" xml:lang="zh-Hans" lang="zh-Hans">第一句译文。</p>
+        <p id="p2-en">Second original sentence.</p>
+        <p id="p2-zh" xml:lang="zh-Hans" lang="zh-Hans">第二句译文。</p>
+      `;
+      for (const hook of fake.state.spineHooks) hook(chapterDoc);
       expect(handle.isBilingual).toBe(true);
-      const jump = handle.display('chapter1.xhtml');
-      fake.settle('chapter1.xhtml');
-      await jump;
-      const doc = fake.state.contents[0]?.document;
-      const prefsStyle = doc?.querySelector('style[data-synapse-preferences="true"]');
-      const bilingualStyle = doc?.querySelector('style[data-synapse-bilingual="true"]');
+      expect(bilingualEvents).toEqual([true]);
+
+      const contents = {
+        document: chapterDoc,
+        window,
+        range: () => chapterDoc.createRange(),
+        cfiFromRange: () => 'epubcfi(/6/2!/4/2/1:0)',
+        expand: vi.fn<() => void>(),
+      };
+      fake.spineItems[0]!.document = chapterDoc;
+      fake.state.contents = [contents as never];
+      for (const hook of fake.state.renditionHooks) hook(contents as never);
+
+      const prefsStyle = chapterDoc.querySelector('style[data-synapse-preferences="true"]');
+      const bilingualStyle = chapterDoc.querySelector('style[data-synapse-bilingual="true"]');
       expect(prefsStyle).not.toBeNull();
       expect(bilingualStyle).not.toBeNull();
       expect(prefsStyle?.nextElementSibling).toBe(bilingualStyle);
@@ -5341,6 +5363,27 @@ describe('EPUB 3 stacked bilingual mode (#274)', () => {
       // Theme change updates bilingual style live.
       await handle.setPreferences({ ...DEFAULT_READING_PREFERENCES, theme: 'dark' });
       expect(bilingualStyle?.textContent).toContain('color: #a1a1aa !important;');
+      handle.destroy();
+    } finally {
+      restore();
+    }
+
+    // Multi-language OPF whose chapters tag no blocks must never expose a dead toggle (#277).
+    fake.state.spineHooks = [];
+    fake.state.renditionHooks = [];
+    delete fake.spineItems[0]?.document;
+    restore = withFakeOpf(BILINGUAL_OPF);
+    try {
+      const handle = await openEpubDocument(
+        { kind: 'bytes', bytes: new Uint8Array() },
+        document.createElement('div'),
+      );
+      const jump = handle.display('chapter1.xhtml');
+      fake.settle('chapter1.xhtml');
+      await jump;
+      expect(handle.isBilingual).toBe(false);
+      const doc = fake.state.contents[0]?.document;
+      expect(doc?.querySelector('style[data-synapse-bilingual]')).toBeNull();
       handle.destroy();
     } finally {
       restore();
@@ -5361,15 +5404,17 @@ describe('EPUB 3 stacked bilingual mode (#274)', () => {
         DEFAULT_READING_PREFERENCES,
         2,
       );
-      expect(handle.isBilingual).toBe(true);
 
       // Prepare a bilingual chapter document and run spine hooks on it.
       const chapterDoc = document.implementation.createHTMLDocument('');
       chapterDoc.body.innerHTML = `
         <p id="p-en">Primary paragraph text.</p>
         <p id="p-zh" xml:lang="zh-Hans" lang="zh-Hans">译文段落内容。</p>
+        <p id="p2-en">Second primary paragraph.</p>
+        <p id="p2-zh" xml:lang="zh-Hans" lang="zh-Hans">第二段译文内容。</p>
       `;
       for (const hook of fake.state.spineHooks) hook(chapterDoc);
+      expect(handle.isBilingual).toBe(true);
       const pEn = chapterDoc.getElementById('p-en')!;
       const pZh = chapterDoc.getElementById('p-zh')!;
       expect(pEn.getAttribute('data-synapse-bilingual-pair')).toBe('lead');
@@ -5444,6 +5489,8 @@ describe('EPUB 3 stacked bilingual mode (#274)', () => {
 
       const chapterDoc = document.implementation.createHTMLDocument('');
       chapterDoc.body.innerHTML = `
+        <p id="p0-en">Lead original paragraph.</p>
+        <p id="p0-zh" xml:lang="zh-Hans" lang="zh-Hans">首段译文。</p>
         <p id="p-en"><span id="hidden-span" style="display: none">Hidden prefix </span>Visible primary text.</p>
         <aside id="hidden-attr" hidden>Editor note with hidden attribute.</aside>
         <p id="hidden-display" style="display: none">Editor note with display none.</p>
@@ -5523,6 +5570,8 @@ describe('EPUB 3 stacked bilingual mode (#274)', () => {
       chapterDoc.body.innerHTML = `
         <p id="p-en">Primary sentence.</p>
         <p id="p-zh" xml:lang="zh-Hans" lang="zh-Hans">被隐藏的译文句子。</p>
+        <p id="p2-en">Second primary sentence.</p>
+        <p id="p2-zh" xml:lang="zh-Hans" lang="zh-Hans">第二句被隐藏的译文。</p>
       `;
       for (const hook of fake.state.spineHooks) hook(chapterDoc);
       const pEn = chapterDoc.getElementById('p-en')!;
@@ -5603,6 +5652,8 @@ describe('EPUB 3 stacked bilingual mode (#274)', () => {
       chapterDoc.body.innerHTML = `
         <p id="p-en">Quantum mechanics explains atoms.</p>
         <p id="p-zh" xml:lang="zh-Hans" lang="zh-Hans">量子力学解释了原子。</p>
+        <p id="p2-en">Light travels in packets.</p>
+        <p id="p2-zh" xml:lang="zh-Hans" lang="zh-Hans">光以光子形式传播，量子力学如此描述。</p>
       `;
       for (const hook of fake.state.spineHooks) hook(chapterDoc);
 
@@ -5618,16 +5669,28 @@ describe('EPUB 3 stacked bilingual mode (#274)', () => {
       fake.book.spine.get = ((target?: string | number) =>
         target === 0 || target === 'chapter1.xhtml' ? section : null) as typeof fake.book.spine.get;
 
-      // Hidden: matches primary text, skips secondary text.
+      // Hidden: matches primary text, skips secondary text, and reports hidden match count (#285).
       const primaryMatches = await handle.searchChapter?.(0, 'Quantum');
       expect(primaryMatches).toHaveLength(1);
-      const hiddenSecondaryMatches = await handle.searchChapter?.(0, '量子力学');
+      let hiddenCount = 0;
+      const hiddenSecondaryMatches = await handle.searchChapter?.(0, '量子力学', {
+        onHiddenMatchCount: (count) => {
+          hiddenCount += count;
+        },
+      });
       expect(hiddenSecondaryMatches).toHaveLength(0);
+      expect(hiddenCount).toBe(2);
+
+      // Re-anchoring passes includeHiddenBilingual=true to search the whole book even when hidden (#285).
+      const reanchorMatches = await handle.searchChapter?.(0, '量子力学', {
+        includeHiddenBilingual: true,
+      });
+      expect(reanchorMatches).toHaveLength(2);
 
       // Shown: matches both primary and secondary text.
       await handle.setPreferences({ ...DEFAULT_READING_PREFERENCES, showEpubTranslation: true });
       const visibleSecondaryMatches = await handle.searchChapter?.(0, '量子力学');
-      expect(visibleSecondaryMatches).toHaveLength(1);
+      expect(visibleSecondaryMatches).toHaveLength(2);
 
       handle.destroy();
     } finally {
@@ -5665,6 +5728,8 @@ describe('EPUB 3 stacked bilingual mode (#274)', () => {
       chapterDoc.body.innerHTML = `
         <p id="p-en">Primary sentence.</p>
         <p id="p-zh" xml:lang="zh-Hans" lang="zh-Hans">被隐藏的译文句子。</p>
+        <p id="p2-en">Second primary sentence.</p>
+        <p id="p2-zh" xml:lang="zh-Hans" lang="zh-Hans">第二句被隐藏的译文。</p>
       `;
       for (const hook of fake.state.spineHooks) hook(chapterDoc);
       const pEn = chapterDoc.getElementById('p-en')!;
@@ -5927,6 +5992,92 @@ describe('EPUB 3 stacked bilingual mode (#274)', () => {
       expect(fake.state.displays.at(-1)).not.toBe(lastEnCfi);
       expect(cellZh.getAttribute('data-synapse-bilingual-revealed')).toBeNull();
       expect(events).toEqual([]);
+
+      handle.destroy();
+    } finally {
+      fake.book.spine.get = prevSpineGet;
+      fake.spineItems.splice(0, fake.spineItems.length, ...prevSpineItems);
+      restore();
+    }
+  });
+
+  it('detects reversed-OPF and single-OPF bilingual books, swaps languages live, and splits chapter metrics + footnote cards (#277, #284)', async () => {
+    const REVERSED_OPF = `<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:language>zh-Hans</dc:language>
+    <dc:language>en</dc:language>
+  </metadata>
+</package>`;
+    const restore = withFakeOpf(REVERSED_OPF);
+    const prevSpineItems = [...fake.spineItems];
+    const prevSpineGet = fake.book.spine.get;
+
+    try {
+      const handle = await openEpubDocument(
+        { kind: 'bytes', bytes: new Uint8Array() },
+        document.createElement('div'),
+        'paged',
+        { ...DEFAULT_READING_PREFERENCES, showEpubTranslation: false },
+        1,
+      );
+
+      const chapterDoc = document.implementation.createHTMLDocument('');
+      chapterDoc.body.innerHTML = `
+        <p id="p1-en" lang="en">Harbor lantern shines.</p>
+        <p id="p1-zh" lang="zh-Hans">港口灯火照耀海面。</p>
+        <p id="p2-en" lang="en">Calm tide returns.</p>
+        <p id="p2-zh" lang="zh-Hans">平静潮汐缓缓退去。</p>
+        <aside id="fn-bi" epub:type="footnote">
+          <p lang="en">About two miles at low water.</p>
+          <p lang="zh-Hans">低潮时约两英里。</p>
+        </aside>
+        <aside id="fn-trans" epub:type="footnote" lang="zh-Hans">
+          <p>译者注：专指内湾。</p>
+        </aside>
+      `;
+      for (const hook of fake.state.spineHooks) hook(chapterDoc);
+
+      // Reversed OPF (`zh-Hans, en`) with `(en, zh-Hans)` pairs still treats English as original.
+      expect(handle.isBilingual).toBe(true);
+      expect(chapterDoc.getElementById('p1-en')?.getAttribute('data-synapse-bilingual')).toBeNull();
+      expect(chapterDoc.getElementById('p1-zh')?.getAttribute('data-synapse-bilingual')).toBe(
+        'secondary',
+      );
+
+      const section = {
+        href: 'chapter1.xhtml',
+        document: chapterDoc,
+        contents: chapterDoc.documentElement,
+        load: async () => chapterDoc.documentElement,
+        unload: () => undefined,
+        cfiFromRange: () => 'epubcfi(/6/2!/4/2/1:0)',
+      };
+      fake.spineItems.splice(0, fake.spineItems.length, section as never);
+      fake.book.spine.get = ((target?: string | number) =>
+        target === 0 || target === 'chapter1.xhtml' ? section : null) as typeof fake.book.spine.get;
+
+      // measureChapter separates total and primary-only counts (#284).
+      const measured = await handle.measureChapter?.(0);
+      expect(measured).toBeDefined();
+      expect(measured!.characters).toBeGreaterThan(measured!.primaryCharacters!);
+      expect(measured!.cjk).toBeGreaterThan(0);
+      expect(measured!.primaryCjk).toBe(0);
+
+      // peekLink hides the Chinese half of bilingual footnotes, but keeps translator-only notes (#284).
+      expect(await handle.peekLink?.('chapter1.xhtml#fn-bi', { noteref: true })).toBe(
+        'About two miles at low water.',
+      );
+      expect(await handle.peekLink?.('chapter1.xhtml#fn-trans', { noteref: true })).toBe(
+        '译者注：专指内湾。',
+      );
+
+      // Swapping flips which language is secondary live (#277).
+      await handle.setBilingualSwapped?.(true);
+      expect(chapterDoc.getElementById('p1-en')?.getAttribute('data-synapse-bilingual')).toBe(
+        'secondary',
+      );
+      expect(chapterDoc.getElementById('p1-zh')?.getAttribute('data-synapse-bilingual')).toBeNull();
 
       handle.destroy();
     } finally {

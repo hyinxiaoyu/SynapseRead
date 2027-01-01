@@ -135,6 +135,8 @@ export interface StudyBackend extends DocumentContentReader {
     displayTitle: string | null,
     expectedFileHash: string,
   ): Promise<StudyDocument | null>;
+  /** Persists the per-book bilingual language swap preference for an EPUB (#277). */
+  setDocumentBilingualSwapped(documentId: string, swapped: boolean): Promise<StudyDocument>;
   verifyDocumentSource(documentId: string): Promise<DocumentSourceStatus>;
   relinkDocument(
     documentId: string,

@@ -143,6 +143,35 @@ describe('noteTextAt', () => {
     expect(text.endsWith('longword…')).toBe(true);
     expect(text.length).toBeLessThanOrEqual(PEEK_MAX_CHARS + 1);
   });
+
+  it('omits hidden bilingual translations from footnote cards while keeping translator-only notes (#284)', () => {
+    const doc = chapter(`
+      <aside epub:type="footnote" id="fn-bi">
+        <p>About two miles at low water.</p>
+        <p data-synapse-bilingual="secondary">低潮时约两英里。</p>
+      </aside>
+      <aside epub:type="footnote" id="fn-trans-only" data-synapse-bilingual="secondary">
+        <p>译者注：此处指大西洋沿岸潮汐。</p>
+      </aside>
+      <aside epub:type="footnote" id="fn-trans-child">
+        <p data-synapse-bilingual="secondary">仅存在于译文中的注释。</p>
+      </aside>
+    `);
+
+    expect(noteTextAt(doc, 'fn-bi', { noteref: true, hideTranslation: false })).toBe(
+      'About two miles at low water. 低潮时约两英里。',
+    );
+    expect(noteTextAt(doc, 'fn-bi', { noteref: true, hideTranslation: true })).toBe(
+      'About two miles at low water.',
+    );
+    // A note that exists only in the translation stays visible even when translations are hidden.
+    expect(noteTextAt(doc, 'fn-trans-only', { noteref: true, hideTranslation: true })).toBe(
+      '译者注：此处指大西洋沿岸潮汐。',
+    );
+    expect(noteTextAt(doc, 'fn-trans-child', { noteref: true, hideTranslation: true })).toBe(
+      '仅存在于译文中的注释。',
+    );
+  });
 });
 
 describe('plainText', () => {

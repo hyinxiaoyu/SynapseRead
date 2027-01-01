@@ -1666,6 +1666,9 @@ function DocumentTab({
   const completeJump = useStudySyncStore((state) => state.completeJump);
   const reportCursor = useStudySyncStore((state) => state.reportCursor);
   const reportDocumentTitle = useStudySyncStore((state) => state.reportDocumentTitle);
+  const setDocumentBilingualSwapped = useStudySyncStore(
+    (state) => state.setDocumentBilingualSwapped,
+  );
   const reportAnchorVerification = useStudySyncStore((state) => state.reportAnchorVerification);
   const immersive = useStudySyncStore((state) => state.immersive);
   const isExcerpting = useStudySyncStore((state) => state.isExcerpting);
@@ -1782,6 +1785,12 @@ function DocumentTab({
       void reportDocumentTitle(document.id, title, sourceFileHash);
     },
     [reportDocumentTitle, document.id],
+  );
+  const onBilingualSwappedChange = useCallback(
+    (swapped: boolean) => {
+      void setDocumentBilingualSwapped(document.id, swapped);
+    },
+    [setDocumentBilingualSwapped, document.id],
   );
   const registerPopoverLayer = useCallback(
     (element: HTMLDivElement | null) => onRegisterPopoverLayer(document.id, element),
@@ -1900,6 +1909,7 @@ function DocumentTab({
         preferences={readingPreferences}
         onPreferencesChange={onPreferencesChange}
         {...(pdfLayout ? { pdfLayout, onPdfLayoutChange } : {})}
+        {...(document.format === 'epub' ? { onBilingualSwappedChange } : {})}
         bookmarks={bookmarks}
         onAddBookmark={onAddBookmark}
         onRemoveBookmark={onRemoveBookmark}

@@ -334,6 +334,7 @@ export interface StudySyncState {
   restoreRecentDocument(documentId: string): Promise<void>;
   deleteManagedDocumentCopy(documentId: string): Promise<DeleteManagedCopyResult | null>;
   reportDocumentTitle(documentId: string, title: string, expectedFileHash: string): Promise<void>;
+  setDocumentBilingualSwapped(documentId: string, swapped: boolean): Promise<void>;
   /** Records reader-verified anchor match/mismatch outcomes for a document's current `fileHash` (#181). */
   reportAnchorVerification(report: DocumentAnchorVerificationReport): void;
   /** Reopens the most recently closed tab that is not already open again. */
@@ -3861,6 +3862,42 @@ export function createStudySyncStore(backend: StudyBackend) {
           }));
         } catch {
           // Display-title persistence is opportunistic; keep the file-stem fallback on failure.
+        }
+      },
+
+      async setDocumentBilingualSwapped(documentId, swapped) {
+        const current = get().documents.find((doc) => doc.id === documentId);
+        if (
+          !current ||
+          current.format !== 'epub' ||
+          Boolean(current.epubBilingualSwapped) === swapped
+        ) {
+          return;
+        }
+        // Update optimistically so the reader swaps immediately, then reconcile with backend.
+        set((state) => ({
+          documents: state.documents.map((doc) =>
+            doc.id === documentId ? { ...doc, epubBilingualSwapped: swapped } : doc,
+          ),
+        }));
+        try {
+          const updated = await backend.setDocumentBilingualSwapped(documentId, swapped);
+          set((state) => ({
+            documents: state.documents.map((doc) =>
+              doc.id === documentId
+                ? { ...doc, epubBilingualSwapped: Boolean(updated.epubBilingualSwapped) }
+                : doc,
+            ),
+          }));
+        } catch (error) {
+          set((state) => ({
+            documents: state.documents.map((doc) =>
+              doc.id === documentId
+                ? { ...doc, epubBilingualSwapped: Boolean(current.epubBilingualSwapped) }
+                : doc,
+            ),
+            error: describeError(error),
+          }));
         }
       },
 

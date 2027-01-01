@@ -308,7 +308,56 @@ export async function epubBilingualFlow(page) {
     `expected paired heading follow margin-top 0: ${initialVisual.ch1ZhMarginTop}`,
   );
 
-  // Verify Sepia and Dark muted colors (AA contrast, intact under authorColors).
+  // Verify Light, Sepia, and Dark muted colors on page + AA contrast inside dark callout
+  // and dark table header in all three themes (#283).
+  const checkDarkBoxContrast = async (themeLabel) => {
+    const contrast = await page.evaluate(`(() => {
+      const doc = ${frameDocument};
+      const parseRgb = (s) => {
+        const m = /rgba?\\(\\s*([\\d.]+)\\s*,\\s*([\\d.]+)\\s*,\\s*([\\d.]+)/i.exec(s || '');
+        return m ? [+m[1], +m[2], +m[3]] : null;
+      };
+      const relLum = ([r, g, b]) =>
+        [r, g, b].map((v) => {
+          const c = v / 255;
+          return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+        }).reduce((acc, c, i) => acc + c * [0.2126, 0.7152, 0.0722][i], 0);
+      const ratio = (fg, bg) => {
+        const a = parseRgb(fg);
+        const b = parseRgb(bg);
+        if (!a || !b) return 0;
+        const l1 = relLum(a);
+        const l2 = relLum(b);
+        return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+      };
+      const callout = doc?.getElementById('dark-callout');
+      const calloutZh = doc?.getElementById('dark-callout-zh');
+      const thZh = doc?.getElementById('dark-th-zh');
+      const calloutBg = callout ? getComputedStyle(callout).backgroundColor : '';
+      const calloutZhColor = calloutZh ? getComputedStyle(calloutZh).color : '';
+      const thBg = thZh ? getComputedStyle(thZh).backgroundColor : '';
+      const thZhColor = thZh ? getComputedStyle(thZh).color : '';
+      return {
+        calloutBg,
+        calloutZhColor,
+        calloutRatio: ratio(calloutZhColor, calloutBg),
+        thBg,
+        thZhColor,
+        thRatio: ratio(thZhColor, thBg),
+      };
+    })()`);
+    assert(
+      contrast.calloutRatio >= 4.5,
+      `#283 ${themeLabel}: dark callout translation contrast must be >= 4.5:1: ${JSON.stringify(contrast)}`,
+    );
+    assert(
+      contrast.thRatio >= 4.5,
+      `#283 ${themeLabel}: dark table header translation contrast must be >= 4.5:1: ${JSON.stringify(contrast)}`,
+    );
+  };
+
+  await checkDarkBoxContrast('Light');
+
   await page.clickButton('Reading appearance');
   await page.waitFor(
     `document.querySelector('[data-testid="appearance-popover"]')`,
@@ -324,6 +373,7 @@ export async function epubBilingualFlow(page) {
     "=== 'rgb(110, 87, 55)'",
     'Sepia muted translation color (#6e5737)',
   );
+  await checkDarkBoxContrast('Sepia');
   await page.evaluate(
     `document.querySelector('[data-testid="appearance-popover"] [role="radio"][aria-label="Dark"]')?.click()`,
   );
@@ -334,6 +384,7 @@ export async function epubBilingualFlow(page) {
     "=== 'rgb(161, 161, 170)'",
     'Dark muted translation color (#a1a1aa)',
   );
+  await checkDarkBoxContrast('Dark');
   await page.evaluate(
     `document.querySelector('[data-testid="appearance-popover"] [role="radio"][aria-label="Light"]')?.click()`,
   );
@@ -344,6 +395,7 @@ export async function epubBilingualFlow(page) {
     "=== 'rgb(107, 100, 92)'",
     'Light muted translation color restored',
   );
+  await checkDarkBoxContrast('Light restored');
   await page.press('Escape');
 
   // ---- 3. Highlights, bookmarks, toggle off, native style revert & Find -----
@@ -435,12 +487,74 @@ export async function epubBilingualFlow(page) {
     'primary highlight must remain visible after hiding translation',
   );
 
-  // Active search re-ran and must report 0 matches for hidden secondary text.
+  // Active search re-ran and reports hidden translation match count + Show translation action (#285).
   await page.waitFor(
-    `document.querySelector('[data-testid="unified-toolbar"] [data-testid="search-status"]')?.textContent === 'No matches'`,
-    'hidden translation text excluded from Find',
+    `document.querySelector('[data-testid="unified-toolbar"] [data-testid="search-status"]')?.textContent === 'No matches · 1 in hidden translation'`,
+    'hidden translation match count reported in Find',
+  );
+  await page.waitFor(
+    `Boolean(document.querySelector('[data-testid="unified-toolbar"] [data-testid="search-show-translation"]'))`,
+    'Show translation action in Find bar',
+  );
+
+  // Clicking Show translation in Find turns translations back on and resolves the match (#285).
+  await page.evaluate(
+    `document.querySelector('[data-testid="unified-toolbar"] [data-testid="search-show-translation"]')?.click()`,
+  );
+  await page.waitFor(
+    `document.querySelector('[data-testid="epub-translation-toggle"]')?.getAttribute('aria-pressed') === 'true'`,
+    'Show translation from Find re-enabled translations',
+  );
+  await page.waitFor(
+    `document.querySelector('[data-testid="unified-toolbar"] [data-testid="search-status"]')?.textContent === '1 of 1'`,
+    'Find immediately found translation match after Show translation',
   );
   await page.setInputValue('[data-testid="search-input"]', '');
+
+  // Hide translations again for footnote card and hidden-anchor jump checks (#284).
+  await page.evaluate(`document.querySelector('[data-testid="epub-translation-toggle"]')?.click()`);
+  await waitForElementStyle(page, 'p1-zh', 'display', "=== 'none'", 'secondary blocks re-hidden');
+  // Wait for the relayout triggered by toggling translations to settle so its scroll
+  // event cannot race and dismiss the footnote peek card opened below.
+  await page.waitForReaderLayout();
+
+  // Footnote card omits hidden translation in bilingual note, but keeps translator-only note (#284).
+  await page.evaluate(`${frameDocument}?.getElementById('ref1')?.click()`);
+  await page.waitFor(
+    `document.querySelector('[data-testid="link-peek"] [data-testid="link-peek-text"]')?.textContent?.includes('Footnote explanation for bilingual testing.')`,
+    'bilingual footnote peek card original text',
+  );
+  const biPeekText = await page.evaluate(
+    `document.querySelector('[data-testid="link-peek"] [data-testid="link-peek-text"]')?.textContent ?? ''`,
+  );
+  assert(
+    biPeekText.includes('Footnote explanation for bilingual testing.') &&
+      !biPeekText.includes('用于双语测试的脚注译文'),
+    `#284 bilingual footnote card must omit hidden translation: ${JSON.stringify(biPeekText)}`,
+  );
+  await page.press('Escape');
+  await page.waitFor(
+    `!document.querySelector('[data-testid="link-peek"]')`,
+    'bilingual footnote peek dismissed',
+  );
+
+  await page.evaluate(`${frameDocument}?.getElementById('ref-trans')?.click()`);
+  await page.waitFor(
+    `document.querySelector('[data-testid="link-peek"] [data-testid="link-peek-text"]')?.textContent?.includes('译者注：仅在译文中出现的说明。')`,
+    'translator-only footnote peek card text',
+  );
+  const transPeekText = await page.evaluate(
+    `document.querySelector('[data-testid="link-peek"] [data-testid="link-peek-text"]')?.textContent ?? ''`,
+  );
+  assert(
+    transPeekText.includes('译者注：仅在译文中出现的说明。'),
+    `#284 translator-only footnote card must still appear when translations are hidden: ${JSON.stringify(transPeekText)}`,
+  );
+  await page.press('Escape');
+  await page.waitFor(
+    `!document.querySelector('[data-testid="link-peek"]')`,
+    'translator-only footnote peek dismissed',
+  );
 
   // ---- 4. Hidden-anchor jump reveal & one-click "Show translation" ----------
   await page.showSidebarTab('Table of Contents');
@@ -1033,5 +1147,68 @@ export async function epubBilingualFlow(page) {
       sharedLiReopenCheck.sharedZhRevealed === null &&
       !sharedLiReopenCheck.noticePresent,
     `reopening from shared <li> inline translation must keep translation hidden with no notice: ${JSON.stringify(sharedLiReopenCheck)}`,
+  );
+
+  // ---- 10. Swap Original and Translation persists per book (#277) -----------
+  await page.showSidebarTab('Table of Contents');
+  await page.clickTreeItem('Chapter One: Dual Reading');
+  await page.waitFor(
+    `Boolean(${frameDocument}?.getElementById('p1-en'))`,
+    'Chapter One rendered for Swap Original and Translation check',
+  );
+  await page.hideSidebar();
+  await page.evaluate(`document.querySelector('[data-testid="epub-translation-swap"]')?.click()`);
+  await page.waitFor(
+    `document.querySelector('[data-testid="epub-translation-swap"]')?.getAttribute('aria-pressed') === 'true'`,
+    'Swap Original and Translation toggled on',
+  );
+  await waitForElementStyle(
+    page,
+    'p1-en',
+    'display',
+    "=== 'none'",
+    'English original hides once swapped to translation',
+  );
+  await waitForElementStyle(
+    page,
+    'p1-zh',
+    'display',
+    "!== 'none'",
+    'Chinese translation stays visible once swapped to original',
+  );
+
+  // Close and reopen sample-bilingual: swap choice persists.
+  await page.evaluate(
+    `document.querySelector('[aria-label="Open documents"] [data-document-stem="sample-bilingual"] button[aria-label^="Close"]')?.click()`,
+  );
+  await page.waitFor(`!(${titleStemIs('sample-bilingual')})`, 'bilingual tab closed after swap');
+  await page.clickButton('Recent documents');
+  await page.waitFor(
+    `!!document.querySelector('[data-testid="recent-documents-menu"] [data-testid="recent-document-item"][data-document-stem="sample-bilingual"]')`,
+    'bilingual book in Recent documents after swap',
+  );
+  await page.evaluate(
+    `document.querySelector('[data-testid="recent-documents-menu"] [data-testid="recent-document-item"][data-document-stem="sample-bilingual"]')?.click()`,
+  );
+  await page.waitFor(
+    `${visibleHost} && ${titleStemIs('sample-bilingual')}`,
+    'bilingual book reopened with swapped setting',
+  );
+  await page.waitFor(
+    `document.querySelector('[data-testid="epub-translation-swap"]')?.getAttribute('aria-pressed') === 'true'`,
+    'swap choice persisted across reopen',
+  );
+  await waitForElementStyle(
+    page,
+    'p1-en',
+    'display',
+    "=== 'none'",
+    'English remains hidden after reopening swapped book',
+  );
+  // Restore unswapped state and visible translations cleanly.
+  await page.evaluate(`document.querySelector('[data-testid="epub-translation-swap"]')?.click()`);
+  await page.waitFor(
+    `document.querySelector('[data-testid="epub-translation-swap"]')?.getAttribute('aria-pressed') === 'false'`,
+    'swap toggled back off',
   );
 }

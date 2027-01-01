@@ -1573,6 +1573,57 @@ fn set_document_display_title_sanitizes_persists_and_clears_over_ipc() {
 }
 
 #[test]
+fn set_document_bilingual_swapped_persists_across_relaunch_and_rejects_non_epub() {
+    let h = Harness::new();
+    let epub = h.register("parallel.epub", "epub bytes");
+    let pdf = h.register("slides.pdf", "pdf bytes");
+    assert_eq!(epub["epubBilingualSwapped"], false);
+
+    let swapped = h.ok(
+        "set_document_bilingual_swapped",
+        json!({ "documentId": epub["id"], "swapped": true }),
+    );
+    assert_eq!(swapped["epubBilingualSwapped"], true);
+
+    assert_eq!(
+        h.call(
+            "set_document_bilingual_swapped",
+            json!({ "documentId": pdf["id"], "swapped": true }),
+        )
+        .unwrap_err()["code"],
+        "invalid_preferences"
+    );
+    assert_eq!(
+        h.call(
+            "set_document_bilingual_swapped",
+            json!({ "documentId": "missing", "swapped": true }),
+        )
+        .unwrap_err()["code"],
+        "not_found"
+    );
+
+    let epub_id = epub["id"].clone();
+    let Harness { dir, app, .. } = h;
+    drop(app);
+
+    let next = Harness::in_dir(dir);
+    let listed = next.ok("list_documents", json!({}));
+    let persisted = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == epub_id)
+        .unwrap();
+    assert_eq!(persisted["epubBilingualSwapped"], true);
+
+    let unswapped = next.ok(
+        "set_document_bilingual_swapped",
+        json!({ "documentId": epub_id, "swapped": false }),
+    );
+    assert_eq!(unswapped["epubBilingualSwapped"], false);
+}
+
+#[test]
 fn annotation_location_label_round_trips_and_names_capture_cards_over_ipc() {
     let h = Harness::new();
     let txt = h.register("book.txt", "hello world");

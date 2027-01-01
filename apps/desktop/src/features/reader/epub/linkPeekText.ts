@@ -4,6 +4,8 @@
  * chapter's own document, and the card renders the string as text.
  */
 
+import { BILINGUAL_ATTR } from './bilingual';
+
 const OPS_NS = 'http://www.idpf.org/2007/ops';
 
 /** The longest target a link without `noteref` may have and still be peeked at. */
@@ -61,7 +63,8 @@ function isBacklink(element: Element): boolean {
 }
 
 /** Text content, minus the parts listed in `SKIPPED` and links back to the reference. */
-export function plainText(root: Node): string {
+export function plainText(root: Node, options?: { skipHiddenBilingual?: boolean }): string {
+  const skipSecondary = options?.skipHiddenBilingual === true;
   const parts: string[] = [];
   const walk = (node: Node) => {
     if (node.nodeType === 3 || node.nodeType === 4) {
@@ -71,6 +74,7 @@ export function plainText(root: Node): string {
     if (node.nodeType !== 1) return;
     const element = node as Element;
     if (SKIPPED.has(tagOf(element)) || isBacklink(element)) return;
+    if (skipSecondary && element.getAttribute(BILINGUAL_ATTR) === 'secondary') return;
     // Blocks and breaks separate words that markup alone kept apart.
     const block = BLOCKS.has(tagOf(element)) || tagOf(element) === 'br';
     if (block) parts.push(' ');
@@ -138,14 +142,23 @@ function clip(text: string): string {
 export function noteTextAt(
   chapterDoc: Document,
   fragment: string,
-  { noteref }: { noteref: boolean },
+  { noteref, hideTranslation = false }: { noteref: boolean; hideTranslation?: boolean },
 ): string | null {
   const target = findTarget(chapterDoc, fragment);
   if (!target) return null;
   const note = noteElement(target);
   const marked = noteref || isNote(note);
   if (!marked && STRUCTURAL.has(tagOf(note))) return null;
-  const text = plainText(note);
+  // Omit hidden bilingual translations inside a note unless the note exists
+  // only in the translation (such as a translator's note), which stays visible (#284).
+  const noteIsSecondaryOnly = note.closest(`[${BILINGUAL_ATTR}="secondary"]`) !== null;
+  let text =
+    hideTranslation && !noteIsSecondaryOnly
+      ? plainText(note, { skipHiddenBilingual: true })
+      : plainText(note);
+  if (text === '' && hideTranslation && !noteIsSecondaryOnly) {
+    text = plainText(note);
+  }
   if (text === '') return null;
   if (!marked && text.length > SHORT_TARGET_CHARS) return null;
   return clip(text);

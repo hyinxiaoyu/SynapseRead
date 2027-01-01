@@ -1,4 +1,4 @@
-import { BookOpen, FileText, Languages, PanelLeft, ScrollText } from 'lucide-react';
+import { ArrowLeftRight, BookOpen, FileText, Languages, PanelLeft, ScrollText } from 'lucide-react';
 import {
   type CSSProperties,
   startTransition,
@@ -29,6 +29,7 @@ import { BookmarkToggleButton, useBookmarksController } from '@/features/reader/
 import { useFocusPageOnActivate } from '@/features/reader/focusPage';
 import { GoToField, parseGoToInput, useGoToField } from '@/features/reader/GoToField';
 import {
+  type DocumentSearchOutcome,
   SEARCH_HIGHLIGHT_COLOR,
   SEARCH_HIGHLIGHT_ID,
   SEARCH_MATCH_COLOR,
@@ -135,11 +136,13 @@ import {
 } from './epubTocLocation';
 import {
   bookFraction,
+  buildTextWeights,
   locateBookFraction,
   measureBook,
   minutesLeftInSection,
   minutesLeftText,
   readCachedWeights,
+  sectionCountForMinutes,
   type TextWeights,
   writeCachedWeights,
 } from './textWeights';
@@ -306,6 +309,7 @@ export function EpubViewer({
   onCursorChange,
   preferences,
   onPreferencesChange,
+  onBilingualSwappedChange,
   bookmarks,
   onAddBookmark,
   onRemoveBookmark,
@@ -339,6 +343,26 @@ export function EpubViewer({
   const pendingAreaDownRef = useRef<{ x: number; y: number } | null>(null);
   const pendingFrameDownRef = useRef<{ x: number; y: number } | null>(null);
   const [handle, setHandle] = useState<EpubHandle | null>(null);
+  const [bilingualState, setBilingualState] = useState<{
+    book: EpubHandle;
+    value: boolean;
+  } | null>(null);
+  const [localBilingualSwapped, setLocalBilingualSwapped] = useState<boolean>(() =>
+    Boolean(document.epubBilingualSwapped),
+  );
+  const bilingualSwapped = onBilingualSwappedChange
+    ? Boolean(document.epubBilingualSwapped)
+    : localBilingualSwapped;
+  const updateBilingualSwapped = useCallback(
+    (next: boolean) => {
+      if (onBilingualSwappedChange) onBilingualSwappedChange(next);
+      else setLocalBilingualSwapped(next);
+    },
+    [onBilingualSwappedChange],
+  );
+  const isBilingual =
+    handle !== null &&
+    (bilingualState?.book === handle ? bilingualState.value : Boolean(handle.isBilingual));
   const [activeSelection, setActiveSelection] = useState<ReaderSelection | null>(null);
   const [hoveredCodeBlock, setHoveredCodeBlock] = useState<EpubCodeBlockHover | null>(null);
   const [expandedCodeBlock, setExpandedCodeBlock] = useState<ExpandedCodeBlock | null>(null);
@@ -418,10 +442,13 @@ export function EpubViewer({
   // Page Down and the arrows work at once. Text entry and the tablist keep focus (#50).
   const focusPage = useFocusPageOnActivate(hostRef, isActive);
 
-  const updatePreferences = (patch: Partial<ReadingPreferences>) => {
-    setLocalPreferences((prev) => ({ ...(preferences ?? prev), ...patch }));
-    onPreferencesChange?.(patch);
-  };
+  const updatePreferences = useCallback(
+    (patch: Partial<ReadingPreferences>) => {
+      setLocalPreferences((prev) => ({ ...(preferences ?? prev), ...patch }));
+      onPreferencesChange?.(patch);
+    },
+    [onPreferencesChange, preferences],
+  );
   const [staleBookmarkIds, setStaleBookmarkIds] = useState<ReadonlySet<string>>(() => new Set());
   const [pageInfo, setPageInfo] = useState<{ page: number; totalPages: number } | null>(null);
   const [chapterPosition, setChapterPosition] = useState<{
@@ -567,6 +594,7 @@ export function EpubViewer({
           effectivePreferences.epubReadingMode,
           enginePreferences,
           columnsRef.current,
+          bilingualSwapped,
         );
         if (cancelled) {
           engine.destroy();
@@ -574,6 +602,9 @@ export function EpubViewer({
         }
         opened = engine;
         setPageDirection(engine.direction ?? 'ltr');
+        engine.onBilingualChange?.((next) => {
+          if (!cancelled) setBilingualState({ book: engine, value: next });
+        });
         engine.onHiddenTranslationRevealed?.((revealed) => {
           if (cancelled) return;
           if (revealed) {
@@ -756,26 +787,45 @@ export function EpubViewer({
     };
     // Measured on an earlier open: no pass, and no jump from the by-file
     // percentage to the by-text one.
-    const cached = readCachedWeights(fileHash, count);
+    const cached = readCachedWeights(fileHash, count, Date.now(), bilingualSwapped);
     if (cached) {
+      if (cached.bilingual?.isBilingual) {
+        handle.restoreBilingualSummary?.(cached.bilingual);
+      }
       accept(cached);
       return () => {
         textWeightsRef.current = null;
       };
     }
     const controller = new AbortController();
-    measureBook(count, (index) => measure.call(handle, index), controller.signal)
-      .then((weights) => {
+    const wasBilingualBefore = Boolean(handle.isBilingual);
+    void (async () => {
+      let weights = await measureBook(
+        count,
+        (index) => measure.call(handle, index),
+        controller.signal,
+      );
+      if (controller.signal.aborted) return;
+      // If a later chapter discovered the book is bilingual, re-measure once so
+      // earlier chapters also carry accurate primary-only counts (#277, #284).
+      if (!wasBilingualBefore && handle.isBilingual) {
+        weights = await measureBook(
+          count,
+          (index) => measure.call(handle, index),
+          controller.signal,
+        );
         if (controller.signal.aborted) return;
-        writeCachedWeights(fileHash, weights);
-        accept(weights);
-      })
-      .catch(() => undefined);
+      }
+      const bilingual = handle.getBilingualSummary?.();
+      const finalWeights = bilingual ? buildTextWeights(weights.sections, bilingual) : weights;
+      writeCachedWeights(fileHash, finalWeights, Date.now(), bilingualSwapped);
+      accept(finalWeights);
+    })().catch(() => undefined);
     return () => {
       controller.abort();
       textWeightsRef.current = null;
     };
-  }, [handle, document.fileHash]);
+  }, [handle, document.fileHash, bilingualSwapped]);
 
   useEffect(() => {
     if (!handle) return;
@@ -895,26 +945,44 @@ export function EpubViewer({
     [],
   );
 
+  const navigateAfterShowTranslationRef = useRef(false);
+  const consumeAutoNavigateOnRevision = useCallback(() => {
+    if (!navigateAfterShowTranslationRef.current) return false;
+    navigateAfterShowTranslationRef.current = false;
+    return true;
+  }, []);
+
+  const handleShowHiddenSearchMatches = useCallback(() => {
+    navigateAfterShowTranslationRef.current = true;
+    updatePreferences({ showEpubTranslation: true });
+  }, [updatePreferences]);
+
   const runEpubSearch = useCallback(
     async (
       query: string,
       options: SearchOptions,
       signal: AbortSignal,
       onProgress: (matchesSoFar: readonly EpubSearchMatch[]) => void,
-    ): Promise<readonly EpubSearchMatch[]> => {
+    ): Promise<DocumentSearchOutcome<EpubSearchMatch>> => {
       if (!handle?.searchChapter) return [];
       const count = handle.chapterCount ?? 0;
       const matches: EpubSearchMatch[] = [];
+      let hiddenMatchCount = 0;
       for (let chapterIndex = 0; chapterIndex < count; chapterIndex += 1) {
         if (signal.aborted) return [];
-        const chapterMatches = await handle.searchChapter(chapterIndex, query, options);
+        const chapterMatches = await handle.searchChapter(chapterIndex, query, {
+          ...options,
+          onHiddenMatchCount: (hidden) => {
+            hiddenMatchCount += hidden;
+          },
+        });
         if (signal.aborted) return [];
         if (chapterMatches.length > 0) {
           matches.push(...chapterMatches);
           onProgress([...matches]);
         }
       }
-      return matches;
+      return hiddenMatchCount > 0 ? { matches, hiddenMatchCount } : matches;
     },
     [handle],
   );
@@ -924,9 +992,10 @@ export function EpubViewer({
     runSearch: runEpubSearch,
     onNavigateToMatch: navigateToSearchMatch,
     findSearchStart,
+    consumeAutoNavigateOnRevision,
     searchRevision: handle
-      ? handle.isBilingual
-        ? effectivePreferences.showEpubTranslation
+      ? isBilingual
+        ? `${effectivePreferences.showEpubTranslation}:${bilingualSwapped}`
         : true
       : false,
   });
@@ -1618,6 +1687,12 @@ export function EpubViewer({
   }, [handle, enginePreferences, trackNavigation]);
 
   useEffect(() => {
+    if (!handle?.setBilingualSwapped) return;
+    const pending = handle.setBilingualSwapped(bilingualSwapped);
+    if (pending) void trackNavigation(pending).catch(() => undefined);
+  }, [handle, bilingualSwapped, trackNavigation]);
+
+  useEffect(() => {
     if (!handle) return;
     const pending = handle.setColumns(layout.columns);
     if (pending) void trackNavigation(pending).catch(() => undefined);
@@ -2024,12 +2099,33 @@ export function EpubViewer({
     readouts.remaining = pagesLeftText(pageInfo.totalPages - pageInfo.page);
     readouts.position = `Page ${pageInfo.page} of ${pageInfo.totalPages} in chapter`;
   }
+  const hideTranslation = isBilingual && !effectivePreferences.showEpubTranslation;
   const chapterText = (() => {
     if (
       textWeights &&
       currentLogicalChapter?.isSplitSpine &&
       currentLogicalChapter.endCharOffset !== null
     ) {
+      if (
+        hideTranslation &&
+        currentLogicalChapter.primaryStartCharOffset !== undefined &&
+        currentLogicalChapter.primaryEndCharOffset !== null &&
+        currentLogicalChapter.primaryEndCharOffset !== undefined
+      ) {
+        return {
+          characters: Math.max(
+            0,
+            currentLogicalChapter.primaryEndCharOffset -
+              currentLogicalChapter.primaryStartCharOffset,
+          ),
+          cjk: Math.max(
+            0,
+            (currentLogicalChapter.primaryEndCjkOffset ??
+              currentLogicalChapter.primaryStartCjkOffset ??
+              0) - (currentLogicalChapter.primaryStartCjkOffset ?? 0),
+          ),
+        };
+      }
       return {
         characters: Math.max(
           0,
@@ -2042,7 +2138,8 @@ export function EpubViewer({
         ),
       };
     }
-    return textWeights?.sections[currentChapterIndex];
+    const section = textWeights?.sections[currentChapterIndex];
+    return section ? sectionCountForMinutes(section, hideTranslation) : undefined;
   })();
   const chapterMinutesWithin = currentLogicalChapter?.isSplitSpine
     ? (logicalChapterPosition?.endFraction ??
@@ -2275,8 +2372,12 @@ export function EpubViewer({
       'view.toggleTranslation': {
         run: () =>
           updatePreferences({ showEpubTranslation: !effectivePreferences.showEpubTranslation }),
-        enabled: ready && Boolean(handle?.isBilingual),
+        enabled: ready && isBilingual,
         title: effectivePreferences.showEpubTranslation ? 'Hide Translation' : 'Show Translation',
+      },
+      'view.swapTranslation': {
+        run: () => updateBilingualSwapped(!bilingualSwapped),
+        enabled: ready && isBilingual,
       },
       'go.previousPage': {
         run: () => turnPage(-1),
@@ -2374,22 +2475,35 @@ export function EpubViewer({
               scrolled={!paged}
               disabled={!handle}
             />
-            {handle?.isBilingual && (
-              <ToolbarButton
-                icon={Languages}
-                label={
-                  effectivePreferences.showEpubTranslation ? 'Hide Translation' : 'Show Translation'
-                }
-                command="view.toggleTranslation"
-                pressed={effectivePreferences.showEpubTranslation}
-                testId="epub-translation-toggle"
-                disabled={!handle}
-                onClick={() =>
-                  updatePreferences({
-                    showEpubTranslation: !effectivePreferences.showEpubTranslation,
-                  })
-                }
-              />
+            {isBilingual && (
+              <>
+                <ToolbarButton
+                  icon={Languages}
+                  label={
+                    effectivePreferences.showEpubTranslation
+                      ? 'Hide Translation'
+                      : 'Show Translation'
+                  }
+                  command="view.toggleTranslation"
+                  pressed={effectivePreferences.showEpubTranslation}
+                  testId="epub-translation-toggle"
+                  disabled={!handle}
+                  onClick={() =>
+                    updatePreferences({
+                      showEpubTranslation: !effectivePreferences.showEpubTranslation,
+                    })
+                  }
+                />
+                <ToolbarButton
+                  icon={ArrowLeftRight}
+                  label="Swap Original and Translation"
+                  command="view.swapTranslation"
+                  pressed={bilingualSwapped}
+                  testId="epub-translation-swap"
+                  disabled={!handle}
+                  onClick={() => updateBilingualSwapped(!bilingualSwapped)}
+                />
+              </>
             )}
             <MarkupToggleButton
               visible={markup.visible}
@@ -2416,6 +2530,7 @@ export function EpubViewer({
               disabled={!handle}
               onReturnFocus={() => hostRef.current?.focus({ preventScroll: true })}
               onShowResults={() => navigator.show('search')}
+              {...(isBilingual ? { onShowHiddenMatches: handleShowHiddenSearchMatches } : {})}
             />
           </>
         }
@@ -2428,6 +2543,7 @@ export function EpubViewer({
             annotations={annotationsController}
             search={search}
             groupSearchResults
+            {...(isBilingual ? { onShowHiddenSearchMatches: handleShowHiddenSearchMatches } : {})}
             onReturnFocus={focusPage}
             contents={{
               items: outlineItems,

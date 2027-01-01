@@ -71,6 +71,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0023_lan_sync_reconnect.sql"),
     include_str!("../migrations/0024_window_state.sql"),
     include_str!("../migrations/0025_document_path_detached.sql"),
+    include_str!("../migrations/0026_epub_bilingual_swapped.sql"),
 ];
 
 const CARD_TITLE_MAX_CHARS: usize = 80;
@@ -631,6 +632,26 @@ impl Database {
             &self.conn,
             document_id,
         )?)))
+    }
+
+    /// Persists the per-book bilingual language swap flag for an EPUB document (#277).
+    pub fn set_document_bilingual_swapped(
+        &self,
+        document_id: &str,
+        swapped: bool,
+    ) -> CoreResult<Document> {
+        let existing = get_document_in_conn(&self.conn, document_id)?;
+        if existing.format != DocumentFormat::Epub {
+            return Err(CoreError::InvalidPreferences(
+                "bilingual language swap applies to EPUB documents only".to_owned(),
+            ));
+        }
+        let flag: i64 = if swapped { 1 } else { 0 };
+        self.conn.execute(
+            "UPDATE documents SET epub_bilingual_swapped = ?2 WHERE id = ?1",
+            params![document_id, flag],
+        )?;
+        Ok(self.decorate_document(get_document_in_conn(&self.conn, document_id)?))
     }
 
     /// Resolves any already-registered symlink `documents.file_path` rows to
@@ -5888,10 +5909,11 @@ fn optional_json_column<T: DeserializeOwned>(
 
 const DOCUMENT_SELECT: &str = "SELECT id, title, file_path, file_hash, format, encoding,
     last_cursor_anchor, last_opened_at, created_at, last_progress, hidden_from_recent_at,
-    display_title, path_detached_at FROM documents";
+    display_title, path_detached_at, epub_bilingual_swapped FROM documents";
 
 fn map_document(row: &Row<'_>) -> rusqlite::Result<Document> {
     let format: String = row.get(4)?;
+    let swapped: i64 = row.get(13)?;
     Ok(Document {
         id: row.get(0)?,
         title: row.get(1)?,
@@ -5906,6 +5928,7 @@ fn map_document(row: &Row<'_>) -> rusqlite::Result<Document> {
         hidden_from_recent_at: row.get(10)?,
         path_detached_at: row.get(12)?,
         display_title: row.get(11)?,
+        epub_bilingual_swapped: swapped != 0,
         is_managed_copy: false,
     })
 }
@@ -6196,6 +6219,7 @@ mod tests {
                     "hidden_from_recent_at",
                     "display_title",
                     "path_detached_at",
+                    "epub_bilingual_swapped",
                 ],
             ),
             (
@@ -15034,5 +15058,45 @@ mod tests {
         assert_eq!(after_a.last_cursor_anchor, None);
         assert_eq!(after_a.last_progress, None);
         assert!(db.list_bookmarks().unwrap().is_empty());
+    }
+
+    #[test]
+    fn epub_bilingual_swapped_persists_and_rejects_non_epub() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("study.db");
+        let epub_path = dir.path().join("book.epub");
+        let txt_path = dir.path().join("notes.txt");
+        std::fs::write(&epub_path, b"epub").unwrap();
+        std::fs::write(&txt_path, b"text").unwrap();
+
+        let db = Database::open(&db_path).unwrap();
+        let epub = db.register_document(&epub_path).unwrap();
+        let txt = db.register_document(&txt_path).unwrap();
+        assert!(!epub.epub_bilingual_swapped);
+
+        let swapped = db.set_document_bilingual_swapped(&epub.id, true).unwrap();
+        assert!(swapped.epub_bilingual_swapped);
+
+        assert!(matches!(
+            db.set_document_bilingual_swapped(&txt.id, true),
+            Err(CoreError::InvalidPreferences(_))
+        ));
+        assert!(matches!(
+            db.set_document_bilingual_swapped("missing", true),
+            Err(CoreError::NotFound { .. })
+        ));
+        drop(db);
+
+        let reopened = Database::open(&db_path).unwrap();
+        assert!(
+            reopened
+                .get_document(&epub.id)
+                .unwrap()
+                .epub_bilingual_swapped
+        );
+        let unswapped = reopened
+            .set_document_bilingual_swapped(&epub.id, false)
+            .unwrap();
+        assert!(!unswapped.epub_bilingual_swapped);
     }
 }

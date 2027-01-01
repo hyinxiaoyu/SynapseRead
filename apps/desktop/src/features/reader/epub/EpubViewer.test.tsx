@@ -103,6 +103,10 @@ const engine = vi.hoisted(() => ({
   setReadingMode: vi.fn<(mode: EpubReadingMode) => Promise<void>>(async () => undefined),
   setPreferences: vi.fn(),
   setColumns: vi.fn<(columns: 1 | 2) => void>(),
+  setBilingualSwapped: vi.fn<(swapped: boolean) => void>(),
+  emitBilingualChange: (() => undefined) as (isBilingual: boolean) => void,
+  hiddenMatchCounts: new Map<number, number>(),
+  lastSearchOptions: null as { includeHiddenBilingual?: boolean } | null,
   metadataTitle: null as string | null,
   direction: 'ltr' as 'ltr' | 'rtl',
   /** Optional text resolved at a CFI for changed-file anchor verification tests (#181). */
@@ -130,6 +134,10 @@ vi.mock('./epubEngine', () => ({
     get isBilingual() {
       return engine.isBilingual;
     },
+    setBilingualSwapped: engine.setBilingualSwapped,
+    onBilingualChange(listener: (isBilingual: boolean) => void) {
+      engine.emitBilingualChange = listener;
+    },
     get metadataTitle() {
       return engine.metadataTitle;
     },
@@ -142,9 +150,17 @@ vi.mock('./epubEngine', () => ({
     async searchChapter(
       chapterIndex: number,
       query: string,
-      options?: SearchOptions,
+      options?: SearchOptions & {
+        includeHiddenBilingual?: boolean;
+        onHiddenMatchCount?: (count: number) => void;
+      },
     ): Promise<readonly EpubSearchMatch[]> {
       engine.searchChapterCalls += 1;
+      engine.lastSearchOptions = options ?? null;
+      const hiddenCount = engine.hiddenMatchCounts.get(chapterIndex) ?? 0;
+      if (hiddenCount > 0 && !options?.includeHiddenBilingual) {
+        options?.onHiddenMatchCount?.(hiddenCount);
+      }
       const chapter = engine.chapters[chapterIndex];
       if (!chapter) return [];
       const matches = findSearchMatches(chapter.text, query, options);
@@ -344,6 +360,9 @@ function Harness({
       onCursorChange={(anchor, progress) => state.reportCursor(documentId, anchor, progress)}
       preferences={state.readingPreferences}
       onPreferencesChange={(patch) => void state.updateReadingPreferences(patch)}
+      onBilingualSwappedChange={(swapped) =>
+        void state.setDocumentBilingualSwapped(documentId, swapped)
+      }
       bookmarks={bookmarks}
       onAddBookmark={(anchor, label, sourceFileHash) =>
         void state.addBookmark(documentId, anchor, label, sourceFileHash)
@@ -420,6 +439,9 @@ describe('EpubViewer', () => {
     engine.displayCalls = [];
     engine.isBilingual = false;
     engine.emitHiddenTranslationRevealed = () => undefined;
+    engine.emitBilingualChange = () => undefined;
+    engine.hiddenMatchCounts = new Map();
+    engine.lastSearchOptions = null;
     engine.direction = 'ltr';
     engine.highlighted = new Map();
     engine.highlightStyles = new Map();
@@ -455,6 +477,7 @@ describe('EpubViewer', () => {
     engine.setReadingMode.mockClear();
     engine.setPreferences.mockClear();
     engine.setColumns.mockClear();
+    engine.setBilingualSwapped.mockClear();
     // jsdom has no layout: give the page area a width, so the measure has room to work.
     pageAreaWidth = 1440;
     vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockImplementation(function (
@@ -4807,6 +4830,132 @@ describe('EpubViewer', () => {
         }),
       );
       void store;
+    });
+
+    it('swaps original and translation via button/command and persists per book across reopen (#277)', async () => {
+      engine.isBilingual = true;
+      const { backend, store, documentId } = await setup();
+      const { unmount } = render(<Harness store={store} documentId={documentId} />);
+      await opened();
+
+      const swapBtn = screen.getByTestId('epub-translation-swap');
+      expect(swapBtn).toHaveAttribute('aria-pressed', 'false');
+      expect(commandState('view.swapTranslation').enabled).toBe(true);
+
+      fireEvent.click(swapBtn);
+      await waitFor(() =>
+        expect(
+          store.getState().documents.find((d) => d.id === documentId)?.epubBilingualSwapped,
+        ).toBe(true),
+      );
+      expect(swapBtn).toHaveAttribute('aria-pressed', 'true');
+      expect(engine.setBilingualSwapped).toHaveBeenLastCalledWith(true);
+
+      // Reopening the book restores the persisted per-book swap preference.
+      unmount();
+      const reopened = await reopen(backend);
+      render(<Harness store={reopened} documentId={documentId} />);
+      await opened();
+      expect(screen.getByTestId('epub-translation-swap')).toHaveAttribute('aria-pressed', 'true');
+    });
+
+    it('updates minutes left immediately when hiding translations without changing % of book (#284)', async () => {
+      engine.isBilingual = true;
+      engine.measure = vi.fn(async (index: number) =>
+        index === 0
+          ? { characters: 14_000, cjk: 2_400, primaryCharacters: 9_100, primaryCjk: 0 }
+          : { characters: 14_000, cjk: 2_400, primaryCharacters: 9_100, primaryCjk: 0 },
+      );
+      const { store, documentId } = await setup();
+      render(<Harness store={store} documentId={documentId} />);
+      await opened();
+
+      act(() =>
+        engine.emitLocation({
+          cfi: CFI,
+          href: 'OEBPS/chapter1.xhtml',
+          page: 1,
+          totalPages: 10,
+          chapterIndex: 0,
+          totalChapters: 2,
+          chapterStart: 0,
+          chapterEnd: 0,
+        }),
+      );
+
+      await waitFor(() => expect(engine.measure).toHaveBeenCalledTimes(2));
+      const readout = screen.getByTestId('reader-footer-readout');
+      // Cycle from pages left to minutes left.
+      fireEvent.click(readout);
+      await waitFor(() => expect(readout).toHaveTextContent('About 17 minutes left in chapter'));
+      expect(screen.getByRole('slider')).toHaveAttribute('aria-valuenow', '0');
+
+      // Hide translations: minutes left drops immediately from 17 to 7 while % of book stays 0%.
+      fireEvent.click(screen.getByTestId('epub-translation-toggle'));
+      await waitFor(() => expect(readout).toHaveTextContent('About 7 minutes left in chapter'));
+      expect(screen.getByRole('slider')).toHaveAttribute('aria-valuenow', '0');
+    });
+
+    it('shows hidden translation match count in Find and navigates to a match on Show translation (#285)', async () => {
+      engine.isBilingual = true;
+      const originalChapters = engine.chapters;
+      try {
+        engine.chapters = [
+          {
+            href: 'OEBPS/chapter1.xhtml',
+            label: 'One',
+            cfi: CFI,
+            text: 'English only original text.',
+          },
+          {
+            href: 'OEBPS/chapter2.xhtml',
+            label: 'Two',
+            cfi: FAR_CFI,
+            text: 'Second chapter original text.',
+          },
+        ];
+        engine.hiddenMatchCounts.set(0, 3);
+        const { store, documentId } = await setup();
+        await store.getState().updateReadingPreferences({ showEpubTranslation: false });
+        render(<Harness store={store} documentId={documentId} />);
+        await opened();
+
+        const searchInput = screen.getByTestId('search-input');
+        fireEvent.change(searchInput, { target: { value: '量子' } });
+        await waitFor(() =>
+          expect(screen.getByTestId('search-status')).toHaveTextContent(
+            'No matches · 3 in hidden translation',
+          ),
+        );
+
+        // Clicking Show translation enables translations, updates chapter text to match, and jumps.
+        engine.hiddenMatchCounts.clear();
+        engine.chapters = [
+          {
+            href: 'OEBPS/chapter1.xhtml',
+            label: 'One',
+            cfi: CFI,
+            text: 'English only original text. 量子力学解释原子。',
+          },
+          {
+            href: 'OEBPS/chapter2.xhtml',
+            label: 'Two',
+            cfi: FAR_CFI,
+            text: 'Second chapter original text.',
+          },
+        ];
+        engine.displayed.length = 0;
+        fireEvent.click(screen.getByTestId('search-show-translation'));
+        await waitFor(() =>
+          expect(store.getState().readingPreferences.showEpubTranslation).toBe(true),
+        );
+        await waitFor(() =>
+          expect(screen.getByTestId('search-status')).toHaveTextContent('1 of 1'),
+        );
+        await waitFor(() => expect(engine.displayed).toContain(CFI));
+      } finally {
+        engine.chapters = originalChapters;
+      }
     });
   });
 });

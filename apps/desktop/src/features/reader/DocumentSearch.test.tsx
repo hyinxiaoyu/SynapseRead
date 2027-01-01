@@ -1,4 +1,5 @@
 import { act, render, renderHook, screen, waitFor } from '@testing-library/react';
+import { useRef, useState } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 
 import {
@@ -594,5 +595,88 @@ describe('useDocumentSearch', () => {
       expect(screen.getByTestId('search-status')).toHaveTextContent('No matches'),
     );
     expect(screen.getByTestId('search-status').textContent).toBe('No matches');
+  });
+
+  it('reports hidden bilingual translation matches and invokes Show translation to reveal and jump (#285)', async () => {
+    const onShowHidden = vi.fn();
+    const onNavigate = vi.fn();
+    let hidden = true;
+    const runSearch: RunDocumentSearch<DocumentSearchResultItem> = (query) => {
+      if (query === 'hidden-only') {
+        return hidden
+          ? { matches: [], hiddenMatchCount: 240 }
+          : { matches: [match('h1'), match('h2')] };
+      }
+      if (query === 'mixed') {
+        return hidden
+          ? { matches: [match('o1'), match('o2')], hiddenMatchCount: 5 }
+          : { matches: [match('o1'), match('o2'), match('h1')] };
+      }
+      return [];
+    };
+
+    function Harness() {
+      const [rev, setRev] = useState(0);
+      const navNext = useRef(false);
+      const search = useDocumentSearch({
+        isActive: true,
+        runSearch,
+        onNavigateToMatch: onNavigate,
+        debounceMs: 0,
+        searchRevision: rev,
+        consumeAutoNavigateOnRevision: () => {
+          if (!navNext.current) return false;
+          navNext.current = false;
+          return true;
+        },
+      });
+      const showHidden = () => {
+        onShowHidden();
+        hidden = false;
+        navNext.current = true;
+        setRev((r) => r + 1);
+      };
+      return (
+        <>
+          <ToolbarSearchField search={search} onShowHiddenMatches={showHidden} />
+          <SearchResultsList search={search} grouped={false} onShowHiddenMatches={showHidden} />
+          <button type="button" onClick={() => search.setQuery('hidden-only')}>
+            Hidden only
+          </button>
+          <button type="button" onClick={() => search.setQuery('mixed')}>
+            Mixed
+          </button>
+        </>
+      );
+    }
+
+    render(<Harness />);
+
+    act(() => screen.getByText('Mixed').click());
+    await waitFor(() =>
+      expect(screen.getByTestId('search-status')).toHaveTextContent(
+        '1 of 2 · 5 in hidden translation',
+      ),
+    );
+    expect(screen.getByTestId('search-show-translation')).toHaveTextContent('Show translation');
+    expect(screen.getByTestId('search-results-hidden-translation')).toHaveTextContent(
+      '5 in hidden translation.',
+    );
+
+    onNavigate.mockClear();
+    act(() => screen.getByText('Hidden only').click());
+    await waitFor(() =>
+      expect(screen.getByTestId('search-status')).toHaveTextContent(
+        'No matches · 240 in hidden translation',
+      ),
+    );
+    expect(screen.getByTestId('search-results-hidden-translation')).toHaveTextContent(
+      'No matches · 240 in hidden translation.',
+    );
+
+    act(() => screen.getByTestId('search-show-translation').click());
+    expect(onShowHidden).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(screen.getByTestId('search-status')).toHaveTextContent('1 of 2'));
+    expect(onNavigate).toHaveBeenCalledWith(match('h1'), 0, expect.any(Number));
   });
 });

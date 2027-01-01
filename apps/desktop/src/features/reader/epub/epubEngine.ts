@@ -48,14 +48,20 @@ import {
 } from '@/types/domain';
 
 import {
+  type BilingualBookInfo,
   BILINGUAL_ATTR,
   BILINGUAL_BLOCK_LEVEL_TAGS,
   BILINGUAL_PAIR_ATTR,
   BILINGUAL_REVEALED_ATTR,
   BILINGUAL_STYLE_ATTR,
+  type ChapterBilingualAnalysis,
+  analyzeBilingualChapter,
+  applyBilingualSwap,
   buildBilingualCss,
-  detectBilingualBook,
+  clearBilingualChapterMarkers,
+  extractOpfBilingualHint,
   markBilingualChapter,
+  resolveBookBilingualInfo,
 } from './bilingual';
 import {
   type EpubCodeBlockHover,
@@ -87,6 +93,7 @@ import {
 import { isNoteRef, noteTextAt } from './linkPeekText';
 import { sanitizeChapter } from './sanitizeChapter';
 import {
+  type CachedBilingualSummary,
   countedOffsets,
   forEachReadableText,
   rawOffsetOfCounted,
@@ -98,6 +105,13 @@ import {
 export type { EpubReadingMode } from '@/types/domain';
 export type { EpubCodeBlockHover } from './codeBlocks';
 export type { EpubLogicalChapter, EpubTocItem } from './epubTocLocation';
+
+export interface EpubSearchOptions extends SearchOptions {
+  /** Include hidden bilingual translation text (used for whole-book re-anchoring, #285). */
+  includeHiddenBilingual?: boolean;
+  /** Called with the count of matches found in hidden bilingual text in this chapter (#285). */
+  onHiddenMatchCount?: (count: number) => void;
+}
 
 export interface EpubSearchMatch extends DocumentSearchResultItem {
   cfiRange: string;
@@ -223,8 +237,16 @@ export interface EpubHandle {
   /** Logical chapters in book order, splitting spine files shared by multiple top-level TOC entries (#256). */
   readonly logicalChapters?: readonly EpubLogicalChapter[];
   readonly isFixedLayout: boolean;
-  /** True for reflowable EPUBs whose OPF declares >= 2 distinct languages (#271). */
+  /** True once at least one reflowable chapter has marked bilingual translations (#277). */
   readonly isBilingual?: boolean;
+  /** Current book-level detected bilingual summary for caching alongside text weights (#277). */
+  getBilingualSummary?(): CachedBilingualSummary | undefined;
+  /** Restores a cached bilingual summary on reopen before all chapters are visited (#277). */
+  restoreBilingualSummary?(summary: CachedBilingualSummary): void;
+  /** Swaps detected original and translation languages for this book (#277). */
+  setBilingualSwapped?(swapped: boolean): Promise<void> | void;
+  /** Notifies when content-based bilingual detection enables or disables the toggle (#277). */
+  onBilingualChange?(listener: (isBilingual: boolean) => void): void;
   readonly metadataTitle: string | null;
   readonly direction?: EpubPageDirection;
   readonly chapterCount?: number;
@@ -232,7 +254,7 @@ export interface EpubHandle {
   searchChapter?(
     chapterIndex: number,
     query: string,
-    options?: SearchOptions,
+    options?: EpubSearchOptions,
   ): Promise<readonly EpubSearchMatch[]>;
   /**
    * Resolves a CFI range inside its spine chapter and returns the plain text at
@@ -618,6 +640,7 @@ function applyLanguage(chapter: Document, language: string | undefined): void {
   if (!root || !language) return;
   if (root.getAttribute('lang') || root.getAttribute('xml:lang')) return;
   root.setAttribute('lang', language);
+  root.setAttribute('data-synapse-inferred-lang', 'true');
 }
 
 /**
@@ -655,6 +678,12 @@ function applyUserPreferencesToDocument(
   style.textContent = buildPreferencesCss(preferences, isFixedLayout);
 }
 
+function removeBilingualStylesFromDocument(chapter: Document): void {
+  for (const style of chapter.querySelectorAll(`style[${BILINGUAL_STYLE_ATTR}="true"]`)) {
+    style.remove();
+  }
+}
+
 function applyBilingualStylesToDocument(chapter: Document, preferences: ReadingPreferences): void {
   const head = chapter.querySelector('head') ?? chapter.documentElement;
   if (!head) return;
@@ -665,12 +694,14 @@ function applyBilingualStylesToDocument(chapter: Document, preferences: ReadingP
       ? chapter.createElementNS(namespace, 'style')
       : chapter.createElement('style');
     style.setAttribute(BILINGUAL_STYLE_ATTR, 'true');
-    const prefsStyle = chapter.querySelector('style[data-synapse-preferences="true"]');
-    if (prefsStyle && prefsStyle.parentNode === head) {
+  }
+  const prefsStyle = chapter.querySelector('style[data-synapse-preferences="true"]');
+  if (prefsStyle && prefsStyle.parentNode === head) {
+    if (prefsStyle.nextSibling !== style) {
       head.insertBefore(style, prefsStyle.nextSibling);
-    } else {
-      head.appendChild(style);
     }
+  } else if (style.parentNode !== head) {
+    head.appendChild(style);
   }
   style.textContent = buildBilingualCss(preferences.theme, preferences.showEpubTranslation);
 }
@@ -924,8 +955,25 @@ function collectText(
 /** Counts a chapter's text as `collectText` would, without building it. */
 function countText(chapterDoc: Document): SectionTextCount {
   const counter = new TextCounter();
-  forEachReadableText(chapterDoc, (node) => counter.add(node.data));
-  return counter.result();
+  const hasSecondary = chapterDoc.body?.querySelector(`[${BILINGUAL_ATTR}="secondary"]`) !== null;
+  const primaryCounter = hasSecondary ? new TextCounter() : null;
+  forEachReadableText(chapterDoc, (node) => {
+    counter.add(node.data);
+    if (primaryCounter && node.parentElement?.closest(`[${BILINGUAL_ATTR}="secondary"]`) === null) {
+      primaryCounter.add(node.data);
+    }
+  });
+  const total = counter.result();
+  if (primaryCounter) {
+    const primary = primaryCounter.result();
+    return {
+      characters: total.characters,
+      cjk: total.cjk,
+      primaryCharacters: primary.characters,
+      primaryCjk: primary.cjk,
+    };
+  }
+  return total;
 }
 
 interface LoadableSection {
@@ -1151,6 +1199,7 @@ export async function openEpubDocument(
   initialMode: EpubReadingMode = 'spread',
   initialPreferences: ReadingPreferences = DEFAULT_READING_PREFERENCES,
   initialColumns: 1 | 2 = 2,
+  initialBilingualSwapped = false,
 ): Promise<EpubHandle> {
   const book = ePub(await toBuffer(source));
   await book.ready;
@@ -1170,23 +1219,82 @@ export async function openEpubDocument(
   const metadataDirection: EpubPageDirection = rawMetadataDirection === 'rtl' ? 'rtl' : 'ltr';
   const isFixedLayout = metadataLayout === 'pre-paginated';
   const opfXml = isFixedLayout ? null : await loadOpfXml(book);
-  const bilingualInfo = detectBilingualBook(opfXml, isFixedLayout);
-  const isBilingual = bilingualInfo.isBilingual;
+  const opfHint = extractOpfBilingualHint(opfXml, isFixedLayout);
+  let currentBilingualSwapped = initialBilingualSwapped;
+  const chapterAnalyses = new Map<string, ChapterBilingualAnalysis>();
+  let chapterAnalysisSeq = 0;
+  let cachedBilingualBase: BilingualBookInfo | null = null;
+  let detectedBilingualInfo: BilingualBookInfo = {
+    isBilingual: false,
+    primary: opfHint.languages[0] ?? null,
+    secondary: [],
+    languages: opfHint.languages,
+  };
+  let activeBilingualInfo: BilingualBookInfo = detectedBilingualInfo;
+  let hasMarkedBilingual = false;
+  let bilingualChangeListener: (isBilingual: boolean) => void = () => undefined;
   let currentPreferences: ReadingPreferences = { ...initialPreferences };
 
+  const bilingualSignature = (info: BilingualBookInfo): string =>
+    `${info.isBilingual ? '1' : '0'}|${info.primary ?? ''}|${info.secondary.join(',')}|${info.matchLevel ?? 'primary'}`;
+
+  const setHasMarkedBilingual = (next: boolean): void => {
+    if (next === hasMarkedBilingual) return;
+    hasMarkedBilingual = next;
+    if (!destroyed) bilingualChangeListener(next);
+  };
+
+  let onBilingualConfigRecomputed: (excludeDoc?: Document) => void = () => undefined;
+
+  const processChapterBilingual = (chapter: Document, section?: { href?: string }): void => {
+    if (isFixedLayout) return;
+    const key = section?.href?.trim() || `doc-${++chapterAnalysisSeq}`;
+    const analysis = analyzeBilingualChapter(chapter, opfHint);
+    chapterAnalyses.set(key, analysis);
+
+    const resolved = resolveBookBilingualInfo(opfHint, Array.from(chapterAnalyses.values()), false);
+    const nextDetected = resolved.isBilingual
+      ? resolved
+      : cachedBilingualBase?.isBilingual
+        ? cachedBilingualBase
+        : resolved;
+    const nextActive = applyBilingualSwap(nextDetected, currentBilingualSwapped);
+    const changed = bilingualSignature(nextActive) !== bilingualSignature(activeBilingualInfo);
+    detectedBilingualInfo = nextDetected;
+    activeBilingualInfo = nextActive;
+
+    if (activeBilingualInfo.isBilingual) {
+      const marked = markBilingualChapter(chapter, activeBilingualInfo, opfHint);
+      if (marked) {
+        applyBilingualStylesToDocument(chapter, currentPreferences);
+        setHasMarkedBilingual(true);
+      } else {
+        removeBilingualStylesFromDocument(chapter);
+      }
+      if (changed) {
+        onBilingualConfigRecomputed(chapter);
+      }
+    } else if (changed) {
+      clearBilingualChapterMarkers(chapter);
+      removeBilingualStylesFromDocument(chapter);
+      onBilingualConfigRecomputed(chapter);
+    }
+  };
+
   book.spine.hooks.content.register(sanitizeChapter);
-  if (isBilingual) {
-    book.spine.hooks.content.register((chapter: Document) => {
-      markBilingualChapter(chapter, bilingualInfo);
-    });
-  }
   if (!isFixedLayout) {
+    book.spine.hooks.content.register((chapter: Document, section?: { href?: string }) => {
+      processChapterBilingual(chapter, section);
+    });
     book.spine.hooks.content.register(applyBookTypography);
     book.spine.hooks.content.register((chapter: Document) => applyLanguage(chapter, language));
   }
   book.spine.hooks.content.register((chapter: Document) => {
     applyUserPreferencesToDocument(chapter, currentPreferences, isFixedLayout);
-    if (isBilingual) {
+    if (
+      activeBilingualInfo.isBilingual &&
+      chapter.body?.querySelector(`[${BILINGUAL_ATTR}="secondary"]`) !== null
+    ) {
       applyBilingualStylesToDocument(chapter, currentPreferences);
     }
   });
@@ -1579,7 +1687,7 @@ export async function openEpubDocument(
     chapterDoc: Document | null,
     notify = true,
   ): boolean => {
-    if (!isBilingual || currentPreferences.showEpubTranslation) return false;
+    if (!hasMarkedBilingual || currentPreferences.showEpubTranslation) return false;
     const secondaryBlock = findSecondaryBlockForTarget(target, contents, chapterDoc);
     if (!secondaryBlock) return false;
     if (secondaryBlock.getAttribute(BILINGUAL_REVEALED_ATTR) !== 'true') {
@@ -1621,7 +1729,7 @@ export async function openEpubDocument(
   };
 
   const resolveSafeRelayoutTarget = (target: string | undefined): string | undefined => {
-    if (!isBilingual || !target || !target.startsWith('epubcfi(')) return target;
+    if (!hasMarkedBilingual || !target || !target.startsWith('epubcfi(')) return target;
     for (const contents of contentsList()) {
       const chapterDoc = contents.document;
       const secondaryBlock = findSecondaryBlockForCfi(target, contents, chapterDoc);
@@ -2212,17 +2320,25 @@ export async function openEpubDocument(
     // chapter, so any later view created by a resize, mode switch, or chapter revisit
     // must receive the latest preferences here too before author colors are audited.
     applyUserPreferencesToDocument(contents.document, currentPreferences, isFixedLayout);
-    if (isBilingual) {
-      applyBilingualStylesToDocument(contents.document, currentPreferences);
-      if (pendingRevealTarget) {
-        const contentsIndex = (contents as unknown as { sectionIndex?: number }).sectionIndex;
-        const matchesHref =
-          pendingRevealTarget.kind === 'cfi' ||
-          typeof contentsIndex !== 'number' ||
-          spineItems[contentsIndex]?.href === pendingRevealTarget.href;
-        if (matchesHref) {
-          revealHiddenSecondaryInDoc(pendingRevealTarget, contents, contents.document, true);
+    if (activeBilingualInfo.isBilingual) {
+      const marked =
+        contents.document.body?.querySelector(`[${BILINGUAL_ATTR}="secondary"]`) !== null ||
+        markBilingualChapter(contents.document, activeBilingualInfo, opfHint);
+      if (marked) {
+        applyBilingualStylesToDocument(contents.document, currentPreferences);
+        setHasMarkedBilingual(true);
+        if (pendingRevealTarget) {
+          const contentsIndex = (contents as unknown as { sectionIndex?: number }).sectionIndex;
+          const matchesHref =
+            pendingRevealTarget.kind === 'cfi' ||
+            typeof contentsIndex !== 'number' ||
+            spineItems[contentsIndex]?.href === pendingRevealTarget.href;
+          if (matchesHref) {
+            revealHiddenSecondaryInDoc(pendingRevealTarget, contents, contents.document, true);
+          }
         }
+      } else {
+        removeBilingualStylesFromDocument(contents.document);
       }
     }
     // Dark and Sepia color `html` and `body`; a chapter's own colors survive.
@@ -2531,7 +2647,7 @@ export async function openEpubDocument(
 
   const display = async (target?: string, options?: EpubDisplayOptions) => {
     clearCodeBlockHover();
-    if (isBilingual) clearTemporaryReveals(true);
+    if (hasMarkedBilingual) clearTemporaryReveals(true);
     // A newer navigation owns the strip: a slide still running would keep writing
     // its old page offset into the chapter this display is about to load.
     settleSlide();
@@ -2561,7 +2677,7 @@ export async function openEpubDocument(
       }
     }
     if (
-      isBilingual &&
+      !isFixedLayout &&
       !currentPreferences.showEpubTranslation &&
       !allowReveal &&
       displayTarget !== undefined &&
@@ -2616,7 +2732,7 @@ export async function openEpubDocument(
       }
     }
     pendingRevealTarget =
-      isBilingual && !currentPreferences.showEpubTranslation && allowReveal
+      !isFixedLayout && !currentPreferences.showEpubTranslation && allowReveal
         ? displayTarget !== undefined && displayTarget.startsWith('epubcfi(')
           ? { kind: 'cfi', cfi: displayTarget }
           : fragment !== null && wanted !== undefined
@@ -2713,7 +2829,7 @@ export async function openEpubDocument(
     } catch (err) {
       // Never retain an unconfirmed target CFI after a failed display (#121).
       if (epoch === navigation) {
-        if (isBilingual) clearTemporaryReveals(true);
+        if (hasMarkedBilingual) clearTemporaryReveals(true);
         currentCfi = previousCfi;
         currentAnchorHref = previousAnchorHref;
         preserveAnchor = previousPreserveAnchor;
@@ -3768,7 +3884,7 @@ export async function openEpubDocument(
   };
 
   const clearOtherChapterReveals = () => {
-    if (isBilingual && !destroyed) {
+    if (hasMarkedBilingual && !destroyed) {
       clearTemporaryReveals(true, displayedHref());
     }
   };
@@ -3819,7 +3935,7 @@ export async function openEpubDocument(
     allowAnimation = true,
   ): Promise<boolean> => {
     clearCodeBlockHover();
-    if (isBilingual && hasActiveRevealNotice) {
+    if (hasMarkedBilingual && hasActiveRevealNotice) {
       // Dismiss the temporary reveal notice without collapsing the revealed
       // translation out of the chapter layout mid-turn, so the next/previous
       // page never skips or repeats original paragraphs (#278).
@@ -3862,7 +3978,7 @@ export async function openEpubDocument(
       try {
         await (direction > 0 ? rendition.next() : rendition.prev());
         if (epoch !== navigation || destroyed) return false;
-        if (isBilingual) clearTemporaryReveals(true, displayedHref());
+        if (hasMarkedBilingual) clearTemporaryReveals(true, displayedHref());
         if (direction < 0) {
           for (const contents of contentsList()) {
             (contents as unknown as { expand?: () => void }).expand?.();
@@ -4056,7 +4172,7 @@ export async function openEpubDocument(
   };
 
   const endScrub = async (committed: TurnDirection | null) => {
-    if (committed !== null && isBilingual && hasActiveRevealNotice) {
+    if (committed !== null && hasMarkedBilingual && hasActiveRevealNotice) {
       dismissTemporaryRevealNotice(true);
     }
     const activeCurl = scrubCurl;
@@ -4249,6 +4365,44 @@ export async function openEpubDocument(
     await turn(committed, transition === 'slide', transition, spread);
   };
 
+  const syncLoadedDocumentsBilingual = (excludeDoc?: Document): boolean => {
+    indexedTocBySpine.clear();
+    let markedAny = false;
+    const seen = new Set<Document>();
+    const applyDoc = (doc: Document, isLive: boolean): void => {
+      if (doc === excludeDoc || seen.has(doc)) return;
+      seen.add(doc);
+      if (activeBilingualInfo.isBilingual) {
+        const marked = markBilingualChapter(doc, activeBilingualInfo, opfHint);
+        if (marked) {
+          markedAny = true;
+          applyBilingualStylesToDocument(doc, currentPreferences);
+        } else {
+          removeBilingualStylesFromDocument(doc);
+        }
+      } else {
+        clearBilingualChapterMarkers(doc);
+        removeBilingualStylesFromDocument(doc);
+      }
+      if (isLive && !isFixedLayout) {
+        doc.documentElement?.removeAttribute('data-synapse-color-theme');
+        applyReadableAuthorColors(doc, currentPreferences.theme);
+      }
+    };
+    for (const item of spineItems) {
+      if (item.document) applyDoc(item.document, false);
+    }
+    for (const contents of contentsList()) {
+      applyDoc(contents.document, true);
+    }
+    return markedAny;
+  };
+
+  onBilingualConfigRecomputed = (excludeDoc?: Document) => {
+    const markedOther = syncLoadedDocumentsBilingual(excludeDoc);
+    if (markedOther) setHasMarkedBilingual(true);
+  };
+
   const spineIndexOf = (href: string) => {
     const path = href.split('#')[0] ?? '';
     if (!path.replace(/^(\.\/|\/)+/, '')) return -1;
@@ -4261,7 +4415,102 @@ export async function openEpubDocument(
       return logicalChaptersCache;
     },
     isFixedLayout,
-    isBilingual,
+    get isBilingual() {
+      return hasMarkedBilingual;
+    },
+    getBilingualSummary(): CachedBilingualSummary | undefined {
+      if (
+        !hasMarkedBilingual ||
+        !detectedBilingualInfo.isBilingual ||
+        !detectedBilingualInfo.primary ||
+        detectedBilingualInfo.secondary.length === 0
+      ) {
+        return undefined;
+      }
+      return {
+        isBilingual: true,
+        primary: detectedBilingualInfo.primary,
+        secondary: [...detectedBilingualInfo.secondary],
+        matchLevel: detectedBilingualInfo.matchLevel ?? 'primary',
+      };
+    },
+    restoreBilingualSummary(summary: CachedBilingualSummary): void {
+      if (
+        isFixedLayout ||
+        !summary.isBilingual ||
+        !summary.primary ||
+        summary.secondary.length === 0
+      ) {
+        return;
+      }
+      cachedBilingualBase = {
+        isBilingual: true,
+        primary: summary.primary,
+        secondary: [...summary.secondary],
+        languages: [summary.primary, ...summary.secondary],
+        matchLevel: summary.matchLevel,
+      };
+      if (!detectedBilingualInfo.isBilingual) {
+        detectedBilingualInfo = cachedBilingualBase;
+        activeBilingualInfo = applyBilingualSwap(detectedBilingualInfo, currentBilingualSwapped);
+        syncLoadedDocumentsBilingual();
+      }
+      setHasMarkedBilingual(true);
+    },
+    setBilingualSwapped(swapped: boolean) {
+      if (swapped === currentBilingualSwapped) return undefined;
+      clearCodeBlockHover();
+      const rawTarget = pendingTarget ?? currentCfi;
+      const shouldRelayout =
+        hasMarkedBilingual && !currentPreferences.showEpubTranslation && !isFixedLayout;
+      const safeTarget = shouldRelayout ? resolveSafeRelayoutTarget(rawTarget) : rawTarget;
+      currentBilingualSwapped = swapped;
+      if (!detectedBilingualInfo.isBilingual) return undefined;
+      clearTemporaryReveals(true);
+      if (shouldRelayout && safeTarget !== undefined && safeTarget !== rawTarget) {
+        currentCfi = safeTarget;
+        currentAnchorHref = anchorHrefOf(safeTarget) ?? currentAnchorHref;
+        confirmedCfi = safeTarget;
+        confirmedAnchorHref = currentAnchorHref;
+      }
+      activeBilingualInfo = applyBilingualSwap(detectedBilingualInfo, currentBilingualSwapped);
+      syncLoadedDocumentsBilingual();
+      if (shouldRelayout) {
+        const target = safeTarget;
+        lockReadingAnchor(target);
+        const views = (
+          rendition as unknown as {
+            views?: () => { forEach?: (fn: (view: { _needsReframe?: boolean }) => void) => void };
+          }
+        ).views?.();
+        views?.forEach?.((view) => {
+          view._needsReframe = true;
+        });
+        for (const contents of contentsList()) {
+          (contents as unknown as { expand?: () => void }).expand?.();
+        }
+        if (element.clientWidth > 0 && element.clientHeight > 0) {
+          clearPendingTurns();
+          resizeTo(element.clientWidth, element.clientHeight, target);
+          if (target) {
+            const epoch = beginNavigation();
+            pendingTarget = target;
+            return (rendition.display(target) as unknown as Promise<void>)
+              .then(async () => {
+                if (epoch === navigation && !destroyed) await settled();
+              })
+              .catch(() => undefined)
+              .finally(() => {
+                if (epoch === navigation) pendingTarget = undefined;
+              });
+          }
+        }
+      }
+      return undefined;
+    },
+    onBilingualChange(listener) {
+      bilingualChangeListener = listener;
+    },
     metadataTitle,
     direction: metadataDirection,
     chapterCount: spineItems.length,
@@ -4270,9 +4519,36 @@ export async function openEpubDocument(
       return withSection(
         chapterIndex,
         (section, chapterDoc) => {
+          const skipHiddenBilingual =
+            hasMarkedBilingual &&
+            !currentPreferences.showEpubTranslation &&
+            !options?.includeHiddenBilingual;
           const { fullText, nodes } = collectText(chapterDoc, {
-            skipHiddenBilingual: isBilingual && !currentPreferences.showEpubTranslation,
+            skipHiddenBilingual,
           });
+          if (skipHiddenBilingual && options?.onHiddenMatchCount) {
+            const hiddenSegments: string[] = [];
+            let currentSecondaryRoot: Element | null = null;
+            let buffer = '';
+            forEachReadableText(chapterDoc, (node) => {
+              const secRoot =
+                node.parentElement?.closest(`[${BILINGUAL_ATTR}="secondary"]`) ?? null;
+              if (secRoot === null) return;
+              if (secRoot !== currentSecondaryRoot) {
+                if (buffer) hiddenSegments.push(buffer);
+                currentSecondaryRoot = secRoot;
+                buffer = node.data;
+              } else {
+                buffer += node.data;
+              }
+            });
+            if (buffer) hiddenSegments.push(buffer);
+            let hiddenCount = 0;
+            for (const segment of hiddenSegments) {
+              hiddenCount += findSearchMatches(segment, query, options).length;
+            }
+            options.onHiddenMatchCount(hiddenCount);
+          }
           const rawMatches = findSearchMatches(fullText, query, options);
           // Counted like the measuring pass, so a mark sits where the weights put it.
           const counted = countedOffsets(fullText, [
@@ -4357,7 +4633,11 @@ export async function openEpubDocument(
       const fragment = href.slice(hash + 1);
       return withSection(
         index,
-        (_section, chapterDoc) => noteTextAt(chapterDoc, fragment, { noteref }),
+        (_section, chapterDoc) =>
+          noteTextAt(chapterDoc, fragment, {
+            noteref,
+            hideTranslation: hasMarkedBilingual && !currentPreferences.showEpubTranslation,
+          }),
         null,
       );
     },
@@ -4367,9 +4647,17 @@ export async function openEpubDocument(
         index,
         (section, chapterDoc) => {
           const result = ensureSpineTocIndexed(index, section, chapterDoc, false);
-          return result
-            ? { characters: result.index.totalChars, cjk: result.index.totalCjk }
-            : countText(chapterDoc);
+          if (result) {
+            return result.index.primaryChars !== undefined && result.index.primaryCjk !== undefined
+              ? {
+                  characters: result.index.totalChars,
+                  cjk: result.index.totalCjk,
+                  primaryCharacters: result.index.primaryChars,
+                  primaryCjk: result.index.primaryCjk,
+                }
+              : { characters: result.index.totalChars, cjk: result.index.totalCjk };
+          }
+          return countText(chapterDoc);
         },
         null,
       ),
@@ -4416,7 +4704,7 @@ export async function openEpubDocument(
     async displayChapterEndBefore(spineIndex, nextFragment) {
       const href = spineItems[spineIndex]?.href;
       if (href === undefined) throw new Error(`no chapter ${spineIndex}`);
-      const skipHiddenBilingual = isBilingual && !currentPreferences.showEpubTranslation;
+      const skipHiddenBilingual = hasMarkedBilingual && !currentPreferences.showEpubTranslation;
       const cfi = await withSection(
         spineIndex,
         (section, chapterDoc) => {
@@ -4442,7 +4730,7 @@ export async function openEpubDocument(
         await display(href, { revealHiddenTranslation: false });
         return;
       }
-      const skipHiddenBilingual = isBilingual && !currentPreferences.showEpubTranslation;
+      const skipHiddenBilingual = hasMarkedBilingual && !currentPreferences.showEpubTranslation;
       const cfi = await withSection(
         index,
         (section, chapterDoc) => {
@@ -4705,7 +4993,8 @@ export async function openEpubDocument(
         preferences.lineSpacing !== currentPreferences.lineSpacing ||
         preferences.justify !== currentPreferences.justify;
       const translationChanged =
-        isBilingual && preferences.showEpubTranslation !== currentPreferences.showEpubTranslation;
+        hasMarkedBilingual &&
+        preferences.showEpubTranslation !== currentPreferences.showEpubTranslation;
       const hidingTranslation = translationChanged && !preferences.showEpubTranslation;
       const rawTarget = pendingTarget ?? currentCfi;
       const safeTarget = hidingTranslation ? resolveSafeRelayoutTarget(rawTarget) : rawTarget;
@@ -4726,21 +5015,26 @@ export async function openEpubDocument(
       for (const item of spineItems) {
         if (item.document) {
           applyUserPreferencesToDocument(item.document, currentPreferences, isFixedLayout);
-          if (isBilingual) {
+          if (
+            hasMarkedBilingual &&
+            item.document.body?.querySelector(`[${BILINGUAL_ATTR}="secondary"]`) !== null
+          ) {
             applyBilingualStylesToDocument(item.document, currentPreferences);
           }
         }
       }
       for (const contents of contentsList()) {
         applyUserPreferencesToDocument(contents.document, currentPreferences, isFixedLayout);
-        if (isBilingual) {
+        if (
+          hasMarkedBilingual &&
+          contents.document.body?.querySelector(`[${BILINGUAL_ATTR}="secondary"]`) !== null
+        ) {
           applyBilingualStylesToDocument(contents.document, currentPreferences);
-          if (translationChanged && currentPreferences.showEpubTranslation) {
-            // Re-audit author colors when showing translations again so any inline
-            // overrides written while translations were hidden revert cleanly to the
-            // AA-compliant muted `secondaryText` token.
-            contents.document.documentElement?.removeAttribute('data-synapse-color-theme');
-          }
+        }
+        if (translationChanged) {
+          // Re-audit author colors on both hide and show so dark-box overrides
+          // revert cleanly when hiding translations and re-apply when showing (#283).
+          contents.document.documentElement?.removeAttribute('data-synapse-color-theme');
         }
         // Free when the theme has not changed: the chapter remembers which theme
         // its colors were settled for, and the book's own colors stay untouched.
@@ -4911,6 +5205,7 @@ export async function openEpubDocument(
       framePointerUpListener = () => undefined;
       codeBlockHoverListener = () => undefined;
       hiddenTranslationRevealedListener = () => undefined;
+      bilingualChangeListener = () => undefined;
       hasActiveRevealNotice = false;
       pendingRevealTarget = undefined;
       for (const observer of codeTabObservers) observer.disconnect();

@@ -84,6 +84,11 @@ export interface StudyDocument {
    */
   displayTitle?: string | null;
   /**
+   * Per-book toggle to swap detected original and translation languages in
+   * bilingual EPUBs (#277).
+   */
+  epubBilingualSwapped?: boolean;
+  /**
    * True when `filePath` lives inside SynapseRead's managed library
    * (`<app-data>/library/`), such as a LAN-synced book (#225).
    */
@@ -817,6 +822,8 @@ export interface DocumentViewerProps<F extends DocumentFormat = DocumentFormat> 
   pdfLayout?: PdfLayout;
   /** PDF only: reports the whole layout each time the reader changes part of it. */
   onPdfLayoutChange?: (layout: PdfLayout) => void;
+  /** EPUB only: persists whether detected original and translation languages are swapped (#277). */
+  onBilingualSwappedChange?: (swapped: boolean) => void;
   /** Persisted bookmarks for this document. */
   bookmarks?: readonly Bookmark[];
   /** Adds (or updates if at the same location) a bookmark for this document. */

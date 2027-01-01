@@ -10,6 +10,219 @@ export const BILINGUAL_REVEALED_ATTR = 'data-synapse-bilingual-revealed';
 export const BILINGUAL_STYLE_ATTR = 'data-synapse-bilingual';
 
 /**
+ * ISO 639-2 (terminological + bibliographic) and Mandarin (`cmn`) 3-letter
+ * codes mapped to their canonical ISO 639-1 2-letter primary subtags so tags
+ * like `eng`/`en` and `zho`/`chi`/`cmn`/`zh` always match (#277).
+ */
+const ISO_639_2_TO_1: Readonly<Record<string, string>> = {
+  aar: 'aa',
+  abk: 'ab',
+  afr: 'af',
+  aka: 'ak',
+  alb: 'sq',
+  amh: 'am',
+  ara: 'ar',
+  arg: 'an',
+  arm: 'hy',
+  asm: 'as',
+  ava: 'av',
+  ave: 'ae',
+  aym: 'ay',
+  aze: 'az',
+  bak: 'ba',
+  bam: 'bm',
+  baq: 'eu',
+  bel: 'be',
+  ben: 'bn',
+  bih: 'bh',
+  bis: 'bi',
+  bod: 'bo',
+  bos: 'bs',
+  bre: 'br',
+  bul: 'bg',
+  bur: 'my',
+  cat: 'ca',
+  ces: 'cs',
+  cha: 'ch',
+  che: 'ce',
+  chi: 'zh',
+  chu: 'cu',
+  chv: 'cv',
+  cmn: 'zh',
+  cor: 'kw',
+  cos: 'co',
+  cre: 'cr',
+  cym: 'cy',
+  cze: 'cs',
+  dan: 'da',
+  deu: 'de',
+  div: 'dv',
+  dut: 'nl',
+  dzo: 'dz',
+  ell: 'el',
+  eng: 'en',
+  epo: 'eo',
+  est: 'et',
+  eus: 'eu',
+  ewe: 'ee',
+  fao: 'fo',
+  fas: 'fa',
+  fij: 'fj',
+  fin: 'fi',
+  fra: 'fr',
+  fre: 'fr',
+  fry: 'fy',
+  ful: 'ff',
+  geo: 'ka',
+  ger: 'de',
+  gla: 'gd',
+  gle: 'ga',
+  glg: 'gl',
+  glv: 'gv',
+  gre: 'el',
+  grn: 'gn',
+  guj: 'gu',
+  hat: 'ht',
+  hau: 'ha',
+  heb: 'he',
+  her: 'hz',
+  hin: 'hi',
+  hmo: 'ho',
+  hrv: 'hr',
+  hun: 'hu',
+  hye: 'hy',
+  ibo: 'ig',
+  ice: 'is',
+  ido: 'io',
+  iii: 'ii',
+  iku: 'iu',
+  ile: 'ie',
+  ina: 'ia',
+  ind: 'id',
+  ipk: 'ik',
+  isl: 'is',
+  ita: 'it',
+  jav: 'jv',
+  jpn: 'ja',
+  kal: 'kl',
+  kan: 'kn',
+  kas: 'ks',
+  kat: 'ka',
+  kau: 'kr',
+  kaz: 'kk',
+  khm: 'km',
+  kik: 'ki',
+  kin: 'rw',
+  kir: 'ky',
+  kom: 'kv',
+  kon: 'kg',
+  kor: 'ko',
+  kua: 'kj',
+  kur: 'ku',
+  lao: 'lo',
+  lat: 'la',
+  lav: 'lv',
+  lim: 'li',
+  lin: 'ln',
+  lit: 'lt',
+  ltz: 'lb',
+  lub: 'lu',
+  lug: 'lg',
+  mac: 'mk',
+  mah: 'mh',
+  mal: 'ml',
+  mao: 'mi',
+  mar: 'mr',
+  may: 'ms',
+  mkd: 'mk',
+  mlg: 'mg',
+  mlt: 'mt',
+  mon: 'mn',
+  mri: 'mi',
+  msa: 'ms',
+  mya: 'my',
+  nau: 'na',
+  nav: 'nv',
+  nbl: 'nr',
+  nde: 'nd',
+  ndo: 'ng',
+  nep: 'ne',
+  nld: 'nl',
+  nno: 'nn',
+  nob: 'nb',
+  nor: 'no',
+  nya: 'ny',
+  oci: 'oc',
+  oji: 'oj',
+  ori: 'or',
+  orm: 'om',
+  oss: 'os',
+  pan: 'pa',
+  per: 'fa',
+  pli: 'pi',
+  pol: 'pl',
+  por: 'pt',
+  pus: 'ps',
+  que: 'qu',
+  roh: 'rm',
+  ron: 'ro',
+  rum: 'ro',
+  run: 'rn',
+  rus: 'ru',
+  sag: 'sg',
+  san: 'sa',
+  sin: 'si',
+  slk: 'sk',
+  slo: 'sk',
+  slv: 'sl',
+  sme: 'se',
+  smo: 'sm',
+  sna: 'sn',
+  snd: 'sd',
+  som: 'so',
+  sot: 'st',
+  spa: 'es',
+  sqi: 'sq',
+  srd: 'sc',
+  srp: 'sr',
+  ssw: 'ss',
+  sun: 'su',
+  swa: 'sw',
+  swe: 'sv',
+  tah: 'ty',
+  tam: 'ta',
+  tat: 'tt',
+  tel: 'te',
+  tgk: 'tg',
+  tgl: 'tl',
+  tha: 'th',
+  tib: 'bo',
+  tir: 'ti',
+  ton: 'to',
+  tsn: 'tn',
+  tso: 'ts',
+  tuk: 'tk',
+  tur: 'tr',
+  twi: 'tw',
+  uig: 'ug',
+  ukr: 'uk',
+  urd: 'ur',
+  uzb: 'uz',
+  ven: 've',
+  vie: 'vi',
+  vol: 'vo',
+  wel: 'cy',
+  wln: 'wa',
+  wol: 'wo',
+  xho: 'xh',
+  yid: 'yi',
+  yor: 'yo',
+  zha: 'za',
+  zho: 'zh',
+  zul: 'zu',
+};
+
+/**
  * Block and container elements eligible to be marked as secondary-language
  * translation blocks. Inline elements (`span`, `em`, `strong`, `a`, `code`) are
  * handled separately only when they represent a whole-block or `<br>`-separated
@@ -137,42 +350,159 @@ function pairCategoryOf(element: Element): PairCategory | null {
   }
 }
 
+export type BilingualMatchLevel = 'primary' | 'script' | 'region';
+
+export interface ParsedLanguageTag {
+  /** Canonical primary language subtag (ISO 639-1 where one exists: `eng` → `en`, `zho` → `zh`). */
+  readonly primary: string;
+  /** Lowercase 4-letter ISO 15924 script subtag when present or inferred (`zh-CN` → `hans`, `zh-TW` → `hant`). */
+  readonly script: string | null;
+  /** Lowercase region subtag (`pt`, `br`, `cn`, `tw`, `us`, `419`, etc.) when present. */
+  readonly region: string | null;
+}
+
 export interface BilingualBookInfo {
   readonly isBilingual: boolean;
   readonly primary: string | null;
   readonly secondary: readonly string[];
   readonly languages: readonly string[];
+  /** Specificity at which `primary` and `secondary` keys match block tags (`'primary'` by default). */
+  readonly matchLevel?: BilingualMatchLevel;
+}
+
+export interface BilingualOpfHint {
+  readonly isFixedLayout: boolean;
+  readonly opfTags: readonly ParsedLanguageTag[];
+  readonly languages: readonly string[];
+}
+
+export interface ChapterLanguagePairEvidence {
+  readonly level: BilingualMatchLevel;
+  /** Alphabetically ordered pair keys (`langA < langB`). */
+  readonly langA: string;
+  readonly langB: string;
+  /** Number of adjacent pairs where `langA` preceded `langB`. */
+  readonly aFirstCount: number;
+  /** Number of adjacent pairs where `langB` preceded `langA`. */
+  readonly bFirstCount: number;
+  /** Number of non-heading adjacent pairs between `langA` and `langB`. */
+  readonly nonHeadingPairCount: number;
+}
+
+export interface ChapterBilingualAnalysis {
+  readonly pairs: readonly ChapterLanguagePairEvidence[];
+  readonly totalBlocks: number;
 }
 
 /**
- * Normalizes a BCP 47 language tag to its lowercase primary language subtag
- * (e.g. `en-US` → `en`, `zh-Hans` / `zh-CN` → `zh`). Returns `null` for empty
- * or non-language tags.
+ * Parses a BCP 47 language tag into its canonical primary language subtag
+ * (folding ISO 639-2/3 codes like `eng`/`zho`/`chi`/`cmn` to ISO 639-1) plus
+ * optional script and region subtags (#277).
  */
-export function normalizeLanguageTag(raw: string | null | undefined): string | null {
+export function parseLanguageTag(raw: string | null | undefined): ParsedLanguageTag | null {
   if (!raw) return null;
   const trimmed = raw.trim().toLowerCase();
   if (!trimmed) return null;
-  const primary = trimmed.split(/[-_]/)[0] ?? '';
-  if (!/^[a-z]{2,8}$/.test(primary)) return null;
-  return primary;
+  const parts = trimmed.split(/[-_]+/).filter(Boolean);
+  const rawPrimary = parts[0] ?? '';
+  if (!/^[a-z]{2,8}$/.test(rawPrimary)) return null;
+  const primary = ISO_639_2_TO_1[rawPrimary] ?? rawPrimary;
+
+  let script: string | null = null;
+  let region: string | null = null;
+  for (let index = 1; index < parts.length; index += 1) {
+    const part = parts[index] ?? '';
+    // Stop at BCP 47 single-letter extension or private-use subtags (`x-...`, `u-...`).
+    if (part.length === 1) break;
+    if (script === null && /^[a-z]{4}$/.test(part)) {
+      script = part;
+      continue;
+    }
+    if (region === null && (/^[a-z]{2}$/.test(part) || /^\d{3}$/.test(part))) {
+      region = part;
+      break;
+    }
+  }
+
+  // Infer Chinese script from standard region subtags when script is omitted so
+  // `zh-CN` aligns with `zh-Hans` and `zh-TW`/`zh-HK` align with `zh-Hant`.
+  if (primary === 'zh' && script === null && region !== null) {
+    if (region === 'cn' || region === 'sg') script = 'hans';
+    else if (region === 'tw' || region === 'hk' || region === 'mo') script = 'hant';
+  }
+
+  return { primary, script, region };
 }
 
 /**
- * Extracts all distinct normalized `<dc:language>` values from an OPF XML
- * string or parsed XML document, preserving OPF document order.
+ * Normalizes a BCP 47 language tag to its canonical lowercase primary language
+ * subtag (e.g. `en-US` → `en`, `eng` → `en`, `zh-Hans` / `zho` → `zh`).
+ * Returns `null` for empty or non-language tags.
  */
-export function extractOpfLanguages(opf: string | Document | null | undefined): string[] {
-  if (!opf) return [];
-  let doc: Document;
-  if (typeof opf === 'string') {
-    if (!opf.trim()) return [];
-    const parsed = new DOMParser().parseFromString(opf, 'application/xml');
-    if (parsed.getElementsByTagName('parsererror').length > 0) return [];
-    doc = parsed;
-  } else {
-    doc = opf;
+export function normalizeLanguageTag(raw: string | null | undefined): string | null {
+  return parseLanguageTag(raw)?.primary ?? null;
+}
+
+export function languageKeyAt(
+  tag: ParsedLanguageTag | null,
+  level: BilingualMatchLevel,
+): string | null {
+  if (!tag) return null;
+  switch (level) {
+    case 'primary':
+      return tag.primary;
+    case 'script':
+      return tag.script ? `${tag.primary}-${tag.script}` : null;
+    case 'region':
+      return tag.region ? `${tag.primary}-${tag.region}` : null;
   }
+}
+
+function distinctPairMatch(
+  a: ParsedLanguageTag,
+  b: ParsedLanguageTag,
+): { level: BilingualMatchLevel; keyA: string; keyB: string } | null {
+  if (a.primary !== b.primary) {
+    return { level: 'primary', keyA: a.primary, keyB: b.primary };
+  }
+  if (a.script && b.script && a.script !== b.script) {
+    return {
+      level: 'script',
+      keyA: `${a.primary}-${a.script}`,
+      keyB: `${b.primary}-${b.script}`,
+    };
+  }
+  if (a.region && b.region && a.region !== b.region) {
+    return {
+      level: 'region',
+      keyA: `${a.primary}-${a.region}`,
+      keyB: `${b.primary}-${b.region}`,
+    };
+  }
+  return null;
+}
+
+function parseOpfDocument(opf: string | Document | null | undefined): Document | null {
+  if (!opf) return null;
+  if (typeof opf === 'string') {
+    if (!opf.trim()) return null;
+    const parsed = new DOMParser().parseFromString(opf, 'application/xml');
+    if (parsed.getElementsByTagName('parsererror').length > 0) return null;
+    return parsed;
+  }
+  return opf;
+}
+
+/**
+ * Extracts all `<dc:language>` tags from an OPF XML string or parsed XML
+ * document as structured `ParsedLanguageTag`s, preserving document order and
+ * distinct script/region variants (e.g. `zh-Hant` + `zh-Hans`, `pt-PT` + `pt-BR`).
+ */
+export function extractOpfLanguageTags(
+  opf: string | Document | null | undefined,
+): ParsedLanguageTag[] {
+  const doc = parseOpfDocument(opf);
+  if (!doc) return [];
 
   let nodes = Array.from(doc.getElementsByTagNameNS(DC_NS, 'language'));
   if (nodes.length === 0) {
@@ -184,22 +514,57 @@ export function extractOpfLanguages(opf: string | Document | null | undefined): 
   }
 
   const seen = new Set<string>();
-  const languages: string[] = [];
+  const tags: ParsedLanguageTag[] = [];
   for (const node of nodes) {
-    const normalized = normalizeLanguageTag(node.textContent);
-    if (normalized && !seen.has(normalized)) {
-      seen.add(normalized);
-      languages.push(normalized);
+    const parsed = parseLanguageTag(node.textContent);
+    if (!parsed) continue;
+    const dedupeKey = `${parsed.primary}|${parsed.script ?? ''}|${parsed.region ?? ''}`;
+    if (!seen.has(dedupeKey)) {
+      seen.add(dedupeKey);
+      tags.push(parsed);
+    }
+  }
+  return tags;
+}
+
+/**
+ * Extracts all distinct normalized `<dc:language>` primary subtags from an OPF
+ * XML string or parsed XML document, preserving OPF document order.
+ */
+export function extractOpfLanguages(opf: string | Document | null | undefined): string[] {
+  const seen = new Set<string>();
+  const languages: string[] = [];
+  for (const tag of extractOpfLanguageTags(opf)) {
+    if (!seen.has(tag.primary)) {
+      seen.add(tag.primary);
+      languages.push(tag.primary);
     }
   }
   return languages;
 }
 
+/** Extracts OPF `<dc:language>` hints for content-based bilingual analysis (#277). */
+export function extractOpfBilingualHint(
+  opf: string | Document | null | undefined,
+  isFixedLayout: boolean,
+): BilingualOpfHint {
+  const opfTags = extractOpfLanguageTags(opf);
+  const seen = new Set<string>();
+  const languages: string[] = [];
+  for (const tag of opfTags) {
+    if (!seen.has(tag.primary)) {
+      seen.add(tag.primary);
+      languages.push(tag.primary);
+    }
+  }
+  return { isFixedLayout, opfTags, languages };
+}
+
 /**
- * Classifies an EPUB as bilingual only when its OPF declares at least two
- * distinct normalized `<dc:language>` entries and the book is reflowable
- * (`!isFixedLayout`). First language is primary (original); remaining are
- * secondary (translation).
+ * Classifies OPF metadata hints: two or more distinct normalized `<dc:language>`
+ * primary subtags on a reflowable EPUB produce an OPF-level bilingual hint.
+ * Runtime detection treats this as a hint and verifies alternating pairs in the
+ * chapters themselves (#277).
  */
 export function detectBilingualBook(
   opf: string | Document | null | undefined,
@@ -223,19 +588,30 @@ export function detectBilingualBook(
   };
 }
 
-function explicitElementLanguage(element: Element): string | null {
+function explicitElementTag(element: Element): ParsedLanguageTag | null {
   const xmlLang =
     element.getAttributeNS(XML_NS, 'lang') || element.getAttribute('xml:lang') || null;
-  const normalizedXml = normalizeLanguageTag(xmlLang);
-  if (normalizedXml) return normalizedXml;
-  return normalizeLanguageTag(element.getAttribute('lang'));
+  const parsedXml = parseLanguageTag(xmlLang);
+  if (parsedXml) return parsedXml;
+  return parseLanguageTag(element.getAttribute('lang'));
 }
 
-function hasExplicitPrimaryBlockDescendant(element: Element, primary: string): boolean {
+function explicitElementLanguage(
+  element: Element,
+  level: BilingualMatchLevel = 'primary',
+): string | null {
+  return languageKeyAt(explicitElementTag(element), level);
+}
+
+function hasExplicitPrimaryBlockDescendant(
+  element: Element,
+  primary: string,
+  level: BilingualMatchLevel,
+): boolean {
   for (const descendant of element.querySelectorAll('*')) {
     const tag = descendant.localName.toLowerCase();
     if (!BLOCK_LEVEL_TAGS.has(tag)) continue;
-    if (explicitElementLanguage(descendant) === primary) return true;
+    if (explicitElementLanguage(descendant, level) === primary) return true;
   }
   return false;
 }
@@ -250,18 +626,609 @@ function isBrElement(node: ChildNode): node is Element {
   return node.nodeType === Node.ELEMENT_NODE && (node as Element).localName.toLowerCase() === 'br';
 }
 
+function isInlineTaggedElement(node: ChildNode): node is Element {
+  if (node.nodeType !== Node.ELEMENT_NODE) return false;
+  const el = node as Element;
+  const tag = el.localName.toLowerCase();
+  return tag !== 'br' && !BLOCK_LEVEL_TAGS.has(tag) && !SKIP_SUBTREE_TAGS.has(tag);
+}
+
 function isSecondaryInlineElement(
   node: ChildNode,
   secondarySet: ReadonlySet<string>,
   primary: string,
+  level: BilingualMatchLevel,
+  ancestorsWithPrimary?: ReadonlySet<Element>,
 ): node is Element {
-  if (node.nodeType !== Node.ELEMENT_NODE) return false;
-  const el = node as Element;
-  const tag = el.localName.toLowerCase();
-  if (tag === 'br' || BLOCK_LEVEL_TAGS.has(tag) || SKIP_SUBTREE_TAGS.has(tag)) return false;
-  const lang = explicitElementLanguage(el);
+  if (!isInlineTaggedElement(node)) return false;
+  const lang = explicitElementLanguage(node, level);
   if (lang === null || !secondarySet.has(lang)) return false;
-  return !hasExplicitPrimaryBlockDescendant(el, primary);
+  if (ancestorsWithPrimary) return !ancestorsWithPrimary.has(node);
+  return !hasExplicitPrimaryBlockDescendant(node, primary, level);
+}
+
+/**
+ * Resolves the fallback language inherited by untagged blocks in `chapter` when
+ * neither `<body>` nor `<html>` declares `lang`/`xml:lang`.
+ */
+function resolveChapterBaseTag(
+  chapter: Document,
+  opfTags: readonly ParsedLanguageTag[],
+): ParsedLanguageTag | null {
+  const body = chapter.body;
+  const root = chapter.documentElement;
+  const explicitRoot =
+    root && !root.hasAttribute('data-synapse-inferred-lang') ? explicitElementTag(root) : null;
+  const explicit = (body ? explicitElementTag(body) : null) ?? explicitRoot;
+  if (explicit) return explicit;
+  if (opfTags.length === 0) return null;
+  if (opfTags.length === 1 || !body) return opfTags[0] ?? null;
+
+  const first = opfTags[0]!;
+  const second = opfTags[1]!;
+  const pair = distinctPairMatch(first, second);
+  if (!pair) return first;
+
+  // When OPF lists target language first (e.g. `zh-Hans`, `en`) and the chapter
+  // omits `<html lang>` while tagging only translation blocks with `zh-Hans`,
+  // untagged sibling blocks belong to the other OPF language (`en`).
+  let sawFirst = false;
+  let sawSecond = false;
+  for (const el of body.querySelectorAll('*')) {
+    const tag = el.localName.toLowerCase();
+    if (!SECONDARY_BLOCK_TAGS.has(tag)) continue;
+    const key = explicitElementLanguage(el, pair.level);
+    if (key === pair.keyA) sawFirst = true;
+    else if (key === pair.keyB) sawSecond = true;
+    if (sawFirst && sawSecond) break;
+  }
+  if (sawFirst && !sawSecond) return second;
+  return first;
+}
+
+interface LangSummary {
+  firstPrimary: string | null;
+  firstScript: string | null;
+  firstRegion: string | null;
+  hasDistinct: boolean;
+}
+
+function createLangSummary(): LangSummary {
+  return { firstPrimary: null, firstScript: null, firstRegion: null, hasDistinct: false };
+}
+
+function addTagToSummary(summary: LangSummary, tag: ParsedLanguageTag | null): void {
+  if (!tag || summary.hasDistinct) return;
+  if (summary.firstPrimary === null) {
+    summary.firstPrimary = tag.primary;
+    summary.firstScript = tag.script;
+    summary.firstRegion = tag.region;
+    return;
+  }
+  if (tag.primary !== summary.firstPrimary) {
+    summary.hasDistinct = true;
+    return;
+  }
+  if (tag.script !== null) {
+    if (summary.firstScript === null) summary.firstScript = tag.script;
+    else if (summary.firstScript !== tag.script) summary.hasDistinct = true;
+  }
+  if (tag.region !== null) {
+    if (summary.firstRegion === null) summary.firstRegion = tag.region;
+    else if (summary.firstRegion !== tag.region) summary.hasDistinct = true;
+  }
+}
+
+function mergeLangSummary(target: LangSummary, source: LangSummary): void {
+  if (target.hasDistinct) return;
+  if (source.hasDistinct) {
+    target.hasDistinct = true;
+    return;
+  }
+  if (source.firstPrimary !== null) {
+    addTagToSummary(target, {
+      primary: source.firstPrimary,
+      script: source.firstScript,
+      region: source.firstRegion,
+    });
+  }
+}
+
+/**
+ * Inspects a chapter DOM in a single O(N) bottom-up pass without mutating it,
+ * counting adjacent alternating pairs of distinct languages across prose
+ * blocks, lists (including `<br>`-separated inline translations), and tables
+ * (including whole-cell `<td><span lang>` translations) (#277).
+ */
+export function analyzeBilingualChapter(
+  chapter: Document,
+  opfHint: BilingualOpfHint,
+): ChapterBilingualAnalysis {
+  if (opfHint.isFixedLayout || !chapter.body) {
+    return { pairs: [], totalBlocks: 0 };
+  }
+
+  const body = chapter.body;
+  const baseTag = resolveChapterBaseTag(chapter, opfHint.opfTags);
+
+  interface MutableEvidence {
+    level: BilingualMatchLevel;
+    langA: string;
+    langB: string;
+    aFirstCount: number;
+    bFirstCount: number;
+    nonHeadingPairCount: number;
+  }
+
+  const byPair = new Map<string, MutableEvidence>();
+  let totalBlocks = 0;
+
+  const recordPair = (
+    match: { level: BilingualMatchLevel; keyA: string; keyB: string },
+    isHeading: boolean,
+  ): void => {
+    const forward = match.keyA < match.keyB;
+    const langA = forward ? match.keyA : match.keyB;
+    const langB = forward ? match.keyB : match.keyA;
+    const id = `${match.level}|${langA}|${langB}`;
+    let entry = byPair.get(id);
+    if (!entry) {
+      entry = {
+        level: match.level,
+        langA,
+        langB,
+        aFirstCount: 0,
+        bFirstCount: 0,
+        nonHeadingPairCount: 0,
+      };
+      byPair.set(id, entry);
+    }
+    if (forward) entry.aFirstCount += 1;
+    else entry.bFirstCount += 1;
+    if (!isHeading) entry.nonHeadingPairCount += 1;
+  };
+
+  interface VisitResult {
+    readonly kind: 'unit' | 'mixed' | 'other';
+    readonly tag: ParsedLanguageTag | null;
+    readonly category: PairCategory | null;
+    readonly blockCount: number;
+    readonly langSummary: LangSummary;
+  }
+
+  const emptyResult = (): VisitResult => ({
+    kind: 'other',
+    tag: null,
+    category: null,
+    blockCount: 0,
+    langSummary: createLangSummary(),
+  });
+
+  const visit = (element: Element, inheritedTag: ParsedLanguageTag | null): VisitResult => {
+    const tagName = element.localName.toLowerCase();
+    if (element !== body) {
+      if (tagName === 'html' || tagName === 'body' || SKIP_SUBTREE_TAGS.has(tagName)) {
+        return emptyResult();
+      }
+      if (element.hasAttribute('hidden')) return emptyResult();
+    }
+
+    const explicit = element === body ? null : explicitElementTag(element);
+    const effective = explicit ?? inheritedTag;
+    const isSecondaryBlock = element !== body && SECONDARY_BLOCK_TAGS.has(tagName);
+
+    let hasBlockElementChild = element === body;
+    if (!hasBlockElementChild) {
+      for (const child of Array.from(element.children)) {
+        const childTag = child.localName.toLowerCase();
+        if (BLOCK_LEVEL_TAGS.has(childTag)) {
+          hasBlockElementChild = true;
+          break;
+        }
+      }
+    }
+
+    // Leaf / inline-content block fast path (no block-level children).
+    if (isSecondaryBlock && !hasBlockElementChild) {
+      const meaningful: ChildNode[] = [];
+      let hasBr = false;
+      for (const node of Array.from(element.childNodes)) {
+        if (!isMeaningfulChildNode(node)) continue;
+        meaningful.push(node);
+        if (isBrElement(node)) hasBr = true;
+      }
+
+      // Whole-block inline translation: `<td><span lang="it">…</span></td>` (#281).
+      if (meaningful.length === 1) {
+        const only = meaningful[0];
+        if (only && isInlineTaggedElement(only)) {
+          const inlineTag = explicitElementTag(only);
+          if (inlineTag) {
+            const summary = createLangSummary();
+            addTagToSummary(summary, inlineTag);
+            return {
+              kind: 'unit',
+              tag: inlineTag,
+              category: pairCategoryOf(element),
+              blockCount: 1,
+              langSummary: summary,
+            };
+          }
+        }
+      }
+
+      // `<br>`-separated shared block: `<li>Original<br/><span lang="zh">译文</span></li>` (#281).
+      if (meaningful.length >= 2 && hasBr && effective) {
+        const segments: ChildNode[][] = [[]];
+        for (const node of meaningful) {
+          if (isBrElement(node)) segments.push([]);
+          else segments[segments.length - 1]?.push(node);
+        }
+        const segmentTags: (ParsedLanguageTag | null)[] = segments.map((seg) => {
+          if (seg.length === 0) return null;
+          if (
+            seg.every((node) => isInlineTaggedElement(node) && explicitElementTag(node) !== null)
+          ) {
+            const firstInlineTag = explicitElementTag(seg[0] as Element)!;
+            const allSame = seg.every((node) => {
+              const t = explicitElementTag(node as Element);
+              return t !== null && distinctPairMatch(firstInlineTag, t) === null;
+            });
+            return allSame ? firstInlineTag : effective;
+          }
+          return effective;
+        });
+
+        let brLeadMatch: { level: BilingualMatchLevel; keyA: string; keyB: string } | null = null;
+        for (let i = 0; i < segmentTags.length - 1; i += 1) {
+          const left = segmentTags[i];
+          const right = segmentTags[i + 1];
+          if (!left || !right) continue;
+          const match = distinctPairMatch(left, right);
+          if (match) {
+            brLeadMatch = match;
+            break;
+          }
+        }
+        if (brLeadMatch !== null) {
+          const isHeading = pairCategoryOf(element) === 'heading';
+          let matchedPairs = 0;
+          let i = 0;
+          while (i < segmentTags.length - 1) {
+            const left = segmentTags[i];
+            const right = segmentTags[i + 1];
+            if (
+              left &&
+              right &&
+              languageKeyAt(left, brLeadMatch.level) === brLeadMatch.keyA &&
+              languageKeyAt(right, brLeadMatch.level) === brLeadMatch.keyB
+            ) {
+              recordPair(brLeadMatch, isHeading);
+              matchedPairs += 1;
+              i += 2;
+              continue;
+            }
+            i += 1;
+          }
+          totalBlocks += matchedPairs * 2;
+          return {
+            kind: 'mixed',
+            tag: effective,
+            category: null,
+            blockCount: 0,
+            langSummary: {
+              firstPrimary: effective.primary,
+              firstScript: effective.script,
+              firstRegion: effective.region,
+              hasDistinct: true,
+            },
+          };
+        }
+      }
+
+      if (
+        effective !== null &&
+        meaningful.length > 0 &&
+        (element.textContent ?? '').trim() !== ''
+      ) {
+        const summary = createLangSummary();
+        addTagToSummary(summary, effective);
+        return {
+          kind: 'unit',
+          tag: effective,
+          category: pairCategoryOf(element),
+          blockCount: 1,
+          langSummary: summary,
+        };
+      }
+      return emptyResult();
+    }
+
+    // Container pass: visit each direct child once and pair adjacent same-category units.
+    const children = Array.from(element.children);
+    const childResults: VisitResult[] = [];
+    const summary = createLangSummary();
+    if (explicit !== null) addTagToSummary(summary, explicit);
+
+    let hasMixedChild = false;
+    let childBlocks = 0;
+    for (const child of children) {
+      const result = visit(child, effective);
+      childResults.push(result);
+      mergeLangSummary(summary, result.langSummary);
+      if (result.kind === 'mixed') hasMixedChild = true;
+      childBlocks += result.blockCount;
+    }
+
+    let leadPairSignature: { level: BilingualMatchLevel; keyA: string; keyB: string } | null = null;
+    for (let i = 0; i < childResults.length - 1; i += 1) {
+      const a = childResults[i]!;
+      const b = childResults[i + 1]!;
+      if (
+        a.kind !== 'unit' ||
+        b.kind !== 'unit' ||
+        a.category === null ||
+        a.category !== b.category
+      )
+        continue;
+      if (!a.tag || !b.tag) continue;
+      const match = distinctPairMatch(a.tag, b.tag);
+      if (match) {
+        leadPairSignature = match;
+        break;
+      }
+    }
+
+    let pairedAny = false;
+    if (leadPairSignature !== null) {
+      let i = 0;
+      while (i < childResults.length - 1) {
+        const a = childResults[i]!;
+        const b = childResults[i + 1]!;
+        if (
+          a.kind === 'unit' &&
+          b.kind === 'unit' &&
+          a.category !== null &&
+          a.category === b.category &&
+          a.tag &&
+          b.tag
+        ) {
+          const keyA = languageKeyAt(a.tag, leadPairSignature.level);
+          const keyB = languageKeyAt(b.tag, leadPairSignature.level);
+          if (keyA === leadPairSignature.keyA && keyB === leadPairSignature.keyB) {
+            recordPair(leadPairSignature, a.category === 'heading');
+            pairedAny = true;
+            i += 2;
+            continue;
+          }
+        }
+        i += 1;
+      }
+    }
+
+    const isMixed = pairedAny || hasMixedChild || summary.hasDistinct;
+    if (element === body || isMixed) {
+      totalBlocks += childBlocks;
+      return {
+        kind: 'mixed',
+        tag: effective,
+        category: null,
+        blockCount: 0,
+        langSummary: { ...summary, hasDistinct: true },
+      };
+    }
+
+    if (isSecondaryBlock) {
+      if (effective !== null && (childBlocks > 0 || (element.textContent ?? '').trim() !== '')) {
+        addTagToSummary(summary, effective);
+        return {
+          kind: 'unit',
+          tag: effective,
+          category: pairCategoryOf(element),
+          blockCount: Math.max(1, childBlocks),
+          langSummary: summary,
+        };
+      }
+      return emptyResult();
+    }
+
+    return {
+      kind: 'other',
+      tag: effective,
+      category: null,
+      blockCount: childBlocks,
+      langSummary: summary,
+    };
+  };
+
+  visit(body, baseTag);
+  return { pairs: Array.from(byPair.values()), totalBlocks };
+}
+
+function opfOrderIndex(
+  opfTags: readonly ParsedLanguageTag[],
+  key: string,
+  level: BilingualMatchLevel,
+): number {
+  for (let i = 0; i < opfTags.length; i += 1) {
+    if (languageKeyAt(opfTags[i] ?? null, level) === key) return i;
+  }
+  return Number.MAX_SAFE_INTEGER;
+}
+
+/**
+ * Resolves book-level bilingual classification and original/translation role
+ * assignment from chapter analyses + OPF hints (#277).
+ *
+ * - Treats `dc:language` as a hint only: a book is bilingual only when chapters
+ *   show repeated alternating pairs between two distinct languages (including
+ *   script/region pairs like `zh-Hant`/`zh-Hans` and `pt-PT`/`pt-BR`).
+ * - Picks the language that comes first in most pairs as original; falls back
+ *   to OPF `<dc:language>` order only on an exact tie.
+ * - Applies the user's per-book `swapped` override when requested.
+ */
+export function resolveBookBilingualInfo(
+  opfHint: BilingualOpfHint,
+  analyses: readonly ChapterBilingualAnalysis[],
+  swapped = false,
+): BilingualBookInfo {
+  if (opfHint.isFixedLayout) {
+    return {
+      isBilingual: false,
+      primary: opfHint.languages[0] ?? null,
+      secondary: [],
+      languages: opfHint.languages,
+    };
+  }
+
+  interface Aggregated {
+    level: BilingualMatchLevel;
+    langA: string;
+    langB: string;
+    aFirstCount: number;
+    bFirstCount: number;
+    nonHeadingPairCount: number;
+  }
+
+  const aggregated = new Map<string, Aggregated>();
+  let totalBlocks = 0;
+  for (const analysis of analyses) {
+    totalBlocks += analysis.totalBlocks;
+    for (const pair of analysis.pairs) {
+      const id = `${pair.level}|${pair.langA}|${pair.langB}`;
+      const existing = aggregated.get(id);
+      if (existing) {
+        existing.aFirstCount += pair.aFirstCount;
+        existing.bFirstCount += pair.bFirstCount;
+        existing.nonHeadingPairCount += pair.nonHeadingPairCount;
+      } else {
+        aggregated.set(id, { ...pair });
+      }
+    }
+  }
+
+  const candidates = Array.from(aggregated.values()).sort((one, two) => {
+    const totalDiff = two.aFirstCount + two.bFirstCount - (one.aFirstCount + one.bFirstCount);
+    if (totalDiff !== 0) return totalDiff;
+    const bodyDiff = two.nonHeadingPairCount - one.nonHeadingPairCount;
+    if (bodyDiff !== 0) return bodyDiff;
+    return one.langA.localeCompare(two.langA);
+  });
+
+  const best = candidates[0];
+  if (!best) {
+    return {
+      isBilingual: false,
+      primary: opfHint.languages[0] ?? null,
+      secondary: [],
+      languages: opfHint.languages,
+    };
+  }
+
+  const bestTotal = best.aFirstCount + best.bFirstCount;
+  const hasOpfPairHint =
+    opfOrderIndex(opfHint.opfTags, best.langA, best.level) !== Number.MAX_SAFE_INTEGER &&
+    opfOrderIndex(opfHint.opfTags, best.langB, best.level) !== Number.MAX_SAFE_INTEGER;
+
+  // Reject single quoted passages + translations in monolingual books and
+  // Gutenberg multi-language books where only one block is ever paired (#277).
+  const meetsThreshold =
+    bestTotal >= 2 &&
+    best.nonHeadingPairCount >= 1 &&
+    (hasOpfPairHint || bestTotal >= 3 || bestTotal * 4 >= totalBlocks);
+
+  if (!meetsThreshold) {
+    return {
+      isBilingual: false,
+      primary: opfHint.languages[0] ?? null,
+      secondary: [],
+      languages: opfHint.languages,
+    };
+  }
+
+  let detectedPrimary: string;
+  let detectedSecondaryFirst: string;
+  if (best.aFirstCount > best.bFirstCount) {
+    detectedPrimary = best.langA;
+    detectedSecondaryFirst = best.langB;
+  } else if (best.bFirstCount > best.aFirstCount) {
+    detectedPrimary = best.langB;
+    detectedSecondaryFirst = best.langA;
+  } else {
+    const orderA = opfOrderIndex(opfHint.opfTags, best.langA, best.level);
+    const orderB = opfOrderIndex(opfHint.opfTags, best.langB, best.level);
+    if (orderB < orderA) {
+      detectedPrimary = best.langB;
+      detectedSecondaryFirst = best.langA;
+    } else {
+      detectedPrimary = best.langA;
+      detectedSecondaryFirst = best.langB;
+    }
+  }
+
+  const detectedSecondary: string[] = [detectedSecondaryFirst];
+  for (const candidate of candidates.slice(1)) {
+    if (candidate.level !== best.level) continue;
+    if (candidate.aFirstCount + candidate.bFirstCount < 2 || candidate.nonHeadingPairCount < 1) {
+      continue;
+    }
+    if (candidate.langA === detectedPrimary && !detectedSecondary.includes(candidate.langB)) {
+      detectedSecondary.push(candidate.langB);
+    } else if (
+      candidate.langB === detectedPrimary &&
+      !detectedSecondary.includes(candidate.langA)
+    ) {
+      detectedSecondary.push(candidate.langA);
+    }
+  }
+
+  if (swapped) {
+    const swappedPrimary = detectedSecondary[0]!;
+    const swappedSecondary = [detectedPrimary, ...detectedSecondary.slice(1)];
+    return {
+      isBilingual: true,
+      primary: swappedPrimary,
+      secondary: swappedSecondary,
+      languages: [swappedPrimary, ...swappedSecondary],
+      matchLevel: best.level,
+    };
+  }
+
+  return {
+    isBilingual: true,
+    primary: detectedPrimary,
+    secondary: detectedSecondary,
+    languages: [detectedPrimary, ...detectedSecondary],
+    matchLevel: best.level,
+  };
+}
+
+/**
+ * Returns `info` with its primary and first secondary language swapped (or
+ * unchanged when `swapped` is false or `info` is not bilingual).
+ */
+export function applyBilingualSwap(info: BilingualBookInfo, swapped: boolean): BilingualBookInfo {
+  if (!swapped || !info.isBilingual || !info.primary || info.secondary.length === 0) {
+    return info;
+  }
+  const nextPrimary = info.secondary[0]!;
+  const nextSecondary = [info.primary, ...info.secondary.slice(1)];
+  return {
+    ...info,
+    primary: nextPrimary,
+    secondary: nextSecondary,
+    languages: [nextPrimary, ...nextSecondary],
+  };
+}
+
+/** Removes all SynapseRead bilingual marker attributes from `chapter`. */
+export function clearBilingualChapterMarkers(chapter: Document): void {
+  const body = chapter.body;
+  if (!body) return;
+  for (const marked of body.querySelectorAll(`[${BILINGUAL_ATTR}], [${BILINGUAL_PAIR_ATTR}]`)) {
+    marked.removeAttribute(BILINGUAL_ATTR);
+    marked.removeAttribute(BILINGUAL_PAIR_ATTR);
+  }
 }
 
 /**
@@ -273,25 +1240,85 @@ function isSecondaryInlineElement(
  *
  * Chapters whose marked secondary blocks are mostly unpaired with an original
  * (e.g. foreign-language appendices or anthologies, #279) are left unmarked.
+ *
+ * Returns `true` when at least one secondary translation unit was marked.
  */
-export function markBilingualChapter(chapter: Document, info: BilingualBookInfo): void {
-  if (!info.isBilingual || !info.primary || info.secondary.length === 0) return;
+export function markBilingualChapter(
+  chapter: Document,
+  info: BilingualBookInfo,
+  opfHint?: BilingualOpfHint,
+): boolean {
   const body = chapter.body;
-  if (!body) return;
+  if (!body) return false;
+
+  // Clear previous bilingual markers (preserving any temporary reveal attribute)
+  // so re-running on the same document (including after swap) is idempotent.
+  clearBilingualChapterMarkers(chapter);
+
+  if (!info.isBilingual || !info.primary || info.secondary.length === 0) return false;
 
   const primary = info.primary;
   const secondarySet = new Set(info.secondary);
+  const matchLevel: BilingualMatchLevel = info.matchLevel ?? 'primary';
 
-  const clearChapterMarkers = (): void => {
-    for (const marked of body.querySelectorAll(`[${BILINGUAL_ATTR}], [${BILINGUAL_PAIR_ATTR}]`)) {
-      marked.removeAttribute(BILINGUAL_ATTR);
-      marked.removeAttribute(BILINGUAL_PAIR_ATTR);
+  const baseBodyTag = resolveChapterBaseTag(chapter, opfHint?.opfTags ?? []);
+  const baseBodyLang = languageKeyAt(baseBodyTag, matchLevel);
+
+  // Single O(N) pre-pass: collect ancestors of any explicit primary-language
+  // block, whole-block inline primary element, or `<br>`-separated primary
+  // inline segment so secondary containers never swallow primary content (#277).
+  const ancestorsWithPrimary = new Set<Element>();
+  const markAncestorsPrimary = (el: Element): void => {
+    for (let cur = el.parentElement; cur && cur !== body; cur = cur.parentElement) {
+      if (ancestorsWithPrimary.has(cur)) break;
+      ancestorsWithPrimary.add(cur);
     }
   };
-
-  // Clear previous bilingual markers (preserving any temporary reveal attribute)
-  // so re-running on the same document is idempotent.
-  clearChapterMarkers();
+  const scanForPrimary = (parent: Element): void => {
+    for (const child of Array.from(parent.children)) {
+      const tag = child.localName.toLowerCase();
+      if (tag === 'html' || tag === 'body' || SKIP_SUBTREE_TAGS.has(tag)) continue;
+      const explicitLang = explicitElementLanguage(child, matchLevel);
+      if (BLOCK_LEVEL_TAGS.has(tag) && explicitLang === primary) {
+        markAncestorsPrimary(child);
+      }
+      if (SECONDARY_BLOCK_TAGS.has(tag)) {
+        const meaningful = Array.from(child.childNodes).filter(isMeaningfulChildNode);
+        if (meaningful.length === 1) {
+          const only = meaningful[0];
+          if (
+            only &&
+            isInlineTaggedElement(only) &&
+            explicitElementLanguage(only, matchLevel) === primary
+          ) {
+            ancestorsWithPrimary.add(child);
+            markAncestorsPrimary(child);
+          }
+        } else if (meaningful.length >= 2 && meaningful.some(isBrElement)) {
+          const segments: ChildNode[][] = [[]];
+          for (const node of meaningful) {
+            if (isBrElement(node)) segments.push([]);
+            else segments[segments.length - 1]?.push(node);
+          }
+          const hasPrimarySegment = segments.some(
+            (seg) =>
+              seg.length > 0 &&
+              seg.every(
+                (node) =>
+                  isInlineTaggedElement(node) &&
+                  explicitElementLanguage(node, matchLevel) === primary,
+              ),
+          );
+          if (hasPrimarySegment) {
+            ancestorsWithPrimary.add(child);
+            markAncestorsPrimary(child);
+          }
+        }
+      }
+      scanForPrimary(child);
+    }
+  };
+  scanForPrimary(body);
 
   /** Inline secondary elements paired with original text via `<br>` inside the same block. */
   const brPairedSecondaryElements = new Set<Element>();
@@ -305,7 +1332,10 @@ export function markBilingualChapter(chapter: Document, info: BilingualBookInfo)
     // Whole-block inline translation: `<td><span lang="it">…</span></td>` (#281).
     if (meaningful.length === 1) {
       const only = meaningful[0];
-      if (only && isSecondaryInlineElement(only, secondarySet, primary)) {
+      if (
+        only &&
+        isSecondaryInlineElement(only, secondarySet, primary, matchLevel, ancestorsWithPrimary)
+      ) {
         only.setAttribute(BILINGUAL_ATTR, 'secondary');
         wholeBlockSecondaryParent.set(block, only);
         return true;
@@ -330,7 +1360,9 @@ export function markBilingualChapter(chapter: Document, info: BilingualBookInfo)
 
     const segmentKinds = segments.map((seg): 'empty' | 'secondary' | 'primary' => {
       if (seg.length === 0) return 'empty';
-      return seg.every((node) => isSecondaryInlineElement(node, secondarySet, primary))
+      return seg.every((node) =>
+        isSecondaryInlineElement(node, secondarySet, primary, matchLevel, ancestorsWithPrimary),
+      )
         ? 'secondary'
         : 'primary';
     });
@@ -363,13 +1395,14 @@ export function markBilingualChapter(chapter: Document, info: BilingualBookInfo)
       if (tag === 'html' || tag === 'body' || SKIP_SUBTREE_TAGS.has(tag)) continue;
       if (child.getAttribute(BILINGUAL_ATTR) === 'secondary') continue;
 
-      const explicitLang = explicitElementLanguage(child);
+      const explicitLang = explicitElementLanguage(child, matchLevel);
       const effectiveLang = explicitLang ?? inheritedLang;
+
       if (
         effectiveLang !== null &&
         secondarySet.has(effectiveLang) &&
         SECONDARY_BLOCK_TAGS.has(tag) &&
-        !hasExplicitPrimaryBlockDescendant(child, primary)
+        !ancestorsWithPrimary.has(child)
       ) {
         child.setAttribute(BILINGUAL_ATTR, 'secondary');
         // Never double-mark descendants inside an already-marked secondary block.
@@ -385,7 +1418,17 @@ export function markBilingualChapter(chapter: Document, info: BilingualBookInfo)
     }
   };
 
-  markSubtree(body, null);
+  markSubtree(body, baseBodyLang);
+
+  // Single O(N) pass: record ancestors of marked secondary elements so
+  // `classifyDirectChild` never runs `querySelector` per sibling.
+  const ancestorsWithMarkedSecondary = new Set<Element>();
+  for (const marked of body.querySelectorAll(`[${BILINGUAL_ATTR}="secondary"]`)) {
+    for (let cur = marked.parentElement; cur && cur !== body; cur = cur.parentElement) {
+      if (ancestorsWithMarkedSecondary.has(cur)) break;
+      ancestorsWithMarkedSecondary.add(cur);
+    }
+  }
 
   // Mark adjacent heterogeneous pairs per parent container. Pair ordering
   // (`primary → secondary` vs `secondary → primary`) is inferred per parent from
@@ -400,7 +1443,7 @@ export function markBilingualChapter(chapter: Document, info: BilingualBookInfo)
     if (!SECONDARY_BLOCK_TAGS.has(tag)) return 'other';
     // A wrapper container that already holds marked secondary descendants is a
     // pair container rather than a primary block to pair with its siblings.
-    if (child.querySelector(`[${BILINGUAL_ATTR}="secondary"]`) !== null) return 'other';
+    if (ancestorsWithMarkedSecondary.has(child)) return 'other';
     return 'primary';
   };
 
@@ -524,7 +1567,7 @@ export function markBilingualChapter(chapter: Document, info: BilingualBookInfo)
   const secondaryUnits = Array.from(
     body.querySelectorAll(`[${BILINGUAL_ATTR}="secondary"]`),
   ).filter((el) => el.localName.toLowerCase() !== 'br');
-  if (secondaryUnits.length === 0) return;
+  if (secondaryUnits.length === 0) return false;
 
   const pairedCount = secondaryUnits.filter((el) => pairedSecondaryUnits.has(el)).length;
   const hasNonHeadingUnit = secondaryUnits.some((el) => pairCategoryOf(el) !== 'heading');
@@ -537,8 +1580,11 @@ export function markBilingualChapter(chapter: Document, info: BilingualBookInfo)
     pairedCount * 2 < secondaryUnits.length ||
     (hasNonHeadingUnit && !hasPairedNonHeadingUnit)
   ) {
-    clearChapterMarkers();
+    clearBilingualChapterMarkers(chapter);
+    return false;
   }
+
+  return true;
 }
 
 /**
