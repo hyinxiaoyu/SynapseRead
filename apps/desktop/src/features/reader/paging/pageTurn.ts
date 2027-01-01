@@ -63,7 +63,7 @@ const VELOCITY_WINDOW_MS = 80;
 export const PAGE_TURN_ANIMATION_ID = 'page-turn';
 
 const INTERACTIVE =
-  'a[href], button, input, textarea, select, summary, label, [role="button"], [role="link"], [contenteditable="true"], [data-annotation-id], [data-no-page-turn]';
+  'a[href], button, input, textarea, select, summary, label, [role="button"], [role="link"], [contenteditable="true"], [data-annotation-id], [data-no-page-turn], table[data-synapse-wide-table="true"]';
 const CODE_CONTENT = 'pre, code';
 
 /** Which zone a point is in, if any. Everything beside the page counts too. */
@@ -113,10 +113,60 @@ export function isOverText(doc: Document, x: number, y: number): boolean {
 }
 
 const SCROLLABLE_OVERFLOW_Y = new Set(['auto', 'scroll', 'overlay']);
+const SCROLLABLE_OVERFLOW_X = new Set(['auto', 'scroll', 'overlay']);
 
 function parentElementOf(node: Node): Element | null {
   const parent = node.parentElement ?? node.parentNode;
   return parent && parent.nodeType === 1 ? (parent as Element) : null;
+}
+
+/**
+ * Whether `target` sits inside a horizontally scrollable nested container (such
+ * as a wide EPUB table, #252) strictly inside `boundary` that still has room to
+ * scroll in `direction` (`1` = physical right, `-1` = physical left). Once the
+ * container reaches its scroll edge, this returns `false` so a subsequent swipe
+ * turns the page.
+ */
+export function hasHorizontalScrollableAncestor(
+  target: EventTarget | null,
+  boundary: Element | null,
+  direction?: TurnDirection,
+): boolean {
+  if (!target || typeof (target as Node).nodeType !== 'number') return false;
+  const node = target as Node;
+  let current: Element | null = node.nodeType === 1 ? (node as Element) : parentElementOf(node);
+  while (current) {
+    const doc = current.ownerDocument;
+    if (current === boundary || current === doc?.body || current === doc?.documentElement) {
+      break;
+    }
+    if (current.hasAttribute?.('data-no-page-turn')) return true;
+    const view = doc?.defaultView ?? (typeof window !== 'undefined' ? window : null);
+    const computed =
+      view && typeof view.getComputedStyle === 'function' ? view.getComputedStyle(current) : null;
+    const overflowX = computed?.overflowX ?? '';
+    if (SCROLLABLE_OVERFLOW_X.has(overflowX) && current.scrollWidth > current.clientWidth + 1) {
+      if (direction === undefined) return true;
+      const isRtlContainer = computed?.direction === 'rtl';
+      if (isRtlContainer) {
+        if (
+          direction > 0
+            ? current.scrollLeft < -1
+            : Math.abs(current.scrollLeft) + current.clientWidth < current.scrollWidth - 1
+        ) {
+          return true;
+        }
+      } else if (
+        direction > 0
+          ? current.scrollLeft + current.clientWidth < current.scrollWidth - 1
+          : current.scrollLeft > 1
+      ) {
+        return true;
+      }
+    }
+    current = parentElementOf(current);
+  }
+  return false;
 }
 
 /**
@@ -1093,6 +1143,18 @@ export function usePageTurnGestures({
       if (Math.abs(wheel.deltaX) > Math.abs(wheel.deltaY) * 1.5) {
         if (wheel.ctrlKey) return false;
         if (swipeAllowed && !swipeAllowed()) return false;
+        // Let a horizontally scrollable container (e.g. a wide EPUB table, #252)
+        // consume horizontal swipes while it still has scroll travel in that direction.
+        if (
+          !scrub.isDragging() &&
+          hasHorizontalScrollableAncestor(
+            wheel.target ?? null,
+            areaRef.current,
+            directionOf(wheel.deltaX),
+          )
+        ) {
+          return false;
+        }
         // In RTL books, dragging the left-hand next page onto screen moves fingers
         // right (`deltaX < 0`), so flip horizontal travel into logical forward/back.
         const deltaX = latest.current.rtl ? -wheel.deltaX : wheel.deltaX;

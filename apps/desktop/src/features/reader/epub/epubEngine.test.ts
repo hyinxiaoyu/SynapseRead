@@ -15,6 +15,78 @@ import {
   resolveChapterLink,
 } from './epubEngine';
 
+function buildStoredZip(
+  entries: readonly { name: string; content: string | Uint8Array }[],
+): Uint8Array {
+  const encoder = new TextEncoder();
+  const parts: Uint8Array[] = [];
+  const central: Uint8Array[] = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const nameBytes = encoder.encode(entry.name);
+    const data = typeof entry.content === 'string' ? encoder.encode(entry.content) : entry.content;
+    const local = new Uint8Array(30 + nameBytes.length);
+    const lv = new DataView(local.buffer);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(4, 20, true);
+    lv.setUint16(8, 0, true);
+    lv.setUint32(18, data.length, true);
+    lv.setUint32(22, data.length, true);
+    lv.setUint16(26, nameBytes.length, true);
+    local.set(nameBytes, 30);
+    parts.push(local, data);
+
+    const cd = new Uint8Array(46 + nameBytes.length);
+    const cv = new DataView(cd.buffer);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, 20, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint16(10, 0, true);
+    cv.setUint32(20, data.length, true);
+    cv.setUint32(24, data.length, true);
+    cv.setUint16(28, nameBytes.length, true);
+    cv.setUint32(42, offset, true);
+    cd.set(nameBytes, 46);
+    central.push(cd);
+
+    offset += local.length + data.length;
+  }
+
+  const cdStart = offset;
+  let cdSize = 0;
+  for (const cd of central) {
+    parts.push(cd);
+    cdSize += cd.length;
+  }
+  const eocd = new Uint8Array(22);
+  const ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(8, entries.length, true);
+  ev.setUint16(10, entries.length, true);
+  ev.setUint32(12, cdSize, true);
+  ev.setUint32(16, cdStart, true);
+  parts.push(eocd);
+
+  const total = parts.reduce((sum, p) => sum + p.length, 0);
+  const out = new Uint8Array(total);
+  let pos = 0;
+  for (const p of parts) {
+    out.set(p, pos);
+    pos += p.length;
+  }
+  return out;
+}
+
+const VALID_EPUB_BYTES = buildStoredZip([
+  { name: 'mimetype', content: 'application/epub+zip' },
+  {
+    name: 'META-INF/container.xml',
+    content:
+      '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>',
+  },
+]);
+
 /**
  * jsdom cannot host epub.js, so the book and rendition are a fake that reproduces the
  * timing that made jumps disappear (#41): `display()` resolves the in-flight display
@@ -208,7 +280,7 @@ describe('EPUB navigation', () => {
   const open = async () => {
     fake.rendition.location = { start: { href: 'chapter2.xhtml', cfi: 'epubcfi(/6/4!/4/2/1:0)' } };
     return openEpubDocument(
-      { kind: 'bytes', bytes: new Uint8Array() },
+      { kind: 'bytes', bytes: VALID_EPUB_BYTES },
       document.createElement('div'),
     );
   };
@@ -415,7 +487,7 @@ describe('EPUB navigation', () => {
     Object.defineProperty(host, 'clientHeight', { value: 900 });
     fake.rendition.location = { start: { href: 'chapter2.xhtml', cfi: 'epubcfi(/6/4!/4/2/1:0)' } };
     const handle = await openEpubDocument(
-      { kind: 'bytes', bytes: new Uint8Array() },
+      { kind: 'bytes', bytes: VALID_EPUB_BYTES },
       host,
       'spread',
     );
@@ -590,16 +662,16 @@ describe('EPUB navigation', () => {
       doc?.querySelector('style[data-synapse-preferences="true"]')?.textContent ?? '';
 
     expect(preferenceStyle(fake.state.contents[0]?.document)).toContain(
-      'font-size: 1.050rem !important;',
+      'font-size: 16.800px !important;',
     );
 
     const liveContents = fake.state.contents[0];
     const liveView = fake.state.views[0];
     handle.setPreferences({ ...DEFAULT_READING_PREFERENCES, fontSize: 160 });
 
-    expect(preferenceStyle(liveContents?.document)).toContain('font-size: 1.680rem !important;');
+    expect(preferenceStyle(liveContents?.document)).toContain('font-size: 26.880px !important;');
     expect(preferenceStyle(fake.spineItems[0]?.document)).toContain(
-      'font-size: 1.680rem !important;',
+      'font-size: 26.880px !important;',
     );
     expect(liveView?._needsReframe).toBe(true);
     expect(liveContents?.expand).toHaveBeenCalledTimes(1);
@@ -610,7 +682,7 @@ describe('EPUB navigation', () => {
     fake.settle('epubcfi(/6/2!/4/2/1:0)');
     expect(fake.state.contents[0]).not.toBe(liveContents);
     expect(preferenceStyle(fake.state.contents[0]?.document)).toContain(
-      'font-size: 1.680rem !important;',
+      'font-size: 26.880px !important;',
     );
   });
 
@@ -621,7 +693,7 @@ describe('EPUB navigation', () => {
     Object.defineProperty(host, 'clientHeight', { value: 900, configurable: true });
     fake.rendition.location = { start: { href: 'chapter1.xhtml', cfi: 'epubcfi(/6/2!/4/2/1:0)' } };
     const handle = await openEpubDocument(
-      { kind: 'bytes', bytes: new Uint8Array() },
+      { kind: 'bytes', bytes: VALID_EPUB_BYTES },
       host,
       'spread',
     );
@@ -767,7 +839,7 @@ describe('EPUB paper curl engine', () => {
         start: { href: 'chapter1.xhtml', cfi: 'epubcfi(/6/2!/4/2/1:0)' },
       };
       const host = document.createElement('div');
-      const handle = await openEpubDocument({ kind: 'bytes', bytes: new Uint8Array() }, host);
+      const handle = await openEpubDocument({ kind: 'bytes', bytes: VALID_EPUB_BYTES }, host);
       const chapterDoc = document.implementation.createHTMLDocument('');
       chapterDoc.body.innerHTML = '<p id="dup" data-annotation-id="a1">Outgoing page</p>';
       fake.state.contents = [
@@ -927,7 +999,7 @@ describe('EPUB slide seam scrubbing', () => {
         start: { href: 'chapter2.xhtml', cfi: 'epubcfi(/6/4!/4/2/1:0)' },
       };
       const host = document.createElement('div');
-      const handle = await openEpubDocument({ kind: 'bytes', bytes: new Uint8Array() }, host);
+      const handle = await openEpubDocument({ kind: 'bytes', bytes: VALID_EPUB_BYTES }, host);
 
       // 1. Backward seam scrub from page 1 of chapter 2 (`scrubBase = 0`) still sees
       // `!canTurnInPlace(-1)` even after `scrubTo` moves `scrollLeft > 1`.
@@ -1059,7 +1131,7 @@ describe('EPUB slide seam scrubbing', () => {
         start: { href: 'chapter1.xhtml', cfi: 'epubcfi(/6/2!/4/2/1:0)' },
       };
       const handle = await openEpubDocument(
-        { kind: 'bytes', bytes: new Uint8Array() },
+        { kind: 'bytes', bytes: VALID_EPUB_BYTES },
         document.createElement('div'),
       );
 
@@ -1163,7 +1235,7 @@ describe('EPUB slide seam scrubbing', () => {
       fake.rendition.location = {
         start: { href: 'chapter1.xhtml', cfi: 'epubcfi(/6/2!/4/2/1:0)' },
       };
-      const handle = await openEpubDocument({ kind: 'bytes', bytes: new Uint8Array() }, host);
+      const handle = await openEpubDocument({ kind: 'bytes', bytes: VALID_EPUB_BYTES }, host);
       handle.setCurlElements?.({ curlHost, shadow: null });
 
       strip.scrollLeft = 640;
@@ -1234,7 +1306,7 @@ describe('EPUB slide seam scrubbing', () => {
         start: { href: 'chapter1.xhtml', cfi: 'epubcfi(/6/2!/4/2/1:0)' },
       };
       const handle = await openEpubDocument(
-        { kind: 'bytes', bytes: new Uint8Array() },
+        { kind: 'bytes', bytes: VALID_EPUB_BYTES },
         document.createElement('div'),
       );
 
@@ -1321,7 +1393,7 @@ describe('EPUB slide seam scrubbing', () => {
       fake.rendition.location = {
         start: { href: 'chapter1.xhtml', cfi: 'epubcfi(/6/2!/4/2/1:0)' },
       };
-      const handle = await openEpubDocument({ kind: 'bytes', bytes: new Uint8Array() }, host);
+      const handle = await openEpubDocument({ kind: 'bytes', bytes: VALID_EPUB_BYTES }, host);
       handle.setCurlElements?.({ curlHost, shadow: null });
 
       const turn = handle.turnPage(1, { animate: true, transition: 'slide', spread: false });
@@ -1456,7 +1528,7 @@ describe('EPUB slide seam scrubbing', () => {
       fake.rendition.location = {
         start: { href: 'chapter1.xhtml', cfi: 'epubcfi(/6/2!/4/2/1:0)' },
       };
-      const handle = await openEpubDocument({ kind: 'bytes', bytes: new Uint8Array() }, host);
+      const handle = await openEpubDocument({ kind: 'bytes', bytes: VALID_EPUB_BYTES }, host);
       handle.setCurlElements?.({ curlHost, shadow: null });
 
       strip.scrollLeft = 0;
@@ -1537,7 +1609,7 @@ describe('EPUB slide seam scrubbing', () => {
       fake.rendition.location = {
         start: { href: 'chapter1.xhtml', cfi: 'epubcfi(/6/2!/4/2/1:0)' },
       };
-      const handle = await openEpubDocument({ kind: 'bytes', bytes: new Uint8Array() }, host);
+      const handle = await openEpubDocument({ kind: 'bytes', bytes: VALID_EPUB_BYTES }, host);
       handle.setCurlElements?.({ curlHost, shadow: null });
 
       const first = handle.turnPage(1, { animate: true, transition: 'slide', spread: false });
@@ -1628,7 +1700,7 @@ describe('EPUB slide seam scrubbing', () => {
       fake.rendition.location = {
         start: { href: 'chapter1.xhtml', cfi: 'epubcfi(/6/2!/4/2/1:0)' },
       };
-      const handle = await openEpubDocument({ kind: 'bytes', bytes: new Uint8Array() }, host);
+      const handle = await openEpubDocument({ kind: 'bytes', bytes: VALID_EPUB_BYTES }, host);
       handle.setCurlElements?.({ curlHost, shadow: null });
 
       const turn = handle.turnPage(1, { animate: true, transition: 'slide', spread: true });
@@ -1709,7 +1781,7 @@ describe('EPUB slide seam scrubbing', () => {
       fake.rendition.location = {
         start: { href: 'chapter1.xhtml', cfi: 'epubcfi(/6/2!/4/2/1:0)' },
       };
-      const handle = await openEpubDocument({ kind: 'bytes', bytes: new Uint8Array() }, host);
+      const handle = await openEpubDocument({ kind: 'bytes', bytes: VALID_EPUB_BYTES }, host);
       handle.setCurlElements?.({ curlHost, shadow: null });
 
       // Last page of chapter 1: forward scrub follows across the page area over
@@ -1816,7 +1888,7 @@ describe('EPUB slide seam scrubbing', () => {
       const page2Cfi = 'epubcfi(/6/2!/4/4/1:4)';
       fake.rendition.location = { start: { href: 'chapter1.xhtml', cfi: page1Cfi } };
       const locationEvents: string[] = [];
-      const handle = await openEpubDocument({ kind: 'bytes', bytes: new Uint8Array() }, host);
+      const handle = await openEpubDocument({ kind: 'bytes', bytes: VALID_EPUB_BYTES }, host);
       handle.onLocation((loc) => locationEvents.push(loc.cfi));
       handle.setCurlElements?.({ curlHost, shadow: null });
       fake.state.listeners.relocated?.({
@@ -1904,7 +1976,7 @@ describe('EPUB slide seam scrubbing', () => {
       fake.rendition.location = {
         start: { href: 'chapter1.xhtml', cfi: 'epubcfi(/6/2!/4/2/1:0)' },
       };
-      const handle = await openEpubDocument({ kind: 'bytes', bytes: new Uint8Array() }, host);
+      const handle = await openEpubDocument({ kind: 'bytes', bytes: VALID_EPUB_BYTES }, host);
       handle.setCurlElements?.({ curlHost, shadow });
 
       // 1. Progress normalizes across page-area curlHost (1280) and scrubTo(0) resets cleanly.
@@ -2052,7 +2124,7 @@ describe('EPUB slide seam scrubbing', () => {
       fake.rendition.location = {
         start: { href: 'chapter1.xhtml', cfi: 'epubcfi(/6/2!/4/2/1:0)' },
       };
-      const handle = await openEpubDocument({ kind: 'bytes', bytes: new Uint8Array() }, host);
+      const handle = await openEpubDocument({ kind: 'bytes', bytes: VALID_EPUB_BYTES }, host);
       handle.setCurlElements?.({ curlHost, shadow });
 
       // 1. Delayed slide seam turn overridden by beginScrub().
@@ -2159,7 +2231,7 @@ describe('EPUB code blocks', () => {
     const host = document.createElement('div');
     vi.spyOn(host, 'getBoundingClientRect').mockReturnValue(new DOMRect(100, 40, 800, 600));
     fake.rendition.location = { start: { href: 'chapter1.xhtml', cfi: 'epubcfi(/6/2!/4/2/1:0)' } };
-    const handle = await openEpubDocument({ kind: 'bytes', bytes: new Uint8Array() }, host);
+    const handle = await openEpubDocument({ kind: 'bytes', bytes: VALID_EPUB_BYTES }, host);
     const jump = handle.display('epubcfi(/6/2!/4/2/1:0)');
     fake.settle('epubcfi(/6/2!/4/2/1:0)');
     await jump;
@@ -2811,7 +2883,7 @@ describe('EPUB continuous scroll paging (#103)', () => {
       };
       fake.state.contents = [{ document: ch1Doc, window, cfiFromRange: () => '', expand: vi.fn() }];
       const handle = await openEpubDocument(
-        { kind: 'bytes', bytes: new Uint8Array() },
+        { kind: 'bytes', bytes: VALID_EPUB_BYTES },
         host,
         'scroll',
       );
@@ -2878,7 +2950,7 @@ describe('EPUB chapter wheel, consecutive click, selection, and seam queue (#106
 
   it('forwards full WheelSample fields, prevents default only when handled, and wires docs once', async () => {
     const handle = await openEpubDocument(
-      { kind: 'bytes', bytes: new Uint8Array() },
+      { kind: 'bytes', bytes: VALID_EPUB_BYTES },
       document.createElement('div'),
     );
     const jump = handle.display('chapter1.xhtml');
@@ -2947,7 +3019,7 @@ describe('EPUB chapter wheel, consecutive click, selection, and seam queue (#106
   it('allows multi-detail blank clicks, exposes hasSelection(), and emits cross-frame pointerup', async () => {
     const host = document.createElement('div');
     document.body.appendChild(host);
-    const handle = await openEpubDocument({ kind: 'bytes', bytes: new Uint8Array() }, host);
+    const handle = await openEpubDocument({ kind: 'bytes', bytes: VALID_EPUB_BYTES }, host);
     const jump = handle.display('chapter1.xhtml');
     fake.settle('chapter1.xhtml');
     await jump;
@@ -3067,7 +3139,7 @@ describe('EPUB chapter wheel, consecutive click, selection, and seam queue (#106
     // Simulate epub-host translated during a slide while pageFrame stays stationary.
     vi.spyOn(host, 'getBoundingClientRect').mockReturnValue(new DOMRect(400, 0, 1000, 600));
 
-    const handle = await openEpubDocument({ kind: 'bytes', bytes: new Uint8Array() }, host);
+    const handle = await openEpubDocument({ kind: 'bytes', bytes: VALID_EPUB_BYTES }, host);
     const jump = handle.display('chapter1.xhtml');
     fake.settle('chapter1.xhtml');
     await jump;
@@ -3289,7 +3361,7 @@ describe('EPUB chapter wheel, consecutive click, selection, and seam queue (#106
       fake.rendition.location = {
         start: { href: 'chapter1.xhtml', cfi: 'epubcfi(/6/2!/4/2/1:0)' },
       };
-      const handle = await openEpubDocument({ kind: 'bytes', bytes: new Uint8Array() }, host);
+      const handle = await openEpubDocument({ kind: 'bytes', bytes: VALID_EPUB_BYTES }, host);
       handle.setCurlElements?.({ curlHost, shadow: null });
 
       // 1. Book start boundary returns false without calling rendition.prev() or capturing curlHost.
@@ -3531,7 +3603,7 @@ describe('EPUB chapter wheel, consecutive click, selection, and seam queue (#106
       fake.rendition.location = {
         start: { href: 'chapter1.xhtml', cfi: 'epubcfi(/6/2!/4/2/1:0)' },
       };
-      const handle = await openEpubDocument({ kind: 'bytes', bytes: new Uint8Array() }, host);
+      const handle = await openEpubDocument({ kind: 'bytes', bytes: VALID_EPUB_BYTES }, host);
 
       // 1. display() resolves queued turns with false.
       const displaySeam = handle.turnPage(1, { animate: false, transition: 'fade', spread: false });
@@ -3648,7 +3720,7 @@ describe('EPUB chapter wheel, consecutive click, selection, and seam queue (#106
         start: { href: 'chapter1.xhtml', cfi: 'epubcfi(/6/2!/4/2/1:0)' },
       };
       const handle = await openEpubDocument(
-        { kind: 'bytes', bytes: new Uint8Array() },
+        { kind: 'bytes', bytes: VALID_EPUB_BYTES },
         host,
         'scroll',
       );
@@ -3714,7 +3786,7 @@ describe('EPUB chapter wheel, consecutive click, selection, and seam queue (#106
 
     try {
       const handle = await openEpubDocument(
-        { kind: 'bytes', bytes: new Uint8Array() },
+        { kind: 'bytes', bytes: VALID_EPUB_BYTES },
         host,
         'paged',
       );
@@ -3800,7 +3872,7 @@ describe('EPUB chapter wheel, consecutive click, selection, and seam queue (#106
 
     try {
       const handle = await openEpubDocument(
-        { kind: 'bytes', bytes: new Uint8Array() },
+        { kind: 'bytes', bytes: VALID_EPUB_BYTES },
         host,
         'paged',
       );
@@ -3853,7 +3925,7 @@ describe('EPUB chapter wheel, consecutive click, selection, and seam queue (#106
     const badCfi = 'epubcfi(/6/99!/4/2/1:0)';
 
     const handle = await openEpubDocument(
-      { kind: 'bytes', bytes: new Uint8Array() },
+      { kind: 'bytes', bytes: VALID_EPUB_BYTES },
       host,
       'spread',
     );
@@ -3947,7 +4019,7 @@ describe('EPUB chapter wheel, consecutive click, selection, and seam queue (#106
     Reflect.set(fake.rendition, 'currentLocation', undefined);
 
     const handle = await openEpubDocument(
-      { kind: 'bytes', bytes: new Uint8Array() },
+      { kind: 'bytes', bytes: VALID_EPUB_BYTES },
       host,
       'paged',
     );
@@ -4129,7 +4201,7 @@ describe('EPUB RTL and vertical-rl paginated paging (#249)', () => {
         { document: chapterDoc, window, cfiFromRange: () => '', expand: vi.fn() },
       ];
 
-      const handle = await openEpubDocument({ kind: 'bytes', bytes: new Uint8Array() }, host);
+      const handle = await openEpubDocument({ kind: 'bytes', bytes: VALID_EPUB_BYTES }, host);
       expect(handle.direction).toBe('rtl');
       handle.setCurlElements?.({ curlHost, shadow: null });
 
@@ -4262,7 +4334,7 @@ describe('EPUB RTL and vertical-rl paginated paging (#249)', () => {
       };
 
       const host = document.createElement('div');
-      const handle = await openEpubDocument({ kind: 'bytes', bytes: new Uint8Array() }, host);
+      const handle = await openEpubDocument({ kind: 'bytes', bytes: VALID_EPUB_BYTES }, host);
 
       expect(handle.canTurnInPlace(1)).toBe(true);
       expect(handle.canTurnInPlace(-1)).toBe(false);
@@ -4324,7 +4396,7 @@ describe('EPUB Two Pages relayout reading anchor preservation (#255)', () => {
     const shiftedSpreadEnd = 'epubcfi(/6/2!/4/58/1:0)';
 
     const handle = await openEpubDocument(
-      { kind: 'bytes', bytes: new Uint8Array() },
+      { kind: 'bytes', bytes: VALID_EPUB_BYTES },
       host,
       'spread',
       DEFAULT_READING_PREFERENCES,
@@ -4488,7 +4560,7 @@ describe('EPUB Two Pages relayout reading anchor preservation (#255)', () => {
     Reflect.set(fake.rendition, 'currentLocation', visibleLoc);
 
     const handle = await openEpubDocument(
-      { kind: 'bytes', bytes: new Uint8Array() },
+      { kind: 'bytes', bytes: VALID_EPUB_BYTES },
       host,
       'spread',
       DEFAULT_READING_PREFERENCES,
@@ -4650,7 +4722,7 @@ describe('EPUB shared-XHTML chapters and nested section tracking (#256)', () => 
 
     try {
       const handle = await openEpubDocument(
-        { kind: 'bytes', bytes: new Uint8Array() },
+        { kind: 'bytes', bytes: VALID_EPUB_BYTES },
         document.createElement('div'),
         'spread',
         DEFAULT_READING_PREFERENCES,
@@ -4870,7 +4942,7 @@ describe('EPUB shared-XHTML chapters and nested section tracking (#256)', () => 
 
     try {
       const handle = await openEpubDocument(
-        { kind: 'bytes', bytes: new Uint8Array() },
+        { kind: 'bytes', bytes: VALID_EPUB_BYTES },
         document.createElement('div'),
         'spread',
         DEFAULT_READING_PREFERENCES,
@@ -5018,7 +5090,7 @@ describe('EPUB shared-XHTML chapters and nested section tracking (#256)', () => 
 
     try {
       const handle = await openEpubDocument(
-        { kind: 'bytes', bytes: new Uint8Array() },
+        { kind: 'bytes', bytes: VALID_EPUB_BYTES },
         document.createElement('div'),
         'spread',
         DEFAULT_READING_PREFERENCES,
@@ -5158,7 +5230,7 @@ describe('EPUB shared-XHTML chapters and nested section tracking (#256)', () => 
 
     try {
       const handle = await openEpubDocument(
-        { kind: 'bytes', bytes: new Uint8Array() },
+        { kind: 'bytes', bytes: VALID_EPUB_BYTES },
         document.createElement('div'),
         'spread',
         DEFAULT_READING_PREFERENCES,
@@ -5280,7 +5352,7 @@ describe('EPUB 3 stacked bilingual mode (#274)', () => {
     let restore = withFakeOpf(MONOLINGUAL_OPF);
     try {
       const handle = await openEpubDocument(
-        { kind: 'bytes', bytes: new Uint8Array() },
+        { kind: 'bytes', bytes: VALID_EPUB_BYTES },
         document.createElement('div'),
       );
       expect(handle.isBilingual).toBe(false);
@@ -5302,7 +5374,7 @@ describe('EPUB 3 stacked bilingual mode (#274)', () => {
     restore = withFakeOpf(BILINGUAL_OPF, { isFixedLayout: true });
     try {
       const handle = await openEpubDocument(
-        { kind: 'bytes', bytes: new Uint8Array() },
+        { kind: 'bytes', bytes: VALID_EPUB_BYTES },
         document.createElement('div'),
       );
       expect(handle.isBilingual).toBe(false);
@@ -5323,7 +5395,7 @@ describe('EPUB 3 stacked bilingual mode (#274)', () => {
     restore = withFakeOpf(BILINGUAL_OPF);
     try {
       const handle = await openEpubDocument(
-        { kind: 'bytes', bytes: new Uint8Array() },
+        { kind: 'bytes', bytes: VALID_EPUB_BYTES },
         document.createElement('div'),
       );
       // Toggle stays off until a chapter actually marks translations (#277).
@@ -5375,7 +5447,7 @@ describe('EPUB 3 stacked bilingual mode (#274)', () => {
     restore = withFakeOpf(BILINGUAL_OPF);
     try {
       const handle = await openEpubDocument(
-        { kind: 'bytes', bytes: new Uint8Array() },
+        { kind: 'bytes', bytes: VALID_EPUB_BYTES },
         document.createElement('div'),
       );
       const jump = handle.display('chapter1.xhtml');
@@ -5398,7 +5470,7 @@ describe('EPUB 3 stacked bilingual mode (#274)', () => {
 
     try {
       const handle = await openEpubDocument(
-        { kind: 'bytes', bytes: new Uint8Array() },
+        { kind: 'bytes', bytes: VALID_EPUB_BYTES },
         host,
         'spread',
         DEFAULT_READING_PREFERENCES,
@@ -5480,7 +5552,7 @@ describe('EPUB 3 stacked bilingual mode (#274)', () => {
 
     try {
       const handle = await openEpubDocument(
-        { kind: 'bytes', bytes: new Uint8Array() },
+        { kind: 'bytes', bytes: VALID_EPUB_BYTES },
         host,
         'paged',
         DEFAULT_READING_PREFERENCES,
@@ -5557,7 +5629,7 @@ describe('EPUB 3 stacked bilingual mode (#274)', () => {
     const restore = withFakeOpf(BILINGUAL_OPF);
     try {
       const handle = await openEpubDocument(
-        { kind: 'bytes', bytes: new Uint8Array() },
+        { kind: 'bytes', bytes: VALID_EPUB_BYTES },
         document.createElement('div'),
         'spread',
         { ...DEFAULT_READING_PREFERENCES, showEpubTranslation: false },
@@ -5641,7 +5713,7 @@ describe('EPUB 3 stacked bilingual mode (#274)', () => {
 
     try {
       const handle = await openEpubDocument(
-        { kind: 'bytes', bytes: new Uint8Array() },
+        { kind: 'bytes', bytes: VALID_EPUB_BYTES },
         document.createElement('div'),
         'spread',
         { ...DEFAULT_READING_PREFERENCES, showEpubTranslation: false },
@@ -5715,7 +5787,7 @@ describe('EPUB 3 stacked bilingual mode (#274)', () => {
       Reflect.set(fake.rendition, 'manager', { container, layout: { delta: 600 } });
 
       const handle = await openEpubDocument(
-        { kind: 'bytes', bytes: new Uint8Array() },
+        { kind: 'bytes', bytes: VALID_EPUB_BYTES },
         document.createElement('div'),
         'paged',
         { ...DEFAULT_READING_PREFERENCES, showEpubTranslation: false },
@@ -5794,7 +5866,7 @@ describe('EPUB 3 stacked bilingual mode (#274)', () => {
 
     try {
       const handle = await openEpubDocument(
-        { kind: 'bytes', bytes: new Uint8Array() },
+        { kind: 'bytes', bytes: VALID_EPUB_BYTES },
         document.createElement('div'),
         'spread',
         { ...DEFAULT_READING_PREFERENCES, showEpubTranslation: false },
@@ -5890,7 +5962,7 @@ describe('EPUB 3 stacked bilingual mode (#274)', () => {
 
     try {
       const handle = await openEpubDocument(
-        { kind: 'bytes', bytes: new Uint8Array() },
+        { kind: 'bytes', bytes: VALID_EPUB_BYTES },
         document.createElement('div'),
         'paged',
         { ...DEFAULT_READING_PREFERENCES, showEpubTranslation: false },
@@ -6015,7 +6087,7 @@ describe('EPUB 3 stacked bilingual mode (#274)', () => {
 
     try {
       const handle = await openEpubDocument(
-        { kind: 'bytes', bytes: new Uint8Array() },
+        { kind: 'bytes', bytes: VALID_EPUB_BYTES },
         document.createElement('div'),
         'paged',
         { ...DEFAULT_READING_PREFERENCES, showEpubTranslation: false },
@@ -6085,5 +6157,208 @@ describe('EPUB 3 stacked bilingual mode (#274)', () => {
       fake.spineItems.splice(0, fake.spineItems.length, ...prevSpineItems);
       restore();
     }
+  });
+});
+
+describe('EPUB polish: typography (#257), open errors (#237), dark figures (#251), wide tables (#252)', () => {
+  beforeEach(() => {
+    fake.state.displays = [];
+    fake.state.resizes = [];
+    fake.state.pending = [];
+    fake.state.contents = [];
+    fake.state.views = [];
+    fake.state.spineHooks = [];
+    fake.state.renditionHooks = [];
+    fake.state.listeners = {};
+    for (const item of fake.spineItems) {
+      delete item.document;
+    }
+    fake.rendition.location = undefined;
+    (fake.book as { packaging: Record<string, unknown> }).packaging = {};
+  });
+
+  it('gives Dark theme reflowable figures a Light paper backing while keeping Light, Sepia, dimImages, and fixed-layout intact (#251)', async () => {
+    const host = document.createElement('div');
+    const handle = await openEpubDocument(
+      { kind: 'bytes', bytes: VALID_EPUB_BYTES },
+      host,
+      'spread',
+      { ...DEFAULT_READING_PREFERENCES, theme: 'light' },
+    );
+    const initial = handle.display('epubcfi(/6/2!/4/2/1:0)');
+    fake.settle('epubcfi(/6/2!/4/2/1:0)');
+    await initial;
+
+    const prefCss = () =>
+      fake.state.contents[0]?.document.querySelector('style[data-synapse-preferences="true"]')
+        ?.textContent ?? '';
+
+    // Light and Sepia do not add Dark figure backing.
+    expect(prefCss()).not.toContain('img {\n  background-color: #fbfaf7;');
+    handle.setPreferences({ ...DEFAULT_READING_PREFERENCES, theme: 'sepia' });
+    expect(prefCss()).toContain('mix-blend-mode: multiply');
+    expect(prefCss()).not.toContain('img {\n  background-color: #fbfaf7;');
+
+    // Dark adds Light paper backing to img and inline svg (with Light ink for currentColor SVGs)
+    // and keeps dimImages optional.
+    handle.setPreferences({ ...DEFAULT_READING_PREFERENCES, theme: 'dark', dimImages: false });
+    expect(prefCss()).toContain('img {\n  background-color: #fbfaf7;');
+    expect(prefCss()).toContain('color: #1c1917;');
+    expect(prefCss()).not.toContain('brightness(0.85)');
+
+    handle.setPreferences({ ...DEFAULT_READING_PREFERENCES, theme: 'dark', dimImages: true });
+    expect(prefCss()).toContain('img {\n  background-color: #fbfaf7;');
+    expect(prefCss()).toContain('brightness(0.85)');
+    handle.destroy();
+
+    // Fixed-layout books keep transparent stacked layers untouched.
+    (fake.book as { packaging: Record<string, unknown> }).packaging = {
+      metadata: { layout: 'pre-paginated' },
+    };
+    const fixedHandle = await openEpubDocument(
+      { kind: 'bytes', bytes: VALID_EPUB_BYTES },
+      host,
+      'spread',
+      { ...DEFAULT_READING_PREFERENCES, theme: 'dark', dimImages: true },
+    );
+    const fixedInitial = fixedHandle.display('epubcfi(/6/2!/4/2/1:0)');
+    fake.settle('epubcfi(/6/2!/4/2/1:0)');
+    await fixedInitial;
+    expect(prefCss()).not.toContain('img {\n  background-color: #fbfaf7;');
+    expect(prefCss()).toContain('brightness(0.85)');
+    fixedHandle.destroy();
+  });
+
+  it('keeps fixed-layout chapters unaffected by font-size scaling and Justify off (#257)', async () => {
+    (fake.book as { packaging: Record<string, unknown> }).packaging = {
+      metadata: { layout: 'pre-paginated' },
+    };
+    const host = document.createElement('div');
+    const handle = await openEpubDocument(
+      { kind: 'bytes', bytes: VALID_EPUB_BYTES },
+      host,
+      'spread',
+      { ...DEFAULT_READING_PREFERENCES, fontSize: 150, justify: false },
+    );
+    const initial = handle.display('epubcfi(/6/2!/4/2/1:0)');
+    fake.settle('epubcfi(/6/2!/4/2/1:0)');
+    await initial;
+
+    const prefCss =
+      fake.state.contents[0]?.document.querySelector('style[data-synapse-preferences="true"]')
+        ?.textContent ?? '';
+    expect(prefCss).not.toContain('font-size:');
+    expect(prefCss).not.toContain('text-align:');
+    handle.destroy();
+  });
+
+  it('rejects damaged archives, DRM archives, and epub.js openFailed events without hanging (#237)', async () => {
+    const host = document.createElement('div');
+    // Damaged non-ZIP bytes fail before epub.js is invoked.
+    await expect(
+      openEpubDocument({ kind: 'bytes', bytes: new Uint8Array([1, 2, 3, 4]) }, host),
+    ).rejects.toMatchObject({ name: 'EpubOpenError', kind: 'invalid-epub' });
+
+    // DRM archive with META-INF/rights.xml fails cleanly.
+    const drmBytes = buildStoredZip([
+      { name: 'mimetype', content: 'application/epub+zip' },
+      {
+        name: 'META-INF/container.xml',
+        content:
+          '<?xml version="1.0"?><container version="1.0"><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>',
+      },
+      { name: 'META-INF/rights.xml', content: '<rights/>' },
+    ]);
+    await expect(openEpubDocument({ kind: 'bytes', bytes: drmBytes }, host)).rejects.toMatchObject({
+      name: 'EpubOpenError',
+      kind: 'drm',
+    });
+
+    // epub.js emitting openFailed while book.ready never settles rejects and destroys the book.
+    const prevReady = fake.book.ready;
+    const prevDestroy = fake.book.destroy;
+    const destroySpy = vi.fn();
+    let onOpenFailed: ((err: unknown) => void) | undefined;
+    (fake.book as Record<string, unknown>).ready = new Promise<void>(() => undefined);
+    (fake.book as Record<string, unknown>).destroy = destroySpy;
+    (fake.book as Record<string, unknown>).on = (event: string, cb: (err: unknown) => void) => {
+      if (event === 'openFailed') onOpenFailed = cb;
+    };
+    (fake.book as Record<string, unknown>).off = vi.fn();
+    try {
+      const pending = openEpubDocument({ kind: 'bytes', bytes: VALID_EPUB_BYTES }, host);
+      await vi.waitFor(() => expect(onOpenFailed).toBeDefined());
+      onOpenFailed?.(new Error('Invalid OPF package'));
+      await expect(pending).rejects.toMatchObject({
+        name: 'EpubOpenError',
+        kind: 'invalid-epub',
+        technicalDetail: 'Invalid OPF package',
+      });
+      expect(destroySpy).toHaveBeenCalledTimes(1);
+    } finally {
+      (fake.book as Record<string, unknown>).ready = prevReady;
+      (fake.book as Record<string, unknown>).destroy = prevDestroy;
+      delete (fake.book as Record<string, unknown>).on;
+      delete (fake.book as Record<string, unknown>).off;
+    }
+  });
+
+  it('contains wide tables in paginated mode, repaints marks on table scroll, and clips highlights to table bounds (#252)', async () => {
+    const host = document.createElement('div');
+    const handle = await openEpubDocument(
+      { kind: 'bytes', bytes: VALID_EPUB_BYTES },
+      host,
+      'spread',
+    );
+    const initial = handle.display('epubcfi(/6/2!/4/2/1:0)');
+    fake.settle('epubcfi(/6/2!/4/2/1:0)');
+    await initial;
+
+    const contents = fake.state.contents[0]!;
+    const prefCss =
+      contents.document.querySelector('style[data-synapse-preferences="true"]')?.textContent ?? '';
+    expect(prefCss).toContain('body:not(.epubjs-scrolled) table[data-synapse-wide-table="true"]');
+    expect(prefCss).toContain('overflow-x: auto !important');
+
+    // Attach a wide table and a fake pane.render to verify scroll repaint & clipping.
+    contents.document.body.innerHTML =
+      '<table id="wide" data-synapse-wide-table="true"><tr><td id="cell">Cell text</td></tr></table>';
+    const wideTable = contents.document.getElementById('wide') as HTMLElement;
+    const cell = contents.document.getElementById('cell') as HTMLElement;
+    vi.spyOn(wideTable, 'getBoundingClientRect').mockReturnValue(new DOMRect(100, 50, 400, 120));
+
+    const paneRender = vi.fn();
+    (fake.state.views[0] as Record<string, unknown>).document = contents.document;
+    (fake.state.views[0] as Record<string, unknown>).pane = { render: paneRender };
+    wideTable.dispatchEvent(new Event('scroll'));
+    expect(paneRender).toHaveBeenCalledTimes(1);
+
+    // Highlight mark clipping trims rects extending past the wide table's horizontal edges.
+    const range = contents.document.createRange();
+    range.selectNodeContents(cell);
+    const mark: PaneMark = {
+      element: null,
+      range,
+      filteredRanges: () => [
+        new DOMRect(50, 60, 100, 20), // partially left of table (100..150 visible)
+        new DOMRect(480, 60, 80, 20), // partially right of table (480..500 visible)
+        new DOMRect(600, 60, 50, 20), // completely outside table (filtered out)
+      ],
+      render: vi.fn(),
+    };
+    fake.rendition.annotations.add.mockReturnValueOnce({
+      mark: mark as unknown as undefined,
+      on: () => undefined,
+    });
+    handle.highlight('ann-table', 'epubcfi(/6/2!/4/2/1:0)', '#fde047');
+
+    const clipped = mark.filteredRanges?.() ?? [];
+    expect(clipped).toHaveLength(2);
+    expect(clipped[0]?.left).toBe(100);
+    expect(clipped[0]?.width).toBe(50);
+    expect(clipped[1]?.left).toBe(480);
+    expect(clipped[1]?.width).toBe(20);
+
+    handle.destroy();
   });
 });

@@ -1,6 +1,9 @@
+import { crc32, deflateSync } from 'node:zlib';
+
 import { assertCardKeysStayInReader } from './cardKeys.mjs';
 import { assert } from './harness.mjs';
 import { notesInPlaceFlow } from './notes.mjs';
+import { buildUncompressedZip, dropBinaryFile } from './pagingHelpers.mjs';
 
 const visibleHost = `[...document.querySelectorAll('[data-testid="epub-host"]')].find((e) => e.checkVisibility({ visibilityProperty: true }))`;
 const frame = `${visibleHost}?.querySelector('iframe')`;
@@ -1723,4 +1726,535 @@ async function focusModeFlow(page, visibleViewer) {
   await page.waitFor(`${visibleHost} && ${unevenTitle}`, 'sample-uneven reopened');
   await page.waitFor(chapterIs('Chapter Three'), 'sample-uneven reopened in Chapter Three');
   await expectOriginalSpreadRestored('reopened tab at saved reading anchor');
+
+  // ---- Issues #257, #251, #252, #237: typography, dark figures, wide tables, damaged/DRM EPUBs ----
+  await epubPolishFlow(page);
+}
+
+/** Builds a valid 16x16 transparent RGBA PNG with a black horizontal stroke in the middle (#251). */
+function buildTransparentBlackStrokePng() {
+  const width = 16;
+  const height = 16;
+  const rows = [];
+  for (let y = 0; y < height; y += 1) {
+    const row = Buffer.alloc(1 + width * 4);
+    row[0] = 0; // filter: None
+    for (let x = 0; x < width; x += 1) {
+      const off = 1 + x * 4;
+      if (y >= 6 && y <= 9) {
+        row[off] = 0;
+        row[off + 1] = 0;
+        row[off + 2] = 0;
+        row[off + 3] = 255; // opaque black ink
+      }
+    }
+    rows.push(row);
+  }
+  const chunk = (type, data) => {
+    const typeBuf = Buffer.from(type, 'ascii');
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    const crcBuf = Buffer.alloc(4);
+    crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])) >>> 0, 0);
+    return Buffer.concat([len, typeBuf, data, crcBuf]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // RGBA
+  const idat = deflateSync(Buffer.concat(rows));
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    chunk('IHDR', ihdr),
+    chunk('IDAT', idat),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+function buildCustomEpubBase64({ id, title, headExtra = '', bodyHtml, extraEntries = [] }) {
+  const manifestExtras = extraEntries
+    .filter((entry) => entry.manifestId)
+    .map(
+      (entry) =>
+        `    <item id="${entry.manifestId}" href="${entry.manifestHref}" media-type="${entry.mediaType}"/>`,
+    )
+    .join('\n');
+  const containerXml = `<?xml version="1.0" encoding="utf-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>`;
+  const contentOpf = `<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="uid">${id}</dc:identifier>
+    <dc:title>${title}</dc:title>
+    <dc:language>en</dc:language>
+  </metadata>
+  <manifest>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+${manifestExtras}
+  </manifest>
+  <spine>
+    <itemref idref="ch1"/>
+  </spine>
+</package>`;
+  const nav = `<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<head><title>Contents</title></head>
+<body><nav epub:type="toc"><ol><li><a href="ch1.xhtml">${title}</a></li></ol></nav></body>
+</html>`;
+  const ch1 = `<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head><title>${title}</title>${headExtra}</head>
+<body>${bodyHtml}</body>
+</html>`;
+  const entries = [
+    { name: 'mimetype', content: 'application/epub+zip' },
+    { name: 'META-INF/container.xml', content: containerXml },
+    { name: 'OEBPS/content.opf', content: contentOpf },
+    { name: 'OEBPS/nav.xhtml', content: nav },
+    { name: 'OEBPS/ch1.xhtml', content: ch1 },
+    ...extraEntries.map((entry) => ({ name: entry.name, content: entry.content })),
+  ];
+  return buildUncompressedZip(entries).toString('base64');
+}
+
+async function epubPolishFlow(page) {
+  const visibleViewer = `[...document.querySelectorAll('[data-testid="epub-viewer"]')].find((e) => e.checkVisibility({ visibilityProperty: true }))`;
+
+  // 1. Issue #257 (pt/px/rem + 62.5% root scaling & Justify off) + Issue #251 (Dark transparent figures).
+  const transparentPng = buildTransparentBlackStrokePng();
+  const typographyAndFiguresEpub = buildCustomEpubBase64({
+    id: 'epub-polish-typo-fig',
+    title: 'Typography And Figures',
+    headExtra: `<style>
+      html { font-size: 62.5%; }
+      h1 { font-size: 24pt; }
+      p.rem-para { font-size: 1.6rem; text-align: justify; }
+      p.pt-para { font-size: 12pt; text-align: justify; }
+      p.px-para { font-size: 15px; }
+      p.center { text-align: center; }
+      p.right { text-align: right; }
+    </style>`,
+    bodyHtml: `
+      <h1>Typography And Figures</h1>
+      <p class="center" id="p-center">Centered Title Line</p>
+      <p class="right" id="p-right">Epigraph Credit</p>
+      <p class="unsized" id="p-unsized">Unsized body text paragraph.</p>
+      <p class="rem-para" id="p-rem">Paragraph sized in rem units under a sixty-two point five percent root.</p>
+      <p class="pt-para" id="p-pt">Paragraph sized in twelve point absolute units <small id="s-small">small note</small>.</p>
+      <p class="px-para" id="p-px">Paragraph sized in fifteen pixel absolute units.</p>
+      <figure>
+        <img id="fig-png" src="equation.png" alt="black equation on transparent" width="64" height="64"/>
+        <svg id="fig-svg" width="120" height="40" xmlns="http://www.w3.org/2000/svg">
+          <rect x="4" y="4" width="112" height="32" fill="none" stroke="black" stroke-width="2"/>
+          <text x="20" y="25">Input</text>
+        </svg>
+      </figure>
+    `,
+    extraEntries: [
+      {
+        name: 'OEBPS/equation.png',
+        content: transparentPng,
+        manifestId: 'eq-png',
+        manifestHref: 'equation.png',
+        mediaType: 'image/png',
+      },
+    ],
+  });
+
+  await dropBinaryFile(page, typographyAndFiguresEpub, 'typo-figures.epub', 'application/epub+zip');
+  await page.waitFor(chapterIs('Typography And Figures'), 'typo-figures EPUB to render');
+  await page.waitFor(
+    `${frameDocument}?.getElementById('fig-png')?.naturalWidth === 16`,
+    'transparent PNG figure to load',
+  );
+  await page.waitForReaderLayout();
+
+  const readSizes = async () =>
+    page.evaluate(`(() => {
+      const doc = ${frameDocument};
+      const px = (id) => parseFloat(getComputedStyle(doc.getElementById(id)).fontSize);
+      return {
+        h1: parseFloat(getComputedStyle(doc.querySelector('h1')).fontSize),
+        unsized: px('p-unsized'),
+        rem: px('p-rem'),
+        pt: px('p-pt'),
+        px: px('p-px'),
+        small: px('s-small'),
+      };
+    })()`);
+
+  const sizes100 = await readSizes();
+  assert(
+    Math.abs(sizes100.unsized - 16.8) < 0.6,
+    `62.5% root unsized body must open near 16.8px, got ${JSON.stringify(sizes100)}`,
+  );
+  assert(
+    Math.abs(sizes100.rem - 16) < 0.6 &&
+      Math.abs(sizes100.pt - 16) < 0.6 &&
+      Math.abs(sizes100.px - 15) < 0.6,
+    `baseline rem/pt/px sizes at 100%: ${JSON.stringify(sizes100)}`,
+  );
+
+  // Increase font size twice (to 120%) and verify every unit scales by 1.2x.
+  await page.clickButton('Reading appearance');
+  await page.waitFor(
+    `document.querySelector('[data-testid="appearance-popover"]')`,
+    'appearance popover for #257',
+  );
+  await page.clickButton('Increase font size');
+  await page.clickButton('Increase font size');
+  await page.waitFor(
+    `Math.abs(parseFloat(getComputedStyle(${frameDocument}.getElementById('p-pt')).fontSize) - ${(sizes100.pt * 1.2).toFixed(2)}) < 0.8`,
+    'pt paragraph to scale to 120%',
+  );
+  const sizes120 = await readSizes();
+  for (const key of ['h1', 'unsized', 'rem', 'pt', 'px', 'small']) {
+    const ratio = sizes120[key] / sizes100[key];
+    assert(
+      Math.abs(ratio - 1.2) < 0.05,
+      `expected ${key} to scale by 1.2x, got ${ratio.toFixed(3)} (${sizes100[key]} -> ${sizes120[key]})`,
+    );
+  }
+  await page.clickButton('Decrease font size');
+  await page.clickButton('Decrease font size');
+  await page.waitFor(
+    `Math.abs(parseFloat(getComputedStyle(${frameDocument}.getElementById('p-pt')).fontSize) - ${sizes100.pt.toFixed(2)}) < 0.8`,
+    'pt paragraph to return to 100%',
+  );
+
+  // Customize -> turn Justify off and verify centered/right paragraphs keep their alignment.
+  await page.clickButton('Customize');
+  await page.waitFor(
+    `document.querySelector('[data-testid="appearance-popover"]') && !document.querySelector('[data-testid="appearance-popover"] [inert]')`,
+    'Customize view for Justify toggle',
+  );
+  await page.evaluate(`(() => {
+    const sw = [...document.querySelectorAll('[data-testid="appearance-popover"] [role="switch"]')].find(
+      (el) => el.getAttribute('aria-label')?.includes('Justify') || el.closest('label,div')?.textContent?.includes('Justify'),
+    );
+    sw?.click();
+  })()`);
+  await page.waitFor(
+    `getComputedStyle(${frameDocument}.getElementById('p-pt')).textAlign === 'start'`,
+    'justified paragraph to become ragged when Justify is off',
+  );
+  const alignments = await page.evaluate(`(() => {
+    const doc = ${frameDocument};
+    return {
+      center: getComputedStyle(doc.getElementById('p-center')).textAlign,
+      right: getComputedStyle(doc.getElementById('p-right')).textAlign,
+      pt: getComputedStyle(doc.getElementById('p-pt')).textAlign,
+      rem: getComputedStyle(doc.getElementById('p-rem')).textAlign,
+    };
+  })()`);
+  assert(
+    alignments.center === 'center' &&
+      alignments.right === 'right' &&
+      alignments.pt === 'start' &&
+      alignments.rem === 'start',
+    `Justify off must preserve center/right while making justified ragged: ${JSON.stringify(alignments)}`,
+  );
+  // Restore Justify on and close popover.
+  await page.evaluate(`(() => {
+    const sw = [...document.querySelectorAll('[data-testid="appearance-popover"] [role="switch"]')].find(
+      (el) => el.getAttribute('aria-label')?.includes('Justify') || el.closest('label,div')?.textContent?.includes('Justify'),
+    );
+    sw?.click();
+  })()`);
+  await page.press('Escape');
+
+  // Issue #251: switch to Dark theme and verify transparent PNG + inline SVG get Light paper backing.
+  await page.clickButton('Reading appearance');
+  await page.waitFor(
+    `document.querySelector('[data-testid="appearance-popover"]')`,
+    'appearance popover for Dark theme #251',
+  );
+  await page.clickButton('Dark');
+  await page.waitFor(
+    `${visibleViewer}?.dataset.resolvedTheme === 'dark'`,
+    'Dark theme active for #251',
+  );
+  const darkFigures = await page.evaluate(`(() => {
+    const doc = ${frameDocument};
+    const img = doc.getElementById('fig-png');
+    const svg = doc.getElementById('fig-svg');
+    return {
+      pageBg: getComputedStyle(doc.body).backgroundColor,
+      imgBg: getComputedStyle(img).backgroundColor,
+      svgBg: getComputedStyle(svg).backgroundColor,
+      svgColor: getComputedStyle(svg).color,
+    };
+  })()`);
+  assert(
+    darkFigures.pageBg === 'rgb(24, 24, 27)' &&
+      darkFigures.imgBg === 'rgb(251, 250, 247)' &&
+      darkFigures.svgBg === 'rgb(251, 250, 247)' &&
+      darkFigures.svgColor === 'rgb(28, 25, 23)',
+    `Dark theme must back transparent figures/SVG with Light paper: ${JSON.stringify(darkFigures)}`,
+  );
+  // Restore Light theme and verify transparent figures stay transparent in Light.
+  await page.clickButton('Light');
+  await page.waitFor(
+    `${visibleViewer}?.dataset.resolvedTheme === 'light'`,
+    'Light theme restored after #251',
+  );
+  const lightFigures = await page.evaluate(`(() => {
+    const doc = ${frameDocument};
+    return {
+      imgBg: getComputedStyle(doc.getElementById('fig-png')).backgroundColor,
+      svgBg: getComputedStyle(doc.getElementById('fig-svg')).backgroundColor,
+    };
+  })()`);
+  assert(
+    lightFigures.imgBg === 'rgba(0, 0, 0, 0)' && lightFigures.svgBg === 'rgba(0, 0, 0, 0)',
+    `Light theme figure backgrounds must stay unchanged: ${JSON.stringify(lightFigures)}`,
+  );
+  await page.press('Escape');
+
+  // 2. Issue #252: Wide EPUB table contained in Two Pages & Single Page, scrollable, highlightable.
+  const wideHeaderCells = Array.from(
+    { length: 8 },
+    (_, i) => `<th>Column_${i + 1}_Identifier</th>`,
+  ).join('');
+  const wideRowCells = Array.from(
+    { length: 8 },
+    (_, i) => `<td>r1c${i + 1}_identifier_value_0${i + 1}</td>`,
+  ).join('');
+  const wideTableEpub = buildCustomEpubBase64({
+    id: 'epub-polish-wide-table',
+    title: 'Wide Table Fixture',
+    headExtra: `<style>
+      table { border-collapse: collapse; }
+      th, td { border: 1px solid #999; padding: 6px 10px; white-space: nowrap; }
+    </style>`,
+    bodyHtml: `
+      <h1>Wide Table Fixture</h1>
+      <p>Introductory paragraph before tables.</p>
+      <table id="wide-table">
+        <thead><tr>${wideHeaderCells}</tr></thead>
+        <tbody><tr>${wideRowCells}</tr></tbody>
+      </table>
+      <table id="narrow-table">
+        <thead><tr><th>A</th><th>B</th></tr></thead>
+        <tbody><tr><td>One</td><td>Two</td></tr></tbody>
+      </table>
+    `,
+  });
+
+  await dropBinaryFile(page, wideTableEpub, 'wide-table.epub', 'application/epub+zip');
+  await page.waitFor(chapterIs('Wide Table Fixture'), 'wide-table EPUB to render');
+  await page.waitFor(
+    `${frameDocument}?.getElementById('wide-table')?.getAttribute('data-synapse-wide-table') === 'true'`,
+    'wide table to be contained in Two Pages',
+  );
+  await page.waitForReaderLayout();
+
+  const twoPageTable = await page.evaluate(`(() => {
+    const doc = ${frameDocument};
+    const iframe = ${frame};
+    const iRect = iframe.getBoundingClientRect();
+    const wide = doc.getElementById('wide-table');
+    const narrow = doc.getElementById('narrow-table');
+    const container = ${scroller};
+    const spine = ${visibleViewer}.querySelector('[data-testid="epub-spine"]');
+    const readout = ${visibleViewer}.querySelector('[data-testid="reader-footer-readout"]')?.textContent ?? '';
+    const wRect = wide.getBoundingClientRect();
+    const sRect = spine?.getBoundingClientRect();
+    return {
+      wideAttr: wide.getAttribute('data-synapse-wide-table'),
+      narrowAttr: narrow.getAttribute('data-synapse-wide-table'),
+      narrowDisplay: getComputedStyle(narrow).display,
+      wideClientWidth: wide.clientWidth,
+      wideScrollWidth: wide.scrollWidth,
+      wideRightViewport: iRect.left + wRect.right,
+      spineCenterX: sRect ? sRect.left + sRect.width / 2 : null,
+      containerScrollWidth: container?.scrollWidth ?? 0,
+      containerClientWidth: container?.clientWidth ?? 0,
+      readout,
+    };
+  })()`);
+  assert(
+    twoPageTable.wideAttr === 'true' &&
+      twoPageTable.narrowAttr === null &&
+      twoPageTable.narrowDisplay === 'table' &&
+      twoPageTable.wideScrollWidth > twoPageTable.wideClientWidth + 100 &&
+      (twoPageTable.spineCenterX === null ||
+        twoPageTable.wideRightViewport <= twoPageTable.spineCenterX + 2) &&
+      twoPageTable.containerScrollWidth <= twoPageTable.containerClientWidth + 2 &&
+      (twoPageTable.readout.includes('Last page in chapter') ||
+        twoPageTable.readout.includes('1 page left in chapter')),
+    `Two Pages wide table containment failed: ${JSON.stringify(twoPageTable)}`,
+  );
+
+  // Scroll wide table sideways to column 8, select, and excerpt text inside the scrolled table.
+  await page.evaluate(`(() => {
+    const wide = ${frameDocument}.getElementById('wide-table');
+    wide.scrollLeft = wide.scrollWidth;
+  })()`);
+  const scrolledPoints = await textPoints(page, 'r1c8_identifier_value_08');
+  await page.drag(scrolledPoints.start, scrolledPoints.end);
+  await page.waitFor(excerptEnabled, 'selecting scrolled wide-table cell to enable excerpting');
+  await page.clickButton('Excerpt to MindMap');
+  await page.waitFor(
+    `document.querySelector('[aria-label^="Jump to source of r1c8_identifier_value_08 ("]')`,
+    'card excerpted from horizontally scrolled wide table',
+  );
+  // Verify the highlight on column 8 is drawn inside the table bounds, and clips when scrolled back to column 1.
+  await page.waitFor(
+    `${visibleHost}.querySelectorAll('g[data-annotation-id] rect').length > 0`,
+    'highlight on scrolled wide-table cell to draw',
+  );
+  await page.evaluate(`(() => {
+    const wide = ${frameDocument}.getElementById('wide-table');
+    wide.scrollLeft = 0;
+  })()`);
+  await page.waitFor(
+    `${visibleHost}.querySelectorAll('g[data-annotation-id] rect').length === 0`,
+    'highlight on scrolled-off column 8 to clip cleanly when scrolled back to column 1',
+  );
+
+  const mindmapOpenAfterExcerpt = await page.evaluate(
+    `document.getElementById('mindmap').getBoundingClientRect().width > 0`,
+  );
+  if (mindmapOpenAfterExcerpt) {
+    await page.clickButton('Hide MindMap');
+  }
+  await page.waitForReaderLayout();
+
+  // Switch to Single Page and verify containment & no phantom pages.
+  await page.clickButton('Single page');
+  await page.waitFor(
+    `${visibleViewer}?.dataset.readingMode === 'paged'`,
+    'Single Page mode for wide table',
+  );
+  await page.waitFor(
+    `${frameDocument}?.getElementById('wide-table')?.getAttribute('data-synapse-wide-table') === 'true'`,
+    'wide table contained in Single Page',
+  );
+  await page.waitForReaderLayout();
+  const singlePageTable = await page.evaluate(`(() => {
+    const doc = ${frameDocument};
+    const iframe = ${frame};
+    const container = ${scroller};
+    const wide = doc.getElementById('wide-table');
+    const iRect = iframe.getBoundingClientRect();
+    const cRect = container.getBoundingClientRect();
+    const wRect = wide.getBoundingClientRect();
+    return {
+      wideScrollWidth: wide.scrollWidth,
+      wideClientWidth: wide.clientWidth,
+      fitsInsideContainer: iRect.left + wRect.right <= cRect.right + 2,
+      containerScrollWidth: container?.scrollWidth ?? 0,
+      containerClientWidth: container?.clientWidth ?? 0,
+      readout: ${visibleViewer}.querySelector('[data-testid="reader-footer-readout"]')?.textContent ?? '',
+    };
+  })()`);
+  assert(
+    singlePageTable.wideScrollWidth > singlePageTable.wideClientWidth + 100 &&
+      singlePageTable.fitsInsideContainer &&
+      singlePageTable.containerScrollWidth <= singlePageTable.containerClientWidth + 2 &&
+      singlePageTable.readout.includes('Last page in chapter'),
+    `Single Page wide table containment failed: ${JSON.stringify(singlePageTable)}`,
+  );
+
+  // Switch to Scroll mode and verify wide-table override is removed.
+  await page.clickButton('Scroll');
+  await page.waitFor(
+    `${visibleViewer}?.dataset.readingMode === 'scroll'`,
+    'Scroll mode for wide table',
+  );
+  await page.waitFor(
+    `${frameDocument}?.getElementById('wide-table')?.getAttribute('data-synapse-wide-table') === null`,
+    'Scroll mode removes wide-table containment',
+  );
+  await page.clickButton('Two pages');
+  await page.waitFor(
+    `${visibleViewer}?.dataset.readingMode === 'spread'`,
+    'restored Two Pages after wide table check',
+  );
+
+  // 3. Issue #237: damaged EPUB, synthetic DRM EPUB, and DRM-free font-obfuscated EPUB.
+  const damagedBytes = Buffer.alloc(4000, 0xab).toString('base64');
+  await dropBinaryFile(page, damagedBytes, 'damaged-test.epub', 'application/epub+zip');
+  await page.waitFor(
+    `document.querySelector('[data-testid="epub-open-error"][data-error-kind="invalid-epub"]')?.getAttribute('role') === 'alert'`,
+    'plain-language damaged EPUB error view',
+  );
+  const damagedMsg = await page.evaluate(
+    `document.querySelector('[data-testid="epub-open-error"]')?.textContent ?? ''`,
+  );
+  assert(
+    damagedMsg.includes("This file isn't a readable EPUB. It may be damaged or incomplete."),
+    `unexpected damaged EPUB message: ${damagedMsg}`,
+  );
+  await page.evaluate(`document.querySelector('[data-testid="epub-error-close-tab"]')?.click()`);
+  await page.waitFor(
+    `!document.querySelector('[data-testid="epub-open-error"]')`,
+    'Close tab dismisses damaged EPUB error tab',
+  );
+
+  const drmEpub = buildCustomEpubBase64({
+    id: 'epub-polish-drm',
+    title: 'Protected Book',
+    bodyHtml: '<h1>Unreachable</h1>',
+    extraEntries: [
+      {
+        name: 'META-INF/encryption.xml',
+        content: `<?xml version="1.0" encoding="UTF-8"?>
+<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container" xmlns:enc="http://www.w3.org/2001/04/xmlenc#">
+  <enc:EncryptedData>
+    <enc:EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#aes128-cbc"/>
+    <enc:CipherData><enc:CipherReference URI="OEBPS/ch1.xhtml"/></enc:CipherData>
+  </enc:EncryptedData>
+</encryption>`,
+      },
+    ],
+  });
+  await dropBinaryFile(page, drmEpub, 'drm-test.epub', 'application/epub+zip');
+  await page.waitFor(
+    `document.querySelector('[data-testid="epub-open-error"][data-error-kind="drm"]')?.getAttribute('role') === 'alert'`,
+    'plain-language DRM EPUB error view',
+  );
+  const drmState = await page.evaluate(`({
+    text: document.querySelector('[data-testid="epub-open-error"]')?.textContent ?? '',
+    activeIframes: document.querySelector('[data-testid="epub-open-error"]')?.closest('[role="tabpanel"]')?.querySelectorAll('iframe').length ?? 0,
+  })`);
+  assert(
+    drmState.text.includes(
+      'This book is protected by DRM, and SynapseRead can only open DRM-free EPUBs.',
+    ) && drmState.activeIframes === 0,
+    `DRM EPUB must explain DRM with no chapter frames: ${JSON.stringify(drmState)}`,
+  );
+  await page.evaluate(`document.querySelector('[data-testid="epub-error-close-tab"]')?.click()`);
+  await page.waitFor(
+    `!document.querySelector('[data-testid="epub-open-error"]')`,
+    'Close tab dismisses DRM EPUB error tab',
+  );
+
+  // DRM-free EPUB with IDPF font obfuscation opens normally.
+  const obfuscatedFontEpub = buildCustomEpubBase64({
+    id: 'epub-polish-font-obf',
+    title: 'Obfuscated Font Book',
+    bodyHtml: '<h1>Obfuscated Font Book</h1><p>Opens cleanly despite font obfuscation.</p>',
+    extraEntries: [
+      {
+        name: 'META-INF/encryption.xml',
+        content: `<?xml version="1.0" encoding="UTF-8"?>
+<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container" xmlns:enc="http://www.w3.org/2001/04/xmlenc#">
+  <enc:EncryptedData>
+    <enc:EncryptionMethod Algorithm="http://www.idpf.org/2008/embedding"/>
+    <enc:CipherData><enc:CipherReference URI="OEBPS/fonts/book.otf"/></enc:CipherData>
+  </enc:EncryptedData>
+</encryption>`,
+      },
+    ],
+  });
+  await dropBinaryFile(page, obfuscatedFontEpub, 'font-obf.epub', 'application/epub+zip');
+  await page.waitFor(chapterIs('Obfuscated Font Book'), 'font-obfuscated DRM-free EPUB to render');
 }

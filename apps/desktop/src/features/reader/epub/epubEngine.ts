@@ -69,6 +69,16 @@ import {
   isCopyableCodeBlock,
   visibleCodeBlockRect,
 } from './codeBlocks';
+import { awaitEpubBookReady, inspectEpubArchive } from './epubArchive';
+import {
+  applyChapterFontScale,
+  applyChapterJustify,
+  calibrateChapterTypography,
+  DEFAULT_EPUB_BODY_PX,
+  measureClippedTextWidth,
+  syncWideTables,
+  WIDE_TABLE_ATTR,
+} from './epubTypography';
 import {
   buildLogicalChapters,
   countedOffsetAtRange,
@@ -157,7 +167,7 @@ interface PaginatedManager {
     axis?: string;
     rtlScrollType?: 'default' | 'negative' | 'reverse';
   };
-  layout?: { delta?: number; height?: number; pageWidth?: number };
+  layout?: { delta?: number; height?: number; pageWidth?: number; columnWidth?: number };
   views?: {
     _views?: ChapterView[];
     length: number;
@@ -434,9 +444,6 @@ body {
 p {
   margin-top: 0;
   margin-bottom: 0.85em;
-  text-align: justify;
-  hyphens: auto;
-  -webkit-hyphens: auto;
 }
 h1, h2, h3, h4, h5, h6 {
   line-height: 1.3;
@@ -514,15 +521,39 @@ pre a[aria-hidden="true"] * {
  * 3. Fixed-layout (`rendition:layout === 'pre-paginated'`) chapters skip reflowable
  *    font/line-spacing overrides so fixed coordinates and page geometry stay intact.
  */
-function buildPreferencesCss(preferences: ReadingPreferences, isFixedLayout: boolean): string {
+function buildPreferencesCss(
+  preferences: ReadingPreferences,
+  isFixedLayout: boolean,
+  options?: { baseRootPx?: number },
+): string {
   const theme = resolveReadingTheme(preferences.theme, false);
   const palette = PAGE_PALETTES[theme];
-  // Sepia: white figure backgrounds take the paper color. Dark: optionally dimmed.
+  // Sepia: white figure backgrounds take the paper color.
+  // Dark (reflowable): give transparent figures/inline SVGs a Light paper backing so
+  // black-on-transparent equations and diagrams stay readable (#251); opaque photos
+  // cover the backing unchanged. Fixed-layout layers keep transparent stacking.
+  const darkDimRule = preferences.dimImages ? 'img, svg, video { filter: brightness(0.85); }' : '';
   const imageRule =
     theme === 'sepia'
       ? 'img, svg image { mix-blend-mode: multiply; }'
-      : theme === 'dark' && preferences.dimImages
-        ? 'img, svg, video { filter: brightness(0.85); }'
+      : theme === 'dark'
+        ? isFixedLayout
+          ? darkDimRule
+          : `
+img {
+  background-color: ${PAGE_PALETTES.light.background};
+}
+svg {
+  background-color: ${PAGE_PALETTES.light.background};
+  color: ${PAGE_PALETTES.light.text};
+  border-radius: 3px;
+}
+svg svg {
+  background-color: transparent;
+  border-radius: 0;
+  filter: none;
+}
+${darkDimRule}`
         : '';
   if (isFixedLayout) {
     return `
@@ -533,13 +564,23 @@ ${imageRule}
 `;
   }
   const stack = fontStack(preferences.fontFamily);
-  const fontRem = ((1.05 * preferences.fontSize) / 100).toFixed(3);
+  const scale = preferences.fontSize / 100;
+  // Base body size in px so books declaring `html { font-size: 62.5% }` still open
+  // at the same 16.8px body size at 100% (#257). When calibrated, `html` scales
+  // proportionally from its own baseline so `rem`-sized paragraphs/headings scale too.
+  const bodyPx = (DEFAULT_EPUB_BODY_PX * scale).toFixed(3);
+  const rootSizeRule =
+    options?.baseRootPx !== undefined
+      ? `font-size: ${(options.baseRootPx * scale).toFixed(3)}px !important;`
+      : '';
   const lineSpacing = preferences.lineSpacing.toFixed(2);
-  // Justified text needs hyphenation, or word spacing turns uneven. Ragged text
-  // overrides the book; justified defers to a book that aligns its own paragraphs.
+  // Justified text needs hyphenation, or word spacing turns uneven. When Justify is
+  // off, do not force `start !important` on every `<p>` (which would crush centered
+  // titles and right-aligned epigraphs); `applyChapterJustify` replaces only blocks
+  // whose computed alignment is `justify` (#257).
   const alignment = preferences.justify
     ? 'p { text-align: justify; hyphens: auto; -webkit-hyphens: auto; }'
-    : 'p { text-align: start !important; hyphens: manual !important; -webkit-hyphens: manual !important; }';
+    : '';
   const codeThemeCss =
     theme === 'sepia'
       ? `
@@ -565,6 +606,7 @@ div.sourceCode, .code-area-container {
   return `
 html {
   color-scheme: ${palette.colorScheme};
+  ${rootSizeRule}
 }
 html, body {
   background-color: ${palette.background} !important;
@@ -572,7 +614,7 @@ html, body {
 }
 body {
   ${stack ? `font-family: ${stack} !important;` : ''}
-  font-size: ${fontRem}rem !important;
+  font-size: ${bodyPx}px !important;
   line-height: ${lineSpacing} !important;
 }
 p, li, dd, dt, blockquote {
@@ -580,6 +622,15 @@ p, li, dd, dt, blockquote {
   line-height: ${lineSpacing} !important;
 }
 ${alignment}
+body:not(.epubjs-scrolled) table[${WIDE_TABLE_ATTR}="true"] {
+  display: block !important;
+  width: 100% !important;
+  max-width: 100% !important;
+  overflow-x: auto !important;
+  overflow-y: hidden !important;
+  box-sizing: border-box !important;
+  -webkit-overflow-scrolling: touch;
+}
 a {
   color: inherit;
 }
@@ -663,9 +714,10 @@ function applyUserPreferencesToDocument(
   chapter: Document,
   preferences: ReadingPreferences,
   isFixedLayout: boolean,
-): void {
+  options?: { baseRootPx?: number },
+): Element | null {
   const head = chapter.querySelector('head') ?? chapter.documentElement;
-  if (!head) return;
+  if (!head) return null;
   let style = chapter.querySelector('style[data-synapse-preferences="true"]');
   if (!style) {
     const namespace = chapter.documentElement?.namespaceURI;
@@ -675,7 +727,34 @@ function applyUserPreferencesToDocument(
     style.setAttribute('data-synapse-preferences', 'true');
     head.appendChild(style);
   }
-  style.textContent = buildPreferencesCss(preferences, isFixedLayout);
+  style.textContent = buildPreferencesCss(preferences, isFixedLayout, options);
+  return style;
+}
+
+/**
+ * Calibrates and applies reflowable font scaling (including `pt`, `px`, and
+ * `rem` under `62.5%` roots) plus selective Justify-off overrides on a live
+ * chapter document (#257). Returns true when inline font scaling mutated DOM.
+ */
+function applyLiveChapterTypography(
+  chapter: Document,
+  preferences: ReadingPreferences,
+  isFixedLayout: boolean,
+): { fontScaled: boolean; baseRootPx: number | undefined } {
+  const prefsStyle = applyUserPreferencesToDocument(chapter, preferences, isFixedLayout);
+  if (isFixedLayout || !prefsStyle || !chapter.defaultView) {
+    return { fontScaled: false, baseRootPx: undefined };
+  }
+  const calibration = calibrateChapterTypography(chapter, prefsStyle, (fontSize, baseRootPx) =>
+    buildPreferencesCss({ ...preferences, fontSize }, false, { baseRootPx }),
+  );
+  const baseRootPx = calibration?.baseRootPx;
+  if (baseRootPx !== undefined) {
+    prefsStyle.textContent = buildPreferencesCss(preferences, false, { baseRootPx });
+  }
+  const fontScaled = applyChapterFontScale(calibration, preferences.fontSize);
+  applyChapterJustify(chapter, preferences.justify);
+  return { fontScaled, baseRootPx };
 }
 
 function removeBilingualStylesFromDocument(chapter: Document): void {
@@ -992,6 +1071,8 @@ const NOTE_MARKER_RADIUS = 3.5;
 /** What epub.js' marks-pane hands back for a drawn mark: an SVG group it redraws. */
 export interface PaneMark {
   element: SVGGElement | null;
+  range?: Range | undefined;
+  filteredRanges?: (() => DOMRect[]) | undefined;
   render(): void;
 }
 
@@ -1002,6 +1083,47 @@ export interface RenditionAnnotation {
 }
 
 const decoratedMarks = new WeakSet<PaneMark>();
+const clippedMarks = new WeakSet<PaneMark>();
+
+/**
+ * Clips mark rects horizontally to an enclosing wide table's visible box so
+ * highlights inside a horizontally scrolled table track the cell without
+ * bleeding across the spine or page edge (#252).
+ */
+function clipRectsToWideTable(range: Range | undefined, rects: DOMRect[]): DOMRect[] {
+  if (!range || rects.length === 0) return rects;
+  const startNode = range.startContainer;
+  const startEl =
+    startNode.nodeType === Node.ELEMENT_NODE ? (startNode as Element) : startNode.parentElement;
+  const wideTable = startEl?.closest?.(`table[${WIDE_TABLE_ATTR}="true"]`);
+  if (!wideTable) return rects;
+  const bounds = wideTable.getBoundingClientRect();
+  if (bounds.width <= 0) return [];
+  const clipped: DOMRect[] = [];
+  for (const rect of rects) {
+    const left = Math.max(rect.left, bounds.left);
+    const right = Math.min(rect.right, bounds.right);
+    if (right - left <= 0.5) continue;
+    if (left === rect.left && right === rect.right) {
+      clipped.push(rect);
+    } else {
+      clipped.push(new DOMRect(left, rect.top, right - left, rect.height));
+    }
+  }
+  return clipped;
+}
+
+function decorateWithWideTableClip(annotation: RenditionAnnotation) {
+  const wrap = (mark: PaneMark | undefined) => {
+    if (!mark || clippedMarks.has(mark) || typeof mark.filteredRanges !== 'function') return;
+    clippedMarks.add(mark);
+    const originalFilteredRanges = mark.filteredRanges.bind(mark);
+    mark.filteredRanges = () => clipRectsToWideTable(mark.range, originalFilteredRanges());
+    mark.render();
+  };
+  wrap(annotation.mark);
+  annotation.on('attach', wrap);
+}
 
 /** A dot just past the end of the mark's last line box, in the highlight's color. */
 function drawNoteMarker(mark: PaneMark, color: string) {
@@ -1201,8 +1323,19 @@ export async function openEpubDocument(
   initialColumns: 1 | 2 = 2,
   initialBilingualSwapped = false,
 ): Promise<EpubHandle> {
-  const book = ePub(await toBuffer(source));
-  await book.ready;
+  const buffer = await toBuffer(source);
+  await inspectEpubArchive(buffer);
+  const book = ePub(buffer);
+  try {
+    await awaitEpubBookReady(book as unknown as Parameters<typeof awaitEpubBookReady>[0]);
+  } catch (cause) {
+    try {
+      book.destroy();
+    } catch {
+      // Ignore cleanup errors from a failed book open.
+    }
+    throw cause;
+  }
   const metadataLayout = (
     book.packaging as unknown as { metadata?: { layout?: string } } | undefined
   )?.metadata?.layout;
@@ -1754,6 +1887,7 @@ export async function openEpubDocument(
   const codeBlockIds = new WeakMap<Element, string>();
   let nextCodeBlockId = 0;
   const wiredChapterDocs = new WeakSet<Document>();
+  const wrappedTextWidthContents = new WeakSet<Contents>();
   const hoveredCodeDocs = new WeakSet<Document>();
   const codeTabObservers = new Set<MutationObserver>();
   let lastHoveredBlock: {
@@ -2272,6 +2406,40 @@ export async function openEpubDocument(
         },
         { passive: false },
       );
+      // Repaint marks-pane highlights whenever a horizontally scrollable wide table
+      // scrolls so highlights stay aligned and clipped to the table viewport (#252).
+      chapterDoc.addEventListener(
+        'scroll',
+        (event: Event) => {
+          const target = event.target as Element | null;
+          if (
+            !target ||
+            target.nodeType !== Node.ELEMENT_NODE ||
+            !target.hasAttribute(WIDE_TABLE_ATTR)
+          ) {
+            return;
+          }
+          const views = (
+            rendition as unknown as {
+              views?: () => {
+                forEach?: (
+                  fn: (view: {
+                    document?: Document;
+                    contents?: Contents;
+                    pane?: { render?: () => void };
+                  }) => void,
+                ) => void;
+              };
+            }
+          ).views?.();
+          views?.forEach?.((view) => {
+            if (view.document === chapterDoc || view.contents === contents) {
+              view.pane?.render?.();
+            }
+          });
+        },
+        true,
+      );
     }
     if (!hoveredCodeDocs.has(chapterDoc)) {
       hoveredCodeDocs.add(chapterDoc);
@@ -2319,7 +2487,45 @@ export async function openEpubDocument(
     // `section.load()` runs `book.spine.hooks.content` only on the first parse of a
     // chapter, so any later view created by a resize, mode switch, or chapter revisit
     // must receive the latest preferences here too before author colors are audited.
-    applyUserPreferencesToDocument(contents.document, currentPreferences, isFixedLayout);
+    const { fontScaled } = applyLiveChapterTypography(
+      contents.document,
+      currentPreferences,
+      isFixedLayout,
+    );
+    if (!wrappedTextWidthContents.has(contents)) {
+      const measurable = contents as unknown as { textWidth?: () => number };
+      if (typeof measurable.textWidth === 'function') {
+        wrappedTextWidthContents.add(contents);
+        const originalTextWidth = measurable.textWidth.bind(contents);
+        measurable.textWidth = () => {
+          if (
+            currentMode !== 'scroll' &&
+            !isFixedLayout &&
+            contents.document.body?.querySelector(`table[${WIDE_TABLE_ATTR}="true"]`) !== null
+          ) {
+            const clipped = measureClippedTextWidth(contents.document);
+            if (clipped !== null) return clipped;
+          }
+          return originalTextWidth();
+        };
+      }
+    }
+    const wideTableChanged = syncWideTables(contents.document, {
+      paginated: currentMode !== 'scroll' && !isFixedLayout,
+      columnWidth: viewManager()?.layout?.columnWidth,
+    });
+    if (fontScaled || wideTableChanged) {
+      const views = (
+        rendition as unknown as {
+          views?: () => { forEach?: (fn: (view: { _needsReframe?: boolean }) => void) => void };
+        }
+      ).views?.();
+      views?.forEach?.((view) => {
+        view._needsReframe = true;
+      });
+      (contents as unknown as { expand?: () => void }).expand?.();
+      void (rendition as unknown as { reportLocation?: () => Promise<void> }).reportLocation?.();
+    }
     if (activeBilingualInfo.isBilingual) {
       const marked =
         contents.document.body?.querySelector(`[${BILINGUAL_ATTR}="secondary"]`) !== null ||
@@ -2645,6 +2851,53 @@ export async function openEpubDocument(
       .q.enqueue(() => new Promise<void>((done) => requestAnimationFrame(() => done())))
       .catch(() => undefined);
 
+  const renderViewPane = (chapterDoc: Document, contents?: Contents) => {
+    const views = (
+      rendition as unknown as {
+        views?: () => {
+          forEach?: (
+            fn: (view: {
+              document?: Document;
+              contents?: Contents;
+              pane?: { render?: () => void };
+            }) => void,
+          ) => void;
+        };
+      }
+    ).views?.();
+    views?.forEach?.((view) => {
+      if (view.document === chapterDoc || (contents !== undefined && view.contents === contents)) {
+        view.pane?.render?.();
+      }
+    });
+  };
+
+  const scrollWideTableToCfi = (cfi: string | undefined) => {
+    if (!cfi || !cfi.startsWith('epubcfi(') || currentMode === 'scroll' || isFixedLayout) return;
+    for (const activeContents of contentsList()) {
+      const chapterDoc = activeContents.document;
+      const range = rangeFromCfi(cfi, activeContents, chapterDoc);
+      if (!range) continue;
+      const startNode = range.startContainer;
+      const startEl =
+        startNode.nodeType === Node.ELEMENT_NODE ? (startNode as Element) : startNode.parentElement;
+      const wideTable = startEl?.closest?.(
+        `table[${WIDE_TABLE_ATTR}="true"]`,
+      ) as HTMLElement | null;
+      if (!wideTable) continue;
+      const rangeRect = range.getClientRects()[0] ?? range.getBoundingClientRect();
+      const tableRect = wideTable.getBoundingClientRect();
+      if (tableRect.width <= 0) continue;
+      if (rangeRect.left < tableRect.left || rangeRect.right > tableRect.right) {
+        const delta = rangeRect.left - tableRect.left - 16;
+        const maxScroll = Math.max(0, wideTable.scrollWidth - wideTable.clientWidth);
+        wideTable.scrollLeft = Math.min(Math.max(wideTable.scrollLeft + delta, 0), maxScroll);
+        renderViewPane(chapterDoc, activeContents);
+      }
+      return;
+    }
+  };
+
   const display = async (target?: string, options?: EpubDisplayOptions) => {
     clearCodeBlockHover();
     if (hasMarkedBilingual) clearTemporaryReveals(true);
@@ -2816,6 +3069,9 @@ export async function openEpubDocument(
         await settled();
         const ok =
           epoch !== navigation || (displayedHref() === wanted && contentsList().length > 0);
+        if (ok && epoch === navigation) {
+          scrollWideTableToCfi(displayTarget);
+        }
         return ok;
       };
       if (await landed()) return;
@@ -5023,8 +5279,17 @@ export async function openEpubDocument(
           }
         }
       }
+      let wideTableChanged = false;
       for (const contents of contentsList()) {
-        applyUserPreferencesToDocument(contents.document, currentPreferences, isFixedLayout);
+        applyLiveChapterTypography(contents.document, currentPreferences, isFixedLayout);
+        if (
+          syncWideTables(contents.document, {
+            paginated: currentMode !== 'scroll' && !isFixedLayout,
+            columnWidth: viewManager()?.layout?.columnWidth,
+          })
+        ) {
+          wideTableChanged = true;
+        }
         if (
           hasMarkedBilingual &&
           contents.document.body?.querySelector(`[${BILINGUAL_ATTR}="secondary"]`) !== null
@@ -5042,7 +5307,7 @@ export async function openEpubDocument(
           applyReadableAuthorColors(contents.document, currentPreferences.theme);
         }
       }
-      if ((typographyChanged || translationChanged) && !isFixedLayout) {
+      if ((typographyChanged || translationChanged || wideTableChanged) && !isFixedLayout) {
         const target = safeTarget;
         lockReadingAnchor(target);
         // `manager.resize` early-returns when the host dimensions did not change
@@ -5108,6 +5373,7 @@ export async function openEpubDocument(
               'fill-opacity': '0.4',
               'mix-blend-mode': 'multiply',
             });
+      decorateWithWideTableClip(annotation as unknown as RenditionAnnotation);
       if (options.hasNote) {
         decorateWithNoteMarker(annotation as unknown as RenditionAnnotation, color);
       }

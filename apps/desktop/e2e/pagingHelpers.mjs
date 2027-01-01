@@ -81,7 +81,7 @@ export async function selectPageTurn(page, label, options) {
   await closeAppearance(page);
 }
 
-function buildUncompressedZip(entries) {
+export function buildUncompressedZip(entries) {
   const localChunks = [];
   const centralChunks = [];
   let offset = 0;
