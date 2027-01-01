@@ -8,6 +8,91 @@ const excerptEnabled = `![...document.querySelectorAll('button')].find((b) => b.
 const titleStemIs = (stem) =>
   `document.querySelector('[data-testid="unified-toolbar"] [data-testid="reader-toolbar-title"]')?.dataset.documentStem === ${JSON.stringify(stem)}`;
 
+/**
+ * Captures current document stem, chapter subtitle, and body element IDs for
+ * actionable failure diagnostics when a frame element is missing or times out.
+ */
+async function frameDiagnostics(page, targetId, prop = null) {
+  return page.evaluate(`(() => {
+    const title = document.querySelector('[data-testid="unified-toolbar"] [data-testid="reader-toolbar-title"]')?.dataset.documentStem ?? null;
+    const subtitle = document.querySelector('[data-testid="unified-toolbar"] [data-testid="reader-toolbar-subtitle"]')?.textContent ?? null;
+    const doc = ${frameDocument};
+    const el = doc?.getElementById(${JSON.stringify(targetId)}) ?? null;
+    const sampleIds = doc?.body
+      ? [...doc.body.querySelectorAll('[id]')].slice(0, 12).map((n) => n.id)
+      : [];
+    const styleValue =
+      el && el.nodeType === 1 && ${JSON.stringify(prop)} !== null
+        ? getComputedStyle(el)[${JSON.stringify(prop)}]
+        : null;
+    return {
+      targetId: ${JSON.stringify(targetId)},
+      documentStem: title,
+      chapterSubtitle: subtitle,
+      hasFrameDoc: Boolean(doc),
+      elementFound: Boolean(el && el.nodeType === 1),
+      styleValue,
+      sampleIds,
+    };
+  })()`);
+}
+
+/**
+ * Waits until `id` exists in the active EPUB iframe and its computed `prop`
+ * satisfies `predicateExpr` (e.g. `=== 'none'`). Missing elements keep waiting
+ * (never treated as passing) and timeouts log target ID + current chapter state.
+ */
+async function waitForElementStyle(
+  page,
+  id,
+  prop,
+  predicateExpr,
+  description,
+  extraCondition = 'true',
+) {
+  const expr = `(() => {
+    const el = ${frameDocument}?.getElementById(${JSON.stringify(id)});
+    if (!el || el.nodeType !== 1) return false;
+    return (getComputedStyle(el)[${JSON.stringify(prop)}] ${predicateExpr}) && (${extraCondition});
+  })()`;
+  try {
+    await page.waitFor(expr, `${description} (id=${id})`);
+  } catch (err) {
+    const diag = await frameDiagnostics(page, id, prop);
+    throw new Error(
+      `${err instanceof Error ? err.message : String(err)} | diagnostics=${JSON.stringify(diag)}`,
+    );
+  }
+}
+
+/**
+ * Reads a computed style property from `id` in the active EPUB iframe, failing
+ * with target ID and current chapter diagnostics if the element is missing.
+ */
+async function requireElementStyle(page, id, prop, context) {
+  const result = await page.evaluate(`(() => {
+    const doc = ${frameDocument};
+    const el = doc?.getElementById(${JSON.stringify(id)}) ?? null;
+    if (!el || el.nodeType !== 1) {
+      const title = document.querySelector('[data-testid="unified-toolbar"] [data-testid="reader-toolbar-title"]')?.dataset.documentStem ?? null;
+      const subtitle = document.querySelector('[data-testid="unified-toolbar"] [data-testid="reader-toolbar-subtitle"]')?.textContent ?? null;
+      const sampleIds = doc?.body
+        ? [...doc.body.querySelectorAll('[id]')].slice(0, 12).map((n) => n.id)
+        : [];
+      return {
+        ok: false,
+        diagnostics: { targetId: ${JSON.stringify(id)}, documentStem: title, chapterSubtitle: subtitle, hasFrameDoc: Boolean(doc), sampleIds },
+      };
+    }
+    return { ok: true, value: getComputedStyle(el)[${JSON.stringify(prop)}] };
+  })()`);
+  assert(
+    result.ok,
+    `${context}: missing element "${id}" in EPUB frame: ${JSON.stringify(result.diagnostics)}`,
+  );
+  return result.value;
+}
+
 function textPointsOf(text) {
   return `(() => {
     const view = ${frame};
@@ -111,6 +196,10 @@ export async function epubBilingualFlow(page) {
   await page.waitFor(
     `document.querySelector('[data-testid="epub-viewer"][data-reading-mode="scroll"]')`,
     'scroll mode for bilingual checks',
+  );
+  await page.waitFor(
+    `Boolean(${frameDocument}?.getElementById('p1-zh')) && Boolean(${frameDocument}?.getElementById('tbl-zh'))`,
+    'bilingual Chapter One iframe to remount in Scroll mode',
   );
   await page.waitForReaderLayout();
 
@@ -228,22 +317,31 @@ export async function epubBilingualFlow(page) {
   await page.evaluate(
     `document.querySelector('[data-testid="appearance-popover"] [role="radio"][aria-label="Sepia"]')?.click()`,
   );
-  await page.waitFor(
-    `getComputedStyle(${frameDocument}.getElementById('p1-zh')).color === 'rgb(110, 87, 55)'`,
+  await waitForElementStyle(
+    page,
+    'p1-zh',
+    'color',
+    "=== 'rgb(110, 87, 55)'",
     'Sepia muted translation color (#6e5737)',
   );
   await page.evaluate(
     `document.querySelector('[data-testid="appearance-popover"] [role="radio"][aria-label="Dark"]')?.click()`,
   );
-  await page.waitFor(
-    `getComputedStyle(${frameDocument}.getElementById('p1-zh')).color === 'rgb(161, 161, 170)'`,
+  await waitForElementStyle(
+    page,
+    'p1-zh',
+    'color',
+    "=== 'rgb(161, 161, 170)'",
     'Dark muted translation color (#a1a1aa)',
   );
   await page.evaluate(
     `document.querySelector('[data-testid="appearance-popover"] [role="radio"][aria-label="Light"]')?.click()`,
   );
-  await page.waitFor(
-    `getComputedStyle(${frameDocument}.getElementById('p1-zh')).color === 'rgb(107, 100, 92)'`,
+  await waitForElementStyle(
+    page,
+    'p1-zh',
+    'color',
+    "=== 'rgb(107, 100, 92)'",
     'Light muted translation color restored',
   );
   await page.press('Escape');
@@ -269,19 +367,29 @@ export async function epubBilingualFlow(page) {
 
   // Toggle translations OFF via toolbar button.
   await page.evaluate(`document.querySelector('[data-testid="epub-translation-toggle"]')?.click()`);
+  await waitForElementStyle(page, 'p1-zh', 'display', "=== 'none'", 'secondary blocks to hide');
   await page.waitFor(
-    `getComputedStyle(${frameDocument}.getElementById('p1-zh')).display === 'none'`,
-    'secondary blocks to hide',
+    `Boolean(${frameDocument}?.getElementById('tbl-zh')) && Boolean(${frameDocument}?.getElementById('li-shared'))`,
+    'Chapter One elements present after hiding translations',
   );
 
   // Original paragraph reverts 100% to native book margin (16px from style.css).
   const hiddenCheck = await page.evaluate(`(() => {
     const doc = ${frameDocument};
     const host = ${visibleHost};
+    const requiredIds = ['p1-en', 'p1-zh', 'p-inline-zh', 'inline-foreign-zh', 'ul-zh', 'tbl-zh', 'li-shared', 'li-shared-zh', 'li-shared-br', 'li1-en'];
+    const missing = requiredIds.filter((id) => doc?.getElementById(id)?.nodeType !== 1);
+    if (missing.length > 0) {
+      return {
+        missing,
+        chapterSubtitle: document.querySelector('[data-testid="unified-toolbar"] [data-testid="reader-toolbar-subtitle"]')?.textContent ?? null,
+      };
+    }
     const marks = [...host.querySelectorAll('g[data-annotation-id] rect')]
       .map((r) => r.getBoundingClientRect())
       .filter((r) => r.width > 0 && r.height > 0);
     return {
+      missing: [],
       togglePressed: document.querySelector('[data-testid="epub-translation-toggle"]')?.getAttribute('aria-pressed'),
       p1ZhDisplay: getComputedStyle(doc.getElementById('p1-zh')).display,
       pInlineZhDisplay: getComputedStyle(doc.getElementById('p-inline-zh')).display,
@@ -296,6 +404,10 @@ export async function epubBilingualFlow(page) {
       visibleHighlightRects: marks.length,
     };
   })()`);
+  assert(
+    hiddenCheck.missing.length === 0,
+    `missing expected Chapter One elements after hiding translations: ${JSON.stringify(hiddenCheck)}`,
+  );
   assert(hiddenCheck.togglePressed === 'false', 'toggle must show unpressed when hidden');
   assert(hiddenCheck.p1ZhDisplay === 'none', 'secondary block must be display:none');
   assert(
@@ -353,11 +465,22 @@ export async function epubBilingualFlow(page) {
   );
   const revealedCheck = await page.evaluate(`(() => {
     const doc = ${frameDocument};
+    const p1 = doc?.getElementById('p1-zh');
+    const p2 = doc?.getElementById('p2-zh');
     return {
-      p1ZhDisplay: getComputedStyle(doc.getElementById('p1-zh')).display,
-      p2ZhDisplay: getComputedStyle(doc.getElementById('p2-zh')).display,
+      missing: [
+        ...(p1?.nodeType !== 1 ? ['p1-zh'] : []),
+        ...(p2?.nodeType !== 1 ? ['p2-zh'] : []),
+      ],
+      chapterSubtitle: document.querySelector('[data-testid="unified-toolbar"] [data-testid="reader-toolbar-subtitle"]')?.textContent ?? null,
+      p1ZhDisplay: p1?.nodeType === 1 ? getComputedStyle(p1).display : null,
+      p2ZhDisplay: p2?.nodeType === 1 ? getComputedStyle(p2).display : null,
     };
   })()`);
+  assert(
+    revealedCheck.missing.length === 0,
+    `missing Chapter One elements during reveal check: ${JSON.stringify(revealedCheck)}`,
+  );
   assert(revealedCheck.p1ZhDisplay !== 'none', 'jumped secondary block must be visible');
   assert(revealedCheck.p2ZhDisplay === 'none', 'other secondary blocks must stay hidden');
 
@@ -381,9 +504,13 @@ export async function epubBilingualFlow(page) {
   await page.evaluate(
     `[...document.querySelectorAll('[data-testid="hidden-translation-revealed-notice"] button')].find((b) => b.textContent?.trim() === 'Show translation')?.click()`,
   );
-  await page.waitFor(
-    `getComputedStyle(${frameDocument}.getElementById('p2-zh')).display !== 'none' && !document.querySelector('[data-testid="hidden-translation-revealed-notice"]')`,
+  await waitForElementStyle(
+    page,
+    'p2-zh',
+    'display',
+    "!== 'none'",
     'Show translation action to restore all translations and close notice',
+    `!document.querySelector('[data-testid="hidden-translation-revealed-notice"]')`,
   );
 
   // ---- 5. Hiding translation from a secondary anchor skips hidden notes -----
@@ -449,8 +576,11 @@ export async function epubBilingualFlow(page) {
 
   // Toggle translations OFF while anchored on the secondary paragraph.
   await page.evaluate(`document.querySelector('[data-testid="epub-translation-toggle"]')?.click()`);
-  await page.waitFor(
-    `getComputedStyle(${frameDocument}.getElementById('c2-anchor-zh')).display === 'none'`,
+  await waitForElementStyle(
+    page,
+    'c2-anchor-zh',
+    'display',
+    "=== 'none'",
     'mid-chapter secondary anchor hidden after toggle off',
   );
   await page.waitForReaderLayout();
@@ -712,8 +842,11 @@ export async function epubBilingualFlow(page) {
     'anthology paired Chapter One rendered',
   );
   // Chapter 1 (paired) hides French translations while global Hide Translation is active.
-  const anthCh1Hidden = await page.evaluate(
-    `getComputedStyle(${frameDocument}.getElementById('anth-p1-fr')).display`,
+  const anthCh1Hidden = await requireElementStyle(
+    page,
+    'anth-p1-fr',
+    'display',
+    'anthology Chapter One paired translation hidden check',
   );
   assert(
     anthCh1Hidden === 'none',
@@ -732,16 +865,19 @@ export async function epubBilingualFlow(page) {
 
   const anthCh2HiddenCheck = await page.evaluate(`(() => {
     const doc = ${frameDocument};
-    const p1 = doc.getElementById('anth-fr-1');
-    const p2 = doc.getElementById('anth-fr-2');
-    const p3 = doc.getElementById('anth-fr-3');
+    const ids = ['anth-fr-1', 'anth-fr-2', 'anth-fr-3'];
+    const els = ids.map((id) => doc?.getElementById(id) ?? null);
+    const missing = ids.filter((_, idx) => els[idx]?.nodeType !== 1);
     return {
-      markedCount: doc.body.querySelectorAll('[data-synapse-bilingual]').length,
-      displays: [p1, p2, p3].map((el) => getComputedStyle(el).display),
+      missing,
+      markedCount: doc?.body ? doc.body.querySelectorAll('[data-synapse-bilingual]').length : -1,
+      displays: missing.length === 0 ? els.map((el) => getComputedStyle(el).display) : [],
     };
   })()`);
   assert(
-    anthCh2HiddenCheck.markedCount === 0 && anthCh2HiddenCheck.displays.every((d) => d !== 'none'),
+    anthCh2HiddenCheck.missing.length === 0 &&
+      anthCh2HiddenCheck.markedCount === 0 &&
+      anthCh2HiddenCheck.displays.every((d) => d !== 'none'),
     `#279 unpaired French chapter must stay unmarked and readable with translations hidden: ${JSON.stringify(anthCh2HiddenCheck)}`,
   );
 
@@ -776,11 +912,126 @@ export async function epubBilingualFlow(page) {
     `document.querySelector('[data-testid="epub-translation-toggle"]')?.getAttribute('aria-pressed') === 'true'`,
     'translations turned back on in anthology',
   );
-  const anthUnmutedColor = await page.evaluate(
-    `getComputedStyle(${frameDocument}.getElementById('anth-fr-1')).color`,
+  await page.waitFor(
+    `Boolean(${frameDocument}?.getElementById('anth-fr-1'))`,
+    'anthology Chapter Two iframe ready after toggling translations on',
+  );
+  await page.waitForReaderLayout();
+  const anthUnmutedColor = await requireElementStyle(
+    page,
+    'anth-fr-1',
+    'color',
+    'anthology Chapter Two unmuted check',
   );
   assert(
     anthUnmutedColor !== 'rgb(107, 100, 92)',
     `#279 unpaired French chapter must not be muted when translations are shown: ${anthUnmutedColor}`,
+  );
+
+  // ---- 9. Regression: reopening a saved cursor inside a shared <li> inline translation ----
+  // Anchor on `#c2-shared-zh` in the middle of Chapter 2 while translations are shown in
+  // Scroll mode so the persisted cursor sits directly inside the inline `<span lang="zh-Hans">`,
+  // close the book, disable translations globally on the anthology tab (and switch back to
+  // Single page), then reopen `sample-bilingual`: `#c2-shared-li` original text must stay in
+  // the viewport, must NOT jump to the last page, and `#c2-shared-zh` must stay hidden.
+  await openBilingual(page);
+  await page.clickButton('Hide MindMap');
+  await page.clickButton('Scroll');
+  await page.waitFor(
+    `document.querySelector('[data-testid="epub-viewer"][data-reading-mode="scroll"]')`,
+    'Scroll mode for saving inline-translation cursor',
+  );
+  await page.showSidebarTab('Table of Contents');
+  await page.clickTreeItem('Chapter Two: Harbor Notes');
+  await page.waitFor(
+    `Boolean(${frameDocument}?.getElementById('c2-shared-zh'))`,
+    'Chapter Two with mid-chapter shared list item',
+  );
+  await page.hideSidebar();
+  await page.waitForReaderLayout();
+  // Scroll `#c2-shared-zh` to the very top of the scroll container so the saved CFI
+  // lands inside the inline secondary `<span>` rather than an earlier block.
+  await page.evaluate(`(() => {
+    const host = ${visibleHost};
+    const scroller = host?.querySelector('.epub-container');
+    const iframe = host?.querySelector('iframe');
+    const target = iframe?.contentDocument?.getElementById('c2-shared-zh');
+    if (!scroller || !iframe || !target) return;
+    const sRect = scroller.getBoundingClientRect();
+    const iRect = iframe.getBoundingClientRect();
+    const tRect = target.getBoundingClientRect();
+    scroller.scrollTop += Math.round(iRect.top + tRect.top - sRect.top + 2);
+  })()`);
+  // Wait past the debounced cursor save (CURSOR_DEBOUNCE_MS) before closing.
+  await new Promise((done) => setTimeout(done, 600));
+  await page.evaluate(
+    `document.querySelector('[aria-label="Open documents"] [data-document-stem="sample-bilingual"] button[aria-label^="Close"]')?.click()`,
+  );
+  await page.waitFor(
+    `!(${titleStemIs('sample-bilingual')})`,
+    'bilingual tab closed with inline-translation cursor saved',
+  );
+
+  // Switch back to Single page and hide translations globally via the anthology tab.
+  await page.waitFor(
+    `${visibleHost} && ${titleStemIs('sample-anthology')}`,
+    'anthology tab active after closing bilingual book',
+  );
+  await page.clickButton('Single page');
+  await page.waitFor(
+    `document.querySelector('[data-testid="epub-viewer"][data-reading-mode="paged"]')`,
+    'Single page mode restored before reopening bilingual book',
+  );
+  await page.evaluate(`document.querySelector('[data-testid="epub-translation-toggle"]')?.click()`);
+  await page.waitFor(
+    `document.querySelector('[data-testid="epub-translation-toggle"]')?.getAttribute('aria-pressed') === 'false'`,
+    'global translations turned off before reopening bilingual book',
+  );
+
+  // Reopen `sample-bilingual` from Recent documents.
+  await page.clickButton('Recent documents');
+  await page.waitFor(
+    `!!document.querySelector('[data-testid="recent-documents-menu"] [data-testid="recent-document-item"][data-document-stem="sample-bilingual"]')`,
+    'bilingual book in Recent documents for shared-li reopen regression',
+  );
+  await page.evaluate(
+    `document.querySelector('[data-testid="recent-documents-menu"] [data-testid="recent-document-item"][data-document-stem="sample-bilingual"]')?.click()`,
+  );
+  await page.waitFor(
+    `${visibleHost} && ${titleStemIs('sample-bilingual')}`,
+    'bilingual book reopened for shared-li regression',
+  );
+  await page.waitFor(
+    `Boolean(${frameDocument}?.getElementById('c2-shared-li'))`,
+    'Chapter Two rendered on reopen from inline shared-li cursor',
+  );
+  await page.waitForReaderLayout();
+  await page.waitFor(
+    isElementInViewport('c2-shared-li'),
+    'same shared list item original text must remain in viewport on reopen',
+  );
+  const sharedLiReopenCheck = await page.evaluate(`(() => {
+    const host = ${visibleHost};
+    const scroller = host?.querySelector('.epub-container');
+    const doc = ${frameDocument};
+    const sharedZh = doc?.getElementById('c2-shared-zh');
+    const maxScrollLeft = scroller ? scroller.scrollWidth - scroller.clientWidth : 0;
+    return {
+      scrollLeft: scroller?.scrollLeft ?? 0,
+      maxScrollLeft,
+      sharedZhDisplay: sharedZh?.nodeType === 1 ? getComputedStyle(sharedZh).display : null,
+      sharedZhRevealed: sharedZh?.getAttribute('data-synapse-bilingual-revealed') ?? null,
+      noticePresent: Boolean(document.querySelector('[data-testid="hidden-translation-revealed-notice"]')),
+    };
+  })()`);
+  assert(
+    sharedLiReopenCheck.scrollLeft < sharedLiReopenCheck.maxScrollLeft - 2,
+    `reopening from shared <li> inline translation must not jump to the last page: ${JSON.stringify(sharedLiReopenCheck)}`,
+  );
+  assert(
+    sharedLiReopenCheck.sharedZhDisplay === 'none' &&
+      sharedLiReopenCheck.sharedZhRevealed === null &&
+      !sharedLiReopenCheck.noticePresent,
+    `reopening from shared <li> inline translation must keep translation hidden with no notice: ${JSON.stringify(sharedLiReopenCheck)}`,
   );
 }

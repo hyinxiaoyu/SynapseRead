@@ -5817,4 +5817,122 @@ describe('EPUB 3 stacked bilingual mode (#274)', () => {
       restore();
     }
   });
+
+  it('anchors back to the same shared list item original (not chapter end) when hiding or reopening an inline <br>-separated translation', async () => {
+    const restore = withFakeOpf(BILINGUAL_OPF);
+    const prevSpineItems = [...fake.spineItems];
+    const prevSpineGet = fake.book.spine.get;
+
+    try {
+      const handle = await openEpubDocument(
+        { kind: 'bytes', bytes: new Uint8Array() },
+        document.createElement('div'),
+        'paged',
+        { ...DEFAULT_READING_PREFERENCES, showEpubTranslation: false },
+        1,
+      );
+      const events: boolean[] = [];
+      handle.onHiddenTranslationRevealed?.((revealed) => events.push(revealed));
+
+      const chapterDoc = document.implementation.createHTMLDocument('');
+      chapterDoc.body.innerHTML = `
+        <p id="intro-en">Intro paragraph.</p>
+        <p id="intro-zh" xml:lang="zh-Hans" lang="zh-Hans">开篇译文。</p>
+        <ul>
+          <li id="shared-li">Shared item original.<br id="shared-br"/><span id="shared-zh" xml:lang="zh-Hans" lang="zh-Hans">共享条目译文。</span></li>
+        </ul>
+        <table>
+          <tr>
+            <td id="cell-en">English cell</td>
+            <td id="cell-zh-wrap"><span id="cell-zh" xml:lang="zh-Hans" lang="zh-Hans">中文单元格</span></td>
+          </tr>
+        </table>
+        <p id="last-en">Trailing final paragraph at chapter end.</p>
+        <p id="last-zh" xml:lang="zh-Hans" lang="zh-Hans">章末译文。</p>
+      `;
+      for (const hook of fake.state.spineHooks) hook(chapterDoc);
+
+      const sharedLi = chapterDoc.getElementById('shared-li')!;
+      const sharedZh = chapterDoc.getElementById('shared-zh')!;
+      const cellEn = chapterDoc.getElementById('cell-en')!;
+      const cellZh = chapterDoc.getElementById('cell-zh')!;
+      const lastEn = chapterDoc.getElementById('last-en')!;
+
+      const sharedOrigCfi = 'epubcfi(/6/2!/4/6/2/1:0)';
+      const sharedZhCfi = 'epubcfi(/6/2!/4/6/2/4/1:0)';
+      const cellEnCfi = 'epubcfi(/6/2!/4/8/2/2/2/1:0)';
+      const cellZhCfi = 'epubcfi(/6/2!/4/8/2/2/4/2/1:0)';
+      const lastEnCfi = 'epubcfi(/6/2!/4/10/1:0)';
+
+      const cfiForRange = (range: Range): string => {
+        if (range.startContainer === sharedLi.firstChild) return sharedOrigCfi;
+        if (range.startContainer === cellEn.firstChild) return cellEnCfi;
+        if (range.startContainer === lastEn.firstChild) return lastEnCfi;
+        return 'epubcfi(/6/2!/4/2/1:0)';
+      };
+
+      const section = {
+        href: 'chapter1.xhtml',
+        document: chapterDoc,
+        contents: chapterDoc.documentElement,
+        load: async () => chapterDoc.documentElement,
+        unload: () => undefined,
+        cfiFromRange: cfiForRange,
+      };
+      fake.spineItems.splice(0, fake.spineItems.length, section as never);
+      fake.book.spine.get = ((target?: string | number) => {
+        if (target === 0 || target === 'chapter1.xhtml') return section;
+        if (typeof target === 'string' && target.startsWith('chapter1.xhtml#')) return section;
+        if (typeof target === 'string' && target.startsWith('epubcfi(')) return section;
+        return null;
+      }) as typeof fake.book.spine.get;
+
+      const contents = {
+        document: chapterDoc,
+        window,
+        range: (cfi: string) => {
+          const range = chapterDoc.createRange();
+          const targetNode =
+            cfi === sharedZhCfi
+              ? sharedZh.firstChild!
+              : cfi === cellZhCfi
+                ? cellZh.firstChild!
+                : sharedLi.firstChild!;
+          range.setStart(targetNode, 0);
+          range.setEnd(targetNode, 2);
+          return range;
+        },
+        cfiFromRange: cfiForRange,
+        expand: vi.fn<() => void>(),
+      };
+      fake.state.contents = [contents as never];
+      fake.rendition.location = { start: { href: 'chapter1.xhtml', cfi: sharedOrigCfi } };
+
+      // 1. Reopening onto a saved inline translation inside a shared <li> resolves to the
+      //    same <li>'s visible original text, NOT to the chapter's last paragraph.
+      const reopenShared = handle.display(sharedZhCfi, { revealHiddenTranslation: false });
+      fake.state.pending.shift()?.resolve();
+      await reopenShared;
+      expect(fake.state.displays.at(-1)).toBe(sharedOrigCfi);
+      expect(fake.state.displays.at(-1)).not.toBe(lastEnCfi);
+      expect(sharedZh.getAttribute('data-synapse-bilingual-revealed')).toBeNull();
+      expect(events).toEqual([]);
+
+      // 2. Reopening onto a whole-cell inline translation (`<td><span lang>…</span></td>`)
+      //    resolves to the sibling primary `<td>`, NOT chapter end.
+      const reopenCell = handle.display(cellZhCfi, { revealHiddenTranslation: false });
+      fake.state.pending.shift()?.resolve();
+      await reopenCell;
+      expect(fake.state.displays.at(-1)).toBe(cellEnCfi);
+      expect(fake.state.displays.at(-1)).not.toBe(lastEnCfi);
+      expect(cellZh.getAttribute('data-synapse-bilingual-revealed')).toBeNull();
+      expect(events).toEqual([]);
+
+      handle.destroy();
+    } finally {
+      fake.book.spine.get = prevSpineGet;
+      fake.spineItems.splice(0, fake.spineItems.length, ...prevSpineItems);
+      restore();
+    }
+  });
 });

@@ -49,6 +49,7 @@ import {
 
 import {
   BILINGUAL_ATTR,
+  BILINGUAL_BLOCK_LEVEL_TAGS,
   BILINGUAL_PAIR_ATTR,
   BILINGUAL_REVEALED_ATTR,
   BILINGUAL_STYLE_ATTR,
@@ -802,45 +803,66 @@ const hasVisiblePrimaryText = (chapterDoc: Document, el: Element): boolean =>
   findFirstVisiblePrimaryTextPoint(chapterDoc, el) !== null;
 
 function findFallbackPrimaryBlock(secondaryBlock: Element, chapterDoc: Document): Element | null {
-  const pairRole = secondaryBlock.getAttribute(BILINGUAL_PAIR_ATTR);
+  const body = chapterDoc.body;
+  let anchor: Element = secondaryBlock;
+
+  // For inline secondary translations inside a shared block (e.g.
+  // `<li>Original<br/><span lang="zh">译文</span></li>` or
+  // `<td><span lang="it">…</span></td>`), prefer visible primary text inside
+  // the same containing block first, and otherwise anchor sibling/document
+  // lookup on that containing block rather than the inline `<span>`.
+  if (!BILINGUAL_BLOCK_LEVEL_TAGS.has(secondaryBlock.localName.toLowerCase())) {
+    for (
+      let cur = secondaryBlock.parentElement;
+      cur && cur !== body && cur !== chapterDoc.documentElement;
+      cur = cur.parentElement
+    ) {
+      if (!BILINGUAL_BLOCK_LEVEL_TAGS.has(cur.localName.toLowerCase())) continue;
+      if (isSecondaryElement(cur)) continue;
+      if (hasVisiblePrimaryText(chapterDoc, cur)) {
+        return cur;
+      }
+      anchor = cur;
+      break;
+    }
+  }
+
+  const pairRole = anchor.getAttribute(BILINGUAL_PAIR_ATTR);
   if (pairRole === 'follow') {
-    const prev = secondaryBlock.previousElementSibling;
+    const prev = anchor.previousElementSibling;
     if (prev && !isSecondaryElement(prev) && hasVisiblePrimaryText(chapterDoc, prev)) {
       return prev;
     }
   } else if (pairRole === 'lead') {
-    const next = secondaryBlock.nextElementSibling;
+    const next = anchor.nextElementSibling;
     if (next && !isSecondaryElement(next) && hasVisiblePrimaryText(chapterDoc, next)) {
       return next;
     }
   }
 
-  for (let prev = secondaryBlock.previousElementSibling; prev; prev = prev.previousElementSibling) {
+  for (let prev = anchor.previousElementSibling; prev; prev = prev.previousElementSibling) {
     if (!isSecondaryElement(prev) && hasVisiblePrimaryText(chapterDoc, prev)) return prev;
   }
-  for (let next = secondaryBlock.nextElementSibling; next; next = next.nextElementSibling) {
+  for (let next = anchor.nextElementSibling; next; next = next.nextElementSibling) {
     if (!isSecondaryElement(next) && hasVisiblePrimaryText(chapterDoc, next)) return next;
   }
 
-  const body = chapterDoc.body;
   if (!body) return null;
   let before: Element | null = null;
   let after: Element | null = null;
-  let passed = false;
   for (const el of body.querySelectorAll(
-    'h1, h2, h3, h4, h5, h6, p, li, blockquote, dd, dt, td, th, figcaption, div, section',
+    'h1, h2, h3, h4, h5, h6, p, li, blockquote, dd, dt, td, th, caption, figcaption, div, section, article, aside',
   )) {
-    if (el === secondaryBlock) {
-      passed = true;
-      continue;
-    }
-    if (isSecondaryElement(el) || el.contains(secondaryBlock)) continue;
+    if (el === anchor || el === secondaryBlock) continue;
+    if (isSecondaryElement(el) || el.contains(anchor) || el.contains(secondaryBlock)) continue;
     if (!hasVisiblePrimaryText(chapterDoc, el)) continue;
-    if (!passed) {
-      before = el;
-    } else {
+    const pos = anchor.compareDocumentPosition(el);
+    if ((pos & Node.DOCUMENT_POSITION_FOLLOWING) !== 0) {
       after = el;
       break;
+    }
+    if ((pos & Node.DOCUMENT_POSITION_PRECEDING) !== 0) {
+      before = el;
     }
   }
   return before ?? after;

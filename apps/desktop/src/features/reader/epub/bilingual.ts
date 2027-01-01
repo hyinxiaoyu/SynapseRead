@@ -51,7 +51,7 @@ const SECONDARY_BLOCK_TAGS = new Set([
  * `<section lang="zh">` containing `<p lang="en">` blocks) from a translated
  * paragraph that merely tags an inline foreign word (`<span lang="en">Pod</span>`).
  */
-const BLOCK_LEVEL_TAGS = new Set([
+export const BILINGUAL_BLOCK_LEVEL_TAGS: ReadonlySet<string> = new Set([
   ...SECONDARY_BLOCK_TAGS,
   'thead',
   'tbody',
@@ -67,6 +67,8 @@ const BLOCK_LEVEL_TAGS = new Set([
   'fieldset',
   'hr',
 ]);
+
+const BLOCK_LEVEL_TAGS = BILINGUAL_BLOCK_LEVEL_TAGS;
 
 /** Elements whose subtrees are never traversed for secondary block marking. */
 const SKIP_SUBTREE_TAGS = new Set(['ruby', 'rt', 'rp', 'pre', 'svg', 'math', 'script', 'style']);

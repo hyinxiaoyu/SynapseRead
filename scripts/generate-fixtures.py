@@ -743,6 +743,9 @@ def build_bilingual_epub():
 <p id="c2-hidden-css-note" class="css-hidden-note">CSS hidden editor note between original and translation.</p>
 <p id="c2-hidden-vis-note" class="vis-hidden-note">Visibility hidden editor note between original and translation.</p>
 <p id="c2-anchor-zh" xml:lang="zh-Hans" lang="zh-Hans">中段译文锚点用于验证隐藏译文时保持对应原文在视口内。</p>
+<ul>
+<li id="c2-shared-li">Shared harbor checklist item.<br id="c2-shared-br"/><span id="c2-shared-zh" xml:lang="zh-Hans" lang="zh-Hans">共享港口检查项译文。</span></li>
+</ul>
 {ch2_trailing}"""
 
     files = {
