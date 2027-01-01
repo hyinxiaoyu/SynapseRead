@@ -696,12 +696,31 @@ def build_bilingual_epub():
 <p id="p1-zh" class="authored-zh" xml:lang="zh-Hans" lang="zh-Hans">明亮的轨道信标指引船只穿越寂静的海峡。</p>
 <p id="p2-en">A second original sentence with ruby annotation <ruby>漢字<rp>(</rp><rt>かんじ</rt><rp>)</rp></ruby> stays intact.</p>
 <p id="p2-zh" xml:lang="zh-Hans" lang="zh-Hans">包含注音符号的第二段译文保持自然间距。</p>
+<p id="p-inline-en">A <span lang="en">Pod</span> schedules containers onto cluster nodes.</p>
+<p id="p-inline-zh" xml:lang="zh-Hans" lang="zh-Hans">一个 <span lang="en">Pod</span> 将多个容器调度到集群节点上。</p>
+<p id="p-orig-foreign">An original sentence citing <span id="inline-foreign-zh" xml:lang="zh-Hans" lang="zh-Hans">航标</span> stays untouched.</p>
+<p id="p-link-en">See the <a id="link-to-zh" href="chapter2.xhtml#c2-anchor-zh">translated harbor note</a> in Chapter Two.</p>
 <blockquote id="q-en"><p>Knowledge grows clearest when two voices sit side by side.</p></blockquote>
 <blockquote id="q-zh" xml:lang="zh-Hans" lang="zh-Hans"><p>当两种语言并肩呈现时，理解会更加清晰。</p></blockquote>
 <ul>
 <li id="li1-en">First original bullet point.</li>
 <li id="li1-zh" xml:lang="zh-Hans" lang="zh-Hans">第一条译文要点。</li>
+<li id="li-shared">Shared item original.<br id="li-shared-br"/><span id="li-shared-zh" xml:lang="zh-Hans" lang="zh-Hans">共享条目译文。</span></li>
 </ul>
+<ul id="ul-en">
+<li>Translated list original entry.</li>
+</ul>
+<ul id="ul-zh" xml:lang="zh-Hans" lang="zh-Hans">
+<li>整段译文列表条目。</li>
+</ul>
+<table id="tbl-en">
+<tr><th>Term</th><th>Role</th></tr>
+<tr><td>Beacon</td><td>Guides vessels</td></tr>
+</table>
+<table id="tbl-zh" xml:lang="zh-Hans" lang="zh-Hans">
+<tr><th>术语</th><th>作用</th></tr>
+<tr><td>信标</td><td>引导船只</td></tr>
+</table>
 <pre id="code-sample"><code>const mode = "bilingual";</code></pre>
 <aside id="fn1" epub:type="footnote"><p>Footnote explanation for bilingual testing.</p></aside>"""
 
@@ -768,6 +787,69 @@ def build_bilingual_epub():
     write_epub(OUT / "sample-bilingual.epub", files)
 
 
+def build_anthology_epub():
+    """Minimal EPUB 3 anthology fixture with both paired and unpaired chapters (#279).
+
+    Declares two <dc:language> entries (en primary, fr secondary):
+    - Chapter 1: paired English/French passages (bilingual chapter).
+    - Chapter 2: standalone French letters with no English beside them (unpaired chapter).
+    """
+    def chapter_doc(title, body):
+        return f"""<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" lang="en" xml:lang="en">
+<head><title>{title}</title><link rel="stylesheet" type="text/css" href="style.css"/></head>
+<body>{body}</body></html>
+"""
+
+    ch1_body = """<h1 id="anth-ch1-en">Part I: Paired Letters</h1>
+<h1 id="anth-ch1-fr" xml:lang="fr" lang="fr">Première partie : Lettres bilingues</h1>
+<p id="anth-p1-en">Consider how far your silence reaches across the winter sea.</p>
+<p id="anth-p1-fr" xml:lang="fr" lang="fr">Considérez jusqu'où s'étend votre silence sur la mer d'hiver.</p>
+<p id="anth-p2-en">Every harbor lantern recalls the promise written at dusk.</p>
+<p id="anth-p2-fr" xml:lang="fr" lang="fr">Chaque lanterne du port rappelle la promesse écrite au crépuscule.</p>"""
+
+    ch2_body = """<h1 id="anth-ch2-title">Part II: Lettres Portugaises (Original French)</h1>
+<p id="anth-fr-1" xml:lang="fr" lang="fr">Considère, mon amour, jusqu'à quel excès tu as manqué de prévoyance.</p>
+<p id="anth-fr-2" xml:lang="fr" lang="fr">Ah ! malheureux, tu as été trahi, et tu m'as trahie par des espérances trompeuses.</p>
+<p id="anth-fr-3" xml:lang="fr" lang="fr">Une passion sur laquelle tu avais fait tant de projets de plaisirs ne te cause présentement qu'un mortel désespoir.</p>"""
+
+    files = {
+        "META-INF/container.xml": """<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+</rootfiles></container>
+""",
+        "OEBPS/content.opf": """<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+<dc:identifier id="id">synapseread-anthology-fixture</dc:identifier>
+<dc:title>Bilingual Anthology Fixture</dc:title>
+<dc:language>en</dc:language>
+<dc:language>fr</dc:language>
+<meta property="dcterms:modified">2026-01-01T00:00:00Z</meta></metadata>
+<manifest>
+<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+<item id="ch1" href="chapter1.xhtml" media-type="application/xhtml+xml"/>
+<item id="ch2" href="chapter2.xhtml" media-type="application/xhtml+xml"/>
+<item id="css" href="style.css" media-type="text/css"/>
+</manifest>
+<spine><itemref idref="ch1"/><itemref idref="ch2"/></spine>
+</package>
+""",
+        "OEBPS/style.css": "p { margin-bottom: 16px; }\n",
+        "OEBPS/nav.xhtml": chapter_doc(
+            "Contents",
+            """<nav xmlns:epub="http://www.idpf.org/2007/ops" epub:type="toc"><ol>
+<li><a href="chapter1.xhtml">Part I: Paired Letters</a></li>
+<li><a href="chapter2.xhtml">Part II: Lettres Portugaises</a></li>
+</ol></nav>""",
+        ),
+        "OEBPS/chapter1.xhtml": chapter_doc("Part I: Paired Letters", ch1_body),
+        "OEBPS/chapter2.xhtml": chapter_doc("Part II: Lettres Portugaises", ch2_body),
+    }
+    write_epub(OUT / "sample-anthology.epub", files)
+
+
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / "sample.pdf").write_bytes(build_pdf())
@@ -782,6 +864,7 @@ def main():
     build_vertical_epub()
     build_rtl_txt()
     build_bilingual_epub()
+    build_anthology_epub()
 
 
 if __name__ == "__main__":

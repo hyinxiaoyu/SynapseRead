@@ -233,6 +233,181 @@ describe('markBilingualChapter', () => {
     expect(doc.querySelector(`[${BILINGUAL_ATTR}]`)).toBeNull();
     expect(doc.querySelector(`[${BILINGUAL_PAIR_ATTR}]`)).toBeNull();
   });
+
+  it('marks translated containers (ul, ol, dl, table, caption, article, header, figure) and inherits container language into mixed containers (#281)', () => {
+    const doc = parseXhtml(`
+      <header id="hdr-en"><h1>Title</h1></header>
+      <header id="hdr-zh" lang="zh-Hans"><h1>标题</h1></header>
+      <p id="p-en">Original intro.</p>
+      <p id="p-zh" lang="zh-Hans">中文介绍。</p>
+      <ul id="ul-en"><li>Item A</li></ul>
+      <ul id="ul-zh" lang="zh-Hans"><li>条目甲</li></ul>
+      <ol id="ol-en"><li>Step 1</li></ol>
+      <ol id="ol-zh" lang="zh-Hans"><li>步骤一</li></ol>
+      <dl id="dl-en"><dt>Term</dt><dd>Meaning</dd></dl>
+      <dl id="dl-zh" lang="zh-Hans"><dt>术语</dt><dd>含义</dd></dl>
+      <table id="tbl-en"><caption>Table 1</caption><tr><td>A</td></tr></table>
+      <table id="tbl-zh" lang="zh-Hans"><caption>表一</caption><tr><td>甲</td></tr></table>
+      <article id="art-en"><p>Original article.</p></article>
+      <article id="art-zh" lang="zh-Hans"><p>译文文章。</p></article>
+      <figure id="fig-en"><figcaption>Figure 1</figcaption></figure>
+      <figure id="fig-zh" lang="zh-Hans"><figcaption>图一</figcaption></figure>
+      <table id="tbl-mixed" lang="zh-Hans">
+        <caption id="cap-en" lang="en">Mixed Table</caption>
+        <tbody>
+          <tr>
+            <td id="cell-en" lang="en">English cell</td>
+            <td id="cell-inherited">继承中文单元格</td>
+          </tr>
+        </tbody>
+      </table>
+    `);
+
+    const beforeTags = Array.from(doc.querySelectorAll('*')).map((el) => el.tagName);
+    markBilingualChapter(doc, enZh);
+    expect(Array.from(doc.querySelectorAll('*')).map((el) => el.tagName)).toEqual(beforeTags);
+
+    for (const id of ['hdr-zh', 'ul-zh', 'ol-zh', 'dl-zh', 'tbl-zh', 'art-zh', 'fig-zh']) {
+      expect(doc.getElementById(id)?.getAttribute(BILINGUAL_ATTR)).toBe('secondary');
+    }
+    // Mixed table is NOT marked as a whole; its untagged secondary cell inherits lang="zh-Hans".
+    expect(doc.getElementById('tbl-mixed')?.getAttribute(BILINGUAL_ATTR)).toBeNull();
+    expect(doc.getElementById('cap-en')?.getAttribute(BILINGUAL_ATTR)).toBeNull();
+    expect(doc.getElementById('cell-en')?.getAttribute(BILINGUAL_ATTR)).toBeNull();
+    expect(doc.getElementById('cell-inherited')?.getAttribute(BILINGUAL_ATTR)).toBe('secondary');
+  });
+
+  it('marks translated paragraphs containing inline primary-language terms while leaving inline foreign words in original prose untouched (#281)', () => {
+    const doc = parseXhtml(`
+      <p id="orig-1">A <span lang="en">Pod</span> runs containers.</p>
+      <p id="trans-1" lang="zh-Hans">一个 <span id="inline-en" lang="en">Pod</span> 用 <i lang="en">kubelet</i> 运行 <code lang="en">init</code> 容器。</p>
+      <p id="orig-2">English prose quoting <span id="inline-zh" lang="zh-Hans">中文词</span> and <em id="inline-em-zh" lang="zh-Hans">短语</em> inline.</p>
+      <p id="trans-2" lang="zh-Hans">包含英文引语的译文。</p>
+    `);
+
+    markBilingualChapter(doc, enZh);
+
+    expect(doc.getElementById('trans-1')?.getAttribute(BILINGUAL_ATTR)).toBe('secondary');
+    expect(doc.getElementById('inline-en')?.getAttribute(BILINGUAL_ATTR)).toBeNull();
+    expect(doc.getElementById('orig-2')?.getAttribute(BILINGUAL_ATTR)).toBeNull();
+    expect(doc.getElementById('inline-zh')?.getAttribute(BILINGUAL_ATTR)).toBeNull();
+    expect(doc.getElementById('inline-em-zh')?.getAttribute(BILINGUAL_ATTR)).toBeNull();
+    expect(doc.getElementById('trans-2')?.getAttribute(BILINGUAL_ATTR)).toBe('secondary');
+  });
+
+  it('marks whole-block and <br>-separated inline translations inside shared blocks without marking mid-sentence foreign spans (#281)', () => {
+    const enIt = detectBilingualBook(opfWithLanguages(['en', 'it']), false);
+    const sideBySideTable = parseXhtml(`
+      <table>
+        <tr>
+          <td id="td-en">The Idiots</td>
+          <td id="td-it"><span id="span-it" lang="it">Gli Idioti</span></td>
+        </tr>
+      </table>
+    `);
+    markBilingualChapter(sideBySideTable, enIt);
+    expect(sideBySideTable.getElementById('td-en')?.getAttribute(BILINGUAL_ATTR)).toBeNull();
+    expect(sideBySideTable.getElementById('td-it')?.getAttribute(BILINGUAL_ATTR)).toBeNull();
+    expect(sideBySideTable.getElementById('span-it')?.getAttribute(BILINGUAL_ATTR)).toBe(
+      'secondary',
+    );
+
+    const sharedBlocks = parseXhtml(`
+      <ul>
+        <li id="li-shared">Original item<br id="br-shared"/><span id="span-shared-zh" lang="zh-Hans">条目译文</span></li>
+        <li id="li-mid">Line one<br id="br-mid"/><span id="span-mid-zh" lang="zh-Hans">中文词</span> followed by English</li>
+      </ul>
+      <table>
+        <caption id="cap-shared">Table title<br id="br-cap"/><span id="span-cap-zh" lang="zh-Hans">表题</span></caption>
+        <tr>
+          <th id="th-shared">Header<br id="br-th"/><span id="span-th-zh" lang="zh-Hans">表头</span></th>
+          <td id="td-shared">Cell<br id="br-td"/><span id="span-td-zh" lang="zh-Hans">单元格</span></td>
+        </tr>
+      </table>
+    `);
+    const beforeCount = sharedBlocks.querySelectorAll('*').length;
+    markBilingualChapter(sharedBlocks, enZh);
+    expect(sharedBlocks.querySelectorAll('*').length).toBe(beforeCount);
+
+    for (const id of [
+      'br-shared',
+      'span-shared-zh',
+      'br-cap',
+      'span-cap-zh',
+      'br-th',
+      'span-th-zh',
+      'br-td',
+      'span-td-zh',
+    ]) {
+      expect(sharedBlocks.getElementById(id)?.getAttribute(BILINGUAL_ATTR)).toBe('secondary');
+    }
+    // Inline foreign word at start of a line followed by English text stays unmarked.
+    expect(sharedBlocks.getElementById('br-mid')?.getAttribute(BILINGUAL_ATTR)).toBeNull();
+    expect(sharedBlocks.getElementById('span-mid-zh')?.getAttribute(BILINGUAL_ATTR)).toBeNull();
+  });
+
+  it('leaves unpaired foreign-language chapters unmarked while keeping paired chapters, translator notes, and one-to-many translations marked (#279)', () => {
+    const enFr = detectBilingualBook(opfWithLanguages(['en', 'fr']), false);
+
+    // 1. Pure foreign-language chapter (anthology / appendix): must stay completely unmarked.
+    const unpaired = parseXhtml(`
+      <h1 id="title">LETTRES PORTVGAISES</h1>
+      <p id="fr-1" lang="fr">Considère, mon amour, jusqu'à quel excès tu as manqué de prévoyance.</p>
+      <p id="fr-2" lang="fr">Ah ! malheureux, tu as été trahi.</p>
+      <p id="fr-3" lang="fr">Une passion sur laquelle tu avais fait tant de projets.</p>
+    `);
+    markBilingualChapter(unpaired, enFr);
+    expect(unpaired.querySelector(`[${BILINGUAL_ATTR}]`)).toBeNull();
+    expect(unpaired.querySelector(`[${BILINGUAL_PAIR_ATTR}]`)).toBeNull();
+
+    // 2. Bilingual chapter title above an unpaired foreign chapter body: still unmarked.
+    const bilingualHeadingForeignBody = parseXhtml(`
+      <h1 id="h-en">Letters</h1>
+      <h1 id="h-fr" lang="fr">Lettres</h1>
+      <p id="body-fr-1" lang="fr">Première lettre en français.</p>
+      <p id="body-fr-2" lang="fr">Seconde lettre en français.</p>
+    `);
+    markBilingualChapter(bilingualHeadingForeignBody, enFr);
+    expect(bilingualHeadingForeignBody.querySelector(`[${BILINGUAL_ATTR}]`)).toBeNull();
+
+    // 3. Single English editor intro followed by a long foreign appendix (6 paragraphs): unmarked.
+    const introPlusAppendix = parseXhtml(`
+      <p id="intro-en">The original French text follows below.</p>
+      <p id="a1" lang="fr">Paragraphe 1.</p>
+      <p id="a2" lang="fr">Paragraphe 2.</p>
+      <p id="a3" lang="fr">Paragraphe 3.</p>
+      <p id="a4" lang="fr">Paragraphe 4.</p>
+      <p id="a5" lang="fr">Paragraphe 5.</p>
+      <p id="a6" lang="fr">Paragraphe 6.</p>
+    `);
+    markBilingualChapter(introPlusAppendix, enFr);
+    expect(introPlusAppendix.querySelector(`[${BILINGUAL_ATTR}]`)).toBeNull();
+
+    // 4. Paired chapter with an unpaired translator's note: all secondary blocks stay marked.
+    const pairedWithNote = parseXhtml(`
+      <p id="p1-en">First paragraph.</p>
+      <p id="p1-zh" lang="zh-Hans">第一段译文。</p>
+      <p id="p2-en">Second paragraph.</p>
+      <p id="p2-zh" lang="zh-Hans">第二段译文。</p>
+      <aside id="tn-zh" lang="zh-Hans"><p>译者注：此处保留原意。</p></aside>
+    `);
+    markBilingualChapter(pairedWithNote, enZh);
+    expect(pairedWithNote.getElementById('p1-zh')?.getAttribute(BILINGUAL_ATTR)).toBe('secondary');
+    expect(pairedWithNote.getElementById('p2-zh')?.getAttribute(BILINGUAL_ATTR)).toBe('secondary');
+    expect(pairedWithNote.getElementById('tn-zh')?.getAttribute(BILINGUAL_ATTR)).toBe('secondary');
+
+    // 5. One-to-many translation (original paragraph split into 3 translation paragraphs): kept.
+    const oneToMany = parseXhtml(`
+      <p id="o1">A long original paragraph that splits across three translated paragraphs.</p>
+      <p id="t1a" lang="zh-Hans">拆分为第一段译文。</p>
+      <p id="t1b" lang="zh-Hans">拆分为第二段译文。</p>
+      <p id="t1c" lang="zh-Hans">拆分为第三段译文。</p>
+    `);
+    markBilingualChapter(oneToMany, enZh);
+    expect(oneToMany.getElementById('t1a')?.getAttribute(BILINGUAL_ATTR)).toBe('secondary');
+    expect(oneToMany.getElementById('t1b')?.getAttribute(BILINGUAL_ATTR)).toBe('secondary');
+    expect(oneToMany.getElementById('t1c')?.getAttribute(BILINGUAL_ATTR)).toBe('secondary');
+  });
 });
 
 describe('buildBilingualCss', () => {

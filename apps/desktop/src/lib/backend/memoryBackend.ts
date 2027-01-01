@@ -38,6 +38,7 @@ import sampleRtlEpubUrl from '../../../../../fixtures/documents/sample-rtl.epub?
 import sampleVerticalEpubUrl from '../../../../../fixtures/documents/sample-vertical.epub?url&no-inline';
 import sampleRtlTxtUrl from '../../../../../fixtures/documents/sample-rtl.txt?url&no-inline';
 import sampleBilingualEpubUrl from '../../../../../fixtures/documents/sample-bilingual.epub?url&no-inline';
+import sampleAnthologyEpubUrl from '../../../../../fixtures/documents/sample-anthology.epub?url&no-inline';
 import sampleChaptersTxtUrl from '../../../../../fixtures/documents/sample-chapters.txt?url&no-inline';
 import sampleTxtUrl from '../../../../../fixtures/documents/sample.txt?url&no-inline';
 
@@ -197,6 +198,8 @@ const PREVIEW_LIBRARY: Record<string, MemoryFile> = {
   '/preview/sample-rtl.txt': fetchBytes(sampleRtlTxtUrl),
   // Stacked bilingual EPUB 3 (en + zh-Hans) for muted translation and visibility toggle (#271).
   '/preview/sample-bilingual.epub': fetchBytes(sampleBilingualEpubUrl),
+  // Bilingual anthology EPUB 3 (en + fr) with paired and unpaired foreign chapters (#279).
+  '/preview/sample-anthology.epub': fetchBytes(sampleAnthologyEpubUrl),
 };
 
 export interface MemoryBackendOptions {

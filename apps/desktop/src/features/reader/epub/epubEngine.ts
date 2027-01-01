@@ -204,6 +204,18 @@ export interface EpubFramePointerUp {
   hasSelection: boolean;
 }
 
+export interface EpubDisplayOptions {
+  /**
+   * Whether landing on a hidden bilingual translation block may temporarily
+   * reveal it with a notice (#280). Defaults to `true` for explicit passage
+   * jumps (cards, highlights, bookmarks, search matches, internal links, and
+   * Contents entries); pass `false` for approximate/positional navigation
+   * (Go to %, scrubber, End of Chapter, Back/Forward, and reopening a saved
+   * reading position).
+   */
+  readonly revealHiddenTranslation?: boolean;
+}
+
 /** The whole of what the reader needs from epub.js; nothing else imports it. */
 export interface EpubHandle {
   readonly toc: readonly EpubTocItem[];
@@ -227,7 +239,7 @@ export interface EpubHandle {
    */
   resolveCfiText?(cfiRange: string, chapterHref?: string): Promise<string | null>;
   /** Shows a CFI or chapter, or the first chapter with no target. Rejects if it cannot. */
-  display(target?: string): Promise<void>;
+  display(target?: string, options?: EpubDisplayOptions): Promise<void>;
   /**
    * Which of two CFIs comes first in the book: `-1`, `0`, or `1`. Readers compare
    * positions with it; nothing outside this module parses a CFI.
@@ -1445,26 +1457,35 @@ export async function openEpubDocument(
   let pointerListener: (down: boolean) => boolean | void = () => undefined;
   let codeBlockHoverListener: (block: EpubCodeBlockHover | null) => void = () => undefined;
   let hiddenTranslationRevealedListener: (revealed: boolean) => void = () => undefined;
-  let hasActiveReveal = false;
-  let pendingRevealCfi: string | undefined;
+  let hasActiveRevealNotice = false;
+  type PendingRevealTarget =
+    | { readonly kind: 'cfi'; readonly cfi: string }
+    | { readonly kind: 'fragment'; readonly href: string; readonly fragment: string };
+  let pendingRevealTarget: PendingRevealTarget | undefined;
   let destroyed = false;
 
-  const clearTemporaryReveals = (notify = true) => {
+  const dismissTemporaryRevealNotice = (notify = true) => {
+    if (hasActiveRevealNotice) {
+      hasActiveRevealNotice = false;
+      if (notify && !destroyed) hiddenTranslationRevealedListener(false);
+    }
+  };
+
+  const clearTemporaryReveals = (notify = true, exceptHref?: string) => {
     for (const item of spineItems) {
-      if (!item.document) continue;
+      if (!item.document || (exceptHref !== undefined && item.href === exceptHref)) continue;
       for (const el of item.document.querySelectorAll(`[${BILINGUAL_REVEALED_ATTR}]`)) {
         el.removeAttribute(BILINGUAL_REVEALED_ATTR);
       }
     }
-    for (const contents of contentsList()) {
-      for (const el of contents.document.querySelectorAll(`[${BILINGUAL_REVEALED_ATTR}]`)) {
-        el.removeAttribute(BILINGUAL_REVEALED_ATTR);
+    if (exceptHref === undefined || displayedHref() !== exceptHref) {
+      for (const contents of contentsList()) {
+        for (const el of contents.document.querySelectorAll(`[${BILINGUAL_REVEALED_ATTR}]`)) {
+          el.removeAttribute(BILINGUAL_REVEALED_ATTR);
+        }
       }
     }
-    if (hasActiveReveal) {
-      hasActiveReveal = false;
-      if (notify && !destroyed) hiddenTranslationRevealedListener(false);
-    }
+    dismissTemporaryRevealNotice(notify);
   };
 
   const findSecondaryBlockForCfi = (
@@ -1481,20 +1502,70 @@ export async function openEpubDocument(
     return startEl?.closest(`[${BILINGUAL_ATTR}="secondary"]`) ?? null;
   };
 
+  const findSecondaryBlockForFragment = (
+    fragment: string,
+    chapterDoc: Document | null,
+  ): Element | null => {
+    if (!chapterDoc) return null;
+    const targetEl = findFragmentTarget(chapterDoc, fragment);
+    if (!targetEl) return null;
+    return targetEl.closest(`[${BILINGUAL_ATTR}="secondary"]`);
+  };
+
+  const findSecondaryBlockForTarget = (
+    target: PendingRevealTarget,
+    contents: Contents | undefined,
+    chapterDoc: Document | null,
+  ): Element | null =>
+    target.kind === 'cfi'
+      ? findSecondaryBlockForCfi(target.cfi, contents, chapterDoc)
+      : findSecondaryBlockForFragment(target.fragment, chapterDoc);
+
+  const revealAdjacentSecondaryBr = (secondaryEl: Element): void => {
+    const isMeaningful = (node: ChildNode): boolean => {
+      if (node.nodeType === Node.COMMENT_NODE) return false;
+      if (node.nodeType === Node.TEXT_NODE) return (node.textContent ?? '').trim().length > 0;
+      return node.nodeType === Node.ELEMENT_NODE;
+    };
+    for (let prev = secondaryEl.previousSibling; prev; prev = prev.previousSibling) {
+      if (!isMeaningful(prev)) continue;
+      if (
+        prev.nodeType === Node.ELEMENT_NODE &&
+        (prev as Element).localName.toLowerCase() === 'br' &&
+        (prev as Element).getAttribute(BILINGUAL_ATTR) === 'secondary'
+      ) {
+        (prev as Element).setAttribute(BILINGUAL_REVEALED_ATTR, 'true');
+      }
+      break;
+    }
+    for (let next = secondaryEl.nextSibling; next; next = next.nextSibling) {
+      if (!isMeaningful(next)) continue;
+      if (
+        next.nodeType === Node.ELEMENT_NODE &&
+        (next as Element).localName.toLowerCase() === 'br' &&
+        (next as Element).getAttribute(BILINGUAL_ATTR) === 'secondary'
+      ) {
+        (next as Element).setAttribute(BILINGUAL_REVEALED_ATTR, 'true');
+      }
+      break;
+    }
+  };
+
   const revealHiddenSecondaryInDoc = (
-    cfi: string,
+    target: PendingRevealTarget,
     contents: Contents | undefined,
     chapterDoc: Document | null,
     notify = true,
   ): boolean => {
     if (!isBilingual || currentPreferences.showEpubTranslation) return false;
-    const secondaryBlock = findSecondaryBlockForCfi(cfi, contents, chapterDoc);
+    const secondaryBlock = findSecondaryBlockForTarget(target, contents, chapterDoc);
     if (!secondaryBlock) return false;
     if (secondaryBlock.getAttribute(BILINGUAL_REVEALED_ATTR) !== 'true') {
       secondaryBlock.setAttribute(BILINGUAL_REVEALED_ATTR, 'true');
     }
-    if (notify && !hasActiveReveal) {
-      hasActiveReveal = true;
+    revealAdjacentSecondaryBr(secondaryBlock);
+    if (notify && !hasActiveRevealNotice) {
+      hasActiveRevealNotice = true;
       if (!destroyed) hiddenTranslationRevealedListener(true);
     }
     return true;
@@ -2121,8 +2192,15 @@ export async function openEpubDocument(
     applyUserPreferencesToDocument(contents.document, currentPreferences, isFixedLayout);
     if (isBilingual) {
       applyBilingualStylesToDocument(contents.document, currentPreferences);
-      if (pendingRevealCfi) {
-        revealHiddenSecondaryInDoc(pendingRevealCfi, contents, contents.document, true);
+      if (pendingRevealTarget) {
+        const contentsIndex = (contents as unknown as { sectionIndex?: number }).sectionIndex;
+        const matchesHref =
+          pendingRevealTarget.kind === 'cfi' ||
+          typeof contentsIndex !== 'number' ||
+          spineItems[contentsIndex]?.href === pendingRevealTarget.href;
+        if (matchesHref) {
+          revealHiddenSecondaryInDoc(pendingRevealTarget, contents, contents.document, true);
+        }
       }
     }
     // Dark and Sepia color `html` and `body`; a chapter's own colors survive.
@@ -2429,13 +2507,14 @@ export async function openEpubDocument(
       .q.enqueue(() => new Promise<void>((done) => requestAnimationFrame(() => done())))
       .catch(() => undefined);
 
-  const display = async (target?: string) => {
+  const display = async (target?: string, options?: EpubDisplayOptions) => {
     clearCodeBlockHover();
     if (isBilingual) clearTemporaryReveals(true);
     // A newer navigation owns the strip: a slide still running would keep writing
     // its old page offset into the chapter this display is about to load.
     settleSlide();
     clearCurlStage();
+    const allowReveal = options?.revealHiddenTranslation !== false;
     const resolved = resolveTarget(target);
     const previousCfi = currentCfi;
     const previousAnchorHref = currentAnchorHref;
@@ -2459,27 +2538,83 @@ export async function openEpubDocument(
         if (cfi) displayTarget = cfi;
       }
     }
-    pendingRevealCfi =
+    if (
       isBilingual &&
       !currentPreferences.showEpubTranslation &&
+      !allowReveal &&
       displayTarget !== undefined &&
-      displayTarget.startsWith('epubcfi(')
-        ? displayTarget
+      (displayTarget.startsWith('epubcfi(') || (fragment !== null && wanted !== undefined))
+    ) {
+      // Approximate/positional navigation (Go to %, scrubber, End, Back/Forward,
+      // reopening a saved cursor) must never reveal a hidden translation (#280).
+      // Move a hidden-secondary target to its nearest visible original block.
+      const renderedSameChapter = wanted !== undefined && displayedHref() === wanted;
+      if (renderedSameChapter) {
+        const section = book.spine.get(wanted) as unknown as LoadableSection | null;
+        for (const activeContents of contentsList()) {
+          const secondaryBlock = displayTarget.startsWith('epubcfi(')
+            ? findSecondaryBlockForCfi(displayTarget, activeContents, activeContents.document)
+            : fragment !== null
+              ? findSecondaryBlockForFragment(fragment, activeContents.document)
+              : null;
+          if (!secondaryBlock) continue;
+          const fallbackEl = findFallbackPrimaryBlock(secondaryBlock, activeContents.document);
+          const fallbackCfi = fallbackEl
+            ? cfiForVisibleElement(section, activeContents, activeContents.document, fallbackEl)
+            : null;
+          if (fallbackCfi) {
+            displayTarget = fallbackCfi;
+          }
+          break;
+        }
+      } else if (wanted !== undefined) {
+        const targetSpineIndex = spineItems.findIndex((item) => item.href === wanted);
+        if (targetSpineIndex >= 0) {
+          const targetToCheck = displayTarget;
+          const fallbackCfi = await withSection(
+            targetSpineIndex,
+            (section, chapterDoc) => {
+              const secondaryBlock = targetToCheck.startsWith('epubcfi(')
+                ? findSecondaryBlockForCfi(targetToCheck, undefined, chapterDoc)
+                : fragment !== null
+                  ? findSecondaryBlockForFragment(fragment, chapterDoc)
+                  : null;
+              if (!secondaryBlock) return null;
+              const fallbackEl = findFallbackPrimaryBlock(secondaryBlock, chapterDoc);
+              if (!fallbackEl) return null;
+              return cfiForVisibleElement(section, undefined, chapterDoc, fallbackEl);
+            },
+            null,
+          );
+          if (epoch !== navigation || destroyed) return;
+          if (fallbackCfi) {
+            displayTarget = fallbackCfi;
+          }
+        }
+      }
+    }
+    pendingRevealTarget =
+      isBilingual && !currentPreferences.showEpubTranslation && allowReveal
+        ? displayTarget !== undefined && displayTarget.startsWith('epubcfi(')
+          ? { kind: 'cfi', cfi: displayTarget }
+          : fragment !== null && wanted !== undefined
+            ? { kind: 'fragment', href: wanted, fragment }
+            : undefined
         : undefined;
-    if (pendingRevealCfi !== undefined) {
+    if (pendingRevealTarget !== undefined) {
       // Reveal on the cached section doc and any already-rendered live view BEFORE
       // `rendition.display()` measures target rects, so hidden secondary blocks lay
       // out with real geometry instead of collapsing to 0x0.
       const targetSection =
         wanted !== undefined ? (spineItems.find((item) => item.href === wanted) ?? null) : null;
       if (targetSection?.document) {
-        revealHiddenSecondaryInDoc(pendingRevealCfi, undefined, targetSection.document, false);
+        revealHiddenSecondaryInDoc(pendingRevealTarget, undefined, targetSection.document, false);
       }
       if (wanted !== undefined && displayedHref() === wanted) {
         for (const activeContents of contentsList()) {
           if (
             revealHiddenSecondaryInDoc(
-              pendingRevealCfi,
+              pendingRevealTarget,
               activeContents,
               activeContents.document,
               true,
@@ -2518,12 +2653,12 @@ export async function openEpubDocument(
     try {
       await (rendition.display(displayTarget) as unknown as Promise<void>);
       if (epoch !== navigation || !wanted) return;
-      if (pendingRevealCfi !== undefined && !hasActiveReveal) {
+      if (pendingRevealTarget !== undefined && !hasActiveRevealNotice) {
         let revealedAfterDisplay = false;
         for (const activeContents of contentsList()) {
           if (
             revealHiddenSecondaryInDoc(
-              pendingRevealCfi,
+              pendingRevealTarget,
               activeContents,
               activeContents.document,
               true,
@@ -2567,7 +2702,7 @@ export async function openEpubDocument(
     } finally {
       if (epoch === navigation) {
         pendingTarget = undefined;
-        pendingRevealCfi = undefined;
+        pendingRevealTarget = undefined;
       }
     }
   };
@@ -3610,6 +3745,12 @@ export async function openEpubDocument(
     return true;
   };
 
+  const clearOtherChapterReveals = () => {
+    if (isBilingual && !destroyed) {
+      clearTemporaryReveals(true, displayedHref());
+    }
+  };
+
   const crossChapter = (direction: TurnDirection): Promise<void> => {
     const manager = viewManager();
     const rtlOrVertical = isRtl() || manager?.settings?.axis === 'vertical';
@@ -3656,11 +3797,11 @@ export async function openEpubDocument(
     allowAnimation = true,
   ): Promise<boolean> => {
     clearCodeBlockHover();
-    if (isBilingual && hasActiveReveal) {
-      clearTemporaryReveals(true);
-      for (const contents of contentsList()) {
-        (contents as unknown as { expand?: () => void }).expand?.();
-      }
+    if (isBilingual && hasActiveRevealNotice) {
+      // Dismiss the temporary reveal notice without collapsing the revealed
+      // translation out of the chapter layout mid-turn, so the next/previous
+      // page never skips or repeats original paragraphs (#278).
+      dismissTemporaryRevealNotice(true);
     }
     // A turn starts from a whole page, so any slide or curl still running settles first.
     settleSlide();
@@ -3699,6 +3840,7 @@ export async function openEpubDocument(
       try {
         await (direction > 0 ? rendition.next() : rendition.prev());
         if (epoch !== navigation || destroyed) return false;
+        if (isBilingual) clearTemporaryReveals(true, displayedHref());
         if (direction < 0) {
           for (const contents of contentsList()) {
             (contents as unknown as { expand?: () => void }).expand?.();
@@ -3766,6 +3908,7 @@ export async function openEpubDocument(
       }
       if (seamEpoch === epoch) seamEpoch = null;
       if (epoch !== navigation || destroyed) return false;
+      clearOtherChapterReveals();
       if (shouldAnimateFinal()) {
         const token = Symbol('curl');
         curlRunToken = token;
@@ -3837,6 +3980,7 @@ export async function openEpubDocument(
         }
         if (seamEpoch === epoch) seamEpoch = null;
         if (epoch !== navigation || destroyed) return false;
+        clearOtherChapterReveals();
         if (shouldAnimateFinal()) {
           const stagedWidth = beginSlideStage(direction, {
             useExistingMirror: true,
@@ -3871,6 +4015,7 @@ export async function openEpubDocument(
       if (settleSeam) await settleSeam(direction, { animate: shouldAnimateFinal() });
     }
     if (epoch !== navigation || destroyed) return false;
+    clearOtherChapterReveals();
     return finishSeamTurn(epoch);
   };
 
@@ -3889,8 +4034,8 @@ export async function openEpubDocument(
   };
 
   const endScrub = async (committed: TurnDirection | null) => {
-    if (committed !== null && isBilingual && hasActiveReveal) {
-      clearTemporaryReveals(true);
+    if (committed !== null && isBilingual && hasActiveRevealNotice) {
+      dismissTemporaryRevealNotice(true);
     }
     const activeCurl = scrubCurl;
     const transition = scrubTransition;
@@ -3974,6 +4119,7 @@ export async function openEpubDocument(
         throw err;
       }
       if (epoch !== navigation || destroyed) return;
+      clearOtherChapterReveals();
       setStripHidden(false);
       const token = Symbol('curl');
       curlRunToken = token;
@@ -4037,6 +4183,7 @@ export async function openEpubDocument(
         throw err;
       }
       if (epoch !== navigation || slideStage !== stage || destroyed) return;
+      clearOtherChapterReveals();
       setStripHidden(false);
       const landed = strip();
       stage.landing = landed ? readStripPos(landed) : 0;
@@ -4247,12 +4394,15 @@ export async function openEpubDocument(
     async displayChapterEndBefore(spineIndex, nextFragment) {
       const href = spineItems[spineIndex]?.href;
       if (href === undefined) throw new Error(`no chapter ${spineIndex}`);
+      const skipHiddenBilingual = isBilingual && !currentPreferences.showEpubTranslation;
       const cfi = await withSection(
         spineIndex,
         (section, chapterDoc) => {
           const boundary = findFragmentTarget(chapterDoc, nextFragment);
           if (!boundary) return null;
-          const point = findLastReadablePointBefore(chapterDoc, boundary);
+          const point =
+            findLastReadablePointBefore(chapterDoc, boundary, { skipHiddenBilingual }) ??
+            (skipHiddenBilingual ? findLastReadablePointBefore(chapterDoc, boundary) : null);
           if (!point) return null;
           const range = chapterDoc.createRange();
           range.setStart(point.node, point.offset);
@@ -4261,23 +4411,23 @@ export async function openEpubDocument(
         },
         null,
       );
-      if (cfi) {
-        await display(cfi);
-      } else {
-        await display(href);
-      }
+      await display(cfi ?? href, { revealHiddenTranslation: false });
     },
     async displayChapterFraction(index, fraction) {
       const href = spineItems[index]?.href;
       if (href === undefined) throw new Error(`no chapter ${index}`);
       if (fraction <= 0) {
-        await display(href);
+        await display(href, { revealHiddenTranslation: false });
         return;
       }
+      const skipHiddenBilingual = isBilingual && !currentPreferences.showEpubTranslation;
       const cfi = await withSection(
         index,
         (section, chapterDoc) => {
-          const { fullText, nodes } = collectText(chapterDoc);
+          let { fullText, nodes } = collectText(chapterDoc, { skipHiddenBilingual });
+          if (nodes.length === 0 && skipHiddenBilingual) {
+            ({ fullText, nodes } = collectText(chapterDoc));
+          }
           if (nodes.length === 0) return null;
           // `fraction` is of the counted text the weights measure, not of the raw
           // text, so indentation in pretty-printed XHTML does not move the target.
@@ -4296,7 +4446,7 @@ export async function openEpubDocument(
         },
         null,
       );
-      await display(cfi ?? href);
+      await display(cfi ?? href, { revealHiddenTranslation: false });
     },
     next: async () => {
       await turn(1, false);
@@ -4739,8 +4889,8 @@ export async function openEpubDocument(
       framePointerUpListener = () => undefined;
       codeBlockHoverListener = () => undefined;
       hiddenTranslationRevealedListener = () => undefined;
-      hasActiveReveal = false;
-      pendingRevealCfi = undefined;
+      hasActiveRevealNotice = false;
+      pendingRevealTarget = undefined;
       for (const observer of codeTabObservers) observer.disconnect();
       codeTabObservers.clear();
       ownerDoc.removeEventListener('pointermove', onOwnerPointerMove);

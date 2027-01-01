@@ -760,4 +760,23 @@ describe('epubTocLocation shared-file chapters & indexing (#256)', () => {
       'Chapter 4',
     );
   });
+
+  it('skips hidden bilingual secondary blocks in findLastReadablePointBefore when requested (#280)', () => {
+    const doc = createXhtmlDoc(`
+      <section id="ch1">
+        <h1>Chapter 1</h1>
+        <p>Original ending sentence.</p>
+        <p data-synapse-bilingual="secondary">结尾译文句子。</p>
+      </section>
+      <section id="ch2"><h1>Chapter 2</h1><p>Next chapter.</p></section>
+    `);
+    const ch2El = doc.getElementById('ch2')!;
+
+    const withAll = findLastReadablePointBefore(doc, ch2El);
+    expect(withAll?.node.data).toBe('结尾译文句子。');
+
+    const skipHidden = findLastReadablePointBefore(doc, ch2El, { skipHiddenBilingual: true });
+    expect(skipHidden?.node.data).toBe('Original ending sentence.');
+    expect(skipHidden?.node.data[skipHidden.offset]).toBe('.');
+  });
 });

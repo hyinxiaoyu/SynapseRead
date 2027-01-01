@@ -703,7 +703,10 @@ export function EpubViewer({
         });
         const target = initialJump ? undefined : initialCursor?.cfiRange;
         // An unusable saved position must not stop the book from opening.
-        await engine.display(target).catch(() => engine.display());
+        // Restoring a saved position never reveals a hidden bilingual translation (#280).
+        await engine
+          .display(target, { revealHiddenTranslation: false })
+          .catch(() => engine.display(undefined, { revealHiddenTranslation: false }));
         if (cancelled) return;
         restored.current = true;
         setHandle(engine);
@@ -1940,7 +1943,9 @@ export function EpubViewer({
     if (!handle || href === undefined) return;
     cancelTurnAnimation();
     backChip.dismiss();
-    void trackNavigation(handle.display(href)).catch(() => undefined);
+    void trackNavigation(handle.display(href, { revealHiddenTranslation: false })).catch(
+      () => undefined,
+    );
   };
 
   const goToChapterEdge = (edge: 'start' | 'end') => {
@@ -1951,7 +1956,7 @@ export function EpubViewer({
       if (edge === 'start') {
         const startAction =
           currentLogicalChapter.startFragment !== null
-            ? handle.display(currentLogicalChapter.targetHref)
+            ? handle.display(currentLogicalChapter.targetHref, { revealHiddenTranslation: false })
             : handle.displayChapterFraction(currentLogicalChapter.spineIndex, 0);
         void trackNavigation(startAction).catch(() => undefined);
         return;
@@ -2185,7 +2190,9 @@ export function EpubViewer({
     const target = history.goBack(currentHistoryLocation());
     if (target) {
       cancelTurnAnimation();
-      void trackNavigation(handle.display(target)).catch(() => undefined);
+      void trackNavigation(handle.display(target, { revealHiddenTranslation: false })).catch(
+        () => undefined,
+      );
     }
   };
 
@@ -2195,7 +2202,9 @@ export function EpubViewer({
     const target = history.goForward(currentHistoryLocation());
     if (target) {
       cancelTurnAnimation();
-      void trackNavigation(handle.display(target)).catch(() => undefined);
+      void trackNavigation(handle.display(target, { revealHiddenTranslation: false })).catch(
+        () => undefined,
+      );
     }
   };
 
