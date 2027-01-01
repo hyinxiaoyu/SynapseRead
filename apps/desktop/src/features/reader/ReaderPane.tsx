@@ -1633,8 +1633,12 @@ function DocumentTab({
   );
   const verifyDocumentSource = useStudySyncStore((state) => state.verifyDocumentSource);
   const annotations = useStudySyncStore((state) => state.annotations);
-  const hasUndoableAnnotation = useStudySyncStore(selectHasUndoableAnnotationDeletion);
-  const latestUndoableKind = useStudySyncStore(selectLatestUndoableDeletionKind);
+  const hasUndoableAnnotation = useStudySyncStore((state) =>
+    selectHasUndoableAnnotationDeletion(state, document.id),
+  );
+  const latestUndoableKind = useStudySyncStore((state) =>
+    selectLatestUndoableDeletionKind(state, document.id),
+  );
   const cards = useStudySyncStore((state) => state.cards);
   const allBookmarks = useStudySyncStore((state) => state.bookmarks);
   const readingPreferences = useStudySyncStore((state) => state.readingPreferences);
@@ -1748,11 +1752,16 @@ function DocumentTab({
     [removeAnnotation],
   );
   const onUndoAnnotationDelete = useCallback(() => {
-    const latestAnnotation = selectLatestUndoableAnnotationDeletion(useStudySyncStore.getState());
-    void undoRemoveAnnotation(
-      latestAnnotation && latestAnnotation.opId > 0 ? latestAnnotation.opId : undefined,
+    const latestAnnotation = selectLatestUndoableAnnotationDeletion(
+      useStudySyncStore.getState(),
+      document.id,
     );
-  }, [undoRemoveAnnotation]);
+    if (!latestAnnotation) return;
+    void undoRemoveAnnotation(
+      latestAnnotation.opId > 0 ? latestAnnotation.opId : undefined,
+      document.id,
+    );
+  }, [document.id, undoRemoveAnnotation]);
   const onExcerptSelection = useCallback(() => {
     void excerptSelection();
   }, [excerptSelection]);

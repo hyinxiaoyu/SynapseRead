@@ -66,7 +66,13 @@ function FakeViewer({
   const claimsGlobalUndo = canUndoAnnotationCommand ?? Boolean(canUndoAnnotationDelete);
   useCommands(
     claimsGlobalUndo && onUndoAnnotationDelete
-      ? { 'edit.undoDelete': { run: onUndoAnnotationDelete, enabled: true } }
+      ? {
+          'edit.undoDelete': {
+            run: onUndoAnnotationDelete,
+            enabled: true,
+            title: 'Undo Delete Highlight',
+          },
+        }
       : {},
     isActive,
   );
@@ -2337,7 +2343,7 @@ describe('StudyWorkspace', () => {
             expect(commandState('edit.undoDelete')).toEqual({
               id: 'edit.undoDelete',
               enabled: true,
-              title: 'Undo Delete',
+              title: 'Undo Delete Highlight',
             });
           });
 
@@ -2403,7 +2409,7 @@ describe('StudyWorkspace', () => {
             expect(commandState('edit.undoDelete')).toEqual({
               id: 'edit.undoDelete',
               enabled: true,
-              title: 'Undo Delete',
+              title: 'Undo Delete Highlight',
             });
           });
           act(() => {
@@ -2497,7 +2503,7 @@ describe('StudyWorkspace', () => {
           expect(commandState('edit.undoDelete')).toEqual({
             id: 'edit.undoDelete',
             enabled: true,
-            title: 'Undo Delete',
+            title: 'Undo Delete Highlight',
           });
           // Clear the 150ms menu/keyboard key-equivalent dedup window between distinct user Undos.
           forgetRecentCommandRuns();
@@ -2572,7 +2578,7 @@ describe('StudyWorkspace', () => {
             expect(commandState('edit.undoDelete')).toEqual({
               id: 'edit.undoDelete',
               enabled: true,
-              title: 'Undo Delete',
+              title: 'Undo Delete Highlight',
             });
           });
 
@@ -2646,7 +2652,7 @@ describe('StudyWorkspace', () => {
             expect(commandState('edit.undoDelete')).toEqual({
               id: 'edit.undoDelete',
               enabled: true,
-              title: 'Undo Delete',
+              title: 'Undo Delete Highlight',
             });
           });
 
@@ -2732,7 +2738,7 @@ describe('StudyWorkspace', () => {
         expect(commandState('edit.undoDelete')).toEqual({
           id: 'edit.undoDelete',
           enabled: true,
-          title: 'Undo Delete',
+          title: 'Undo Delete Highlight',
         });
 
         // 2) Create and delete an own card: global Undo switches to the card, but the panel's
@@ -2896,7 +2902,7 @@ describe('StudyWorkspace', () => {
           expect(commandState('edit.undoDelete')).toEqual({
             id: 'edit.undoDelete',
             enabled: true,
-            title: 'Undo Delete',
+            title: 'Undo Delete Highlight',
           });
 
           forgetRecentCommandRuns();
@@ -2957,7 +2963,7 @@ describe('StudyWorkspace', () => {
             expect(commandState('edit.undoDelete')).toEqual({
               id: 'edit.undoDelete',
               enabled: true,
-              title: 'Undo Delete',
+              title: 'Undo Delete Highlight',
             });
           });
 
@@ -2969,7 +2975,7 @@ describe('StudyWorkspace', () => {
           expect(commandState('edit.undoDelete')).toEqual({
             id: 'edit.undoDelete',
             enabled: true,
-            title: 'Undo Delete',
+            title: 'Undo Delete Highlight',
           });
 
           // First Edit ▸ Undo restores annNew; second Edit ▸ Undo restores cardOld.
@@ -2998,6 +3004,260 @@ describe('StudyWorkspace', () => {
           });
           unmount();
         }
+      } finally {
+        unbindRef.current?.();
+      }
+    });
+
+    it('scopes highlight Undo to the active document so Cmd+Z in another tab never silently restores a hidden highlight (#253)', async () => {
+      const unbindRef: { current: (() => void) | null } = { current: null };
+      try {
+        const { backend } = createMemoryBackendWithPreview({
+          library: {
+            '/books/alpha.txt': new TextEncoder().encode('Alpha text line one.\n'),
+            '/books/beta.txt': new TextEncoder().encode('Beta text line one.\n'),
+          },
+        });
+        const temp = createStudySyncStore(backend);
+        useStudySyncStore.setState(temp.getState(), true);
+        unbindRef.current = temp.subscribe((next) => {
+          useStudySyncStore.setState(next);
+        });
+
+        render(<StudyWorkspace />);
+        await screen.findByRole('region', { name: 'Document reader' });
+
+        // Open Doc A and Doc B; Doc A becomes active first, then switch between them.
+        await act(async () => {
+          await temp.getState().openDocument();
+        });
+        const docAId = temp.getState().activeDocumentId!;
+        await act(async () => {
+          await temp.getState().openDocument();
+        });
+        const docBId = temp.getState().activeDocumentId!;
+        expect(docBId).not.toBe(docAId);
+        const notebookId = temp.getState().notebook!.id;
+
+        // Switch to Doc A, create a highlight, and delete it.
+        act(() => {
+          temp.getState().activateDocument(docAId);
+        });
+        const annA = (await act(async () => {
+          temp.getState().setSelection({
+            documentId: docAId,
+            anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 10, lineIndex: 0 },
+            text: 'Alpha text',
+            imagePng: null,
+          });
+          return temp.getState().createAnnotationFromSelection();
+        }))!;
+        await act(async () => {
+          await temp.getState().removeAnnotation(annA.id);
+        });
+
+        const titleFor = (docId: string) =>
+          temp.getState().documents.find((d) => d.id === docId)!.title;
+        const pageFor = (docId: string) =>
+          screen
+            .getAllByTestId('fake-reader-page')
+            .find((page) => page.querySelector('h2')?.textContent === titleFor(docId))!;
+
+        await waitFor(() => {
+          expect(commandState('edit.undoDelete')).toEqual({
+            id: 'edit.undoDelete',
+            enabled: true,
+            title: 'Undo Delete Highlight',
+          });
+        });
+        expect(
+          within(pageFor(docAId)).getByTestId('undo-delete-annotation-button'),
+        ).toBeInTheDocument();
+        expect(
+          within(pageFor(docBId)).queryByTestId('undo-delete-annotation-button'),
+        ).not.toBeInTheDocument();
+
+        // Switch to Doc B: Edit ▸ Undo is disabled, Doc B has no panel Undo button, and Cmd+Z does nothing.
+        act(() => {
+          temp.getState().activateDocument(docBId);
+        });
+        await waitFor(() => {
+          expect(commandState('edit.undoDelete')).toEqual({
+            id: 'edit.undoDelete',
+            enabled: false,
+            title: 'Undo Delete',
+          });
+        });
+        expect(
+          within(pageFor(docBId)).queryByTestId('undo-delete-annotation-button'),
+        ).not.toBeInTheDocument();
+
+        if (document.activeElement instanceof HTMLElement) {
+          document.activeElement.blur();
+        }
+        forgetRecentCommandRuns();
+        act(() => {
+          fireEvent.keyDown(window, { key: 'z', code: 'KeyZ', metaKey: true });
+          fireEvent.keyDown(window, { key: 'z', code: 'KeyZ', ctrlKey: true });
+        });
+        expect(runCommand('edit.undoDelete', 'menu')).toBe(false);
+        expect(temp.getState().annotations.some((a) => a.id === annA.id)).toBe(false);
+
+        // Delete a highlight in Doc B: Undo restores Doc B's highlight, then stops without touching Doc A's.
+        const annB = (await act(async () => {
+          temp.getState().setSelection({
+            documentId: docBId,
+            anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 9, lineIndex: 0 },
+            text: 'Beta text',
+            imagePng: null,
+          });
+          return temp.getState().createAnnotationFromSelection();
+        }))!;
+        await act(async () => {
+          await temp.getState().removeAnnotation(annB.id);
+        });
+        await waitFor(() => {
+          expect(commandState('edit.undoDelete')).toEqual({
+            id: 'edit.undoDelete',
+            enabled: true,
+            title: 'Undo Delete Highlight',
+          });
+        });
+
+        forgetRecentCommandRuns();
+        act(() => {
+          expect(runCommand('edit.undoDelete', 'menu')).toBe(true);
+        });
+        await waitFor(() => {
+          expect(temp.getState().annotations.some((a) => a.id === annB.id)).toBe(true);
+          expect(commandState('edit.undoDelete')).toEqual({
+            id: 'edit.undoDelete',
+            enabled: false,
+            title: 'Undo Delete',
+          });
+        });
+        expect(temp.getState().annotations.some((a) => a.id === annA.id)).toBe(false);
+
+        // Return to Doc A: Edit ▸ Undo Delete Highlight and panel Undo return and restore annA.
+        act(() => {
+          temp.getState().activateDocument(docAId);
+        });
+        await waitFor(() => {
+          expect(commandState('edit.undoDelete')).toEqual({
+            id: 'edit.undoDelete',
+            enabled: true,
+            title: 'Undo Delete Highlight',
+          });
+        });
+        expect(screen.getByTestId('undo-delete-annotation-button')).toBeInTheDocument();
+
+        forgetRecentCommandRuns();
+        act(() => {
+          expect(runCommand('edit.undoDelete', 'menu')).toBe(true);
+        });
+        await waitFor(async () => {
+          const graph = await backend.loadNotebookGraph(notebookId);
+          expect(graph.annotations.some((a) => a.id === annA.id)).toBe(true);
+        });
+      } finally {
+        unbindRef.current?.();
+      }
+    });
+
+    it('keeps MindMap card Undo reachable in Doc B when Doc A has a newer deleted highlight (#253)', async () => {
+      const unbindRef: { current: (() => void) | null } = { current: null };
+      try {
+        const { backend } = createMemoryBackendWithPreview({
+          library: {
+            '/books/alpha.txt': new TextEncoder().encode('Alpha text line one.\n'),
+            '/books/beta.txt': new TextEncoder().encode('Beta text line one.\n'),
+          },
+        });
+        const temp = createStudySyncStore(backend);
+        useStudySyncStore.setState(temp.getState(), true);
+        unbindRef.current = temp.subscribe((next) => {
+          useStudySyncStore.setState(next);
+        });
+
+        render(<StudyWorkspace />);
+        await screen.findByRole('region', { name: 'Document reader' });
+
+        await act(async () => {
+          await temp.getState().openDocument();
+        });
+        const docAId = temp.getState().activeDocumentId!;
+        await act(async () => {
+          await temp.getState().openDocument();
+        });
+        const docBId = temp.getState().activeDocumentId!;
+        const notebookId = temp.getState().notebook!.id;
+
+        // Delete a MindMap card first, then delete a highlight in Doc A.
+        const card = (await act(async () =>
+          temp.getState().createOwnCard({ title: 'Canvas card' }),
+        ))!;
+        await act(async () => {
+          await temp.getState().removeCard(card.card.id);
+        });
+
+        act(() => {
+          temp.getState().activateDocument(docAId);
+        });
+        const annA = (await act(async () => {
+          temp.getState().setSelection({
+            documentId: docAId,
+            anchor: { format: 'txt', startByteOffset: 0, endByteOffset: 10, lineIndex: 0 },
+            text: 'Alpha text',
+            imagePng: null,
+          });
+          return temp.getState().createAnnotationFromSelection();
+        }))!;
+        await act(async () => {
+          await temp.getState().removeAnnotation(annA.id);
+        });
+
+        // In Doc A, the newer highlight deletion is on top.
+        await waitFor(() => {
+          expect(commandState('edit.undoDelete')).toEqual({
+            id: 'edit.undoDelete',
+            enabled: true,
+            title: 'Undo Delete Highlight',
+          });
+        });
+
+        // Switching to Doc B skips Doc A's highlight and exposes the MindMap card deletion.
+        act(() => {
+          temp.getState().activateDocument(docBId);
+        });
+        await waitFor(() => {
+          expect(commandState('edit.undoDelete')).toEqual({
+            id: 'edit.undoDelete',
+            enabled: true,
+            title: 'Undo Delete Card',
+          });
+        });
+
+        forgetRecentCommandRuns();
+        act(() => {
+          expect(runCommand('edit.undoDelete', 'menu')).toBe(true);
+        });
+        await waitFor(async () => {
+          const graph = await backend.loadNotebookGraph(notebookId);
+          expect(graph.cards.some((c) => c.id === card.card.id)).toBe(true);
+          expect(graph.annotations.some((a) => a.id === annA.id)).toBe(false);
+        });
+
+        // Returning to Doc A still offers Undo Delete Highlight for annA.
+        act(() => {
+          temp.getState().activateDocument(docAId);
+        });
+        await waitFor(() => {
+          expect(commandState('edit.undoDelete')).toEqual({
+            id: 'edit.undoDelete',
+            enabled: true,
+            title: 'Undo Delete Highlight',
+          });
+        });
       } finally {
         unbindRef.current?.();
       }

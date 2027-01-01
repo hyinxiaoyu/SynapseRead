@@ -717,4 +717,117 @@ export async function txtFlow(page) {
   } finally {
     await page.evaluate(`window.__synapsePreview?.setLargeTextThresholdBytes(32 * 1024 * 1024)`);
   }
+
+  // #235 & #253: multi-line TXT excerpt titles fold across line breaks, and highlight Undo
+  // stays scoped to the active tab so Ctrl/Cmd+Z in another tab never silently restores it.
+  {
+    const tabCount = await page.evaluate(`${tabs()}.length`);
+    let sampleTxtTabIndex = -1;
+    for (let i = 0; i < tabCount; i += 1) {
+      const text = await page.evaluate(`${tabs()}[${i}]?.textContent ?? ''`);
+      if (text.includes('windowed-e2e')) continue;
+      await page.evaluate(`${tabs()}[${i}]?.click()`);
+      const isSampleTxt = await page.evaluate(`(() => {
+        const scroller = ${visibleScroller};
+        if (!scroller) return false;
+        scroller.scrollTop = 0;
+        return true;
+      })()`);
+      if (isSampleTxt) {
+        await page.waitFor(
+          `[...${visibleScroller}.querySelectorAll('[data-unit]')].some((e) => e.textContent.includes('SynapseRead sample text') || e.textContent.includes('lazy dog.'))`,
+          'sample.txt content rendered after tab click',
+        );
+        sampleTxtTabIndex = i;
+        break;
+      }
+    }
+    assert(sampleTxtTabIndex >= 0, '#235/#253: could not locate sample.txt tab');
+    await page.waitFor(
+      `[...${visibleScroller}.querySelectorAll('[data-unit]')].some((e) => e.textContent.includes('lazy dog.')) && [...${visibleScroller}.querySelectorAll('[data-unit]')].some((e) => e.textContent.includes('Pack my box'))`,
+      'Lines 6 and 7 visible for multi-line excerpt (#235)',
+    );
+
+    const visibleSeg = '[data-testid="txt-scroll"] [data-unit]';
+    const startRect = await page.textRect(visibleSeg, 'lazy dog.');
+    const endRect = await page.textRect(visibleSeg, 'Pack my box');
+    assert(startRect && endRect, '#235: both lines of sample.txt must be measurable');
+    await page.drag(startRect.start, endRect.end);
+    await page.waitFor(
+      `![...document.querySelectorAll('button')].find((b) => b.textContent.includes('Excerpt to MindMap')).disabled`,
+      '#235: multi-line selection enables Excerpt to MindMap',
+    );
+    await page.clickButton('Excerpt to MindMap');
+    await page.waitFor(
+      `document.querySelector('[aria-label="Jump to source of lazy dog. Pack my box (sample · Line 6)"]')`,
+      '#235: multi-line excerpt card is titled from the folded passage, not just the first line',
+    );
+
+    // #253: delete the newly created highlight in sample.txt, then switch to the other open tab.
+    await page.showSidebarTab('Highlights & Notes');
+    const visibleItems = `[...${visibleTxtViewer}.querySelectorAll('[data-testid="annotation-item"]')].filter((e) => e.checkVisibility({ visibilityProperty: true }))`;
+    await page.waitFor(
+      `${visibleItems}.some((item) => item.textContent.includes('lazy dog.') && item.textContent.includes('Pack my box'))`,
+      '#253: multi-line highlight listed in Highlights & Notes',
+    );
+    await page.evaluate(`(() => {
+      const item = ${visibleItems}.find((el) => el.textContent.includes('lazy dog.') && el.textContent.includes('Pack my box'));
+      item?.querySelector('[data-testid="annotation-delete-button"]')?.click();
+    })()`);
+    // This highlight backs an excerpt card, so confirm removing its source highlight.
+    await page.waitFor(
+      `[...${visibleTxtViewer}.querySelectorAll('[data-testid="card-source-delete-confirm-button"]')].some((e) => e.checkVisibility({ visibilityProperty: true }))`,
+      '#253: card-source delete confirmation button',
+    );
+    await page.evaluate(`(() => {
+      const confirm = [...${visibleTxtViewer}.querySelectorAll('[data-testid="card-source-delete-confirm-button"]')].find((e) => e.checkVisibility({ visibilityProperty: true }));
+      confirm?.click();
+    })()`);
+    await page.waitFor(
+      `!${visibleItems}.some((item) => item.textContent.includes('lazy dog.') && item.textContent.includes('Pack my box'))`,
+      '#253: deleted highlight removed from sample.txt sidebar',
+    );
+    await page.waitFor(
+      `[...${visibleTxtViewer}.querySelectorAll('[data-testid="undo-delete-annotation-button"]')].some((e) => e.checkVisibility({ visibilityProperty: true }))`,
+      '#253: sample.txt Highlights & Notes shows Undo button',
+    );
+
+    // Switch to another document tab (`windowed-e2e`): panel Undo must be absent and Ctrl+Z / menu Undo must do nothing.
+    await page.evaluate(`(() => {
+      const other = ${tabs()}.find((tab) => tab.textContent.includes('windowed-e2e'));
+      other?.click();
+    })()`);
+    await page.waitFor(
+      `${tabs()}.some((tab) => tab.textContent.includes('windowed-e2e') && tab.getAttribute('aria-selected') === 'true')`,
+      '#253: switched to windowed-e2e tab',
+    );
+    const otherTabShowsUndo = await page.evaluate(
+      `[...document.querySelectorAll('[data-testid="undo-delete-annotation-button"]')].some((e) => e.checkVisibility({ visibilityProperty: true }))`,
+    );
+    assert(!otherTabShowsUndo, '#253: another tab must not show Undo for sample.txt highlight');
+
+    await page.evaluate(`document.activeElement?.blur?.()`);
+    await page.press('z', 'KeyZ', 2);
+    await page.evaluate(`window.__synapsePreview?.chooseMenuCommand('edit.undoDelete')`);
+    await new Promise((done) => setTimeout(done, 150));
+
+    // Switch back to sample.txt: highlight must still be deleted, and Undo must now restore it.
+    await page.evaluate(`${tabs()}[${sampleTxtTabIndex}]?.click()`);
+    await page.waitFor(
+      `${visibleScroller} && [...${visibleScroller}.querySelectorAll('[data-unit]')].some((e) => e.textContent.includes('lazy dog.'))`,
+      '#253: switched back to sample.txt',
+    );
+    const stillDeleted = await page.evaluate(
+      `!${visibleItems}.some((item) => item.textContent.includes('lazy dog.') && item.textContent.includes('Pack my box'))`,
+    );
+    assert(stillDeleted, '#253: Ctrl+Z in another tab must not restore sample.txt highlight');
+
+    await page.evaluate(`document.activeElement?.blur?.()`);
+    await page.press('z', 'KeyZ', 2);
+    await page.waitFor(
+      `${visibleItems}.some((item) => item.textContent.includes('lazy dog.') && item.textContent.includes('Pack my box'))`,
+      '#253: Ctrl+Z back in sample.txt restores its deleted highlight',
+    );
+    await page.hideSidebar();
+  }
 }

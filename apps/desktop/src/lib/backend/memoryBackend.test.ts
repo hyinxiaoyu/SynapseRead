@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 
-import { createMemoryBackend } from '@/lib/backend/memoryBackend';
+import cardTitlesFixture from '../../../../../fixtures/contract/card-titles.json';
+import {
+  createMemoryBackend,
+  defaultCardTitle,
+  defaultCardTitleForAnnotation,
+} from '@/lib/backend/memoryBackend';
 
 const PNG = 'iVBORw0KGgo=';
 
@@ -1612,6 +1617,115 @@ describe('memory backend card delete and restore', () => {
     });
     expect(Array.from(truncated.locationLabel ?? '')).toHaveLength(160);
     expect(truncated.locationLabel?.endsWith('…')).toBe(true);
+  });
+
+  it('derives passage-based excerpt card titles matching core contract fixture (#235)', async () => {
+    const backend = createMemoryBackend({
+      library: { '/books/sample.txt': new TextEncoder().encode('lazy dog.\nPack my box\n') },
+    });
+    const doc = (await backend.pickDocument())!.document;
+    const nb = await backend.createNotebook('Titles');
+    const anchor = { format: 'txt' as const, startByteOffset: 0, endByteOffset: 21, lineIndex: 0 };
+
+    for (const testCase of cardTitlesFixture.excerptCases) {
+      expect(
+        defaultCardTitle(testCase.excerptText, testCase.locationLabel),
+        `excerpt helper ${testCase.name}`,
+      ).toBe(testCase.expected);
+      const created = await backend.createExcerpt({
+        documentId: doc.id,
+        notebookId: nb.id,
+        anchor,
+        excerptText: testCase.excerptText,
+        excerptImagePng: testCase.excerptText?.trim() ? null : PNG,
+        color: '#fde047',
+        parentNodeId: null,
+        posX: 0,
+        posY: 0,
+        ...(testCase.locationLabel !== null ? { locationLabel: testCase.locationLabel } : {}),
+      });
+      expect(created.card.title, `excerpt case ${testCase.name}`).toBe(testCase.expected);
+      expect(Array.from(created.card.title).length).toBeLessThanOrEqual(80);
+    }
+
+    for (const testCase of cardTitlesFixture.annotationCases) {
+      expect(
+        defaultCardTitleForAnnotation({
+          id: 'test-ann',
+          documentId: doc.id,
+          notebookId: nb.id,
+          anchor,
+          excerptText: testCase.excerptText,
+          excerptImagePath: testCase.hasImage ? '/captures/test.png' : null,
+          note: testCase.note,
+          color: '#fde047',
+          style: 'highlight',
+          locationLabel: testCase.locationLabel,
+          sourceFileHash: null,
+          createdAt: '2026-01-01T00:00:00Z',
+        }),
+        `annotation helper ${testCase.name}`,
+      ).toBe(testCase.expected);
+      if (
+        !testCase.hasImage &&
+        !(testCase.excerptText?.trim() ?? '') &&
+        !(testCase.note?.trim() ?? '')
+      ) {
+        continue;
+      }
+      const annotation = await backend.createAnnotation({
+        documentId: doc.id,
+        notebookId: nb.id,
+        anchor,
+        excerptText: testCase.excerptText,
+        excerptImagePng: testCase.hasImage ? PNG : null,
+        note: testCase.note,
+        color: '#fde047',
+        style: 'highlight',
+        ...(testCase.locationLabel !== null ? { locationLabel: testCase.locationLabel } : {}),
+      });
+      const promoted = await backend.createCardForAnnotation({
+        notebookId: nb.id,
+        annotationId: annotation.id,
+        parentNodeId: null,
+        posX: 0,
+        posY: 0,
+      });
+      expect(promoted.card.title, `annotation case ${testCase.name}`).toBe(testCase.expected);
+      expect(Array.from(promoted.card.title).length).toBeLessThanOrEqual(80);
+    }
+
+    // Long, repeatedly hyphenated passages match the same short prefix without quadratic copying.
+    const hyphenatedSentence = 'The reference re-\nuses the earlier result.\n';
+    const shortTitle = defaultCardTitle(hyphenatedSentence.repeat(3), null);
+    const longTitle = defaultCardTitle(hyphenatedSentence.repeat(3_000), null);
+    expect(shortTitle).toBe(
+      'The reference reuses the earlier result. The reference reuses the earlier…',
+    );
+    expect(longTitle).toBe(shortTitle);
+
+    // Existing cards keep their stored titles untouched.
+    const existing = await backend.createExcerpt({
+      documentId: doc.id,
+      notebookId: nb.id,
+      anchor,
+      excerptText: 'lazy dog.\nPack my box',
+      excerptImagePng: null,
+      color: '#fde047',
+      parentNodeId: null,
+      posX: 0,
+      posY: 0,
+    });
+    expect(existing.card.title).toBe('lazy dog. Pack my box');
+    await backend.updateCard(existing.card.id, {
+      title: 'Reader custom title',
+      markdownNotes: null,
+      tags: null,
+    });
+    const graph = await backend.loadNotebookGraph(nb.id);
+    expect(graph.cards.find((card) => card.id === existing.card.id)?.title).toBe(
+      'Reader custom title',
+    );
   });
 
   it('preserves annotation locationLabel on same-hash relink and clears active + soft-deleted labels on content-changed relink (#125)', async () => {

@@ -112,6 +112,8 @@ export interface UndoableDeletion {
   opId: number;
   kind: DeletionKind;
   targetId: string;
+  /** Owning document for `'annotation'` deletions, scoping highlight Undo to its tab (#253). */
+  documentId?: string;
 }
 
 export interface LanShareSliceState {
@@ -422,7 +424,7 @@ export interface StudySyncState {
     excerptText?: string | null,
   ): Promise<boolean>;
   removeAnnotation(annotationId: string): Promise<void>;
-  undoRemoveAnnotation(opId?: number): Promise<Annotation | null>;
+  undoRemoveAnnotation(opId?: number, documentId?: string): Promise<Annotation | null>;
   jumpToAnnotation(annotationId: string): void;
   jumpToNode(nodeId: string, annotationId?: string): void;
   completeJump(nonce: number): void;
@@ -701,39 +703,108 @@ export function selectReopenableDocumentId(
   return null;
 }
 
+function resolveAnnotationDeletionDocumentId(
+  entry: UndoableDeletion,
+  deletedAnnotationHistory: readonly DeletedAnnotationSnapshot[],
+): string | null {
+  if (entry.documentId !== undefined) return entry.documentId;
+  for (let index = deletedAnnotationHistory.length - 1; index >= 0; index -= 1) {
+    const snap = deletedAnnotationHistory[index];
+    if (
+      snap &&
+      ((entry.opId > 0 && snap.opId === entry.opId) || snap.annotation.id === entry.targetId)
+    ) {
+      return snap.annotation.documentId;
+    }
+  }
+  return null;
+}
+
+function findLatestHistoryAnnotationForDocument(
+  deletedAnnotationHistory: readonly DeletedAnnotationSnapshot[],
+  documentId: string | null,
+): DeletedAnnotationSnapshot | null {
+  if (documentId === null) return null;
+  for (let index = deletedAnnotationHistory.length - 1; index >= 0; index -= 1) {
+    const snap = deletedAnnotationHistory[index];
+    if (snap?.annotation.documentId === documentId) return snap;
+  }
+  return null;
+}
+
 /**
- * Returns the latest undoable deletion (including card deletions still queued on
- * `cardGraphQueue`), so Undo availability, menu title, and routing all read one
- * source of truth (#186). Falls back to legacy history arrays if a unit test
- * seeds them directly via `setState`.
+ * Returns the latest undoable deletion visible in the current context (including
+ * card/edge deletions still queued on `cardGraphQueue`), so Undo availability,
+ * menu title, and routing all read one source of truth (#186, #253).
+ *
+ * Highlight deletions are scoped to `documentId` (defaulting to the active tab)
+ * so ⌘Z in one document never silently restores a highlight deleted in another;
+ * MindMap card and link deletions stay reachable across tabs. Falls back to
+ * legacy history arrays if a unit test seeds them directly via `setState`.
  */
 export function selectLatestUndoableDeletion(
   state: Pick<
     StudySyncState,
+    | 'activeDocumentId'
     | 'undoableDeletions'
     | 'deletedCardHistory'
     | 'deletedEdgeHistory'
     | 'deletedAnnotationHistory'
     | 'deletionOrder'
   >,
+  documentId: string | null | undefined = state.activeDocumentId,
 ): UndoableDeletion | null {
-  const latest = state.undoableDeletions.at(-1);
-  if (latest) return latest;
-  const lastKind = state.deletionOrder.at(-1);
-  if (lastKind === 'card') {
-    const card = state.deletedCardHistory.at(-1)?.card;
-    return card ? { opId: -1, kind: 'card', targetId: card.id } : null;
+  const targetDocumentId = documentId === undefined ? state.activeDocumentId : documentId;
+  if (state.undoableDeletions.length > 0) {
+    for (let index = state.undoableDeletions.length - 1; index >= 0; index -= 1) {
+      const entry = state.undoableDeletions[index];
+      if (!entry) continue;
+      if (entry.kind !== 'annotation') return entry;
+      if (
+        targetDocumentId !== null &&
+        resolveAnnotationDeletionDocumentId(entry, state.deletedAnnotationHistory) ===
+          targetDocumentId
+      ) {
+        return entry;
+      }
+    }
+    return null;
   }
-  if (lastKind === 'edge') {
-    const edge = state.deletedEdgeHistory.at(-1)?.edge;
-    return edge ? { opId: -1, kind: 'edge', targetId: edge.id } : null;
+  for (let index = state.deletionOrder.length - 1; index >= 0; index -= 1) {
+    const kind = state.deletionOrder[index];
+    if (kind === 'card') {
+      const card = state.deletedCardHistory.at(-1)?.card;
+      if (card) return { opId: -1, kind: 'card', targetId: card.id };
+    } else if (kind === 'edge') {
+      const edge = state.deletedEdgeHistory.at(-1)?.edge;
+      if (edge) return { opId: -1, kind: 'edge', targetId: edge.id };
+    } else if (kind === 'annotation') {
+      const snap = findLatestHistoryAnnotationForDocument(
+        state.deletedAnnotationHistory,
+        targetDocumentId,
+      );
+      if (snap) {
+        return {
+          opId: -1,
+          kind: 'annotation',
+          targetId: snap.annotation.id,
+          documentId: snap.annotation.documentId,
+        };
+      }
+    }
   }
-  if (lastKind === 'annotation') {
-    const ann = state.deletedAnnotationHistory.at(-1)?.annotation;
-    return ann ? { opId: -1, kind: 'annotation', targetId: ann.id } : null;
+  const fallbackAnn = findLatestHistoryAnnotationForDocument(
+    state.deletedAnnotationHistory,
+    targetDocumentId,
+  );
+  if (fallbackAnn) {
+    return {
+      opId: -1,
+      kind: 'annotation',
+      targetId: fallbackAnn.annotation.id,
+      documentId: fallbackAnn.annotation.documentId,
+    };
   }
-  const fallbackAnn = state.deletedAnnotationHistory.at(-1)?.annotation;
-  if (fallbackAnn) return { opId: -1, kind: 'annotation', targetId: fallbackAnn.id };
   const fallbackCard = state.deletedCardHistory.at(-1)?.card;
   if (fallbackCard) return { opId: -1, kind: 'card', targetId: fallbackCard.id };
   const fallbackEdge = state.deletedEdgeHistory.at(-1)?.edge;
@@ -741,42 +812,74 @@ export function selectLatestUndoableDeletion(
   return null;
 }
 
-/** Referentially stable primitive selector for the latest undoable deletion kind (#186). */
+/** Referentially stable primitive selector for the latest undoable deletion kind (#186, #253). */
 export function selectLatestUndoableDeletionKind(
   state: Pick<
     StudySyncState,
+    | 'activeDocumentId'
     | 'undoableDeletions'
     | 'deletedCardHistory'
     | 'deletedEdgeHistory'
     | 'deletedAnnotationHistory'
     | 'deletionOrder'
   >,
+  documentId: string | null | undefined = state.activeDocumentId,
 ): DeletionKind | null {
-  return selectLatestUndoableDeletion(state)?.kind ?? null;
+  return selectLatestUndoableDeletion(state, documentId)?.kind ?? null;
 }
 
 /**
- * Latest undoable highlight/annotation deletion, even when a newer card deletion
- * sits above it in `undoableDeletions`. Powers the reader's dedicated Highlights &
- * Notes Undo button so readers can restore a highlight without undoing a newer
- * card deletion (#186).
+ * Latest undoable highlight/annotation deletion for `documentId` (defaulting to
+ * the active tab), even when a newer card deletion sits above it in
+ * `undoableDeletions`. Powers the reader's dedicated Highlights & Notes Undo
+ * button so readers can restore a highlight in the current document without
+ * undoing a newer card deletion or touching another document (#186, #253).
  */
 export function selectLatestUndoableAnnotationDeletion(
-  state: Pick<StudySyncState, 'undoableDeletions' | 'deletedAnnotationHistory'>,
+  state: Pick<
+    StudySyncState,
+    'activeDocumentId' | 'undoableDeletions' | 'deletedAnnotationHistory'
+  >,
+  documentId: string | null | undefined = state.activeDocumentId,
 ): UndoableDeletion | null {
-  for (let index = state.undoableDeletions.length - 1; index >= 0; index -= 1) {
-    const entry = state.undoableDeletions[index];
-    if (entry?.kind === 'annotation') return entry;
+  const targetDocumentId = documentId === undefined ? state.activeDocumentId : documentId;
+  if (targetDocumentId === null) return null;
+  if (state.undoableDeletions.length > 0) {
+    for (let index = state.undoableDeletions.length - 1; index >= 0; index -= 1) {
+      const entry = state.undoableDeletions[index];
+      if (
+        entry?.kind === 'annotation' &&
+        resolveAnnotationDeletionDocumentId(entry, state.deletedAnnotationHistory) ===
+          targetDocumentId
+      ) {
+        return entry;
+      }
+    }
+    return null;
   }
-  const fallback = state.deletedAnnotationHistory.at(-1)?.annotation;
-  return fallback ? { opId: -1, kind: 'annotation', targetId: fallback.id } : null;
+  const fallback = findLatestHistoryAnnotationForDocument(
+    state.deletedAnnotationHistory,
+    targetDocumentId,
+  );
+  return fallback
+    ? {
+        opId: -1,
+        kind: 'annotation',
+        targetId: fallback.annotation.id,
+        documentId: fallback.annotation.documentId,
+      }
+    : null;
 }
 
-/** Referentially stable boolean selector for the reader's highlight Undo button (#186). */
+/** Referentially stable boolean selector for the reader's highlight Undo button (#186, #253). */
 export function selectHasUndoableAnnotationDeletion(
-  state: Pick<StudySyncState, 'undoableDeletions' | 'deletedAnnotationHistory'>,
+  state: Pick<
+    StudySyncState,
+    'activeDocumentId' | 'undoableDeletions' | 'deletedAnnotationHistory'
+  >,
+  documentId: string | null | undefined = state.activeDocumentId,
 ): boolean {
-  return selectLatestUndoableAnnotationDeletion(state) !== null;
+  return selectLatestUndoableAnnotationDeletion(state, documentId) !== null;
 }
 
 function removeUndoableDeletion(
@@ -5274,7 +5377,7 @@ export function createStudySyncStore(backend: StudyBackend) {
         set((state) => {
           const undoableDeletions: UndoableDeletion[] = [
             ...state.undoableDeletions,
-            { opId, kind: 'annotation', targetId: annotationId },
+            { opId, kind: 'annotation', targetId: annotationId, documentId: removed.documentId },
           ];
           return {
             annotations: state.annotations.filter((annotation) => annotation.id !== annotationId),
@@ -5358,21 +5461,28 @@ export function createStudySyncStore(backend: StudyBackend) {
         }
       },
 
-      async undoRemoveAnnotation(requestedOpId) {
+      async undoRemoveAnnotation(requestedOpId, requestedDocumentId) {
         const initial = get();
         let entryOpId: number | null = null;
         let historyIndex = -1;
         if (requestedOpId !== undefined) {
           const matching = initial.undoableDeletions.find(
-            (entry) => entry.opId === requestedOpId && entry.kind === 'annotation',
+            (entry) =>
+              entry.opId === requestedOpId &&
+              entry.kind === 'annotation' &&
+              (requestedDocumentId === undefined ||
+                resolveAnnotationDeletionDocumentId(entry, initial.deletedAnnotationHistory) ===
+                  requestedDocumentId),
           );
           if (!matching) return null;
           entryOpId = matching.opId;
           for (let index = initial.deletedAnnotationHistory.length - 1; index >= 0; index -= 1) {
             const candidate = initial.deletedAnnotationHistory[index];
             if (
-              candidate?.opId === matching.opId ||
-              candidate?.annotation.id === matching.targetId
+              candidate &&
+              (requestedDocumentId === undefined ||
+                candidate.annotation.documentId === requestedDocumentId) &&
+              (candidate.opId === matching.opId || candidate.annotation.id === matching.targetId)
             ) {
               historyIndex = index;
               break;
@@ -5381,11 +5491,21 @@ export function createStudySyncStore(backend: StudyBackend) {
         } else {
           for (let index = initial.undoableDeletions.length - 1; index >= 0; index -= 1) {
             const candidate = initial.undoableDeletions[index];
-            if (candidate?.kind === 'annotation') {
+            if (
+              candidate?.kind === 'annotation' &&
+              (requestedDocumentId === undefined ||
+                resolveAnnotationDeletionDocumentId(candidate, initial.deletedAnnotationHistory) ===
+                  requestedDocumentId)
+            ) {
               entryOpId = candidate.opId;
               for (let h = initial.deletedAnnotationHistory.length - 1; h >= 0; h -= 1) {
                 const snap = initial.deletedAnnotationHistory[h];
-                if (snap?.opId === candidate.opId || snap?.annotation.id === candidate.targetId) {
+                if (
+                  snap &&
+                  (requestedDocumentId === undefined ||
+                    snap.annotation.documentId === requestedDocumentId) &&
+                  (snap.opId === candidate.opId || snap.annotation.id === candidate.targetId)
+                ) {
                   historyIndex = h;
                   break;
                 }
@@ -5394,7 +5514,17 @@ export function createStudySyncStore(backend: StudyBackend) {
             }
           }
           if (historyIndex === -1 && initial.deletedAnnotationHistory.length > 0) {
-            historyIndex = initial.deletedAnnotationHistory.length - 1;
+            for (let h = initial.deletedAnnotationHistory.length - 1; h >= 0; h -= 1) {
+              const snap = initial.deletedAnnotationHistory[h];
+              if (
+                snap &&
+                (requestedDocumentId === undefined ||
+                  snap.annotation.documentId === requestedDocumentId)
+              ) {
+                historyIndex = h;
+                break;
+              }
+            }
           }
         }
         if (historyIndex === -1) return null;
@@ -5484,6 +5614,7 @@ export function createStudySyncStore(backend: StudyBackend) {
                       opId: effectiveOpId,
                       kind: 'annotation',
                       targetId: annotationId,
+                      documentId,
                     })
                   : state.undoableDeletions;
               return {

@@ -8,7 +8,11 @@ import type {
   DocumentSearchResultItem,
 } from '@/features/reader/DocumentSearch';
 import type { SelectionPopoverController } from '@/features/reader/markup/useSelectionPopover';
-import type { NavigatorController, NavigatorTab } from '@/features/reader/navigator/useNavigator';
+import type {
+  DeletedKind,
+  NavigatorController,
+  NavigatorTab,
+} from '@/features/reader/navigator/useNavigator';
 import { DEFAULT_FONT_SIZE, steppedFontSize } from '@/features/reader/appearance/AppearancePopover';
 import type { ReadingPreferences } from '@/types/domain';
 
@@ -111,6 +115,17 @@ export function useReaderCommands<TMatch extends DocumentSearchResultItem>({
 
   const canUndoAnnotation = canUndoAnnotationCommand ?? annotations.canUndoDelete;
   const canUndoDelete = bookmarks.canUndoRemove || canUndoAnnotation;
+  const nextUndoKind: DeletedKind | null = !canUndoDelete
+    ? null
+    : navigator.lastDeletion === 'bookmark' && bookmarks.canUndoRemove
+      ? 'bookmark'
+      : navigator.lastDeletion === 'annotation' && canUndoAnnotation
+        ? 'annotation'
+        : canUndoAnnotation
+          ? 'annotation'
+          : 'bookmark';
+  const undoDeleteTitle =
+    nextUndoKind === 'bookmark' ? 'Undo Delete Bookmark' : 'Undo Delete Highlight';
   const undoDelete = () => {
     // The most recent deletion made in the sidebar first, then whatever remains.
     const kind = navigator.takeDeletion();
@@ -132,7 +147,9 @@ export function useReaderCommands<TMatch extends DocumentSearchResultItem>({
     },
     // Only claim Undo Delete while this reader has a bookmark or annotation to
     // restore; otherwise a deleted MindMap card beneath it stays reachable (#116).
-    ...(canUndoDelete ? { 'edit.undoDelete': { run: undoDelete, enabled: ready } } : {}),
+    ...(canUndoDelete
+      ? { 'edit.undoDelete': { run: undoDelete, enabled: ready, title: undoDeleteTitle } }
+      : {}),
     // The last color and style used, as in Books.
     'edit.highlight': { run: () => annotations.createHighlight(), enabled: ready && hasSelection },
     'edit.addNote': { run: popover.openNote, enabled: ready && hasSelection },

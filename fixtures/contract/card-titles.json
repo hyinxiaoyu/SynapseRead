@@ -1,0 +1,180 @@
+{
+  "excerptCases": [
+    {
+      "name": "joins-single-line-break-across-wrapped-lines",
+      "excerptText": "lazy dog.\nPack my box",
+      "locationLabel": null,
+      "expected": "lazy dog. Pack my box"
+    },
+    {
+      "name": "joins-crlf-line-breaks",
+      "excerptText": "lazy dog.\r\nPack my box\r\nwith five dozen",
+      "locationLabel": null,
+      "expected": "lazy dog. Pack my box with five dozen"
+    },
+    {
+      "name": "joins-ascii-hyphen-at-line-end",
+      "excerptText": "exam-\nple",
+      "locationLabel": null,
+      "expected": "example"
+    },
+    {
+      "name": "joins-ascii-hyphen-with-trailing-and-leading-spaces",
+      "excerptText": "exam- \r\n  ple of wrapping",
+      "locationLabel": null,
+      "expected": "example of wrapping"
+    },
+    {
+      "name": "joins-soft-hyphen-at-line-end",
+      "excerptText": "co\u00ad\noperate",
+      "locationLabel": null,
+      "expected": "cooperate"
+    },
+    {
+      "name": "drops-inline-soft-hyphen",
+      "excerptText": "co\u00adop",
+      "locationLabel": null,
+      "expected": "coop"
+    },
+    {
+      "name": "joins-unicode-hyphen-at-line-end",
+      "excerptText": "inter\u2010\nnational",
+      "locationLabel": null,
+      "expected": "international"
+    },
+    {
+      "name": "preserves-spaced-dash-at-line-end",
+      "excerptText": "foo -\nbar",
+      "locationLabel": null,
+      "expected": "foo - bar"
+    },
+    {
+      "name": "preserves-double-dash-at-line-end",
+      "excerptText": "one--\ntwo",
+      "locationLabel": null,
+      "expected": "one-- two"
+    },
+    {
+      "name": "stops-at-blank-line-paragraph-break",
+      "excerptText": "First line\ncontinues here.\n\nSecond paragraph stays out.",
+      "locationLabel": null,
+      "expected": "First line continues here."
+    },
+    {
+      "name": "skips-leading-blank-lines-and-collapses-inline-whitespace",
+      "excerptText": "\n\n  second\t\tline \n  x  ",
+      "locationLabel": null,
+      "expected": "second line x"
+    },
+    {
+      "name": "truncates-long-prose-at-word-boundary",
+      "excerptText": "The quick brown fox jumps over the lazy dog and then leaps across the wide river toward the distant forest.",
+      "locationLabel": null,
+      "expected": "The quick brown fox jumps over the lazy dog and then leaps across the wide…"
+    },
+    {
+      "name": "truncates-long-multiline-prose-at-word-boundary",
+      "excerptText": "The quick brown fox jumps over the lazy dog\nand then leaps across the wide river\ntoward the distant forest.",
+      "locationLabel": null,
+      "expected": "The quick brown fox jumps over the lazy dog and then leaps across the wide…"
+    },
+    {
+      "name": "keeps-exact-80-char-passage-without-ellipsis",
+      "excerptText": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "locationLabel": null,
+      "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "name": "truncates-when-space-lands-right-at-char-limit",
+      "excerptText": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa next",
+      "locationLabel": null,
+      "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa…"
+    },
+    {
+      "name": "truncates-unspaced-cjk-on-character-boundary",
+      "excerptText": "汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉",
+      "locationLabel": null,
+      "expected": "汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉…"
+    },
+    {
+      "name": "does-not-collapse-long-cjk-tail-to-short-prefix",
+      "excerptText": "第1章 汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉",
+      "locationLabel": null,
+      "expected": "第1章 汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉…"
+    },
+    {
+      "name": "truncates-non-bmp-code-points-without-splitting-surrogates",
+      "excerptText": "🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉",
+      "locationLabel": null,
+      "expected": "🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉…"
+    },
+    {
+      "name": "capture-with-location-label-unchanged",
+      "excerptText": null,
+      "locationLabel": "p. 12",
+      "expected": "Figure · p. 12"
+    },
+    {
+      "name": "capture-without-location-label-unchanged",
+      "excerptText": null,
+      "locationLabel": null,
+      "expected": "Image excerpt"
+    },
+    {
+      "name": "whitespace-only-excerpt-falls-back-to-capture-title",
+      "excerptText": "   \n\t\n  ",
+      "locationLabel": "Ch. 2 · p. 5",
+      "expected": "Figure · Ch. 2 · p. 5"
+    }
+  ],
+  "annotationCases": [
+    {
+      "name": "uses-folded-excerpt-passage-over-note",
+      "excerptText": "lazy dog.\nPack my box",
+      "hasImage": false,
+      "note": "First note line\nSecond note line",
+      "locationLabel": "p. 1",
+      "expected": "lazy dog. Pack my box"
+    },
+    {
+      "name": "joins-hyphenated-excerpt-on-annotation-promotion",
+      "excerptText": "exam-\nple sentence",
+      "hasImage": false,
+      "note": null,
+      "locationLabel": "p. 1",
+      "expected": "example sentence"
+    },
+    {
+      "name": "capture-annotation-keeps-figure-label",
+      "excerptText": null,
+      "hasImage": true,
+      "note": "Caption note",
+      "locationLabel": "p. 12",
+      "expected": "Figure · p. 12"
+    },
+    {
+      "name": "capture-annotation-without-label-keeps-image-excerpt",
+      "excerptText": null,
+      "hasImage": true,
+      "note": "Caption note",
+      "locationLabel": null,
+      "expected": "Image excerpt"
+    },
+    {
+      "name": "note-only-annotation-keeps-first-note-line",
+      "excerptText": null,
+      "hasImage": false,
+      "note": "First note line\nSecond note line",
+      "locationLabel": "p. 3",
+      "expected": "First note line"
+    },
+    {
+      "name": "empty-annotation-falls-back-to-note",
+      "excerptText": null,
+      "hasImage": false,
+      "note": "  \n  ",
+      "locationLabel": null,
+      "expected": "Note"
+    }
+  ]
+}
