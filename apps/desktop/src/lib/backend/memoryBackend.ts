@@ -124,23 +124,113 @@ function sanitizeLocationLabel(raw: string | null | undefined): string | null {
   return sanitizeSingleLine(raw, MAX_LOCATION_LABEL_CHARS);
 }
 
-function defaultCardTitle(excerptText: string | null, locationLabel: string | null): string {
-  const firstLine = excerptText
-    ?.split(/\r?\n/)
-    .map((line) => line.trim())
-    .find((line) => line.length > 0);
-  if (firstLine) return truncateChars(firstLine, CARD_TITLE_MAX_CHARS);
+const TITLE_WORD_CHAR_RE = /[\p{L}\p{N}]/u;
+
+function isTitleWordChar(ch: string): boolean {
+  return TITLE_WORD_CHAR_RE.test(ch);
+}
+
+function isLineEndHyphen(ch: string): boolean {
+  return ch === '-' || ch === '\u2010';
+}
+
+/**
+ * Mirrors core's `extract_excerpt_title_passage` (#235): folds the first
+ * paragraph of an excerpt into a single line, joins line-end hyphens between
+ * word characters, collapses inline whitespace, and stops at blank lines.
+ */
+function extractExcerptTitlePassage(text: string): string | null {
+  let result = '';
+  let prevSoftJoin = false;
+  let prevHardJoin = false;
+
+  for (const rawLine of text.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      if (result.length > 0) break;
+      continue;
+    }
+
+    const trimmedChars = Array.from(trimmed);
+    let softEnd = trimmedChars.length;
+    while (softEnd > 0 && trimmedChars[softEnd - 1] === '\u00ad') {
+      softEnd -= 1;
+    }
+    const nextSoftJoin =
+      softEnd < trimmedChars.length &&
+      softEnd > 0 &&
+      isTitleWordChar(trimmedChars[softEnd - 1] as string);
+
+    const cleaned = trimmed.replaceAll('\u00ad', '').replace(/\s+/gu, ' ').trim();
+    if (!cleaned) {
+      if (result.length > 0) break;
+      continue;
+    }
+
+    const cleanedChars = Array.from(cleaned);
+    const firstChar = cleanedChars[0];
+    const startsWithWord = firstChar !== undefined && isTitleWordChar(firstChar);
+
+    if (result.length === 0) {
+      result = cleaned;
+    } else if (prevSoftJoin && startsWithWord) {
+      result += cleaned;
+    } else if (prevHardJoin && startsWithWord) {
+      const resultChars = Array.from(result);
+      resultChars.pop();
+      result = `${resultChars.join('')}${cleaned}`;
+    } else {
+      result = `${result} ${cleaned}`;
+    }
+
+    prevSoftJoin = nextSoftJoin;
+    prevHardJoin =
+      !nextSoftJoin &&
+      cleanedChars.length >= 2 &&
+      isLineEndHyphen(cleanedChars[cleanedChars.length - 1] as string) &&
+      isTitleWordChar(cleanedChars[cleanedChars.length - 2] as string);
+  }
+
+  return result.length > 0 ? result : null;
+}
+
+function truncateTitleAtWordBoundary(text: string, maxChars: number): string {
+  if (maxChars <= 0) return '';
+  const chars = Array.from(text);
+  if (chars.length <= maxChars) return text;
+  if (maxChars === 1) return '…';
+  const limit = maxChars - 1;
+  let end: number;
+  if (chars[limit] === ' ') {
+    end = limit;
+  } else {
+    let lastSpace = -1;
+    for (let index = limit - 1; index >= 0; index -= 1) {
+      if (chars[index] === ' ') {
+        lastSpace = index;
+        break;
+      }
+    }
+    end = lastSpace >= Math.floor(maxChars / 2) ? lastSpace : limit;
+  }
+  while (end > 0 && chars[end - 1] === ' ') {
+    end -= 1;
+  }
+  return `${chars.slice(0, end).join('')}…`;
+}
+
+export function defaultCardTitle(excerptText: string | null, locationLabel: string | null): string {
+  const passage = excerptText !== null ? extractExcerptTitlePassage(excerptText) : null;
+  if (passage !== null) return truncateTitleAtWordBoundary(passage, CARD_TITLE_MAX_CHARS);
   return locationLabel
     ? truncateChars(`Figure · ${locationLabel}`, CARD_TITLE_MAX_CHARS)
     : 'Image excerpt';
 }
 
-function defaultCardTitleForAnnotation(annotation: Annotation): string {
-  const firstLine = annotation.excerptText
-    ?.split(/\r?\n/)
-    .map((line) => line.trim())
-    .find((line) => line.length > 0);
-  if (firstLine) return truncateChars(firstLine, CARD_TITLE_MAX_CHARS);
+export function defaultCardTitleForAnnotation(annotation: Annotation): string {
+  const passage =
+    annotation.excerptText !== null ? extractExcerptTitlePassage(annotation.excerptText) : null;
+  if (passage !== null) return truncateTitleAtWordBoundary(passage, CARD_TITLE_MAX_CHARS);
   if (annotation.excerptImagePath !== null) {
     return defaultCardTitle(null, annotation.locationLabel ?? null);
   }

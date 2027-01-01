@@ -5560,13 +5560,121 @@ fn expect_changed(changed: usize, entity: &'static str, id: &str) -> CoreResult<
     }
 }
 
-/// First line of the excerpt, shortened on a character boundary.
+const SOFT_HYPHEN: char = '\u{00AD}';
+
+fn is_title_word_char(ch: char) -> bool {
+    ch.is_alphanumeric()
+}
+
+fn is_line_end_hyphen(ch: char) -> bool {
+    matches!(ch, '-' | '\u{2010}')
+}
+
+/// Folds the first paragraph of `excerpt_text` into a single line suitable for a
+/// default card title (#235): collapses internal line breaks and whitespace runs
+/// into spaces, joins line-end hyphens (including soft hyphens) between word
+/// characters as Find does, and stops at the first blank-line paragraph break.
+fn extract_excerpt_title_passage(text: &str) -> Option<String> {
+    let mut result = String::new();
+    let mut prev_soft_join = false;
+    let mut prev_hard_join = false;
+
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            if !result.is_empty() {
+                break;
+            }
+            continue;
+        }
+
+        let trimmed_chars: Vec<char> = trimmed.chars().collect();
+        let mut soft_end = trimmed_chars.len();
+        while soft_end > 0 && trimmed_chars[soft_end - 1] == SOFT_HYPHEN {
+            soft_end -= 1;
+        }
+        let next_soft_join = soft_end < trimmed_chars.len()
+            && soft_end > 0
+            && is_title_word_char(trimmed_chars[soft_end - 1]);
+
+        let without_soft: String = trimmed.chars().filter(|&ch| ch != SOFT_HYPHEN).collect();
+        let cleaned = without_soft
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if cleaned.is_empty() {
+            if !result.is_empty() {
+                break;
+            }
+            continue;
+        }
+
+        let cleaned_chars: Vec<char> = cleaned.chars().collect();
+        let starts_with_word = cleaned_chars
+            .first()
+            .copied()
+            .is_some_and(is_title_word_char);
+
+        if result.is_empty() || (prev_soft_join && starts_with_word) {
+            result.push_str(&cleaned);
+        } else if prev_hard_join && starts_with_word {
+            result.pop();
+            result.push_str(&cleaned);
+        } else {
+            result.push(' ');
+            result.push_str(&cleaned);
+        }
+
+        prev_soft_join = next_soft_join;
+        prev_hard_join = !next_soft_join
+            && cleaned_chars.len() >= 2
+            && is_line_end_hyphen(cleaned_chars[cleaned_chars.len() - 1])
+            && is_title_word_char(cleaned_chars[cleaned_chars.len() - 2]);
+    }
+
+    if result.is_empty() {
+        None
+    } else {
+        Some(result)
+    }
+}
+
+/// Truncates `text` to at most `max_chars` Unicode scalar values, preferring the
+/// last word boundary when it keeps at least half the budget and appending `…`.
+fn truncate_title_at_word_boundary(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars {
+        return text.to_owned();
+    }
+    if max_chars == 1 {
+        return "…".to_owned();
+    }
+    let limit = max_chars - 1;
+    let mut end = if chars[limit] == ' ' {
+        limit
+    } else {
+        match chars[..limit].iter().rposition(|&ch| ch == ' ') {
+            Some(space_idx) if space_idx >= max_chars / 2 => space_idx,
+            _ => limit,
+        }
+    };
+    while end > 0 && chars[end - 1] == ' ' {
+        end -= 1;
+    }
+    let mut shortened: String = chars[..end].iter().collect();
+    shortened.push('…');
+    shortened
+}
+
+/// Passage-derived title for a new excerpt card, shortened on a word boundary
+/// when longer than `CARD_TITLE_MAX_CHARS` (#235).
 /// Captures without text use `"Figure · <location>"` when a location label is known (#125).
 fn card_title(excerpt_text: Option<&str>, location_label: Option<&str>) -> String {
-    if let Some(first_line) =
-        excerpt_text.and_then(|text| text.lines().map(str::trim).find(|line| !line.is_empty()))
-    {
-        return truncate_label(first_line);
+    if let Some(passage) = excerpt_text.and_then(extract_excerpt_title_passage) {
+        return truncate_title_at_word_boundary(&passage, CARD_TITLE_MAX_CHARS);
     }
     match location_label {
         Some(label) => truncate_label(&format!("Figure · {label}")),
@@ -5583,10 +5691,8 @@ fn card_title_for_annotation(
     note: Option<&str>,
     location_label: Option<&str>,
 ) -> String {
-    if let Some(first_line) =
-        excerpt_text.and_then(|text| text.lines().map(str::trim).find(|line| !line.is_empty()))
-    {
-        return truncate_label(first_line);
+    if let Some(passage) = excerpt_text.and_then(extract_excerpt_title_passage) {
+        return truncate_title_at_word_boundary(&passage, CARD_TITLE_MAX_CHARS);
     }
     if has_image {
         return card_title(None, location_label);
@@ -7115,10 +7221,100 @@ mod tests {
         assert!(title.ends_with('…'));
         assert_eq!(
             card_title(Some("\n\n  second line \nx"), None),
-            "second line"
+            "second line x"
+        );
+        assert_eq!(
+            card_title(Some("\n\n  first para\n\nsecond para"), None),
+            "first para"
         );
         assert_eq!(card_title(None, Some("p. 12")), "Figure · p. 12");
         assert_eq!(card_title(None, None), "Image excerpt");
+    }
+
+    #[test]
+    fn card_title_contract_matches_shared_fixture() {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct CardTitlesFixture {
+            excerpt_cases: Vec<ExcerptTitleCase>,
+            annotation_cases: Vec<AnnotationTitleCase>,
+        }
+
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ExcerptTitleCase {
+            name: String,
+            excerpt_text: Option<String>,
+            location_label: Option<String>,
+            expected: String,
+        }
+
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct AnnotationTitleCase {
+            name: String,
+            excerpt_text: Option<String>,
+            has_image: bool,
+            note: Option<String>,
+            location_label: Option<String>,
+            expected: String,
+        }
+
+        let fixture: CardTitlesFixture =
+            serde_json::from_str(include_str!("../../../fixtures/contract/card-titles.json"))
+                .expect("parse card-titles contract fixture");
+
+        for case in &fixture.excerpt_cases {
+            let actual = card_title(case.excerpt_text.as_deref(), case.location_label.as_deref());
+            assert_eq!(actual, case.expected, "excerpt case {}", case.name);
+            assert!(
+                actual.chars().count() <= CARD_TITLE_MAX_CHARS,
+                "excerpt case {} exceeded max chars",
+                case.name
+            );
+        }
+
+        for case in &fixture.annotation_cases {
+            let actual = card_title_for_annotation(
+                case.excerpt_text.as_deref(),
+                case.has_image,
+                case.note.as_deref(),
+                case.location_label.as_deref(),
+            );
+            assert_eq!(actual, case.expected, "annotation case {}", case.name);
+            assert!(
+                actual.chars().count() <= CARD_TITLE_MAX_CHARS,
+                "annotation case {} exceeded max chars",
+                case.name
+            );
+        }
+
+        // Existing persisted cards keep their stored titles untouched (#235).
+        let mut f = self::fixture();
+        let mut input = excerpt(&f, None);
+        input.excerpt_text = Some("lazy dog.\nPack my box".to_owned());
+        let created = f.db.create_excerpt(&input).unwrap();
+        assert_eq!(created.card.title, "lazy dog. Pack my box");
+        let renamed =
+            f.db.update_card(
+                &created.card.id,
+                &CardPatch {
+                    title: Some("Custom title".to_owned()),
+                    markdown_notes: None,
+                    tags: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(renamed.title, "Custom title");
+        let loaded = f.db.load_notebook_graph(&f.notebook_id).unwrap();
+        assert_eq!(
+            loaded
+                .cards
+                .iter()
+                .find(|c| c.id == created.card.id)
+                .map(|c| c.title.as_str()),
+            Some("Custom title")
+        );
     }
 
     #[test]
