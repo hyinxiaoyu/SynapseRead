@@ -29,7 +29,10 @@ import {
   selectBookmarks,
   selectCardsNeedingReviewCount,
   selectDocumentAnnotations,
+  selectHasUndoableAnnotationDeletion,
   selectHighlights,
+  selectLatestUndoableAnnotationDeletion,
+  selectLatestUndoableDeletion,
   selectLatestUndoableDeletionKind,
   selectNestingTargetTitle,
   selectRecentDocuments,
@@ -7587,6 +7590,61 @@ describe('cursor write tracking, close-and-flush, and store refresh (#137)', () 
       await state().undoRemoveAnnotation();
       expect(state().annotations.some((a) => a.id === highlight.id)).toBe(true);
       expect(selectLatestUndoableDeletionKind(state())).toBeNull();
+    });
+
+    it('scopes highlight undo selectors and document-targeted restores to the owning document (#253)', async () => {
+      const multiBackend = createMemoryBackend({
+        library: {
+          '/books/a.txt': new TextEncoder().encode('Alpha text\n'),
+          '/books/b.txt': new TextEncoder().encode('Beta text\n'),
+        },
+      });
+      const multiStore = createStudySyncStore(multiBackend);
+      await multiStore.getState().initialize();
+
+      await multiStore.getState().openDocument();
+      const docA = multiStore.getState().activeDocumentId!;
+      await multiStore.getState().openDocument();
+      const docB = multiStore.getState().activeDocumentId!;
+
+      // Delete a highlight in Doc A while Doc A is active.
+      multiStore.getState().activateDocument(docA);
+      multiStore.getState().setSelection({
+        documentId: docA,
+        anchor: txtAnchor,
+        text: 'Alph',
+        imagePng: null,
+      });
+      const annA = (await multiStore.getState().createAnnotationFromSelection())!;
+      await multiStore.getState().removeAnnotation(annA.id);
+
+      expect(selectLatestUndoableDeletionKind(multiStore.getState())).toBe('annotation');
+      expect(selectHasUndoableAnnotationDeletion(multiStore.getState(), docA)).toBe(true);
+      expect(selectHasUndoableAnnotationDeletion(multiStore.getState(), docB)).toBe(false);
+
+      // Switch to Doc B: global Undo sees nothing, and Doc B cannot restore Doc A's highlight.
+      multiStore.getState().activateDocument(docB);
+      expect(selectLatestUndoableDeletion(multiStore.getState())).toBeNull();
+      expect(selectLatestUndoableDeletionKind(multiStore.getState())).toBeNull();
+      expect(selectLatestUndoableAnnotationDeletion(multiStore.getState())).toBeNull();
+      expect(await multiStore.getState().undoRemoveAnnotation(undefined, docB)).toBeNull();
+      expect(multiStore.getState().annotations).toHaveLength(0);
+
+      // Closing all tabs (activeDocumentId === null) also hides document-scoped highlight Undo.
+      multiStore.getState().closeDocument(docA);
+      multiStore.getState().closeDocument(docB);
+      expect(multiStore.getState().activeDocumentId).toBeNull();
+      expect(selectLatestUndoableDeletion(multiStore.getState())).toBeNull();
+
+      // Reopening Doc A makes its highlight undoable again.
+      multiStore.getState().activateDocument(docA);
+      const latestA = selectLatestUndoableDeletion(multiStore.getState());
+      expect(latestA).toMatchObject({ kind: 'annotation', targetId: annA.id, documentId: docA });
+      const restored = await multiStore
+        .getState()
+        .undoRemoveAnnotation(latestA?.opId, latestA?.documentId);
+      expect(restored?.id).toBe(annA.id);
+      expect(multiStore.getState().annotations.map((a) => a.id)).toEqual([annA.id]);
     });
 
     it('preserves concurrent child position and collapsed state when nesting link restore response arrives late', async () => {

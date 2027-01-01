@@ -81,6 +81,8 @@ export interface NavigatorController {
   endSearch: () => void;
   /** Notes a deletion from the sidebar, so ⌘Z restores the most recent kind first. */
   recordDeletion: (kind: DeletedKind) => void;
+  /** Most recent recorded sidebar deletion without consuming it, for the Undo menu title. */
+  lastDeletion: DeletedKind | undefined;
   /** Takes the most recent recorded deletion, if any. */
   takeDeletion: () => DeletedKind | undefined;
 }
@@ -226,6 +228,7 @@ export function useNavigator(
     beginSearch,
     endSearch,
     recordDeletion: (kind) => setDeletions((current) => [...current, kind]),
+    lastDeletion: deletions.at(-1),
     takeDeletion: () => {
       const last = deletions.at(-1);
       if (last) setDeletions(deletions.slice(0, -1));

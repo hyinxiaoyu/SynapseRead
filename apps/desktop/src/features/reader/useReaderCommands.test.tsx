@@ -299,11 +299,111 @@ describe('useReaderCommands global Undo delegation (#186)', () => {
     expect(commandState('edit.undoDelete')).toEqual({
       id: 'edit.undoDelete',
       enabled: true,
-      title: 'Undo Delete',
+      title: 'Undo Delete Highlight',
     });
     act(() => {
       expect(runCommand('edit.undoDelete', 'menu')).toBe(true);
     });
     expect(undoAnnotation).toHaveBeenCalledTimes(1);
+  });
+
+  it('names Edit ▸ Undo after the kind it will restore (bookmark vs highlight, #253)', () => {
+    const undoBookmark = vi.fn();
+    const undoAnnotation = vi.fn();
+
+    function ReaderWithBoth({
+      canUndoBookmark,
+      canUndoAnnotation,
+    }: {
+      canUndoBookmark: boolean;
+      canUndoAnnotation: boolean;
+    }) {
+      const pageRef = useRef<HTMLDivElement>(null);
+      const focusPage = useFocusPageOnActivate(pageRef, true);
+      const navigator = useNavigator('txt', ['contents', 'notes', 'bookmarks']);
+      const markup = useMarkupToolbar();
+      const search = stubSearch();
+      const bookmarks: BookmarksController = {
+        ...stubBookmarks(),
+        canUndoRemove: canUndoBookmark,
+        undoRemove: undoBookmark,
+      };
+      const annotations: AnnotationsController = {
+        ...stubAnnotations(),
+        canUndoDelete: canUndoAnnotation,
+        undoDelete: undoAnnotation,
+      };
+      const popover = stubPopover();
+
+      useReaderCommands({
+        isActive: true,
+        focusPage,
+        search,
+        navigator,
+        bookmarks,
+        annotations,
+        selectionText: null,
+        markup,
+        popover,
+      });
+
+      return (
+        <div>
+          <button
+            type="button"
+            data-testid="record-bookmark-delete"
+            onClick={() => navigator.recordDeletion('bookmark')}
+          >
+            Record bookmark delete
+          </button>
+          <button
+            type="button"
+            data-testid="record-annotation-delete"
+            onClick={() => navigator.recordDeletion('annotation')}
+          >
+            Record annotation delete
+          </button>
+          <div ref={pageRef} tabIndex={-1} />
+        </div>
+      );
+    }
+
+    const { rerender } = render(
+      <ReaderWithBoth canUndoBookmark={true} canUndoAnnotation={false} />,
+    );
+    expect(commandState('edit.undoDelete')).toEqual({
+      id: 'edit.undoDelete',
+      enabled: true,
+      title: 'Undo Delete Bookmark',
+    });
+
+    rerender(<ReaderWithBoth canUndoBookmark={true} canUndoAnnotation={true} />);
+    expect(commandState('edit.undoDelete')).toEqual({
+      id: 'edit.undoDelete',
+      enabled: true,
+      title: 'Undo Delete Highlight',
+    });
+
+    // Recording a bookmark deletion in the sidebar switches both title and target to Bookmark.
+    act(() => {
+      screen.getByTestId('record-bookmark-delete').click();
+    });
+    expect(commandState('edit.undoDelete')).toEqual({
+      id: 'edit.undoDelete',
+      enabled: true,
+      title: 'Undo Delete Bookmark',
+    });
+    act(() => {
+      expect(runCommand('edit.undoDelete', 'menu')).toBe(true);
+    });
+    expect(undoBookmark).toHaveBeenCalledTimes(1);
+    expect(undoAnnotation).not.toHaveBeenCalled();
+
+    // After consuming the bookmark record, the remaining highlight deletion is named accurately.
+    expect(commandState('edit.undoDelete')).toEqual({
+      id: 'edit.undoDelete',
+      enabled: true,
+      title: 'Undo Delete Highlight',
+    });
   });
 });

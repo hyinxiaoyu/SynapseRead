@@ -654,12 +654,17 @@ export function StudyWorkspace() {
   if (latestUndoableKind === 'annotation') {
     workspaceCommands['edit.undoDelete'] = {
       run: () => {
-        const latest = selectLatestUndoableDeletion(useStudySyncStore.getState());
+        const state = useStudySyncStore.getState();
+        const latest = selectLatestUndoableDeletion(state);
         if (latest?.kind === 'annotation') {
-          void undoRemoveAnnotation(latest.opId > 0 ? latest.opId : undefined);
+          void undoRemoveAnnotation(
+            latest.opId > 0 ? latest.opId : undefined,
+            latest.documentId ?? state.activeDocumentId ?? undefined,
+          );
         }
       },
       enabled: ready,
+      title: 'Undo Delete Highlight',
     };
   }
   useCommands(workspaceCommands);
