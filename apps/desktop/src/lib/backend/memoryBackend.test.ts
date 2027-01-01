@@ -1695,6 +1695,15 @@ describe('memory backend card delete and restore', () => {
       expect(Array.from(promoted.card.title).length).toBeLessThanOrEqual(80);
     }
 
+    // Long, repeatedly hyphenated passages match the same short prefix without quadratic copying.
+    const hyphenatedSentence = 'The reference re-\nuses the earlier result.\n';
+    const shortTitle = defaultCardTitle(hyphenatedSentence.repeat(3), null);
+    const longTitle = defaultCardTitle(hyphenatedSentence.repeat(3_000), null);
+    expect(shortTitle).toBe(
+      'The reference reuses the earlier result. The reference reuses the earlier…',
+    );
+    expect(longTitle).toBe(shortTitle);
+
     // Existing cards keep their stored titles untouched.
     const existing = await backend.createExcerpt({
       documentId: doc.id,

@@ -139,15 +139,20 @@ function isLineEndHyphen(ch: string): boolean {
  * paragraph of an excerpt into a single line, joins line-end hyphens between
  * word characters, collapses inline whitespace, and stops at blank lines.
  */
-function extractExcerptTitlePassage(text: string): string | null {
-  let result = '';
+function extractExcerptTitlePassage(text: string, maxChars?: number): string | null {
+  const parts: string[] = [];
+  let charCount = 0;
   let prevSoftJoin = false;
   let prevHardJoin = false;
+  // Once we have `maxChars + 2` code points, even a trailing hard-hyphen pop on
+  // the next line cannot affect the first `maxChars + 1` code points that
+  // determine truncation.
+  const stopAfterChars = maxChars !== undefined ? maxChars + 2 : Number.POSITIVE_INFINITY;
 
   for (const rawLine of text.split(/\r?\n/)) {
     const trimmed = rawLine.trim();
     if (!trimmed) {
-      if (result.length > 0) break;
+      if (parts.length > 0) break;
       continue;
     }
 
@@ -163,7 +168,7 @@ function extractExcerptTitlePassage(text: string): string | null {
 
     const cleaned = trimmed.replaceAll('\u00ad', '').replace(/\s+/gu, ' ').trim();
     if (!cleaned) {
-      if (result.length > 0) break;
+      if (parts.length > 0) break;
       continue;
     }
 
@@ -171,17 +176,25 @@ function extractExcerptTitlePassage(text: string): string | null {
     const firstChar = cleanedChars[0];
     const startsWithWord = firstChar !== undefined && isTitleWordChar(firstChar);
 
-    if (result.length === 0) {
-      result = cleaned;
+    if (parts.length === 0) {
+      parts.push(cleaned);
+      charCount += cleanedChars.length;
     } else if (prevSoftJoin && startsWithWord) {
-      result += cleaned;
+      parts.push(cleaned);
+      charCount += cleanedChars.length;
     } else if (prevHardJoin && startsWithWord) {
-      const resultChars = Array.from(result);
-      resultChars.pop();
-      result = `${resultChars.join('')}${cleaned}`;
+      // Line-end hyphens (`-`, U+2010) are single BMP code units, so trimming the
+      // last fragment avoids copying previously accumulated text.
+      const lastIndex = parts.length - 1;
+      parts[lastIndex] = (parts[lastIndex] as string).slice(0, -1);
+      parts.push(cleaned);
+      charCount += cleanedChars.length - 1;
     } else {
-      result = `${result} ${cleaned}`;
+      parts.push(' ', cleaned);
+      charCount += 1 + cleanedChars.length;
     }
+
+    if (charCount >= stopAfterChars) break;
 
     prevSoftJoin = nextSoftJoin;
     prevHardJoin =
@@ -191,7 +204,7 @@ function extractExcerptTitlePassage(text: string): string | null {
       isTitleWordChar(cleanedChars[cleanedChars.length - 2] as string);
   }
 
-  return result.length > 0 ? result : null;
+  return parts.length > 0 ? parts.join('') : null;
 }
 
 function truncateTitleAtWordBoundary(text: string, maxChars: number): string {
@@ -220,7 +233,8 @@ function truncateTitleAtWordBoundary(text: string, maxChars: number): string {
 }
 
 export function defaultCardTitle(excerptText: string | null, locationLabel: string | null): string {
-  const passage = excerptText !== null ? extractExcerptTitlePassage(excerptText) : null;
+  const passage =
+    excerptText !== null ? extractExcerptTitlePassage(excerptText, CARD_TITLE_MAX_CHARS) : null;
   if (passage !== null) return truncateTitleAtWordBoundary(passage, CARD_TITLE_MAX_CHARS);
   return locationLabel
     ? truncateChars(`Figure · ${locationLabel}`, CARD_TITLE_MAX_CHARS)
@@ -229,7 +243,9 @@ export function defaultCardTitle(excerptText: string | null, locationLabel: stri
 
 export function defaultCardTitleForAnnotation(annotation: Annotation): string {
   const passage =
-    annotation.excerptText !== null ? extractExcerptTitlePassage(annotation.excerptText) : null;
+    annotation.excerptText !== null
+      ? extractExcerptTitlePassage(annotation.excerptText, CARD_TITLE_MAX_CHARS)
+      : null;
   if (passage !== null) return truncateTitleAtWordBoundary(passage, CARD_TITLE_MAX_CHARS);
   if (annotation.excerptImagePath !== null) {
     return defaultCardTitle(null, annotation.locationLabel ?? null);
