@@ -864,6 +864,7 @@ fn reading_preferences_round_trip_and_reject_invalid_values() {
             "tintPdfPages": false,
             "focusModeFullScreen": false,
             "wheelSensitivity": 3,
+            "showEpubTranslation": true,
         })
     );
 
@@ -882,6 +883,7 @@ fn reading_preferences_round_trip_and_reject_invalid_values() {
         "tintPdfPages": true,
         "focusModeFullScreen": true,
         "wheelSensitivity": 4,
+        "showEpubTranslation": false,
     });
     let saved = h.ok(
         "save_reading_preferences",
@@ -991,12 +993,17 @@ fn reading_preferences_round_trip_and_reject_invalid_values() {
         .unwrap()
         .remove("focusModeFullScreen");
     legacy.as_object_mut().unwrap().remove("wheelSensitivity");
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("showEpubTranslation");
     let saved_legacy = h.ok("save_reading_preferences", json!({ "preferences": legacy }));
     assert_eq!(saved_legacy["pageWidth"], "standard");
     assert_eq!(saved_legacy["scrollPageTransition"], json!(null));
     assert_eq!(saved_legacy["tintPdfPages"], false);
     assert_eq!(saved_legacy["focusModeFullScreen"], false);
     assert_eq!(saved_legacy["wheelSensitivity"], 3);
+    assert_eq!(saved_legacy["showEpubTranslation"], true);
 
     let bad = h
         .call(

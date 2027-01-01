@@ -5209,3 +5209,431 @@ describe('EPUB shared-XHTML chapters and nested section tracking (#256)', () => 
     }
   });
 });
+
+describe('EPUB 3 stacked bilingual mode (#274)', () => {
+  const BILINGUAL_OPF = `<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="id">bilingual-test</dc:identifier>
+    <dc:title>Bilingual Fixture</dc:title>
+    <dc:language>en-US</dc:language>
+    <dc:language>zh-Hans</dc:language>
+  </metadata>
+  <manifest/>
+  <spine/>
+</package>`;
+
+  const MONOLINGUAL_OPF = `<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="id">mono-test</dc:identifier>
+    <dc:title>Mono Fixture</dc:title>
+    <dc:language>en</dc:language>
+  </metadata>
+  <manifest/>
+  <spine/>
+</package>`;
+
+  beforeEach(() => {
+    fake.state.displays = [];
+    fake.state.resizes = [];
+    fake.state.pending = [];
+    fake.state.contents = [];
+    fake.state.views = [];
+    fake.state.spineHooks = [];
+    fake.state.renditionHooks = [];
+    fake.state.listeners = {};
+    for (const item of fake.spineItems) {
+      delete item.document;
+    }
+    fake.rendition.location = undefined;
+  });
+
+  function withFakeOpf(opfXml: string | null, options?: { isFixedLayout?: boolean }): () => void {
+    const rawBook = fake.book as unknown as {
+      container?: { packagePath?: string };
+      packaging?: { metadata?: { layout?: string } };
+      load: (path?: string) => Promise<unknown>;
+    };
+    const prevContainer = rawBook.container;
+    const prevPackaging = rawBook.packaging;
+    const prevLoad = rawBook.load;
+
+    rawBook.packaging = options?.isFixedLayout ? { metadata: { layout: 'pre-paginated' } } : {};
+    if (opfXml !== null) {
+      rawBook.container = { packagePath: 'OEBPS/content.opf' };
+      rawBook.load = async (path?: string) => (path === '/OEBPS/content.opf' ? opfXml : undefined);
+    } else {
+      delete rawBook.container;
+    }
+
+    return () => {
+      if (prevContainer === undefined) delete rawBook.container;
+      else rawBook.container = prevContainer;
+      rawBook.packaging = prevPackaging ?? {};
+      rawBook.load = prevLoad;
+    };
+  }
+
+  it('detects bilingual OPFs and leaves monolingual and fixed-layout EPUBs completely untouched', async () => {
+    // Monolingual OPF
+    let restore = withFakeOpf(MONOLINGUAL_OPF);
+    try {
+      const handle = await openEpubDocument(
+        { kind: 'bytes', bytes: new Uint8Array() },
+        document.createElement('div'),
+      );
+      expect(handle.isBilingual).toBe(false);
+      const jump = handle.display('chapter1.xhtml');
+      fake.settle('chapter1.xhtml');
+      await jump;
+      const doc = fake.state.contents[0]?.document;
+      expect(doc?.querySelector('style[data-synapse-bilingual]')).toBeNull();
+      expect(doc?.querySelector('[data-synapse-bilingual]')).toBeNull();
+      handle.destroy();
+    } finally {
+      restore();
+    }
+
+    // Fixed-layout multi-language OPF
+    fake.state.spineHooks = [];
+    fake.state.renditionHooks = [];
+    delete fake.spineItems[0]?.document;
+    restore = withFakeOpf(BILINGUAL_OPF, { isFixedLayout: true });
+    try {
+      const handle = await openEpubDocument(
+        { kind: 'bytes', bytes: new Uint8Array() },
+        document.createElement('div'),
+      );
+      expect(handle.isBilingual).toBe(false);
+      const jump = handle.display('chapter1.xhtml');
+      fake.settle('chapter1.xhtml');
+      await jump;
+      const doc = fake.state.contents[0]?.document;
+      expect(doc?.querySelector('style[data-synapse-bilingual]')).toBeNull();
+      handle.destroy();
+    } finally {
+      restore();
+    }
+
+    // Reflowable bilingual OPF
+    fake.state.spineHooks = [];
+    fake.state.renditionHooks = [];
+    delete fake.spineItems[0]?.document;
+    restore = withFakeOpf(BILINGUAL_OPF);
+    try {
+      const handle = await openEpubDocument(
+        { kind: 'bytes', bytes: new Uint8Array() },
+        document.createElement('div'),
+      );
+      expect(handle.isBilingual).toBe(true);
+      const jump = handle.display('chapter1.xhtml');
+      fake.settle('chapter1.xhtml');
+      await jump;
+      const doc = fake.state.contents[0]?.document;
+      const prefsStyle = doc?.querySelector('style[data-synapse-preferences="true"]');
+      const bilingualStyle = doc?.querySelector('style[data-synapse-bilingual="true"]');
+      expect(prefsStyle).not.toBeNull();
+      expect(bilingualStyle).not.toBeNull();
+      expect(prefsStyle?.nextElementSibling).toBe(bilingualStyle);
+      expect(bilingualStyle?.textContent).toContain('color: #6b645c !important;');
+
+      // Theme change updates bilingual style live.
+      await handle.setPreferences({ ...DEFAULT_READING_PREFERENCES, theme: 'dark' });
+      expect(bilingualStyle?.textContent).toContain('color: #a1a1aa !important;');
+      handle.destroy();
+    } finally {
+      restore();
+    }
+  });
+
+  it('resolves a fallback primary CFI when hiding translations from a secondary reading anchor', async () => {
+    const restore = withFakeOpf(BILINGUAL_OPF);
+    const host = document.createElement('div');
+    Object.defineProperty(host, 'clientWidth', { value: 800, configurable: true });
+    Object.defineProperty(host, 'clientHeight', { value: 600, configurable: true });
+
+    try {
+      const handle = await openEpubDocument(
+        { kind: 'bytes', bytes: new Uint8Array() },
+        host,
+        'spread',
+        DEFAULT_READING_PREFERENCES,
+        2,
+      );
+      expect(handle.isBilingual).toBe(true);
+
+      // Prepare a bilingual chapter document and run spine hooks on it.
+      const chapterDoc = document.implementation.createHTMLDocument('');
+      chapterDoc.body.innerHTML = `
+        <p id="p-en">Primary paragraph text.</p>
+        <p id="p-zh" xml:lang="zh-Hans" lang="zh-Hans">译文段落内容。</p>
+      `;
+      for (const hook of fake.state.spineHooks) hook(chapterDoc);
+      const pEn = chapterDoc.getElementById('p-en')!;
+      const pZh = chapterDoc.getElementById('p-zh')!;
+      expect(pEn.getAttribute('data-synapse-bilingual-pair')).toBe('lead');
+      expect(pZh.getAttribute('data-synapse-bilingual')).toBe('secondary');
+      expect(pZh.getAttribute('data-synapse-bilingual-pair')).toBe('follow');
+
+      const primaryCfi = 'epubcfi(/6/2!/4/2/1:0)';
+      const secondaryCfi = 'epubcfi(/6/2!/4/4/1:4)';
+      const contents = {
+        document: chapterDoc,
+        window,
+        range: (cfi: string) => {
+          const range = chapterDoc.createRange();
+          const targetNode = cfi === secondaryCfi ? pZh.firstChild! : pEn.firstChild!;
+          range.setStart(targetNode, 0);
+          range.setEnd(targetNode, 2);
+          return range;
+        },
+        cfiFromRange: (range: Range) =>
+          pEn.contains(range.startContainer) ? primaryCfi : secondaryCfi,
+        expand: vi.fn<() => void>(),
+      };
+      fake.spineItems[0]!.document = chapterDoc;
+      fake.state.contents = [contents as never];
+      fake.rendition.location = { start: { href: 'chapter1.xhtml', cfi: secondaryCfi } };
+      for (const hook of fake.state.renditionHooks) hook(contents as never);
+
+      // Relocate onto the secondary paragraph.
+      fake.state.listeners.relocated?.({
+        start: { href: 'chapter1.xhtml', cfi: secondaryCfi, index: 0 },
+      });
+
+      // Hiding translations must fall back to the paired primary CFI before relayout.
+      fake.state.displays = [];
+      fake.state.resizes = [];
+      const togglePromise = handle.setPreferences({
+        ...DEFAULT_READING_PREFERENCES,
+        showEpubTranslation: false,
+      });
+      // Settle any pending display enqueued by resize/setPreferences.
+      while (fake.state.pending.length > 0) {
+        fake.state.pending.shift()?.resolve();
+      }
+      await togglePromise;
+
+      expect(fake.state.resizes.at(-1)?.[2]).toBe(primaryCfi);
+      expect(fake.state.displays.at(-1)).toBe(primaryCfi);
+      const bilingualStyle = chapterDoc.querySelector('style[data-synapse-bilingual="true"]');
+      expect(bilingualStyle?.textContent).toContain('display: none !important;');
+      expect(bilingualStyle?.textContent).not.toContain('margin-bottom');
+
+      handle.destroy();
+    } finally {
+      restore();
+    }
+  });
+
+  it('skips hidden editor notes and hidden inline spans when resolving fallback primary CFI on hide', async () => {
+    const restore = withFakeOpf(BILINGUAL_OPF);
+    const host = document.createElement('div');
+    Object.defineProperty(host, 'clientWidth', { value: 800, configurable: true });
+    Object.defineProperty(host, 'clientHeight', { value: 600, configurable: true });
+
+    try {
+      const handle = await openEpubDocument(
+        { kind: 'bytes', bytes: new Uint8Array() },
+        host,
+        'paged',
+        DEFAULT_READING_PREFERENCES,
+        1,
+      );
+
+      const chapterDoc = document.implementation.createHTMLDocument('');
+      chapterDoc.body.innerHTML = `
+        <p id="p-en"><span id="hidden-span" style="display: none">Hidden prefix </span>Visible primary text.</p>
+        <aside id="hidden-attr" hidden>Editor note with hidden attribute.</aside>
+        <p id="hidden-display" style="display: none">Editor note with display none.</p>
+        <p id="hidden-visibility" style="visibility: hidden">Editor note with visibility hidden.</p>
+        <p id="p-zh" xml:lang="zh-Hans" lang="zh-Hans">译文段落内容。</p>
+      `;
+      for (const hook of fake.state.spineHooks) hook(chapterDoc);
+      const pEn = chapterDoc.getElementById('p-en')!;
+      const hiddenSpan = chapterDoc.getElementById('hidden-span')!;
+      const pZh = chapterDoc.getElementById('p-zh')!;
+
+      const visibleTextCfi = 'epubcfi(/6/2!/4/2/2:0)';
+      const hiddenSpanCfi = 'epubcfi(/6/2!/4/2/1/1:0)';
+      const hiddenNoteCfi = 'epubcfi(/6/2!/4/4/1:0)';
+      const secondaryCfi = 'epubcfi(/6/2!/4/10/1:0)';
+
+      const contents = {
+        document: chapterDoc,
+        window,
+        range: (cfi: string) => {
+          const range = chapterDoc.createRange();
+          const targetNode = cfi === secondaryCfi ? pZh.firstChild! : pEn.lastChild!;
+          range.setStart(targetNode, 0);
+          range.setEnd(targetNode, 2);
+          return range;
+        },
+        cfiFromRange: (range: Range) => {
+          if (hiddenSpan.contains(range.startContainer)) return hiddenSpanCfi;
+          if (pEn.contains(range.startContainer)) return visibleTextCfi;
+          return hiddenNoteCfi;
+        },
+        expand: vi.fn<() => void>(),
+      };
+      fake.spineItems[0]!.document = chapterDoc;
+      fake.state.contents = [contents as never];
+      fake.rendition.location = { start: { href: 'chapter1.xhtml', cfi: secondaryCfi } };
+      for (const hook of fake.state.renditionHooks) hook(contents as never);
+
+      fake.state.listeners.relocated?.({
+        start: { href: 'chapter1.xhtml', cfi: secondaryCfi, index: 0 },
+      });
+
+      fake.state.displays = [];
+      fake.state.resizes = [];
+      const togglePromise = handle.setPreferences({
+        ...DEFAULT_READING_PREFERENCES,
+        showEpubTranslation: false,
+      });
+      while (fake.state.pending.length > 0) {
+        fake.state.pending.shift()?.resolve();
+      }
+      await togglePromise;
+
+      expect(fake.state.resizes.at(-1)?.[2]).toBe(visibleTextCfi);
+      expect(fake.state.displays.at(-1)).toBe(visibleTextCfi);
+
+      handle.destroy();
+    } finally {
+      restore();
+    }
+  });
+
+  it('temporarily reveals a hidden secondary block on jump and clears on navigating away', async () => {
+    const restore = withFakeOpf(BILINGUAL_OPF);
+    try {
+      const handle = await openEpubDocument(
+        { kind: 'bytes', bytes: new Uint8Array() },
+        document.createElement('div'),
+        'spread',
+        { ...DEFAULT_READING_PREFERENCES, showEpubTranslation: false },
+        2,
+      );
+      const events: boolean[] = [];
+      handle.onHiddenTranslationRevealed?.((revealed) => events.push(revealed));
+
+      const chapterDoc = document.implementation.createHTMLDocument('');
+      chapterDoc.body.innerHTML = `
+        <p id="p-en">Primary sentence.</p>
+        <p id="p-zh" xml:lang="zh-Hans" lang="zh-Hans">被隐藏的译文句子。</p>
+      `;
+      for (const hook of fake.state.spineHooks) hook(chapterDoc);
+      const pEn = chapterDoc.getElementById('p-en')!;
+      const pZh = chapterDoc.getElementById('p-zh')!;
+      const primaryCfi = 'epubcfi(/6/2!/4/2/1:0)';
+      const secondaryCfi = 'epubcfi(/6/2!/4/4/1:4)';
+      const contents = {
+        document: chapterDoc,
+        window,
+        range: (cfi: string) => {
+          const range = chapterDoc.createRange();
+          const targetNode = cfi === secondaryCfi ? pZh.firstChild! : pEn.firstChild!;
+          range.setStart(targetNode, 0);
+          range.setEnd(targetNode, 2);
+          return range;
+        },
+        cfiFromRange: () => secondaryCfi,
+        expand: vi.fn<() => void>(),
+      };
+      fake.spineItems[0]!.document = chapterDoc;
+      fake.state.contents = [contents as never];
+      fake.rendition.location = { start: { href: 'chapter1.xhtml', cfi: primaryCfi } };
+
+      const jump = handle.display(secondaryCfi);
+      // Reveal happens before/during display on the already-rendered chapter.
+      expect(pZh.getAttribute('data-synapse-bilingual-revealed')).toBe('true');
+      expect(events).toEqual([true]);
+
+      fake.state.pending.shift()?.resolve();
+      await jump;
+
+      // Navigating away via display clears the temporary reveal and notifies false.
+      const away = handle.display('chapter2.xhtml');
+      expect(pZh.getAttribute('data-synapse-bilingual-revealed')).toBeNull();
+      expect(events).toEqual([true, false]);
+      fake.settle('chapter2.xhtml');
+      await away;
+
+      // Jumping back across chapters into a cached section still notifies `true`
+      // when the rendered chapter mounts (#274).
+      const cachedSectionDoc = fake.spineItems[0]!.document!;
+      const cachedPZh = cachedSectionDoc.getElementById('p-zh')!;
+      expect(cachedPZh.getAttribute('data-synapse-bilingual-revealed')).toBeNull();
+      // Provide a real range lookup on cached doc via EpubCFI fallback by wiring contents on settle.
+      const prevSettleContents = fake.state.contents;
+      const jumpBack = handle.display(secondaryCfi);
+      // Simulate rendition.hooks.content running for the newly mounted chapter1 iframe.
+      for (const hook of fake.state.renditionHooks) hook(contents as never);
+      fake.state.contents = [contents as never];
+      fake.rendition.location = { start: { href: 'chapter1.xhtml', cfi: secondaryCfi } };
+      fake.state.pending.shift()?.resolve();
+      await jumpBack;
+      expect(pZh.getAttribute('data-synapse-bilingual-revealed')).toBe('true');
+      expect(events).toEqual([true, false, true]);
+      void prevSettleContents;
+
+      handle.destroy();
+    } finally {
+      restore();
+    }
+  });
+
+  it('skips secondary translation text in searchChapter when showEpubTranslation is false', async () => {
+    const restore = withFakeOpf(BILINGUAL_OPF);
+    const prevSpineItems = [...fake.spineItems];
+    const prevSpineGet = fake.book.spine.get;
+
+    try {
+      const handle = await openEpubDocument(
+        { kind: 'bytes', bytes: new Uint8Array() },
+        document.createElement('div'),
+        'spread',
+        { ...DEFAULT_READING_PREFERENCES, showEpubTranslation: false },
+        2,
+      );
+
+      const chapterDoc = document.implementation.createHTMLDocument('');
+      chapterDoc.body.innerHTML = `
+        <p id="p-en">Quantum mechanics explains atoms.</p>
+        <p id="p-zh" xml:lang="zh-Hans" lang="zh-Hans">量子力学解释了原子。</p>
+      `;
+      for (const hook of fake.state.spineHooks) hook(chapterDoc);
+
+      const section = {
+        href: 'chapter1.xhtml',
+        document: chapterDoc,
+        contents: chapterDoc.documentElement,
+        load: async () => chapterDoc.documentElement,
+        unload: () => undefined,
+        cfiFromRange: () => 'epubcfi(/6/2!/4/2/1:0)',
+      };
+      fake.spineItems.splice(0, fake.spineItems.length, section as never);
+      fake.book.spine.get = ((target?: string | number) =>
+        target === 0 || target === 'chapter1.xhtml' ? section : null) as typeof fake.book.spine.get;
+
+      // Hidden: matches primary text, skips secondary text.
+      const primaryMatches = await handle.searchChapter?.(0, 'Quantum');
+      expect(primaryMatches).toHaveLength(1);
+      const hiddenSecondaryMatches = await handle.searchChapter?.(0, '量子力学');
+      expect(hiddenSecondaryMatches).toHaveLength(0);
+
+      // Shown: matches both primary and secondary text.
+      await handle.setPreferences({ ...DEFAULT_READING_PREFERENCES, showEpubTranslation: true });
+      const visibleSecondaryMatches = await handle.searchChapter?.(0, '量子力学');
+      expect(visibleSecondaryMatches).toHaveLength(1);
+
+      handle.destroy();
+    } finally {
+      fake.book.spine.get = prevSpineGet;
+      fake.spineItems.splice(0, fake.spineItems.length, ...prevSpineItems);
+      restore();
+    }
+  });
+});

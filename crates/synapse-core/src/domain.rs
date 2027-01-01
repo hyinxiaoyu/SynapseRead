@@ -1054,10 +1054,18 @@ pub struct ReadingPreferences {
     /// paginated modes. Higher values trigger with less wheel movement.
     #[serde(default = "default_wheel_sensitivity")]
     pub wheel_sensitivity: u8,
+    /// Whether secondary-language translation blocks are shown in bilingual EPUB 3 books.
+    /// Rows saved before this field existed default to `true`, so no migration is needed.
+    #[serde(default = "default_show_epub_translation")]
+    pub show_epub_translation: bool,
 }
 
 const fn default_wheel_sensitivity() -> u8 {
     ReadingPreferences::DEFAULT_WHEEL_SENSITIVITY
+}
+
+const fn default_show_epub_translation() -> bool {
+    true
 }
 
 impl Default for ReadingPreferences {
@@ -1077,6 +1085,7 @@ impl Default for ReadingPreferences {
             tint_pdf_pages: false,
             focus_mode_full_screen: false,
             wheel_sensitivity: Self::DEFAULT_WHEEL_SENSITIVITY,
+            show_epub_translation: true,
         }
     }
 }
@@ -1638,10 +1647,12 @@ mod tests {
         let prefs: ReadingPreferences = serde_json::from_value(stored).unwrap();
         assert_eq!(prefs.page_transition, PageTransition::Slide);
         assert_eq!(prefs.scroll_page_transition, None);
-        // The same row predates the appearance switches and wheel sensitivity.
+        // The same row predates the appearance switches, wheel sensitivity, and
+        // bilingual translation visibility toggle.
         assert!(!prefs.tint_pdf_pages);
         assert!(!prefs.focus_mode_full_screen);
         assert_eq!(prefs.wheel_sensitivity, 3);
+        assert!(prefs.show_epub_translation);
     }
 
     #[test]
@@ -1694,12 +1705,14 @@ mod tests {
             tint_pdf_pages: true,
             focus_mode_full_screen: true,
             wheel_sensitivity: 5,
+            show_epub_translation: false,
             ..ReadingPreferences::default()
         };
         let wire = serde_json::to_value(&prefs).unwrap();
         assert_eq!(wire["tintPdfPages"], true);
         assert_eq!(wire["focusModeFullScreen"], true);
         assert_eq!(wire["wheelSensitivity"], 5);
+        assert_eq!(wire["showEpubTranslation"], false);
 
         let sent = serde_json::json!({
             "theme": "sepia",
@@ -1715,11 +1728,13 @@ mod tests {
             "tintPdfPages": true,
             "focusModeFullScreen": false,
             "wheelSensitivity": 2,
+            "showEpubTranslation": false,
         });
         let parsed: ReadingPreferences = serde_json::from_value(sent).unwrap();
         assert!(parsed.tint_pdf_pages);
         assert!(!parsed.focus_mode_full_screen);
         assert_eq!(parsed.wheel_sensitivity, 2);
+        assert!(!parsed.show_epub_translation);
     }
 
     #[test]

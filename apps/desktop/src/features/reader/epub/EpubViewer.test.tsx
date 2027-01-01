@@ -40,6 +40,7 @@ import { EpubViewer } from './EpubViewer';
 const engine = vi.hoisted(() => ({
   toc: [] as EpubTocItem[],
   isFixedLayout: false,
+  isBilingual: false,
   chapters: [
     {
       href: 'OEBPS/chapter1.xhtml',
@@ -78,6 +79,7 @@ const engine = vi.hoisted(() => ({
   emitMarkClick: (() => undefined) as (annotationId: string, rect: null) => void,
   emitPointer: (() => false) as (down: boolean) => boolean | void,
   emitCodeBlockHover: (() => undefined) as (block: EpubCodeBlockHover | null) => void,
+  emitHiddenTranslationRevealed: (() => undefined) as (revealed: boolean) => void,
   cursor: '',
   displayedFractions: [] as [number, number][],
   /** The engine's text measurement; null leaves it out, as the old seam did. */
@@ -123,6 +125,9 @@ vi.mock('./epubEngine', () => ({
     },
     get isFixedLayout() {
       return engine.isFixedLayout;
+    },
+    get isBilingual() {
+      return engine.isBilingual;
     },
     get metadataTitle() {
       return engine.metadataTitle;
@@ -274,6 +279,9 @@ vi.mock('./epubEngine', () => ({
     onCodeBlockHover(listener: (block: EpubCodeBlockHover | null) => void) {
       engine.emitCodeBlockHover = listener;
     },
+    onHiddenTranslationRevealed(listener: (revealed: boolean) => void) {
+      engine.emitHiddenTranslationRevealed = listener;
+    },
     setCursor(cursor: string) {
       engine.cursor = cursor;
     },
@@ -402,6 +410,8 @@ describe('EpubViewer', () => {
       { id: 'toc-2', label: 'Two', href: 'OEBPS/chapter2.xhtml', children: [] },
     ];
     engine.displayed = [];
+    engine.isBilingual = false;
+    engine.emitHiddenTranslationRevealed = () => undefined;
     engine.direction = 'ltr';
     engine.highlighted = new Map();
     engine.highlightStyles = new Map();
@@ -837,6 +847,7 @@ describe('EpubViewer', () => {
         tintPdfPages: false,
         focusModeFullScreen: false,
         wheelSensitivity: 3,
+        showEpubTranslation: true,
       }),
     );
     expect(engine.setPreferences).toHaveBeenLastCalledWith(
@@ -4659,6 +4670,83 @@ describe('EpubViewer', () => {
       } finally {
         engine.chapters = originalChapters;
       }
+    });
+  });
+
+  describe('EPUB 3 bilingual translation toggle and hidden-anchor reveal notice (#275)', () => {
+    it('omits the translation toggle button and disables view.toggleTranslation on monolingual EPUBs', async () => {
+      engine.isBilingual = false;
+      const { store, documentId } = await setup();
+      render(<Harness store={store} documentId={documentId} />);
+      await opened();
+
+      expect(screen.queryByTestId('epub-translation-toggle')).not.toBeInTheDocument();
+      expect(commandState('view.toggleTranslation').enabled).toBe(false);
+    });
+
+    it('renders the translation toggle beside AppearanceMenu on bilingual EPUBs and toggles via button or shortcut', async () => {
+      engine.isBilingual = true;
+      const { store, documentId } = await setup();
+      render(<Harness store={store} documentId={documentId} />);
+      await opened();
+
+      const toggle = screen.getByTestId('epub-translation-toggle');
+      expect(toggle).toHaveAttribute('aria-pressed', 'true');
+      expect(toggle).toHaveAttribute('aria-label', 'Hide Translation');
+      expect(commandState('view.toggleTranslation')).toMatchObject({
+        enabled: true,
+        title: 'Hide Translation',
+      });
+
+      // Clicking the button turns translations off and persists to readingPreferences.
+      fireEvent.click(toggle);
+      await waitFor(() =>
+        expect(store.getState().readingPreferences.showEpubTranslation).toBe(false),
+      );
+      expect(toggle).toHaveAttribute('aria-pressed', 'false');
+      expect(toggle).toHaveAttribute('aria-label', 'Show Translation');
+      expect(commandState('view.toggleTranslation')).toMatchObject({
+        enabled: true,
+        title: 'Show Translation',
+      });
+      expect(engine.setPreferences).toHaveBeenLastCalledWith(
+        expect.objectContaining({ showEpubTranslation: false }),
+      );
+
+      // Keyboard shortcut (Alt+CmdOrCtrl+T) toggles translations back on.
+      fireEvent.keyDown(window, { key: 't', code: 'KeyT', altKey: true, metaKey: true });
+      await waitFor(() =>
+        expect(store.getState().readingPreferences.showEpubTranslation).toBe(true),
+      );
+      expect(toggle).toHaveAttribute('aria-pressed', 'true');
+    });
+
+    it('shows a dismissible notice when a hidden translation is revealed and lets the user re-enable translations in one click', async () => {
+      engine.isBilingual = true;
+      const { store, documentId } = await setup();
+      await store.getState().updateReadingPreferences({ showEpubTranslation: false });
+      render(<Harness store={store} documentId={documentId} />);
+      await opened();
+
+      expect(screen.queryByTestId('hidden-translation-revealed-notice')).not.toBeInTheDocument();
+
+      act(() => engine.emitHiddenTranslationRevealed(true));
+      const notice = screen.getByTestId('hidden-translation-revealed-notice');
+      expect(notice).toHaveTextContent(/temporarily shown/i);
+
+      // Dismissing closes the notice without changing the global preference.
+      fireEvent.click(within(notice).getByRole('button', { name: 'Close notice' }));
+      expect(screen.queryByTestId('hidden-translation-revealed-notice')).not.toBeInTheDocument();
+      expect(store.getState().readingPreferences.showEpubTranslation).toBe(false);
+
+      // A subsequent reveal shows the notice again; clicking "Show translation" turns the toggle back on.
+      act(() => engine.emitHiddenTranslationRevealed(true));
+      const reopenedNotice = screen.getByTestId('hidden-translation-revealed-notice');
+      fireEvent.click(within(reopenedNotice).getByRole('button', { name: 'Show translation' }));
+      await waitFor(() =>
+        expect(store.getState().readingPreferences.showEpubTranslation).toBe(true),
+      );
+      expect(screen.queryByTestId('hidden-translation-revealed-notice')).not.toBeInTheDocument();
     });
   });
 });

@@ -7253,6 +7253,7 @@ mod tests {
             tint_pdf_pages: true,
             focus_mode_full_screen: true,
             wheel_sensitivity: 4,
+            show_epub_translation: false,
         };
         let saved = db.save_reading_preferences(&updated).unwrap();
         assert_eq!(saved, updated);
@@ -7395,6 +7396,13 @@ mod tests {
         let prefs = db.get_reading_preferences().unwrap();
         assert!(prefs.tint_pdf_pages);
         assert!(prefs.focus_mode_full_screen);
+        assert!(prefs.show_epub_translation);
+
+        let mut hidden = prefs.clone();
+        hidden.show_epub_translation = false;
+        let saved = db.save_reading_preferences(&hidden).unwrap();
+        assert!(!saved.show_epub_translation);
+        assert!(!db.get_reading_preferences().unwrap().show_epub_translation);
     }
 
     #[test]

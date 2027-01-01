@@ -569,6 +569,8 @@ export interface ReadingPreferences {
   focusModeFullScreen: boolean;
   /** Vertical wheel page-turn sensitivity (`1..=5`, default `3`); higher turns with less movement. */
   wheelSensitivity: number;
+  /** Whether secondary-language translation blocks are visible in bilingual EPUB 3 books (#271). */
+  showEpubTranslation: boolean;
 }
 
 export const DEFAULT_READING_PREFERENCES: ReadingPreferences = {
@@ -586,6 +588,7 @@ export const DEFAULT_READING_PREFERENCES: ReadingPreferences = {
   tintPdfPages: false,
   focusModeFullScreen: false,
   wheelSensitivity: DEFAULT_WHEEL_SENSITIVITY,
+  showEpubTranslation: true,
 };
 
 /** How a PDF lays out its pages. */
