@@ -646,4 +646,136 @@ describe('content-based bilingual detection and packaging shapes (#277)', () => 
     expect(doc.getElementById('p2-zh')?.getAttribute(BILINGUAL_ATTR)).toBeNull();
     expect(Array.from(doc.querySelectorAll('*'))).toEqual(beforeNodes);
   });
+
+  it('detects books whose only bilingual content is a <br>-separated list or a two-column table, while rejecting inline foreign words (#277)', () => {
+    const singleOpfHint = extractOpfBilingualHint(opfWithLanguages(['en']), false);
+    const dualOpfHint = extractOpfBilingualHint(opfWithLanguages(['en', 'zh-Hans']), false);
+
+    // 1. Only bilingual content is a <ul> of <br>-separated inline translations.
+    const listOnly = parseXhtml(
+      `
+      <ul>
+        <li id="l1">First item.<br id="br1"/><span id="s1" lang="zh-Hans">第一项。</span></li>
+        <li id="l2">Second item.<br id="br2"/><span id="s2" lang="zh-Hans">第二项。</span></li>
+        <li id="l3">Third item.<br id="br3"/><span id="s3" lang="zh-Hans">第三项。</span></li>
+      </ul>
+    `,
+      'lang="en"',
+    );
+    for (const hint of [singleOpfHint, dualOpfHint]) {
+      const analysis = analyzeBilingualChapter(listOnly, hint);
+      expect(analysis.pairs).toEqual([
+        {
+          level: 'primary',
+          langA: 'en',
+          langB: 'zh',
+          aFirstCount: 3,
+          bFirstCount: 0,
+          nonHeadingPairCount: 3,
+        },
+      ]);
+      const resolved = resolveBookBilingualInfo(hint, [analysis]);
+      expect(resolved.isBilingual).toBe(true);
+      expect(resolved.primary).toBe('en');
+      expect(resolved.secondary).toEqual(['zh']);
+      expect(markBilingualChapter(listOnly, resolved, hint)).toBe(true);
+      expect(listOnly.getElementById('s1')?.getAttribute(BILINGUAL_ATTR)).toBe('secondary');
+      expect(listOnly.getElementById('br1')?.getAttribute(BILINGUAL_ATTR)).toBe('secondary');
+      expect(listOnly.getElementById('s3')?.getAttribute(BILINGUAL_ATTR)).toBe('secondary');
+    }
+
+    // 2. Only bilingual content is a two-column table with whole-cell inline <span> translations.
+    const tableInlineSpan = parseXhtml(
+      `
+      <table>
+        <tbody>
+          <tr><td id="e1">First entry.</td><td><span id="z1" lang="zh-Hans">第一条。</span></td></tr>
+          <tr><td id="e2">Second entry.</td><td><span id="z2" lang="zh-Hans">第二条。</span></td></tr>
+          <tr><td id="e3">Third entry.</td><td><span id="z3" lang="zh-Hans">第三条。</span></td></tr>
+        </tbody>
+      </table>
+    `,
+      'lang="en"',
+    );
+    for (const hint of [singleOpfHint, dualOpfHint]) {
+      const analysis = analyzeBilingualChapter(tableInlineSpan, hint);
+      expect(analysis.pairs).toEqual([
+        {
+          level: 'primary',
+          langA: 'en',
+          langB: 'zh',
+          aFirstCount: 3,
+          bFirstCount: 0,
+          nonHeadingPairCount: 3,
+        },
+      ]);
+      const resolved = resolveBookBilingualInfo(hint, [analysis]);
+      expect(resolved.isBilingual).toBe(true);
+      expect(resolved.primary).toBe('en');
+      expect(resolved.secondary).toEqual(['zh']);
+      expect(markBilingualChapter(tableInlineSpan, resolved, hint)).toBe(true);
+      expect(tableInlineSpan.getElementById('e1')?.getAttribute(BILINGUAL_ATTR)).toBeNull();
+      expect(tableInlineSpan.getElementById('z1')?.getAttribute(BILINGUAL_ATTR)).toBe('secondary');
+      expect(tableInlineSpan.getElementById('z3')?.getAttribute(BILINGUAL_ATTR)).toBe('secondary');
+
+      // Swapping marks the English cells as secondary without swallowing the table or Chinese cells.
+      const swapped = applyBilingualSwap(resolved, true);
+      expect(markBilingualChapter(tableInlineSpan, swapped, hint)).toBe(true);
+      expect(tableInlineSpan.getElementById('e1')?.getAttribute(BILINGUAL_ATTR)).toBe('secondary');
+      expect(tableInlineSpan.getElementById('z1')?.getAttribute(BILINGUAL_ATTR)).toBeNull();
+    }
+
+    // 3. Two-column table with lang directly on <td> cells.
+    const tableDirectTd = parseXhtml(
+      `
+      <table>
+        <tr><td>One</td><td id="td1" lang="zh-Hans">一</td></tr>
+        <tr><td>Two</td><td id="td2" lang="zh-Hans">二</td></tr>
+        <tr><td>Three</td><td id="td3" lang="zh-Hans">三</td></tr>
+      </table>
+    `,
+      'lang="en"',
+    );
+    const tdAnalysis = analyzeBilingualChapter(tableDirectTd, singleOpfHint);
+    expect(tdAnalysis.pairs[0]?.aFirstCount).toBe(3);
+    const tdResolved = resolveBookBilingualInfo(singleOpfHint, [tdAnalysis]);
+    expect(tdResolved.isBilingual).toBe(true);
+    expect(markBilingualChapter(tableDirectTd, tdResolved, singleOpfHint)).toBe(true);
+    expect(tableDirectTd.getElementById('td1')?.getAttribute(BILINGUAL_ATTR)).toBe('secondary');
+
+    // 4. Counterexamples: inline foreign words inside prose, list items, or table cells must NOT trigger bilingual mode.
+    const inlineWords = parseXhtml(
+      `
+      <p>First English sentence quoting <span lang="zh-Hans">信标</span> inline.</p>
+      <p>Second English sentence quoting <span lang="zh-Hans">港口</span> inline.</p>
+      <p>Third English sentence quoting <span lang="zh-Hans">潮汐</span> inline.</p>
+      <ul>
+        <li>List item citing <span lang="zh-Hans">灯火</span> in English.</li>
+        <li>Another item<br/><span lang="zh-Hans">译词</span> followed by English prose.</li>
+      </ul>
+      <table>
+        <tr><td>Term</td><td>Meaning of <span lang="zh-Hans">信标</span> in English</td></tr>
+        <tr><td>Tide</td><td>Meaning of <span lang="zh-Hans">潮汐</span> in English</td></tr>
+      </table>
+    `,
+      'lang="en"',
+    );
+    for (const hint of [singleOpfHint, dualOpfHint]) {
+      const analysis = analyzeBilingualChapter(inlineWords, hint);
+      expect(analysis.pairs).toEqual([]);
+      expect(resolveBookBilingualInfo(hint, [analysis]).isBilingual).toBe(false);
+    }
+  });
+
+  it('analyzes long monolingual chapters in linear time without O(N^2) blowup', () => {
+    const hint = extractOpfBilingualHint(opfWithLanguages(['en']), false);
+    const count = 4000;
+    const body = `<section>${Array.from({ length: count }, (_, i) => `<p lang="en">Paragraph ${i}</p>`).join('')}</section>`;
+    const doc = parseXhtml(body, 'lang="en"');
+
+    const analysis = analyzeBilingualChapter(doc, hint);
+    expect(analysis.pairs).toEqual([]);
+    expect(analysis.totalBlocks).toBe(count);
+    expect(resolveBookBilingualInfo(hint, [analysis]).isBilingual).toBe(false);
+  });
 });

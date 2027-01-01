@@ -514,15 +514,18 @@ export async function epubBilingualFlow(page) {
   // Hide translations again for footnote card and hidden-anchor jump checks (#284).
   await page.evaluate(`document.querySelector('[data-testid="epub-translation-toggle"]')?.click()`);
   await waitForElementStyle(page, 'p1-zh', 'display', "=== 'none'", 'secondary blocks re-hidden');
+  // Wait for the relayout triggered by toggling translations to settle so its scroll
+  // event cannot race and dismiss the footnote peek card opened below.
+  await page.waitForReaderLayout();
 
   // Footnote card omits hidden translation in bilingual note, but keeps translator-only note (#284).
   await page.evaluate(`${frameDocument}?.getElementById('ref1')?.click()`);
   await page.waitFor(
-    `Boolean(document.querySelector('[data-testid="link-peek"]'))`,
-    'bilingual footnote peek card',
+    `document.querySelector('[data-testid="link-peek"] [data-testid="link-peek-text"]')?.textContent?.includes('Footnote explanation for bilingual testing.')`,
+    'bilingual footnote peek card original text',
   );
   const biPeekText = await page.evaluate(
-    `document.querySelector('[data-testid="link-peek"]')?.textContent ?? ''`,
+    `document.querySelector('[data-testid="link-peek"] [data-testid="link-peek-text"]')?.textContent ?? ''`,
   );
   assert(
     biPeekText.includes('Footnote explanation for bilingual testing.') &&
@@ -537,11 +540,11 @@ export async function epubBilingualFlow(page) {
 
   await page.evaluate(`${frameDocument}?.getElementById('ref-trans')?.click()`);
   await page.waitFor(
-    `Boolean(document.querySelector('[data-testid="link-peek"]'))`,
-    'translator-only footnote peek card',
+    `document.querySelector('[data-testid="link-peek"] [data-testid="link-peek-text"]')?.textContent?.includes('译者注：仅在译文中出现的说明。')`,
+    'translator-only footnote peek card text',
   );
   const transPeekText = await page.evaluate(
-    `document.querySelector('[data-testid="link-peek"]')?.textContent ?? ''`,
+    `document.querySelector('[data-testid="link-peek"] [data-testid="link-peek-text"]')?.textContent ?? ''`,
   );
   assert(
     transPeekText.includes('译者注：仅在译文中出现的说明。'),
