@@ -8,6 +8,7 @@ import {
 } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import workerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
 
+import { sanitizeExternalUrl } from '@/features/reader/markup/externalLinks';
 import { normalizeMetadataTitle } from '@/lib/documentTitles';
 import type { DocumentSource, NormalizedRect } from '@/types/domain';
 
@@ -79,8 +80,29 @@ export interface PdfInternalLink {
   title?: string;
 }
 
+export interface PdfExternalLink {
+  id: string;
+  rect: NormalizedRect;
+  url: string;
+  title?: string;
+}
+
 export type PdfSupportedEmbeddedSubtype =
-  'Highlight' | 'Text' | 'FreeText' | 'Underline' | 'StrikeOut';
+  | 'Highlight'
+  | 'Text'
+  | 'FreeText'
+  | 'Underline'
+  | 'StrikeOut'
+  | 'Squiggly'
+  | 'Square'
+  | 'Circle'
+  | 'Ink'
+  | 'Line'
+  | 'Polygon'
+  | 'PolyLine'
+  | 'Caret'
+  | 'Stamp'
+  | 'FileAttachment';
 
 export interface PdfEmbeddedAnnotation {
   id: string;
@@ -93,6 +115,7 @@ export interface PdfEmbeddedAnnotation {
 
 export interface PdfPageAnnotations {
   links: readonly PdfInternalLink[];
+  externalLinks?: readonly PdfExternalLink[];
   embeddedAnnotations: readonly PdfEmbeddedAnnotation[];
   unsupportedSubtypes: readonly string[];
   /** Intrinsic PDF page `/Rotate` normalized to 0 | 90 | 180 | 270 (#228). */
@@ -602,6 +625,24 @@ export async function openPdfDocument(
     'FreeText',
     'Underline',
     'StrikeOut',
+    'Squiggly',
+    'Square',
+    'Circle',
+    'Ink',
+    'Line',
+    'Polygon',
+    'PolyLine',
+    'Caret',
+    'Stamp',
+    'FileAttachment',
+  ]);
+  // Markup subtypes for which pdf.js does not synthesize a default canvas appearance
+  // when the PDF omits `/AP` (`Stamp`, `Caret`, `FileAttachment`). When `hasAppearance`
+  // is false, pdf.js paints nothing for them, so the notice may still disclose them (#250).
+  const APPEARANCE_REQUIRED_MARKUP_SUBTYPES = new Set<PdfSupportedEmbeddedSubtype>([
+    'Stamp',
+    'Caret',
+    'FileAttachment',
   ]);
 
   const toHexColor = (rawColor: unknown, fallback = '#fde047'): string => {
@@ -680,6 +721,7 @@ export async function openPdfDocument(
           unknown
         >[];
         const links: PdfInternalLink[] = [];
+        const externalLinks: PdfExternalLink[] = [];
         const embeddedAnnotations: PdfEmbeddedAnnotation[] = [];
         const unsupportedSet = new Set<string>();
 
@@ -712,13 +754,13 @@ export async function openPdfDocument(
           if (subtype === 'Link') {
             const rect = normalizePdfRect(raw.rect);
             if (!rect) continue;
+            const titleObj = raw.contentsObj as { str?: string } | undefined;
+            const title = (
+              titleObj?.str ?? (typeof raw.contents === 'string' ? raw.contents : '')
+            ).trim();
             const destination = await resolveDestination(pdf, raw.dest);
             if (destination !== null) {
               const targetFraction = await destinationFraction(pdf, destination);
-              const titleObj = raw.contentsObj as { str?: string } | undefined;
-              const title = (
-                titleObj?.str ?? (typeof raw.contents === 'string' ? raw.contents : '')
-              ).trim();
               links.push({
                 id,
                 rect,
@@ -726,11 +768,32 @@ export async function openPdfDocument(
                 ...(targetFraction === null ? {} : { targetFraction }),
                 ...(title ? { title } : {}),
               });
+            } else {
+              const externalUrl = sanitizeExternalUrl(raw.url);
+              if (externalUrl) {
+                externalLinks.push({
+                  id,
+                  rect,
+                  url: externalUrl,
+                  ...(title ? { title } : {}),
+                });
+              }
             }
             continue;
           }
 
+          // Form fields (`Widget`) are painted by pdf.js when they have appearances and
+          // must never be reported as "not shown" (#250).
+          if (subtype === 'Widget') continue;
+
           if (SUPPORTED_EMBEDDED_SUBTYPES.has(subtype as PdfSupportedEmbeddedSubtype)) {
+            const supportedSubtype = subtype as PdfSupportedEmbeddedSubtype;
+            if (
+              APPEARANCE_REQUIRED_MARKUP_SUBTYPES.has(supportedSubtype) &&
+              raw.hasAppearance !== true
+            ) {
+              unsupportedSet.add(subtype);
+            }
             const rects: NormalizedRect[] = [];
             const quadPoints = raw.quadPoints;
             if (
@@ -785,7 +848,7 @@ export async function openPdfDocument(
 
             embeddedAnnotations.push({
               id,
-              subtype: subtype as PdfSupportedEmbeddedSubtype,
+              subtype: supportedSubtype,
               rects,
               contents,
               ...(author ? { author } : {}),
@@ -794,11 +857,14 @@ export async function openPdfDocument(
             continue;
           }
 
-          unsupportedSet.add(subtype);
+          if (raw.hasAppearance !== true) {
+            unsupportedSet.add(subtype);
+          }
         }
 
         return {
           links,
+          externalLinks,
           embeddedAnnotations,
           unsupportedSubtypes: [...unsupportedSet].sort(),
           pageRotate: normalizePdfRotation(page.rotate),

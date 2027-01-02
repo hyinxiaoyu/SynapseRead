@@ -50,6 +50,7 @@ import {
 } from '@/features/reader/DocumentSearch';
 import { MarkupBar, MarkupToggleButton } from '@/features/reader/markup/MarkupBar';
 import { dispatchColorShortcut } from '@/features/reader/markup/colorShortcut';
+import { ExternalLinkCard } from '@/features/reader/markup/ExternalLinkCard';
 import { LinkPeek, type LinkPeekTarget } from '@/features/reader/markup/LinkPeek';
 import { useLinkPeek } from '@/features/reader/markup/useLinkPeek';
 import { SelectionPopover } from '@/features/reader/markup/SelectionPopover';
@@ -1434,15 +1435,18 @@ export function EpubViewer({
     getSelectionRect,
   });
   const { openForAnnotation, reportPointer } = popover;
-  /** A footnote shown beside its reference, and where Go to Note goes (#49). */
+  /** A footnote or external link card shown beside its reference (#49, #236). */
   // Turning the page leaves the reference behind, and a new mode, spread or typeface
   // moves it, so its card goes too. A background tab must not keep its card (or its Esc).
+  type EpubLinkCard =
+    | (LinkPeekTarget & { kind: 'internal'; href: string })
+    | (LinkPeekTarget & { kind: 'external'; url: string });
   const preferencesKey = JSON.stringify(effectivePreferences);
   const {
     peek: linkPeek,
     begin: beginLinkPeek,
     dismiss: dismissLinkPeek,
-  } = useLinkPeek<LinkPeekTarget & { href: string }>(
+  } = useLinkPeek<EpubLinkCard>(
     `${isActive}|${currentCfi}|${readingMode}|${layout.columns}|${preferencesKey}`,
     {
       // Bookmarking during a pending link lookup defers until the link settles
@@ -1901,6 +1905,7 @@ export function EpubViewer({
   // href, so the jump joins the reader's history and offers the way back here.
   // A footnote reference, or a link to a short target, shows the target's text
   // beside the link first; Go to Note then makes the same jump (#49).
+  // Validated external links (`http:`, `https:`, `mailto:`) open the address card (#236).
   useEffect(() => {
     if (!handle) return;
     handle.onInternalLink((href, link) => {
@@ -1917,13 +1922,19 @@ export function EpubViewer({
           .peekLink(href, { noteref: link.noteref })
           .catch(() => null)
           .then((text) => {
-            if (!request.finish(text ? { text, rect: link.rect, href } : null)) return;
+            if (!request.finish(text ? { kind: 'internal', text, rect: link.rect, href } : null))
+              return;
             if (!text) jump();
           }),
       );
     });
+    handle.onExternalLink?.((url, link) => {
+      if (!isActive) return;
+      beginLinkPeek().finish({ kind: 'external', text: url, url, rect: link.rect });
+    });
     return () => {
       handle.onInternalLink(() => undefined);
+      handle.onExternalLink?.(() => undefined);
     };
   }, [handle, isActive, jumpWithBackChip, beginLinkPeek, trackNavigation]);
 
@@ -2724,15 +2735,21 @@ export function EpubViewer({
             onReturnFocus={() => hostRef.current?.focus({ preventScroll: true })}
           />
           <LinkPeek
-            peek={linkPeek}
+            peek={linkPeek?.kind === 'internal' ? linkPeek : null}
             boundsRef={readerAreaRef}
             onGo={() => {
-              if (handle && linkPeek) {
+              if (handle && linkPeek?.kind === 'internal') {
                 const { href } = linkPeek;
                 jumpWithBackChip(() => handle.display(href), href);
               }
               hostRef.current?.focus({ preventScroll: true });
             }}
+            onDismiss={dismissLinkPeek}
+            onReturnFocus={() => hostRef.current?.focus({ preventScroll: true })}
+          />
+          <ExternalLinkCard
+            target={linkPeek?.kind === 'external' ? linkPeek : null}
+            boundsRef={readerAreaRef}
             onDismiss={dismissLinkPeek}
             onReturnFocus={() => hostRef.current?.focus({ preventScroll: true })}
           />

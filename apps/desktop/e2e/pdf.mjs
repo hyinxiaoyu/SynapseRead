@@ -1201,12 +1201,16 @@ export async function pdfZoomFlow(page) {
 function buildMixedSizePdf(pages) {
   const esc = (text) => text.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
   const objects = [];
-  // 1: Catalog, 2: Pages, 3: Helvetica font, then per-page (Page, Content, ...Annots).
+  // 1: Catalog, 2: Pages, 3: Helvetica font, then per-page (Page, Content, ...Annots [+ optional AP Form XObject]).
   const pageIds = [];
   let cursorId = 4;
   for (const spec of pages) {
     pageIds.push(cursorId);
-    cursorId += 2 + (spec.annots?.length ?? 0);
+    let extraCount = 0;
+    for (const annot of spec.annots ?? []) {
+      extraCount += 1 + (annot.apStream ? 1 : 0);
+    }
+    cursorId += 2 + extraCount;
   }
   const kids = [];
   const pageObjects = [];
@@ -1220,6 +1224,11 @@ function buildMixedSizePdf(pages) {
     for (const annot of spec.annots ?? []) {
       const annotId = nextId;
       nextId += 1;
+      let apId = null;
+      if (annot.apStream) {
+        apId = nextId;
+        nextId += 1;
+      }
       annotIds.push(`${annotId} 0 R`);
       const parts = [
         '/Type /Annot',
@@ -1233,7 +1242,24 @@ function buildMixedSizePdf(pages) {
       if (annot.destPageIndex !== undefined) {
         parts.push(`/Dest [${pageIds[annot.destPageIndex]} 0 R /Fit]`);
       }
+      if (annot.uri !== undefined) {
+        parts.push(`/A << /S /URI /URI (${esc(annot.uri)}) >>`);
+      }
+      if (apId !== null) {
+        parts.push(`/AP << /N ${apId} 0 R >>`);
+      }
+      if (annot.extra) {
+        parts.push(annot.extra);
+      }
       annotObjects.push(`${annotId} 0 obj\n<< ${parts.join(' ')} >>\nendobj\n`);
+      if (apId !== null) {
+        const w = Math.max(1, annot.rect[2] - annot.rect[0]);
+        const h = Math.max(1, annot.rect[3] - annot.rect[1]);
+        const apBody = annot.apStream;
+        annotObjects.push(
+          `${apId} 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 ${w} ${h}] /Length ${Buffer.byteLength(apBody, 'utf8')} >>\nstream\n${apBody}\nendstream\nendobj\n`,
+        );
+      }
     }
     kids.push(`${pageId} 0 R`);
     const lines = [
@@ -1898,29 +1924,23 @@ export async function pdfAnnotationsAndNoTextFlow(page, server) {
     `prose in crossing FreeText bounding-box corner must remain selectable, got: ${JSON.stringify(cornerSelected)}`,
   );
 
-  // StrikeOut at 0° draws a horizontal line through the vertical midpoint, not a bottom border.
-  const strikeGeometry = await page.evaluate(`(() => {
+  // StrikeOut overlay adds no duplicate line or fill — pdf.js paints the single PDF line on canvas (#250).
+  const strikeOverlay = await page.evaluate(`(() => {
     const visual = document.querySelector('[data-page-index="0"] [data-testid="pdf-embedded-annotation"][data-annotation-subtype="StrikeOut"]');
-    const line = visual?.querySelector('[data-testid="pdf-embedded-strikeout-line"]');
-    if (!visual || !line) return null;
-    const vr = visual.getBoundingClientRect();
-    const lr = line.getBoundingClientRect();
+    if (!visual) return null;
+    const style = getComputedStyle(visual);
     return {
-      borderBottomWidth: getComputedStyle(visual).borderBottomWidth,
-      orientation: line.dataset.orientation,
-      visualMidY: vr.top + vr.height / 2,
-      lineMidY: lr.top + lr.height / 2,
-      lineWidth: lr.width,
-      lineHeight: lr.height,
+      borderBottomWidth: style.borderBottomWidth,
+      backgroundColor: style.backgroundColor,
+      hasDuplicateLine: Boolean(visual.querySelector('[data-testid="pdf-embedded-strikeout-line"]')),
     };
   })()`);
   assert(
-    strikeGeometry &&
-      strikeGeometry.borderBottomWidth === '0px' &&
-      strikeGeometry.orientation === 'horizontal' &&
-      strikeGeometry.lineWidth > strikeGeometry.lineHeight * 4 &&
-      Math.abs(strikeGeometry.lineMidY - strikeGeometry.visualMidY) < 2,
-    `0° StrikeOut must draw a centered horizontal line: ${JSON.stringify(strikeGeometry)}`,
+    strikeOverlay &&
+      strikeOverlay.borderBottomWidth === '0px' &&
+      strikeOverlay.backgroundColor === 'rgba(0, 0, 0, 0)' &&
+      !strikeOverlay.hasDuplicateLine,
+    `StrikeOut overlay must not paint a duplicate line over pdf.js canvas: ${JSON.stringify(strikeOverlay)}`,
   );
 
   // Real pointer click on the intersecting internal link jumps to page 2.
@@ -2293,92 +2313,250 @@ export async function pdfAnnotationsAndNoTextFlow(page, server) {
   await page.clickButton('Hide MindMap');
   await page.waitForReaderLayout();
 
-  // ---- Part 2 (#228): Intrinsic /Rotate 90 and /Rotate 270 StrikeOut orientation ----
+  // ---- Part 2 (#250, #236): Single-renderer embedded PDF markup, commented Square/Ink/Squiggly, and URI external links ----
   await page.evaluate(closeActiveTab);
   await page.waitFor(`!${viewer}`, 'annotations PDF tab to close');
+  await page.cdp.send('Browser.grantPermissions', {
+    permissions: ['clipboardReadWrite', 'clipboardSanitizedWrite'],
+    origin: await page.evaluate('location.origin'),
+  });
 
-  const rotatedStrikePdf = buildMixedSizePdf([
+  const externalPdfUrl = 'https://example.org/paper?ref=s08';
+  const markupAndLinksPdf = buildMixedSizePdf([
     {
       width: 612,
       height: 792,
-      rotate: 90,
-      runs: [{ x: 100, y: 500, text: 'Rotated 90 strikeout text' }],
-      annots: [
-        {
-          subtype: 'StrikeOut',
-          rect: [100, 492, 340, 524],
-          quadPoints: [100, 524, 340, 524, 100, 492, 340, 492],
-          contents: 'Rotated 90 note',
-          color: [0.9, 0.1, 0.2],
-        },
+      runs: [
+        { x: 72, y: 700, text: 'Single-painted highlight sample' },
+        { x: 72, y: 620, text: 'Single-line underline sample' },
+        { x: 72, y: 500, text: 'Paragraph inside square remains selectable' },
+        { x: 72, y: 380, text: 'Reference dataset link available here' },
       ],
-    },
-    {
-      width: 612,
-      height: 792,
-      rotate: 270,
-      runs: [{ x: 100, y: 500, text: 'Rotated 270 strikeout text' }],
       annots: [
+        // Highlight with explicit yellow /AP stream rgb(255, 217, 0): must not be darkened by a second overlay fill.
         {
-          subtype: 'StrikeOut',
-          rect: [100, 492, 340, 524],
-          quadPoints: [100, 524, 340, 524, 100, 492, 340, 492],
-          contents: 'Rotated 270 note',
-          color: [0.9, 0.1, 0.2],
+          subtype: 'Highlight',
+          rect: [72, 692, 340, 724],
+          quadPoints: [72, 724, 340, 724, 72, 692, 340, 692],
+          color: [1, 0.85, 0],
+          apStream: '1 0.85 0 rg 0 0 268 32 re f',
+        },
+        // Underline with explicit blue /AP line: overlay must not add a second amber border.
+        {
+          subtype: 'Underline',
+          rect: [72, 612, 320, 638],
+          quadPoints: [72, 638, 320, 638, 72, 612, 320, 612],
+          color: [0, 0, 1],
+          apStream: '0 0 1 RG 2 w 0 2 m 248 2 l S',
+        },
+        // Commented Square with /AP: visible on canvas, interactive trigger + popover, text underneath selectable.
+        {
+          subtype: 'Square',
+          rect: [64, 480, 440, 536],
+          author: 'Supervisor',
+          contents: 'Rewrite this paragraph before submission',
+          color: [0, 0, 1],
+          apStream: '0 0 1 RG 2 w 1 1 374 54 re S',
+        },
+        // Commented Ink with /AP and commented Squiggly without /AP + form Widget with /AP: none may trigger "not shown".
+        {
+          subtype: 'Ink',
+          rect: [460, 660, 540, 720],
+          author: 'Reviewer',
+          contents: 'Check margin arrow',
+          color: [1, 0, 0],
+          apStream: '1 0 0 RG 2 w 5 5 m 70 50 l S',
+        },
+        {
+          subtype: 'Squiggly',
+          rect: [72, 560, 260, 580],
+          quadPoints: [72, 580, 260, 580, 72, 560, 260, 560],
+          author: 'Copyeditor',
+          contents: 'Awkward phrasing',
+          color: [0, 0.7, 0],
+        },
+        {
+          subtype: 'Widget',
+          rect: [460, 560, 560, 588],
+          apStream: '0.9 0.9 0.9 rg 0 0 100 28 re f 0 0 0 RG 1 w 0 0 100 28 re S',
+          extra: '/FT /Tx /T (ReviewerField) /V (Checked)',
+        },
+        // External URI link (#236) and disallowed javascript: link (must never be rendered).
+        {
+          subtype: 'Link',
+          rect: [72, 372, 380, 404],
+          uri: externalPdfUrl,
+          contents: 'Cited dataset',
+        },
+        {
+          subtype: 'Link',
+          rect: [72, 320, 260, 350],
+          uri: 'javascript:alert(1)',
         },
       ],
     },
   ]);
-  overrideSamplePdf(rotatedStrikePdf);
+  overrideSamplePdf(markupAndLinksPdf);
   await reopenUpdatedPdf();
   await page.hideSidebar();
   await page.waitFor(
-    `document.querySelector('[data-page-index="0"] [data-testid="pdf-embedded-strikeout-line"]') && document.querySelector('[data-page-index="1"] [data-testid="pdf-embedded-strikeout-line"]')`,
-    '/Rotate 90 and /Rotate 270 StrikeOut lines',
+    `[...document.querySelectorAll(${JSON.stringify(TEXT)})].some((e) => e.textContent.includes('Paragraph inside square'))`,
+    '#250/#236 fixture text layer',
+  );
+  await page.waitFor(`${inkOn(0)} > 500`, '#250/#236 fixture canvas paint');
+
+  // 1. No "not shown" notice appears for Square, Ink, Squiggly, or Widget (#250).
+  await page.waitFor(
+    `document.querySelectorAll('[data-page-index="0"] [data-testid="pdf-embedded-annotation-trigger"]').length === 3`,
+    'Square, Ink, and Squiggly comment triggers on page 1',
+  );
+  assert(
+    await page.evaluate(
+      `!document.querySelector('[data-testid="pdf-unsupported-annotations-notice"]')`,
+    ),
+    'visible Square, Ink, Squiggly, and Widget annotations must not trigger an unsupported-annotations notice',
   );
 
-  const measureStrike = (pageIndex) =>
-    page.evaluate(`(() => {
-      const visual = document.querySelector('[data-page-index="${pageIndex}"] [data-testid="pdf-embedded-annotation"][data-annotation-subtype="StrikeOut"]');
-      const line = visual?.querySelector('[data-testid="pdf-embedded-strikeout-line"]');
-      if (!visual || !line) return null;
-      const vr = visual.getBoundingClientRect();
-      const lr = line.getBoundingClientRect();
-      return {
-        orientation: line.dataset.orientation,
-        visualMidX: vr.left + vr.width / 2,
-        lineMidX: lr.left + lr.width / 2,
-        visualMidY: vr.top + vr.height / 2,
-        lineMidY: lr.top + lr.height / 2,
-        lineWidth: lr.width,
-        lineHeight: lr.height,
-      };
-    })()`);
+  // 2. Highlight with /AP: overlay adds no fill/blend so on-screen color equals the PDF canvas pixel color.
+  const highlightCheck = await page.evaluate(`(() => {
+    const pageEl = document.querySelector('[data-page-index="0"]');
+    const canvas = pageEl?.querySelector('canvas');
+    const hl = pageEl?.querySelector('[data-testid="pdf-embedded-annotation"][data-annotation-subtype="Highlight"]');
+    if (!canvas || !hl) return null;
+    const cr = canvas.getBoundingClientRect();
+    const hr = hl.getBoundingClientRect();
+    const px = Math.round(((hr.left + hr.width * 0.92 - cr.left) / cr.width) * canvas.width);
+    const py = Math.round(((hr.top + hr.height * 0.5 - cr.top) / cr.height) * canvas.height);
+    const [r, g, b] = canvas.getContext('2d').getImageData(px, py, 1, 1).data;
+    const style = getComputedStyle(hl);
+    return {
+      canvasRgb: [r, g, b],
+      overlayBg: style.backgroundColor,
+      overlayBlend: style.mixBlendMode,
+      overlayOpacity: style.opacity,
+    };
+  })()`);
+  assert(
+    highlightCheck &&
+      highlightCheck.canvasRgb[0] >= 245 &&
+      highlightCheck.canvasRgb[1] >= 205 &&
+      highlightCheck.canvasRgb[2] <= 20 &&
+      highlightCheck.overlayBg === 'rgba(0, 0, 0, 0)' &&
+      highlightCheck.overlayBlend === 'normal' &&
+      highlightCheck.overlayOpacity === '1',
+    `embedded Highlight must paint once via pdf.js canvas with transparent overlay: ${JSON.stringify(highlightCheck)}`,
+  );
 
-  for (const pageIndex of [0, 1]) {
-    const vertical = await measureStrike(pageIndex);
-    assert(
-      vertical &&
-        vertical.orientation === 'vertical' &&
-        vertical.lineHeight > vertical.lineWidth * 4 &&
-        Math.abs(vertical.lineMidX - vertical.visualMidX) < 2,
-      `page ${pageIndex} (/Rotate ${pageIndex === 0 ? 90 : 270}) at 0° reader view must render vertical centered StrikeOut: ${JSON.stringify(vertical)}`,
-    );
-  }
+  // 3. Underline with /AP: overlay draws zero border/lines (single PDF line on canvas).
+  const underlineCheck = await page.evaluate(`(() => {
+    const ul = document.querySelector('[data-page-index="0"] [data-testid="pdf-embedded-annotation"][data-annotation-subtype="Underline"]');
+    if (!ul) return null;
+    const style = getComputedStyle(ul);
+    return {
+      borderBottomWidth: style.borderBottomWidth,
+      backgroundColor: style.backgroundColor,
+      childCount: ul.children.length,
+    };
+  })()`);
+  assert(
+    underlineCheck &&
+      underlineCheck.borderBottomWidth === '0px' &&
+      underlineCheck.backgroundColor === 'rgba(0, 0, 0, 0)' &&
+      underlineCheck.childCount === 0,
+    `embedded Underline must show only the PDF canvas line with no overlay border: ${JSON.stringify(underlineCheck)}`,
+  );
 
-  // Rotate +90° in the reader: total rotation becomes 180° (page 1) and 0° (page 2) -> both horizontal!
-  await page.press('r', 'KeyR', primaryModifier);
-  await page.waitFor(`${viewer}?.dataset.rotation === '90'`, 'reader rotated +90°');
-  for (const pageIndex of [0, 1]) {
-    const horizontal = await measureStrike(pageIndex);
-    assert(
-      horizontal &&
-        horizontal.orientation === 'horizontal' &&
-        horizontal.lineWidth > horizontal.lineHeight * 4 &&
-        Math.abs(horizontal.lineMidY - horizontal.visualMidY) < 2,
-      `page ${pageIndex} (/Rotate ${pageIndex === 0 ? 90 : 270}) after +90° reader rotation must render horizontal centered StrikeOut: ${JSON.stringify(horizontal)}`,
-    );
-  }
+  // 4. Commented Square opens its popover on click and leaves prose underneath selectable.
+  const squareHit = await page.evaluate(`(() => {
+    const trigger = document.querySelector('[data-page-index="0"] [data-testid="pdf-embedded-annotation-trigger"][data-annotation-subtype="Square"]');
+    if (!trigger) return null;
+    const r = trigger.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  })()`);
+  assert(squareHit, 'Square comment trigger must exist');
+  await page.click(squareHit);
+  await page.waitFor(
+    `(() => {
+      const pop = document.querySelector('[data-testid="pdf-embedded-annotation-popover"]');
+      return pop?.textContent.includes('Supervisor') && pop?.textContent.includes('Rewrite this paragraph before submission');
+    })()`,
+    'Square trigger opens popover with author and comment',
+  );
+  await page.press('Escape');
+  await page.waitFor(
+    `!document.querySelector('[data-testid="pdf-embedded-annotation-popover"]')`,
+    'Escape closes Square comment popover',
+  );
+  await page.selectText('[data-page-index="0"] .textLayer span', 'Paragraph inside square');
+  const squareSelected = await page.evaluate(`window.getSelection()?.toString() ?? ''`);
+  assert(
+    squareSelected.includes('Paragraph inside square'),
+    `text inside commented Square must remain selectable, got: ${JSON.stringify(squareSelected)}`,
+  );
+  // Dismiss the selection popover and scroll the external link into view before clicking it.
+  await page.press('Escape');
+  await page.evaluate(`window.getSelection()?.removeAllRanges()`);
+  await page.waitFor(
+    `!document.querySelector('[data-testid="selection-popover"]')`,
+    'selection popover closed before clicking PDF external link',
+  );
+
+  // 5. External URI link in PDF shows pointer cursor, accessible name with URL, opens card, and copies exact URL (#236).
+  await page.evaluate(
+    `document.querySelector('[data-page-index="0"] [data-testid="pdf-external-link"]')?.scrollIntoView({ block: 'center' })`,
+  );
+  const pdfExtLink = await page.evaluate(`(() => {
+    const links = [...document.querySelectorAll('[data-page-index="0"] [data-testid="pdf-external-link"]')];
+    const first = links[0];
+    if (!first) return null;
+    const r = first.getBoundingClientRect();
+    const x = r.left + r.width / 2;
+    const y = r.top + r.height / 2;
+    return {
+      count: links.length,
+      cursor: getComputedStyle(first).cursor,
+      ariaLabel: first.getAttribute('aria-label') ?? '',
+      url: first.dataset.externalUrl ?? '',
+      x,
+      y,
+      hit: first.contains(document.elementFromPoint(x, y)),
+    };
+  })()`);
+  assert(
+    pdfExtLink &&
+      pdfExtLink.count === 1 &&
+      pdfExtLink.cursor === 'pointer' &&
+      pdfExtLink.ariaLabel.includes(externalPdfUrl) &&
+      pdfExtLink.url === externalPdfUrl &&
+      pdfExtLink.hit,
+    `PDF external link must expose pointer cursor, URL in aria-label, be hit-testable, and reject javascript: links: ${JSON.stringify(pdfExtLink)}`,
+  );
+  const hrefBeforePdfExtClick = await page.evaluate('location.href');
+  await page.evaluate(`navigator.clipboard.writeText('__stale__')`);
+  await page.click({ x: pdfExtLink.x, y: pdfExtLink.y });
+  await page.waitFor(
+    `document.querySelector('[data-testid="external-link-url"]')?.textContent === ${JSON.stringify(externalPdfUrl)}`,
+    'PDF external link card showing full URL',
+  );
+  await page.evaluate(`document.querySelector('[data-testid="external-link-copy"]')?.click()`);
+  await page.waitFor(
+    `document.querySelector('[data-testid="external-link-copy"]')?.textContent?.includes('Copied')`,
+    'PDF external link Copy Link confirmation',
+  );
+  const copiedPdfUrl = await page.evaluate('navigator.clipboard.readText()');
+  assert(
+    copiedPdfUrl === externalPdfUrl,
+    `PDF Copy Link clipboard mismatch: expected ${externalPdfUrl}, got ${JSON.stringify(copiedPdfUrl)}`,
+  );
+  assert(
+    (await page.evaluate('location.href')) === hrefBeforePdfExtClick,
+    'clicking a PDF external link must never navigate the app webview',
+  );
+  await page.press('Escape');
+  await page.waitFor(
+    `!document.querySelector('[data-testid="external-link-card"]')`,
+    'Escape closes PDF external link card',
+  );
 
   // ---- Part 3 (#216): 6-page all-empty PDF (partial wording -> upgrades to full after Find) ----
   await page.evaluate(closeActiveTab);

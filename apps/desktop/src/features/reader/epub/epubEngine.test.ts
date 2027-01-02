@@ -548,10 +548,12 @@ describe('EPUB navigation', () => {
     expect(rightClick).toHaveBeenCalledTimes(1);
   });
 
-  it('resolves a link against its chapter, not the frame, and says if it is a noteref', async () => {
+  it('resolves internal links against the chapter, routes validated external links to onExternalLink, and blocks unsafe schemes (#236)', async () => {
     const handle = await open();
     const links: [string, boolean][] = [];
+    const externalLinks: string[] = [];
     handle.onInternalLink((href, link) => links.push([href, link.noteref]));
+    handle.onExternalLink?.((url) => externalLinks.push(url));
     const chapterDoc = document.implementation.createHTMLDocument('');
     // A `srcdoc` frame inherits its parent page's URL as its base.
     const base = chapterDoc.createElement('base');
@@ -560,7 +562,10 @@ describe('EPUB navigation', () => {
     chapterDoc.body.innerHTML = `
       <a id="same" href="#aside">*</a>
       <a id="note" epub:type="noteref" href="chapter1.xhtml#fn1">1</a>
-      <a id="away" href="https://example.com/">out</a>`;
+      <a id="away" href="https://example.com/">out</a>
+      <a id="mail" href="mailto:author@example.org">Email author</a>
+      <a id="badjs" href="javascript:alert(1)">bad js</a>
+      <a id="badfile" href="file:///etc/passwd">bad file</a>`;
     // A `srcdoc` chapter's base is the app's page, so only its spine index places it.
     for (const hook of fake.state.renditionHooks) {
       hook({
@@ -577,12 +582,24 @@ describe('EPUB navigation', () => {
     };
     expect(click('same')).toBe(true);
     expect(click('note')).toBe(true);
-    // An absolute link keeps epub.js' own handling.
-    expect(click('away')).toBe(false);
+    // Validated external links are captured for the address card with accessible names and pointer cursor.
+    const awayEl = chapterDoc.getElementById('away') as HTMLElement;
+    expect(awayEl.getAttribute('aria-label')).toBe('out (https://example.com/)');
+    expect(awayEl.getAttribute('title')).toBe('https://example.com/');
+    expect(awayEl.style.cursor).toBe('pointer');
+    expect(click('away')).toBe(true);
+    expect(click('mail')).toBe(true);
+    // Disallowed schemes are suppressed and never emitted to onExternalLink.
+    expect(click('badjs')).toBe(true);
+    expect(click('badfile')).toBe(true);
+    expect(
+      chapterDoc.getElementById('badjs')?.getAttribute('data-synapse-external-link'),
+    ).toBeNull();
     expect(links).toEqual([
       ['/chapter2.xhtml#aside', false],
       ['/chapter1.xhtml#fn1', true],
     ]);
+    expect(externalLinks).toEqual(['https://example.com/', 'mailto:author@example.org']);
     expect(handle.spineIndexOf(links[0]?.[0] ?? '')).toBe(1);
   });
 

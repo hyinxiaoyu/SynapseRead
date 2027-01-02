@@ -71,6 +71,10 @@ const engine = vi.hoisted(() => ({
   emitSelection: (() => undefined) as (selection: unknown) => void,
   emitLocation: (() => undefined) as (location: unknown) => void,
   emitInternalLink: (() => undefined) as (href: string, link?: EpubInternalLink) => void,
+  emitExternalLink: (() => undefined) as (
+    url: string,
+    link?: { rect: { top: number; left: number; bottom: number; right: number } | null },
+  ) => void,
   /** The engine's link peek; null leaves it out, so every link jumps. */
   peek: null as ((href: string, link: { noteref: boolean }) => Promise<string | null>) | null,
   emitKeyDown: (() => undefined) as (event: KeyboardEvent) => void,
@@ -282,6 +286,14 @@ vi.mock('./epubEngine', () => ({
     onInternalLink(listener: (href: string, link: EpubInternalLink) => void) {
       engine.emitInternalLink = (href, link = { noteref: false, rect: null }) =>
         listener(href, link);
+    },
+    onExternalLink(
+      listener: (
+        url: string,
+        link: { rect: { top: number; left: number; bottom: number; right: number } | null },
+      ) => void,
+    ) {
+      engine.emitExternalLink = (url, link = { rect: null }) => listener(url, link);
     },
     get peekLink() {
       return engine.peek ?? undefined;
@@ -5242,6 +5254,36 @@ describe('EpubViewer', () => {
         engine.logicalChapters = baseLogicalChapters;
         engine.chapters = baseChapters;
       }
+    });
+
+    it('opens ExternalLinkCard with Copy Link when an EPUB external link is clicked (#236)', async () => {
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText },
+      });
+
+      const { store, documentId } = await setup();
+      render(<Harness store={store} documentId={documentId} />);
+      await opened();
+
+      act(() =>
+        engine.emitExternalLink('https://example.org/docs', {
+          rect: { top: 120, left: 160, bottom: 138, right: 260 },
+        }),
+      );
+
+      const card = await screen.findByTestId('external-link-card');
+      expect(within(card).getByTestId('external-link-url')).toHaveTextContent(
+        'https://example.org/docs',
+      );
+      const copyBtn = within(card).getByTestId('external-link-copy');
+      fireEvent.click(copyBtn);
+      await waitFor(() => expect(writeText).toHaveBeenCalledWith('https://example.org/docs'));
+      await waitFor(() => expect(copyBtn).toHaveTextContent('Copied'));
+
+      fireEvent.keyDown(copyBtn, { key: 'Escape' });
+      await waitFor(() => expect(screen.queryByTestId('external-link-card')).toBeNull());
     });
   });
 });

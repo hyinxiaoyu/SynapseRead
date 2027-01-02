@@ -15,6 +15,10 @@ import {
   findSearchMatches,
 } from '@/features/reader/DocumentSearch';
 import {
+  formatExternalLinkAriaLabel,
+  sanitizeExternalUrl,
+} from '@/features/reader/markup/externalLinks';
+import {
   markViewportRect,
   rangeViewportRect,
   type ViewportRect,
@@ -138,6 +142,10 @@ export interface EpubSearchMatch extends DocumentSearchResultItem {
 
 export interface EpubInternalLink {
   noteref: boolean;
+  rect: ViewportRect | null;
+}
+
+export interface EpubExternalLink {
   rect: ViewportRect | null;
 }
 
@@ -296,6 +304,11 @@ export interface EpubHandle {
    * with whether it calls itself a note reference and its box in the top window.
    */
   onInternalLink(listener: (href: string, link: EpubInternalLink) => void): void;
+  /**
+   * A click on an external link (`http:`, `https:`, or `mailto:`) inside a chapter,
+   * with its box in the top window (#236).
+   */
+  onExternalLink?(listener: (url: string, link: EpubExternalLink) => void): void;
   /**
    * The plain text of a short link target, such as a footnote, to show beside the
    * link; null when the link should jump instead. Never returns markup (ADR 0005).
@@ -1684,6 +1697,7 @@ export async function openEpubDocument(
   };
   let locationListener: (location: EpubLocation) => void = () => undefined;
   let internalLinkListener: (href: string, link: EpubInternalLink) => void = () => undefined;
+  let externalLinkListener: (url: string, link: EpubExternalLink) => void = () => undefined;
   let keyDownListener: (event: KeyboardEvent) => void = () => undefined;
   let contextMenuListener: (event: MouseEvent) => void = () => undefined;
   let gestureListener: (sample: PageGestureSample) => void = () => undefined;
@@ -2328,11 +2342,36 @@ export async function openEpubDocument(
         },
         true,
       );
+      // Give validated external links accessible names and tooltips that include
+      // their address plus an explicit pointer cursor without mutating chapter text
+      // nodes or shifting CFIs (#236).
+      const chapterHref = spineItems[contents.sectionIndex]?.href;
+      for (const anchor of chapterDoc.querySelectorAll('a[href]')) {
+        const raw = anchor.getAttribute('href') ?? '';
+        if (!raw || resolveChapterLink(raw, chapterHref) !== null) continue;
+        const externalUrl = sanitizeExternalUrl(raw);
+        if (!externalUrl) continue;
+        anchor.setAttribute('data-synapse-external-link', 'true');
+        const currentLabel = anchor.getAttribute('aria-label') ?? anchor.textContent;
+        anchor.setAttribute('aria-label', formatExternalLinkAriaLabel(externalUrl, currentLabel));
+        const existingTitle = (anchor.getAttribute('title') ?? '').trim();
+        if (!existingTitle) {
+          anchor.setAttribute('title', externalUrl);
+        } else if (!existingTitle.includes(externalUrl)) {
+          anchor.setAttribute('title', `${existingTitle} (${externalUrl})`);
+        }
+        if ('style' in anchor && anchor.style) {
+          (anchor as HTMLElement).style.cursor = 'pointer';
+        }
+      }
+
       // epub.js puts a click handler on every relative link that calls `display()`
       // directly, before the viewer hears about it, so an internal link would jump
       // without joining the reader's jump history or offering the way back. Capture
-      // the click first and let the viewer navigate. Absolute links keep their own
-      // behaviour (epub.js already sends them to a new tab).
+      // both internal and external link clicks first: internal links navigate through
+      // the viewer, validated external links (`http:`, `https:`, `mailto:`) open the
+      // address card (#236), and disallowed schemes (`javascript:`, `file:`, etc.)
+      // are suppressed cleanly.
       chapterDoc.addEventListener(
         'click',
         (event: MouseEvent) => {
@@ -2350,14 +2389,11 @@ export async function openEpubDocument(
             return;
           }
           const raw = anchor?.getAttribute('href') ?? '';
-          const href = resolveChapterLink(raw, spineItems[contents.sectionIndex]?.href);
-          if (href === null) return;
-          event.preventDefault();
-          event.stopPropagation();
-          const frame = contents.window.frameElement?.getBoundingClientRect();
-          const box = anchor?.getBoundingClientRect?.();
-          const rect =
-            box && (box.width > 0 || box.height > 0)
+          if (!anchor || !raw) return;
+          const linkRect = () => {
+            const frame = contents.window.frameElement?.getBoundingClientRect();
+            const box = anchor.getBoundingClientRect?.();
+            return box && (box.width > 0 || box.height > 0)
               ? {
                   top: box.top + (frame?.top ?? 0),
                   left: box.left + (frame?.left ?? 0),
@@ -2365,9 +2401,22 @@ export async function openEpubDocument(
                   right: box.right + (frame?.left ?? 0),
                 }
               : null;
+          };
+          const href = resolveChapterLink(raw, spineItems[contents.sectionIndex]?.href);
+          if (href === null) {
+            event.preventDefault();
+            event.stopPropagation();
+            const externalUrl = sanitizeExternalUrl(raw);
+            if (externalUrl) {
+              externalLinkListener(externalUrl, { rect: linkRect() });
+            }
+            return;
+          }
+          event.preventDefault();
+          event.stopPropagation();
           internalLinkListener(href, {
-            noteref: anchor ? isNoteRef(anchor) : false,
-            rect,
+            noteref: isNoteRef(anchor),
+            rect: linkRect(),
           });
         },
         true,
@@ -5575,6 +5624,9 @@ export async function openEpubDocument(
     },
     onInternalLink(listener) {
       internalLinkListener = listener;
+    },
+    onExternalLink(listener) {
+      externalLinkListener = listener;
     },
     onLocation(listener) {
       locationListener = listener;
