@@ -1,5 +1,11 @@
-import { BILINGUAL_ATTR } from './bilingual';
-import { forEachReadableText, TextCounter } from './textWeights';
+import { BILINGUAL_ATTR, type BilingualVisibility, findHiddenBilingualAncestor } from './bilingual';
+import {
+  BilingualBreakdownAccumulator,
+  diffBilingualBreakdowns,
+  forEachReadableText,
+  type SectionBilingualBreakdown,
+  TextCounter,
+} from './textWeights';
 
 export interface EpubTocItem {
   id: string;
@@ -481,6 +487,8 @@ export interface ResolvedSpineTocEntry {
   readonly primaryCountedOffset?: number;
   /** Primary-only CJK characters before this entry's target when bilingual (#284). */
   readonly primaryCjkOffset?: number;
+  /** Cumulative per-language/per-pair breakdown before this entry's target (#286). */
+  readonly bilingualBreakdownOffset?: SectionBilingualBreakdown;
 }
 
 /**
@@ -506,6 +514,8 @@ export interface IndexedSpineToc {
   /** Primary-only counts when this chapter contains marked secondary translations (#284). */
   readonly primaryChars?: number;
   readonly primaryCjk?: number;
+  /** Exact per-language/per-pair breakdown when this chapter is bilingual (#286). */
+  readonly bilingualBreakdown?: SectionBilingualBreakdown;
   /** Parent TOC item ids in this file that have non-heading body prose before their first child. */
   readonly proseBeforeFirstChildIds: ReadonlySet<string>;
   /** Parent TOC item ids in this file with 2+ same-file children that were DOM-checked. */
@@ -570,6 +580,7 @@ export function indexSpineTocWithDomBoundaries(
     cjkOffset: number;
     primaryCountedOffset: number;
     primaryCjkOffset: number;
+    bilingualBreakdownOffset?: SectionBilingualBreakdown;
   }
 
   const pending: PendingEntry[] = [];
@@ -673,6 +684,7 @@ export function indexSpineTocWithDomBoundaries(
   const counter = new TextCounter();
   const primaryCounter = new TextCounter();
   const hasSecondary = chapterDoc.body?.querySelector(`[${BILINGUAL_ATTR}="secondary"]`) !== null;
+  const breakdownAcc = hasSecondary ? new BilingualBreakdownAccumulator() : null;
   const nodeRange = chapterDoc.createRange();
   let cursor = 0;
   let lastReadablePoint: TextPoint | null = null;
@@ -695,6 +707,7 @@ export function indexSpineTocWithDomBoundaries(
             entry.cjkOffset = counter.cjk;
             entry.primaryCountedOffset = primaryCounter.characters;
             entry.primaryCjkOffset = primaryCounter.cjk;
+            if (breakdownAcc) entry.bilingualBreakdownOffset = breakdownAcc.snapshot();
             entry.lastPointBefore = lastReadablePoint;
             awaitingFirstPoint.push(entry);
             cursor += 1;
@@ -706,6 +719,7 @@ export function indexSpineTocWithDomBoundaries(
           entry.cjkOffset = counter.cjk;
           entry.primaryCountedOffset = primaryCounter.characters;
           entry.primaryCjkOffset = primaryCounter.cjk;
+          if (breakdownAcc) entry.bilingualBreakdownOffset = breakdownAcc.snapshot();
           entry.lastPointBefore = lastReadablePoint;
           awaitingFirstPoint.push(entry);
           cursor += 1;
@@ -729,6 +743,9 @@ export function indexSpineTocWithDomBoundaries(
     if (hasSecondary && node.parentElement?.closest(`[${BILINGUAL_ATTR}="secondary"]`) === null) {
       primaryCounter.add(node.data);
     }
+    if (breakdownAcc) {
+      breakdownAcc.add(node.parentElement, node.data);
+    }
   });
 
   while (cursor < fragmentEntries.length) {
@@ -738,6 +755,7 @@ export function indexSpineTocWithDomBoundaries(
       entry.cjkOffset = counter.cjk;
       entry.primaryCountedOffset = primaryCounter.characters;
       entry.primaryCjkOffset = primaryCounter.cjk;
+      if (breakdownAcc) entry.bilingualBreakdownOffset = breakdownAcc.snapshot();
       entry.lastPointBefore = lastReadablePoint;
     }
     cursor += 1;
@@ -759,6 +777,9 @@ export function indexSpineTocWithDomBoundaries(
         ? {
             primaryCountedOffset: entry.primaryCountedOffset,
             primaryCjkOffset: entry.primaryCjkOffset,
+            ...(entry.bilingualBreakdownOffset !== undefined
+              ? { bilingualBreakdownOffset: entry.bilingualBreakdownOffset }
+              : {}),
           }
         : {}),
     });
@@ -775,6 +796,7 @@ export function indexSpineTocWithDomBoundaries(
 
   const total = counter.result();
   const primaryTotal = hasSecondary ? primaryCounter.result() : null;
+  const bilingualBreakdown = breakdownAcc ? breakdownAcc.snapshot() : undefined;
   return {
     index: {
       entries,
@@ -783,6 +805,7 @@ export function indexSpineTocWithDomBoundaries(
       ...(primaryTotal !== null
         ? { primaryChars: primaryTotal.characters, primaryCjk: primaryTotal.cjk }
         : {}),
+      ...(bilingualBreakdown !== undefined ? { bilingualBreakdown } : {}),
       proseBeforeFirstChildIds,
       indexedParentIds,
     },
@@ -861,6 +884,8 @@ export interface EpubLogicalChapter {
   readonly primaryEndCharOffset?: number | null;
   readonly primaryStartCjkOffset?: number;
   readonly primaryEndCjkOffset?: number | null;
+  /** Exact per-language/per-pair breakdown for this split-spine chapter when bilingual (#286). */
+  readonly bilingualBreakdown?: SectionBilingualBreakdown;
   readonly spineTotalChars: number | null;
   readonly spineTotalCjk: number | null;
 }
@@ -938,6 +963,14 @@ export function buildLogicalChapters(
                   primaryEndCjkOffset: nextEntry
                     ? (nextEntry.primaryCjkOffset ?? 0)
                     : indexed.primaryCjk,
+                }
+              : {}),
+            ...(indexed.bilingualBreakdown !== undefined
+              ? {
+                  bilingualBreakdown: diffBilingualBreakdowns(
+                    nextEntry?.bilingualBreakdownOffset ?? indexed.bilingualBreakdown,
+                    entry.bilingualBreakdownOffset,
+                  ),
                 }
               : {}),
             spineTotalChars: indexed.totalChars,
@@ -1171,18 +1204,27 @@ export function findFirstReadablePointInOrAfter(doc: Document, target: Element):
 export function findLastReadablePointBefore(
   doc: Document,
   boundary: Element,
-  options?: { skipHiddenBilingual?: boolean },
+  options?: {
+    skipHiddenBilingual?: boolean;
+    hiddenBilingualVisibility?: BilingualVisibility;
+  },
 ): TextPoint | null {
   const boundaryRange = createTargetStartRange(doc, boundary);
   const startToStart = doc.defaultView?.Range?.START_TO_START ?? 0;
   const nodeRange = doc.createRange();
-  const skipSecondary = options?.skipHiddenBilingual === true;
+  const hiddenVisibility =
+    options?.hiddenBilingualVisibility ??
+    (options?.skipHiddenBilingual ? { view: 'original' as const } : undefined);
   let last: TextPoint | null = null;
   let pastBoundary = false;
 
   forEachReadableText(doc, (node) => {
     if (pastBoundary) return;
-    if (skipSecondary && node.parentElement?.closest(`[${BILINGUAL_ATTR}="secondary"]`) !== null) {
+    if (
+      hiddenVisibility &&
+      findHiddenBilingualAncestor(node.parentElement, hiddenVisibility, { ignoreReveal: true }) !==
+        null
+    ) {
       return;
     }
     const trimmedEnd = node.data.search(/\s*$/);

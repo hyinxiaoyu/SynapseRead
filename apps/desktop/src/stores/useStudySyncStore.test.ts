@@ -1731,13 +1731,19 @@ describe('useStudySyncStore', () => {
         expect((await backend.getReadingPreferences()).pageTransition).toBe(pageTransition);
       }
 
-      // Bilingual translation visibility persists across reopens (#273).
-      expect(state().readingPreferences.showEpubTranslation).toBe(true);
-      await state().updateReadingPreferences({ showEpubTranslation: false });
-      expect(state().readingPreferences.showEpubTranslation).toBe(false);
+      // Bilingual view mode persists across reopens and validates strictly (#273, #286).
+      expect(state().readingPreferences.epubBilingualView).toBe('both');
+      for (const epubBilingualView of ['original', 'translation', 'both'] as const) {
+        await state().updateReadingPreferences({ epubBilingualView });
+        expect(state().readingPreferences.epubBilingualView).toBe(epubBilingualView);
+        expect((await backend.getReadingPreferences()).epubBilingualView).toBe(epubBilingualView);
+      }
+      await state().updateReadingPreferences({ epubBilingualView: 'translation' });
       const reopenedAfterToggle = createStudySyncStore(backend);
       await reopenedAfterToggle.getState().initialize();
-      expect(reopenedAfterToggle.getState().readingPreferences.showEpubTranslation).toBe(false);
+      expect(reopenedAfterToggle.getState().readingPreferences.epubBilingualView).toBe(
+        'translation',
+      );
 
       // Rapid consecutive updates (e.g. font size then page width) serialize cleanly
       // so an earlier in-flight write never resets a later choice.

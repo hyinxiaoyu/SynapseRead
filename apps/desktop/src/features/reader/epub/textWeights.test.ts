@@ -204,11 +204,76 @@ describe('cached weights', () => {
     mix(domCounter.cjk);
 
     const digest = fnv.toString(16).padStart(8, '0');
-    expect(TEXT_WEIGHT_RULES_VERSION).toBe(3);
+    expect(TEXT_WEIGHT_RULES_VERSION).toBe(4);
     expect(
       digest,
       'Counting rules changed; bump TEXT_WEIGHT_RULES_VERSION and update this digest.',
-    ).toBe('ca764c14');
+    ).toBe('070bc7ef');
+  });
+
+  it('caches per-language bilingual breakdowns and computes exact visible counts across views and language filters (#286)', () => {
+    const breakdown = {
+      unpaired: { characters: 500, cjk: 0 },
+      pairedPrimary: {
+        'ja zh': { characters: 1000, cjk: 0 },
+        zh: { characters: 200, cjk: 0 },
+      },
+      secondary: {
+        zh: { characters: 400, cjk: 400 },
+        ja: { characters: 2000, cjk: 2000 },
+      },
+    };
+    const sections = [
+      {
+        characters: 4100,
+        cjk: 2400,
+        primaryCharacters: 1700,
+        primaryCjk: 0,
+        bilingualBreakdown: breakdown,
+      },
+    ];
+    const bilingual = {
+      isBilingual: true,
+      primary: 'en',
+      secondary: ['zh', 'ja'],
+      matchLevel: 'primary' as const,
+    };
+    writeCachedWeights('hash-tri', buildTextWeights(sections, bilingual), 100, false);
+    const restored = readCachedWeights('hash-tri', 1, 200, false);
+    expect(restored?.sections).toEqual(sections);
+
+    const section = restored!.sections[0]!;
+    // Both with all languages: unpaired(500) + paired(1200) + zh(400) + ja(2000) = 4100.
+    expect(sectionCountForMinutes(section, { view: 'both' })).toEqual({
+      characters: 4100,
+      cjk: 2400,
+    });
+    // Both with long Japanese unchecked: excludes ja(2000).
+    expect(
+      sectionCountForMinutes(section, { view: 'both', enabledSecondaryLanguages: ['zh'] }),
+    ).toEqual({
+      characters: 2100,
+      cjk: 400,
+    });
+    // Original view: unpaired(500) + pairedPrimary(1200) = 1700.
+    expect(sectionCountForMinutes(section, { view: 'original' })).toEqual({
+      characters: 1700,
+      cjk: 0,
+    });
+    // Translation view with only Chinese: unpaired(500) + zh(400) = 900 (includes untranslated prose, hides ja & paired originals).
+    expect(
+      sectionCountForMinutes(section, { view: 'translation', enabledSecondaryLanguages: ['zh'] }),
+    ).toEqual({
+      characters: 900,
+      cjk: 400,
+    });
+    // Translation view with only Japanese: unpaired(500) + en-with-zh-only(200, stays visible!) + ja(2000) = 2700.
+    expect(
+      sectionCountForMinutes(section, { view: 'translation', enabledSecondaryLanguages: ['ja'] }),
+    ).toEqual({
+      characters: 2700,
+      cjk: 2000,
+    });
   });
 
   it('caches bilingual split counts and summary separately for normal and swapped modes (#277, #284)', () => {

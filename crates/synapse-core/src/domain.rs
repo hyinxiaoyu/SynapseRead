@@ -1014,9 +1014,19 @@ pub enum ScrollPageTransition {
     Fade,
 }
 
+/// Which languages are shown in a bilingual or multi-language EPUB (#286).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EpubBilingualView {
+    #[default]
+    Both,
+    Original,
+    Translation,
+}
+
 /// User-configurable appearance and layout preferences for EPUB and TXT readers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase", from = "ReadingPreferencesWire")]
 pub struct ReadingPreferences {
     pub theme: ReadingTheme,
     pub font_family: ReadingFontFamily,
@@ -1058,18 +1068,74 @@ pub struct ReadingPreferences {
     /// paginated modes. Higher values trigger with less wheel movement.
     #[serde(default = "default_wheel_sensitivity")]
     pub wheel_sensitivity: u8,
-    /// Whether secondary-language translation blocks are shown in bilingual EPUB 3 books.
-    /// Rows saved before this field existed default to `true`, so no migration is needed.
-    #[serde(default = "default_show_epub_translation")]
-    pub show_epub_translation: bool,
+    /// Which languages are visible in bilingual/multi-language EPUBs (#286).
+    /// Rows saved before this field existed upgrade legacy `showEpubTranslation`
+    /// (`false` → `Original`, `true`/absent → `Both`) without a SQL migration.
+    #[serde(default)]
+    pub epub_bilingual_view: EpubBilingualView,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReadingPreferencesWire {
+    theme: ReadingTheme,
+    font_family: ReadingFontFamily,
+    font_size: u32,
+    line_spacing: f64,
+    margins: ReadingMargins,
+    #[serde(default)]
+    page_width: ReadingPageWidth,
+    justify: bool,
+    dim_images: bool,
+    epub_reading_mode: EpubReadingMode,
+    #[serde(default)]
+    page_transition: PageTransition,
+    #[serde(default)]
+    scroll_page_transition: Option<ScrollPageTransition>,
+    #[serde(default)]
+    tint_pdf_pages: bool,
+    #[serde(default)]
+    focus_mode_full_screen: bool,
+    #[serde(default = "default_wheel_sensitivity")]
+    wheel_sensitivity: u8,
+    #[serde(default)]
+    epub_bilingual_view: Option<EpubBilingualView>,
+    /// Legacy V1 boolean from #271 (`false` → `Original`, `true` → `Both`).
+    #[serde(default)]
+    show_epub_translation: Option<bool>,
+}
+
+impl From<ReadingPreferencesWire> for ReadingPreferences {
+    fn from(wire: ReadingPreferencesWire) -> Self {
+        let epub_bilingual_view = wire.epub_bilingual_view.unwrap_or_else(|| {
+            if wire.show_epub_translation == Some(false) {
+                EpubBilingualView::Original
+            } else {
+                EpubBilingualView::Both
+            }
+        });
+        Self {
+            theme: wire.theme,
+            font_family: wire.font_family,
+            font_size: wire.font_size,
+            line_spacing: wire.line_spacing,
+            margins: wire.margins,
+            page_width: wire.page_width,
+            justify: wire.justify,
+            dim_images: wire.dim_images,
+            epub_reading_mode: wire.epub_reading_mode,
+            page_transition: wire.page_transition,
+            scroll_page_transition: wire.scroll_page_transition,
+            tint_pdf_pages: wire.tint_pdf_pages,
+            focus_mode_full_screen: wire.focus_mode_full_screen,
+            wheel_sensitivity: wire.wheel_sensitivity,
+            epub_bilingual_view,
+        }
+    }
 }
 
 const fn default_wheel_sensitivity() -> u8 {
     ReadingPreferences::DEFAULT_WHEEL_SENSITIVITY
-}
-
-const fn default_show_epub_translation() -> bool {
-    true
 }
 
 impl Default for ReadingPreferences {
@@ -1089,7 +1155,7 @@ impl Default for ReadingPreferences {
             tint_pdf_pages: false,
             focus_mode_full_screen: false,
             wheel_sensitivity: Self::DEFAULT_WHEEL_SENSITIVITY,
-            show_epub_translation: true,
+            epub_bilingual_view: EpubBilingualView::Both,
         }
     }
 }
@@ -1656,7 +1722,7 @@ mod tests {
         assert!(!prefs.tint_pdf_pages);
         assert!(!prefs.focus_mode_full_screen);
         assert_eq!(prefs.wheel_sensitivity, 3);
-        assert!(prefs.show_epub_translation);
+        assert_eq!(prefs.epub_bilingual_view, EpubBilingualView::Both);
     }
 
     #[test]
@@ -1709,16 +1775,33 @@ mod tests {
             tint_pdf_pages: true,
             focus_mode_full_screen: true,
             wheel_sensitivity: 5,
-            show_epub_translation: false,
+            epub_bilingual_view: EpubBilingualView::Translation,
             ..ReadingPreferences::default()
         };
         let wire = serde_json::to_value(&prefs).unwrap();
         assert_eq!(wire["tintPdfPages"], true);
         assert_eq!(wire["focusModeFullScreen"], true);
         assert_eq!(wire["wheelSensitivity"], 5);
-        assert_eq!(wire["showEpubTranslation"], false);
+        assert_eq!(wire["epubBilingualView"], "translation");
+        assert!(wire.get("showEpubTranslation").is_none());
 
-        let sent = serde_json::json!({
+        for (view, wire_value) in [
+            (EpubBilingualView::Both, "both"),
+            (EpubBilingualView::Original, "original"),
+            (EpubBilingualView::Translation, "translation"),
+        ] {
+            let mut sent = wire.clone();
+            sent["epubBilingualView"] = serde_json::json!(wire_value);
+            let parsed: ReadingPreferences = serde_json::from_value(sent).unwrap();
+            assert_eq!(parsed.epub_bilingual_view, view);
+        }
+
+        let mut invalid_view = wire.clone();
+        invalid_view["epubBilingualView"] = serde_json::json!("split");
+        assert!(serde_json::from_value::<ReadingPreferences>(invalid_view).is_err());
+
+        // Legacy V1 boolean upgrades without a migration (#286).
+        let legacy_hidden = serde_json::json!({
             "theme": "sepia",
             "fontFamily": "original",
             "fontSize": 100,
@@ -1734,11 +1817,20 @@ mod tests {
             "wheelSensitivity": 2,
             "showEpubTranslation": false,
         });
-        let parsed: ReadingPreferences = serde_json::from_value(sent).unwrap();
+        let parsed: ReadingPreferences = serde_json::from_value(legacy_hidden).unwrap();
         assert!(parsed.tint_pdf_pages);
         assert!(!parsed.focus_mode_full_screen);
         assert_eq!(parsed.wheel_sensitivity, 2);
-        assert!(!parsed.show_epub_translation);
+        assert_eq!(parsed.epub_bilingual_view, EpubBilingualView::Original);
+
+        let mut legacy_shown = serde_json::to_value(ReadingPreferences::default()).unwrap();
+        legacy_shown
+            .as_object_mut()
+            .unwrap()
+            .remove("epubBilingualView");
+        legacy_shown["showEpubTranslation"] = serde_json::json!(true);
+        let parsed_shown: ReadingPreferences = serde_json::from_value(legacy_shown).unwrap();
+        assert_eq!(parsed_shown.epub_bilingual_view, EpubBilingualView::Both);
     }
 
     #[test]

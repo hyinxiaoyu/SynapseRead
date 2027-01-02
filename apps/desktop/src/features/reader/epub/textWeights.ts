@@ -10,7 +10,36 @@
  * the measurements into positions.
  */
 
-import { BILINGUAL_ATTR, BILINGUAL_REVEALED_ATTR } from './bilingual';
+import {
+  BILINGUAL_ATTR,
+  BILINGUAL_LANG_ATTR,
+  BILINGUAL_PAIRED_LANGS_ATTR,
+  BILINGUAL_REVEALED_ATTR,
+  BILINGUAL_SHARED_BLOCK_ATTR,
+  type BilingualVisibility,
+  findHiddenBilingualAncestor,
+  normalizeEnabledSecondaryLanguages,
+} from './bilingual';
+import type { EpubBilingualView } from '@/types/domain';
+
+export interface TextCountPair {
+  readonly characters: number;
+  readonly cjk: number;
+}
+
+/**
+ * Exact per-language / per-pair text breakdown for a bilingual or multi-language
+ * chapter so "minutes left" reflects only the text actually visible under the
+ * active view (`both` / `original` / `translation`) and selected languages (#286).
+ */
+export interface SectionBilingualBreakdown {
+  /** Text that is neither secondary nor paired primary (always visible in every view). */
+  readonly unpaired: TextCountPair;
+  /** Paired primary text grouped by sorted space-separated paired secondary language keys. */
+  readonly pairedPrimary: Readonly<Record<string, TextCountPair>>;
+  /** Secondary text grouped by normalized language key (`zh`, `ja`, ...). */
+  readonly secondary: Readonly<Record<string, TextCountPair>>;
+}
 
 /** One section's readable text, with whitespace runs counted once. */
 export interface SectionTextCount {
@@ -26,6 +55,8 @@ export interface SectionTextCount {
    */
   primaryCharacters?: number;
   primaryCjk?: number;
+  /** Optional exact per-language/per-pair breakdown for bilingual/trilingual chapters (#286). */
+  bilingualBreakdown?: SectionBilingualBreakdown;
 }
 
 /** Cached book-level bilingual detection summary stored alongside text weights (#277). */
@@ -174,8 +205,14 @@ function nearestBlockAncestor(element: Element | null): Element | null {
   return null;
 }
 
-function isHiddenBilingualElement(element: Element | null): boolean {
+function isHiddenBilingualElement(
+  element: Element | null,
+  visibility?: BilingualVisibility,
+): boolean {
   if (!element) return false;
+  if (visibility) {
+    return findHiddenBilingualAncestor(element, visibility) !== null;
+  }
   const secondary = element.closest(`[${BILINGUAL_ATTR}="secondary"]`);
   return secondary !== null && secondary.getAttribute(BILINGUAL_REVEALED_ATTR) !== 'true';
 }
@@ -207,7 +244,9 @@ export function isSubtreeUnrendered(
       const style = view.getComputedStyle(cur);
       const hiddenByBilingualToggle =
         ignoreHiddenBilingual &&
-        cur.getAttribute(BILINGUAL_ATTR) === 'secondary' &&
+        (cur.getAttribute(BILINGUAL_ATTR) === 'secondary' ||
+          cur.hasAttribute(BILINGUAL_PAIRED_LANGS_ATTR) ||
+          cur.hasAttribute(BILINGUAL_SHARED_BLOCK_ATTR)) &&
         cur.getAttribute(BILINGUAL_REVEALED_ATTR) !== 'true';
       if (
         (style.display === 'none' && !hiddenByBilingualToggle) ||
@@ -232,10 +271,19 @@ export function isElementRenderedVisible(
   options?: { ignoreHiddenBilingual?: boolean },
 ): boolean {
   if (isSubtreeUnrendered(el, chapterDoc, options)) return false;
+  const ignoreHiddenBilingual = options?.ignoreHiddenBilingual === true;
   const view = chapterDoc.defaultView;
   if (view) {
     const vis = view.getComputedStyle(el).visibility;
-    return vis !== 'hidden' && vis !== 'collapse';
+    if (vis !== 'hidden' && vis !== 'collapse') return true;
+    if (
+      ignoreHiddenBilingual &&
+      el.closest(`[${BILINGUAL_SHARED_BLOCK_ATTR}]:not([${BILINGUAL_REVEALED_ATTR}="true"])`) !==
+        null
+    ) {
+      return true;
+    }
+    return false;
   }
   // Detached/JSDOM fallback when `defaultView` is unavailable: resolve inherited
   // inline `visibility` from `el` up to `body`.
@@ -255,10 +303,16 @@ export function isElementRenderedVisible(
  */
 export function extractReadableRangeText(
   range: Range,
-  options?: { skipHiddenBilingual?: boolean; ignoreHiddenBilingual?: boolean },
+  options?: {
+    skipHiddenBilingual?: boolean;
+    hiddenBilingualVisibility?: BilingualVisibility;
+    ignoreHiddenBilingual?: boolean;
+  },
 ): string {
   if (range.collapsed) return '';
-  const skipHiddenBilingual = options?.skipHiddenBilingual === true;
+  const hiddenVisibility =
+    options?.hiddenBilingualVisibility ??
+    (options?.skipHiddenBilingual ? { view: 'original' as const } : undefined);
   const visibilityOptions =
     options?.ignoreHiddenBilingual === true ? { ignoreHiddenBilingual: true } : undefined;
 
@@ -274,7 +328,7 @@ export function extractReadableRangeText(
       (parent !== null &&
         doc !== null &&
         !isElementRenderedVisible(parent, doc, visibilityOptions)) ||
-      (skipHiddenBilingual && isHiddenBilingualElement(parent))
+      (hiddenVisibility !== undefined && isHiddenBilingualElement(parent, hiddenVisibility))
     ) {
       return '';
     }
@@ -313,7 +367,7 @@ export function extractReadableRangeText(
         if (
           isNonReadableTextElement(element) ||
           !isElementRenderedVisible(element, doc, visibilityOptions) ||
-          (skipHiddenBilingual && isHiddenBilingualElement(element))
+          (hiddenVisibility !== undefined && isHiddenBilingualElement(element, hiddenVisibility))
         ) {
           continue;
         }
@@ -333,7 +387,8 @@ export function extractReadableRangeText(
     const parent = textNode.parentElement;
     if (isNonReadableTextElement(parent)) continue;
     if (parent !== null && !isElementRenderedVisible(parent, doc, visibilityOptions)) continue;
-    if (skipHiddenBilingual && isHiddenBilingualElement(parent)) continue;
+    if (hiddenVisibility !== undefined && isHiddenBilingualElement(parent, hiddenVisibility))
+      continue;
 
     let start = 0;
     let end = textNode.data.length;
@@ -491,17 +546,173 @@ export function buildTextWeights(
     : { sections, starts, total };
 }
 
+/** Classifies a text node's parent into its mutually-exclusive bilingual visibility bucket. */
+function classifyBilingualTextBucket(
+  parent: Element | null,
+):
+  | { readonly kind: 'unpaired' }
+  | { readonly kind: 'secondary'; readonly key: string }
+  | { readonly kind: 'pairedPrimary'; readonly key: string } {
+  for (let cur = parent; cur; cur = cur.parentElement) {
+    const tag = cur.localName.toLowerCase();
+    if (tag === 'body' || tag === 'html') break;
+    if (cur.getAttribute(BILINGUAL_ATTR) === 'secondary') {
+      return { kind: 'secondary', key: cur.getAttribute(BILINGUAL_LANG_ATTR)?.trim() || '_' };
+    }
+    const pairedAttr =
+      cur.getAttribute(BILINGUAL_PAIRED_LANGS_ATTR) ??
+      cur.getAttribute(BILINGUAL_SHARED_BLOCK_ATTR);
+    if (pairedAttr) {
+      const normalizedKey = pairedAttr.trim().split(/\s+/).filter(Boolean).sort().join(' ');
+      if (normalizedKey) {
+        return { kind: 'pairedPrimary', key: normalizedKey };
+      }
+    }
+  }
+  return { kind: 'unpaired' };
+}
+
+/** Incrementally counts a chapter's readable text split by bilingual visibility buckets (#286). */
+export class BilingualBreakdownAccumulator {
+  private readonly unpaired = new TextCounter();
+  private readonly pairedPrimary = new Map<string, TextCounter>();
+  private readonly secondary = new Map<string, TextCounter>();
+
+  add(parent: Element | null, value: string): void {
+    const bucket = classifyBilingualTextBucket(parent);
+    if (bucket.kind === 'unpaired') {
+      this.unpaired.add(value);
+      return;
+    }
+    const map = bucket.kind === 'secondary' ? this.secondary : this.pairedPrimary;
+    let counter = map.get(bucket.key);
+    if (!counter) {
+      counter = new TextCounter();
+      map.set(bucket.key, counter);
+    }
+    counter.add(value);
+  }
+
+  snapshot(): SectionBilingualBreakdown {
+    const pairedPrimary: Record<string, TextCountPair> = {};
+    for (const [key, counter] of this.pairedPrimary) {
+      pairedPrimary[key] = { characters: counter.characters, cjk: counter.cjk };
+    }
+    const secondary: Record<string, TextCountPair> = {};
+    for (const [key, counter] of this.secondary) {
+      secondary[key] = { characters: counter.characters, cjk: counter.cjk };
+    }
+    return {
+      unpaired: { characters: this.unpaired.characters, cjk: this.unpaired.cjk },
+      pairedPrimary,
+      secondary,
+    };
+  }
+}
+
+/** Subtracts a start snapshot from an end snapshot for split-spine logical chapters (#286). */
+export function diffBilingualBreakdowns(
+  end: SectionBilingualBreakdown,
+  start?: SectionBilingualBreakdown,
+): SectionBilingualBreakdown {
+  if (!start) return end;
+  const subRecord = (
+    endMap: Readonly<Record<string, TextCountPair>>,
+    startMap: Readonly<Record<string, TextCountPair>>,
+  ): Record<string, TextCountPair> => {
+    const out: Record<string, TextCountPair> = {};
+    for (const [key, endVal] of Object.entries(endMap)) {
+      const startVal = startMap[key];
+      const characters = Math.max(0, endVal.characters - (startVal?.characters ?? 0));
+      const cjk = Math.max(0, endVal.cjk - (startVal?.cjk ?? 0));
+      if (characters > 0 || cjk > 0) out[key] = { characters, cjk };
+    }
+    return out;
+  };
+  return {
+    unpaired: {
+      characters: Math.max(0, end.unpaired.characters - start.unpaired.characters),
+      cjk: Math.max(0, end.unpaired.cjk - start.unpaired.cjk),
+    },
+    pairedPrimary: subRecord(end.pairedPrimary, start.pairedPrimary),
+    secondary: subRecord(end.secondary, start.secondary),
+  };
+}
+
+/** Computes exact visible character and CJK counts for `breakdown` under `visibility` (#286). */
+export function countVisibleBilingualText(
+  breakdown: SectionBilingualBreakdown,
+  visibility: BilingualVisibility,
+): SectionTextCount {
+  const allSecondary = Object.keys(breakdown.secondary);
+  const enabledSecondary =
+    allSecondary.length > 0
+      ? normalizeEnabledSecondaryLanguages(allSecondary, visibility.enabledSecondaryLanguages)
+      : [];
+  const enabledSet = new Set(enabledSecondary);
+
+  let characters = breakdown.unpaired.characters;
+  let cjk = breakdown.unpaired.cjk;
+
+  for (const [key, bucket] of Object.entries(breakdown.pairedPrimary)) {
+    const hiddenInTranslation =
+      visibility.view === 'translation' &&
+      (enabledSet.size === 0 || key.split(' ').some((lang) => enabledSet.has(lang)));
+    if (!hiddenInTranslation) {
+      characters += bucket.characters;
+      cjk += bucket.cjk;
+    }
+  }
+
+  if (visibility.view !== 'original') {
+    for (const [lang, bucket] of Object.entries(breakdown.secondary)) {
+      if (enabledSet.has(lang)) {
+        characters += bucket.characters;
+        cjk += bucket.cjk;
+      }
+    }
+  }
+
+  return { characters, cjk };
+}
+
 /**
- * Selects the character count to use for "minutes left in chapter" (#284):
- * total text when translations are shown or the chapter is monolingual, or
- * primary-only text when translations are hidden.
+ * Selects the character count to use for "minutes left in chapter" (#284, #286):
+ * uses the exact visible text breakdown when present (accounting for selected
+ * trilingual languages and untranslated blocks in Translation view), falling
+ * back to `primaryCharacters` for legacy/mock counts.
  */
 export function sectionCountForMinutes(
   count: SectionTextCount,
-  hideTranslation: boolean,
+  viewOrVisibility: EpubBilingualView | BilingualVisibility | boolean,
 ): SectionTextCount {
-  if (hideTranslation && count.primaryCharacters !== undefined && count.primaryCjk !== undefined) {
+  const visibility: BilingualVisibility =
+    typeof viewOrVisibility === 'boolean'
+      ? { view: viewOrVisibility ? 'original' : 'both' }
+      : typeof viewOrVisibility === 'string'
+        ? { view: viewOrVisibility }
+        : viewOrVisibility;
+
+  if (count.bilingualBreakdown) {
+    return countVisibleBilingualText(count.bilingualBreakdown, visibility);
+  }
+  if (
+    visibility.view === 'original' &&
+    count.primaryCharacters !== undefined &&
+    count.primaryCjk !== undefined
+  ) {
     return { characters: count.primaryCharacters, cjk: count.primaryCjk };
+  }
+  if (
+    visibility.view === 'translation' &&
+    count.primaryCharacters !== undefined &&
+    count.primaryCjk !== undefined
+  ) {
+    const secondaryChars = Math.max(0, count.characters - count.primaryCharacters);
+    const secondaryCjk = Math.max(0, count.cjk - count.primaryCjk);
+    if (secondaryChars > 0) {
+      return { characters: secondaryChars, cjk: secondaryCjk };
+    }
   }
   return { characters: count.characters, cjk: count.cjk };
 }
@@ -655,11 +866,11 @@ export async function measureBook(
 
 /**
  * Version of the section counting rules (`TextCounter`, `isSpace`, `CJK`,
- * `forEachReadableText`, and bilingual primary/secondary splitting #284).
+ * `forEachReadableText`, and bilingual primary/secondary/per-language breakdown #284, #286).
  * Bump this whenever any of those rules change so old cached section weights
  * are treated as misses rather than mixing metrics (#68).
  */
-export const TEXT_WEIGHT_RULES_VERSION = 3;
+export const TEXT_WEIGHT_RULES_VERSION = 4;
 
 /**
  * Outer map storage key (`synapseread.epubTextWeights.v1`); per-entry counting
@@ -669,7 +880,38 @@ const CACHE_KEY = 'synapseread.epubTextWeights.v1';
 /** Enough for a reader's current shelf; each entry is a few bytes per chapter. */
 const CACHE_LIMIT = 40;
 
-type CachedSectionTuple = [number, number] | [number, number, number, number];
+type CachedSectionTuple =
+  | [number, number]
+  | [number, number, number, number]
+  | [number, number, number, number, SectionBilingualBreakdown];
+
+function isValidCountPair(value: unknown): value is TextCountPair {
+  if (!value || typeof value !== 'object') return false;
+  const pair = value as Record<string, unknown>;
+  return (
+    typeof pair['characters'] === 'number' &&
+    typeof pair['cjk'] === 'number' &&
+    Number.isFinite(pair['characters']) &&
+    Number.isFinite(pair['cjk']) &&
+    pair['characters'] >= 0 &&
+    pair['cjk'] >= 0
+  );
+}
+
+function isValidCountRecord(value: unknown): value is Record<string, TextCountPair> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  return Object.values(value as Record<string, unknown>).every(isValidCountPair);
+}
+
+function isValidBilingualBreakdown(value: unknown): value is SectionBilingualBreakdown {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    isValidCountPair(candidate['unpaired']) &&
+    isValidCountRecord(candidate['pairedPrimary']) &&
+    isValidCountRecord(candidate['secondary'])
+  );
+}
 
 interface CachedBookEntry {
   at: number;
@@ -732,8 +974,10 @@ export function readCachedWeights(
   if (!Array.isArray(sections) || sections.length !== sectionCount) return null;
   const counts: SectionTextCount[] = [];
   for (const tuple of sections) {
-    if (!Array.isArray(tuple) || (tuple.length !== 2 && tuple.length !== 4)) return null;
-    const [characters, cjk, primaryCharacters, primaryCjk] = tuple;
+    if (!Array.isArray(tuple) || (tuple.length !== 2 && tuple.length !== 4 && tuple.length !== 5)) {
+      return null;
+    }
+    const [characters, cjk, primaryCharacters, primaryCjk, breakdown] = tuple;
     if (
       typeof characters !== 'number' ||
       typeof cjk !== 'number' ||
@@ -744,7 +988,7 @@ export function readCachedWeights(
     ) {
       return null;
     }
-    if (tuple.length === 4) {
+    if (tuple.length === 4 || tuple.length === 5) {
       if (
         typeof primaryCharacters !== 'number' ||
         typeof primaryCjk !== 'number' ||
@@ -755,7 +999,18 @@ export function readCachedWeights(
       ) {
         return null;
       }
-      counts.push({ characters, cjk, primaryCharacters, primaryCjk });
+      if (tuple.length === 5) {
+        if (!isValidBilingualBreakdown(breakdown)) return null;
+        counts.push({
+          characters,
+          cjk,
+          primaryCharacters,
+          primaryCjk,
+          bilingualBreakdown: breakdown,
+        });
+      } else {
+        counts.push({ characters, cjk, primaryCharacters, primaryCjk });
+      }
     } else {
       counts.push({ characters, cjk });
     }
@@ -783,11 +1038,20 @@ export function writeCachedWeights(
     books[key] = {
       at: now,
       rules: TEXT_WEIGHT_RULES_VERSION,
-      sections: weights.sections.map((count): CachedSectionTuple =>
-        count.primaryCharacters !== undefined && count.primaryCjk !== undefined
-          ? [count.characters, count.cjk, count.primaryCharacters, count.primaryCjk]
-          : [count.characters, count.cjk],
-      ),
+      sections: weights.sections.map((count): CachedSectionTuple => {
+        if (count.primaryCharacters !== undefined && count.primaryCjk !== undefined) {
+          return count.bilingualBreakdown !== undefined
+            ? [
+                count.characters,
+                count.cjk,
+                count.primaryCharacters,
+                count.primaryCjk,
+                count.bilingualBreakdown,
+              ]
+            : [count.characters, count.cjk, count.primaryCharacters, count.primaryCjk];
+        }
+        return [count.characters, count.cjk];
+      }),
       ...(weights.bilingual !== undefined ? { bilingual: weights.bilingual } : {}),
     };
     const kept = Object.entries(books)

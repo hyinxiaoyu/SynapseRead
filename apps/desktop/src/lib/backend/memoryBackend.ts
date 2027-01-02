@@ -2044,13 +2044,19 @@ export function createMemoryBackendWithPreview({
           `wheelSensitivity must be between ${MIN_WHEEL_SENSITIVITY} and ${MAX_WHEEL_SENSITIVITY}`,
         );
       }
-      const showEpubTranslation =
-        preferences.showEpubTranslation ?? DEFAULT_READING_PREFERENCES.showEpubTranslation;
+      const epubBilingualView =
+        preferences.epubBilingualView ?? DEFAULT_READING_PREFERENCES.epubBilingualView;
+      if (!['both', 'original', 'translation'].includes(epubBilingualView)) {
+        throw fail(
+          'invalid_preferences',
+          'epubBilingualView must be both, original, or translation',
+        );
+      }
       readingPreferences = {
         ...preferences,
         scrollPageTransition,
         wheelSensitivity,
-        showEpubTranslation,
+        epubBilingualView,
       };
       return { ...readingPreferences };
     },
