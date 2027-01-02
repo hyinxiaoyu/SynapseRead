@@ -150,7 +150,9 @@ export interface EpubInternalLink {
 interface ChapterView {
   element?: HTMLElement;
   iframe?: HTMLIFrameElement;
+  contents?: Contents & { content?: Element | null; textHeight?: () => number };
   displayed?: boolean;
+  _expanding?: boolean;
   lockedWidth?: number;
   settings?: { width?: number; height?: number };
   pane?: { render?: () => void };
@@ -2046,9 +2048,21 @@ export async function openEpubDocument(
             (elWidth > 0 && Math.abs(elWidth - visibleWidth) >= 1)
           ) {
             const height = view.settings?.height ?? scroller.clientHeight;
+            // `IframeView.expand()` reads `this.contents.textHeight()` and sets
+            // `_expanding = true` beforehand, so calling it before `onLoad` sets
+            // `view.contents` throws and permanently blocks subsequent expands (#258).
+            const contentsReady =
+              view.contents !== undefined &&
+              typeof view.contents.textHeight === 'function' &&
+              Boolean(view.contents.document) &&
+              Boolean(view.contents.content ?? view.contents.document?.body);
+            // `view.lock()` invokes `expand()` internally when `view.displayed` is true.
+            if (view.displayed && !contentsReady) continue;
             view.lock?.('width', visibleWidth, height);
-            view.expand?.();
-            view.pane?.render?.();
+            if (contentsReady && !view._expanding) {
+              view.expand?.();
+              view.pane?.render?.();
+            }
           }
         }
       }

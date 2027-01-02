@@ -6468,9 +6468,23 @@ describe('EPUB polish: typography (#257), open errors (#237), dark figures (#251
     viewEl.className = 'epub-view';
     Object.defineProperty(viewEl, 'offsetWidth', { configurable: true, value: 719 });
     scroller.appendChild(viewEl);
-    const fakeView = {
+    const viewDoc = document.implementation.createHTMLDocument('');
+    viewDoc.body.innerHTML = '<p>Chapter body</p>';
+    const fakeView: {
+      element: HTMLDivElement;
+      iframe: HTMLIFrameElement;
+      contents: { document: Document; content: HTMLElement; textHeight: () => number } | undefined;
+      displayed: boolean;
+      lockedWidth: number;
+      settings: { width: number; height: number };
+      lock: typeof lock;
+      expand: typeof expand;
+      pane: { render: typeof paneRender };
+    } = {
       element: viewEl,
       iframe: document.createElement('iframe'),
+      contents: undefined,
+      displayed: false,
       lockedWidth: 719,
       settings: { width: 719, height: 600 },
       lock,
@@ -6494,12 +6508,33 @@ describe('EPUB polish: typography (#257), open errors (#237), dark figures (#251
       fake.settle('epubcfi(/6/2!/4/2/1:0)');
       await initial;
 
-      fake.state.listeners.rendered?.();
-
+      // Before `IframeView.onLoad` populates `view.contents`, `syncScrollContainer()`
+      // must update `lockedWidth` via `lock()` without calling `expand()` (which would
+      // throw `Cannot read properties of undefined (reading 'textHeight')`).
+      handle.resize(719, 600);
       expect(scroller.style.overflowX).toBe('hidden');
       expect(lock).toHaveBeenCalledWith('width', 704, 600);
-      expect(expand).toHaveBeenCalled();
-      expect(paneRender).toHaveBeenCalled();
+      expect(expand).not.toHaveBeenCalled();
+
+      // If `displayed` is true during teardown without `contents`, skip both lock and expand.
+      lock.mockClear();
+      fakeView.displayed = true;
+      handle.resize(719, 600);
+      expect(lock).not.toHaveBeenCalled();
+      expect(expand).not.toHaveBeenCalled();
+
+      // Once chapter `contents` are ready on render/chapter switch, `expand()` and
+      // `pane.render()` run normally.
+      fakeView.contents = {
+        document: viewDoc,
+        content: viewDoc.body,
+        textHeight: () => 1800,
+      };
+      fake.state.listeners.rendered?.();
+
+      expect(lock).toHaveBeenCalledWith('width', 704, 600);
+      expect(expand).toHaveBeenCalledTimes(1);
+      expect(paneRender).toHaveBeenCalledTimes(1);
       expect(scroller.firstElementChild).toBe(handle.scrollNavSlots?.prev);
       expect(scroller.lastElementChild).toBe(handle.scrollNavSlots?.next);
 
