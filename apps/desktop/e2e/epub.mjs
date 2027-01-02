@@ -2535,13 +2535,13 @@ ${rubyFiller}`,
     permissions: ['clipboardReadWrite', 'clipboardSanitizedWrite'],
     origin: await page.evaluate('location.origin'),
   });
-  const externalEpubUrl = 'https://example.org/epub-reference';
+  const externalEpubUrl = 'https://EXAMPLE.org:443/second';
   const externalEpub = buildCustomEpubBase64({
     id: 'epub-external-links',
     title: 'External Links Book',
     lang: 'en',
     bodyHtml: `<h1>References</h1>
-<p>The dataset is <a id="web-ref" href="${externalEpubUrl}">available here</a> for study.</p>
+<p>Three consecutive links: <a id="web-ref-1" href="https://example.org/first">first link</a>, <a id="web-ref" href="${externalEpubUrl}">available here</a>, and <a id="web-ref-3" href="https://example.org/third">third link</a>.</p>
 <p>Contact <a id="mail-ref" href="mailto:author@example.org">the author</a> with corrections.</p>
 <p><a id="bad-file" href="file:///etc/passwd">disallowed file link</a></p>`,
   });
@@ -2598,6 +2598,35 @@ ${rubyFiller}`,
   await page.waitFor(
     `!document.querySelector('[data-testid="external-link-card"]')`,
     'Escape closes EPUB external link card',
+  );
+
+  // Keyboard flow across three consecutive EPUB external links: focus link 2, Enter opens card,
+  // Esc restores focus to link 2 inside the chapter iframe, and Tab advances directly to link 3.
+  await page.evaluate(`(() => {
+    const doc = ${frameDocument};
+    const second = doc?.getElementById('web-ref');
+    if (!second) throw new Error('missing second external link');
+    doc.defaultView.focus();
+    second.focus();
+  })()`);
+  await page.waitFor(
+    `${frameDocument}?.activeElement?.id === 'web-ref'`,
+    'focus on second EPUB external link before Enter',
+  );
+  await page.press('Enter');
+  await page.waitFor(
+    `document.querySelector('[data-testid="external-link-url"]')?.textContent === ${JSON.stringify(externalEpubUrl)} && document.activeElement?.getAttribute('data-testid') === 'external-link-copy'`,
+    'Enter on second EPUB external link opens card and focuses Copy Link',
+  );
+  await page.press('Escape');
+  await page.waitFor(
+    `!document.querySelector('[data-testid="external-link-card"]') && ${frameDocument}?.activeElement?.id === 'web-ref'`,
+    'Escape closes EPUB external link card and restores focus to second link',
+  );
+  await page.press('Tab');
+  await page.waitFor(
+    `${frameDocument}?.activeElement?.id === 'web-ref-3'`,
+    'Tab after Escape advances from second link directly to third link',
   );
 
   // Clicking a disallowed `file:` link never opens the card or navigates.

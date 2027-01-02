@@ -73,7 +73,10 @@ const engine = vi.hoisted(() => ({
   emitInternalLink: (() => undefined) as (href: string, link?: EpubInternalLink) => void,
   emitExternalLink: (() => undefined) as (
     url: string,
-    link?: { rect: { top: number; left: number; bottom: number; right: number } | null },
+    link?: {
+      rect: { top: number; left: number; bottom: number; right: number } | null;
+      restoreFocus?: () => boolean;
+    },
   ) => void,
   /** The engine's link peek; null leaves it out, so every link jumps. */
   peek: null as ((href: string, link: { noteref: boolean }) => Promise<string | null>) | null,
@@ -290,7 +293,10 @@ vi.mock('./epubEngine', () => ({
     onExternalLink(
       listener: (
         url: string,
-        link: { rect: { top: number; left: number; bottom: number; right: number } | null },
+        link: {
+          rect: { top: number; left: number; bottom: number; right: number } | null;
+          restoreFocus?: () => boolean;
+        },
       ) => void,
     ) {
       engine.emitExternalLink = (url, link = { rect: null }) => listener(url, link);
@@ -5256,7 +5262,7 @@ describe('EpubViewer', () => {
       }
     });
 
-    it('opens ExternalLinkCard with Copy Link when an EPUB external link is clicked (#236)', async () => {
+    it('opens ExternalLinkCard with Copy Link, restores chapter link focus on Escape, and falls back to reader host when unloaded (#236)', async () => {
       const writeText = vi.fn().mockResolvedValue(undefined);
       Object.defineProperty(navigator, 'clipboard', {
         configurable: true,
@@ -5267,9 +5273,11 @@ describe('EpubViewer', () => {
       render(<Harness store={store} documentId={documentId} />);
       await opened();
 
+      const restoreMounted = vi.fn(() => true);
       act(() =>
         engine.emitExternalLink('https://example.org/docs', {
           rect: { top: 120, left: 160, bottom: 138, right: 260 },
+          restoreFocus: restoreMounted,
         }),
       );
 
@@ -5284,6 +5292,23 @@ describe('EpubViewer', () => {
 
       fireEvent.keyDown(copyBtn, { key: 'Escape' });
       await waitFor(() => expect(screen.queryByTestId('external-link-card')).toBeNull());
+      expect(restoreMounted).toHaveBeenCalledTimes(1);
+
+      // When the chapter has unloaded (restoreFocus returns false), Escape falls back to epub-host.
+      const restoreUnloaded = vi.fn(() => false);
+      act(() =>
+        engine.emitExternalLink('https://example.org/unloaded', {
+          rect: { top: 120, left: 160, bottom: 138, right: 260 },
+          restoreFocus: restoreUnloaded,
+        }),
+      );
+      const unloadedCopyBtn = within(await screen.findByTestId('external-link-card')).getByTestId(
+        'external-link-copy',
+      );
+      fireEvent.keyDown(unloadedCopyBtn, { key: 'Escape' });
+      await waitFor(() => expect(screen.queryByTestId('external-link-card')).toBeNull());
+      expect(restoreUnloaded).toHaveBeenCalledTimes(1);
+      expect(document.activeElement).toBe(screen.getByTestId('epub-host'));
     });
   });
 });

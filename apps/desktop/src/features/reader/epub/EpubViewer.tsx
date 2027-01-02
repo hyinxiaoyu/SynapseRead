@@ -1440,7 +1440,7 @@ export function EpubViewer({
   // moves it, so its card goes too. A background tab must not keep its card (or its Esc).
   type EpubLinkCard =
     | (LinkPeekTarget & { kind: 'internal'; href: string })
-    | (LinkPeekTarget & { kind: 'external'; url: string });
+    | (LinkPeekTarget & { kind: 'external'; url: string; restoreFocus?: () => boolean });
   const preferencesKey = JSON.stringify(effectivePreferences);
   const {
     peek: linkPeek,
@@ -1930,7 +1930,13 @@ export function EpubViewer({
     });
     handle.onExternalLink?.((url, link) => {
       if (!isActive) return;
-      beginLinkPeek().finish({ kind: 'external', text: url, url, rect: link.rect });
+      beginLinkPeek().finish({
+        kind: 'external',
+        text: url,
+        url,
+        rect: link.rect,
+        ...(link.restoreFocus ? { restoreFocus: link.restoreFocus } : {}),
+      });
     });
     return () => {
       handle.onInternalLink(() => undefined);

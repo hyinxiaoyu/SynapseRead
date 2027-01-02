@@ -147,6 +147,8 @@ export interface EpubInternalLink {
 
 export interface EpubExternalLink {
   rect: ViewportRect | null;
+  /** Restores keyboard focus to the clicked chapter link; returns false if unloaded. */
+  restoreFocus?: () => boolean;
 }
 
 /**
@@ -2408,7 +2410,26 @@ export async function openEpubDocument(
             event.stopPropagation();
             const externalUrl = sanitizeExternalUrl(raw);
             if (externalUrl) {
-              externalLinkListener(externalUrl, { rect: linkRect() });
+              const restoreFocus = (): boolean => {
+                if (destroyed || !anchor.isConnected) return false;
+                const frame = contents.window.frameElement;
+                if (frame && (!frame.isConnected || frame.closest('[inert], [hidden]'))) {
+                  return false;
+                }
+                if (anchor.closest('[inert], [hidden]')) return false;
+                if (
+                  typeof anchor.checkVisibility === 'function' &&
+                  !anchor.checkVisibility({ visibilityProperty: true })
+                ) {
+                  return false;
+                }
+                const focusableAnchor = anchor as HTMLElement;
+                if (typeof focusableAnchor.focus !== 'function') return false;
+                contents.window.focus?.();
+                focusableAnchor.focus({ preventScroll: true });
+                return chapterDoc.activeElement === anchor;
+              };
+              externalLinkListener(externalUrl, { rect: linkRect(), restoreFocus });
             }
             return;
           }

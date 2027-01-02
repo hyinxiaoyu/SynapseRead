@@ -28,6 +28,12 @@ export interface ExternalLinkTarget {
   rect: ViewportRect | null;
   /** Optional top-document trigger element to restore keyboard focus on Esc. */
   triggerElement?: HTMLElement | null;
+  /**
+   * Optional focus restoration callback (e.g. for links inside an EPUB chapter iframe).
+   * Returns `true` when focus was restored to the original link, or `false` to fall back
+   * to `onReturnFocus` (for example when the chapter has since unloaded).
+   */
+  restoreFocus?: () => boolean;
 }
 
 function isVisibleFocusableElement(element: HTMLElement | null): element is HTMLElement {
@@ -141,8 +147,10 @@ export function ExternalLinkCard({
   }, [shown, target, onDismiss]);
 
   const close = () => {
+    const restore = target?.restoreFocus;
     const trigger = target?.triggerElement ?? null;
     onDismiss();
+    if (restore?.()) return;
     if (isVisibleFocusableElement(trigger)) {
       trigger.focus({ preventScroll: true });
     } else {

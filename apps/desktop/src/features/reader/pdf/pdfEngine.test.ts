@@ -264,7 +264,8 @@ describe('getPageAnnotations (#250, #236)', () => {
         id: 'link-https',
         subtype: 'Link',
         rect: [60, 660, 240, 680],
-        url: 'https://example.org/dataset',
+        url: 'https://example.org/',
+        unsafeUrl: 'https://EXAMPLE.org:443',
         contentsObj: { str: 'Dataset DOI' },
       },
       {
@@ -362,7 +363,7 @@ describe('getPageAnnotations (#250, #236)', () => {
     expect(result!.externalLinks).toEqual([
       expect.objectContaining({
         id: 'link-https',
-        url: 'https://example.org/dataset',
+        url: 'https://EXAMPLE.org:443',
         title: 'Dataset DOI',
       }),
       expect.objectContaining({

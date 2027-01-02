@@ -8,7 +8,7 @@ import {
 } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import workerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
 
-import { sanitizeExternalUrl } from '@/features/reader/markup/externalLinks';
+import { resolvePdfExternalUrl } from '@/features/reader/markup/externalLinks';
 import { normalizeMetadataTitle } from '@/lib/documentTitles';
 import type { DocumentSource, NormalizedRect } from '@/types/domain';
 
@@ -769,7 +769,7 @@ export async function openPdfDocument(
                 ...(title ? { title } : {}),
               });
             } else {
-              const externalUrl = sanitizeExternalUrl(raw.url);
+              const externalUrl = resolvePdfExternalUrl(raw.url, raw.unsafeUrl);
               if (externalUrl) {
                 externalLinks.push({
                   id,

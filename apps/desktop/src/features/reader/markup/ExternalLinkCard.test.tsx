@@ -89,6 +89,37 @@ describe('ExternalLinkCard', () => {
     expect(onReturnFocus).toHaveBeenCalledTimes(1);
   });
 
+  it('uses restoreFocus on Escape and falls back to onReturnFocus when restoreFocus returns false', async () => {
+    const restoreOk = vi.fn(() => true);
+    const first = setup({
+      url: 'https://example.org/second',
+      rect: { top: 80, left: 100, bottom: 96, right: 160 },
+      restoreFocus: restoreOk,
+    });
+    const firstCopyBtn = screen.getByTestId('external-link-copy');
+    await waitFor(() => expect(document.activeElement).toBe(firstCopyBtn));
+
+    fireEvent.keyDown(firstCopyBtn, { key: 'Escape' });
+    expect(first.onDismiss).toHaveBeenCalledTimes(1);
+    expect(restoreOk).toHaveBeenCalledTimes(1);
+    expect(first.onReturnFocus).not.toHaveBeenCalled();
+    first.unmount();
+
+    const restoreUnloaded = vi.fn(() => false);
+    const second = setup({
+      url: 'https://example.org/unloaded',
+      rect: { top: 80, left: 100, bottom: 96, right: 160 },
+      restoreFocus: restoreUnloaded,
+    });
+    const secondCopyBtn = screen.getByTestId('external-link-copy');
+    await waitFor(() => expect(document.activeElement).toBe(secondCopyBtn));
+
+    fireEvent.keyDown(secondCopyBtn, { key: 'Escape' });
+    expect(second.onDismiss).toHaveBeenCalledTimes(1);
+    expect(restoreUnloaded).toHaveBeenCalledTimes(1);
+    expect(second.onReturnFocus).toHaveBeenCalledTimes(1);
+  });
+
   it('dismisses on outside pointerdown and outside scroll', () => {
     const { onDismiss } = setup({
       url: 'https://example.org',

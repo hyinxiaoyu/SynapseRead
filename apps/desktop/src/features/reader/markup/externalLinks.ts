@@ -35,6 +35,28 @@ export function sanitizeExternalUrl(raw: unknown): string | null {
 }
 
 /**
+ * Resolves a PDF `Link` annotation's external URL from pdf.js's `url` (normalized)
+ * and `unsafeUrl` (raw PDF `/URI` string).
+ *
+ * pdf.js normalizes `url` via WHATWG `URL.href` (lowercasing the host, stripping
+ * default ports like `:443`, and appending a trailing `/`). When both `url` and
+ * `unsafeUrl` pass `sanitizeExternalUrl` and parse to the same canonical URL, this
+ * returns the verbatim `unsafeUrl` written in the PDF so Copy Link copies the exact
+ * address (#236).
+ */
+export function resolvePdfExternalUrl(rawUrl: unknown, rawUnsafeUrl?: unknown): string | null {
+  const normalized = sanitizeExternalUrl(rawUrl);
+  if (!normalized) return null;
+  const verbatim = sanitizeExternalUrl(rawUnsafeUrl);
+  if (!verbatim) return normalized;
+  try {
+    return new URL(verbatim).href === new URL(normalized).href ? verbatim : normalized;
+  } catch {
+    return normalized;
+  }
+}
+
+/**
  * Builds an accessible name for an external link that always includes its full address.
  */
 export function formatExternalLinkAriaLabel(url: string, visibleText?: string | null): string {

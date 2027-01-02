@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 
-import { formatExternalLinkAriaLabel, sanitizeExternalUrl } from './externalLinks';
+import {
+  formatExternalLinkAriaLabel,
+  resolvePdfExternalUrl,
+  sanitizeExternalUrl,
+} from './externalLinks';
 
 describe('sanitizeExternalUrl', () => {
   it('accepts http, https, and mailto URLs and preserves exact trimmed addresses', () => {
@@ -59,5 +63,38 @@ describe('formatExternalLinkAriaLabel', () => {
       'External link: https://example.org/paper',
     );
     expect(formatExternalLinkAriaLabel('mailto:a@b.org')).toBe('External link: mailto:a@b.org');
+  });
+});
+
+describe('resolvePdfExternalUrl', () => {
+  it('preserves the verbatim PDF URI when pdf.js normalized url resolves to the same address', () => {
+    expect(resolvePdfExternalUrl('https://example.org/', 'https://EXAMPLE.org:443')).toBe(
+      'https://EXAMPLE.org:443',
+    );
+    expect(
+      resolvePdfExternalUrl(
+        'http://example.org/Path?A=1#B',
+        '  HTTP://EXAMPLE.ORG:80/Path?A=1#B  ',
+      ),
+    ).toBe('HTTP://EXAMPLE.ORG:80/Path?A=1#B');
+    expect(resolvePdfExternalUrl('mailto:Author@EXAMPLE.org', 'mailto:Author@EXAMPLE.org')).toBe(
+      'mailto:Author@EXAMPLE.org',
+    );
+  });
+
+  it('falls back to the normalized url when unsafeUrl is scheme-less or differs canonically', () => {
+    expect(resolvePdfExternalUrl('http://www.example.org/paper', 'www.example.org/paper')).toBe(
+      'http://www.example.org/paper',
+    );
+    expect(resolvePdfExternalUrl('https://example.org/other', 'https://example.org/first')).toBe(
+      'https://example.org/other',
+    );
+  });
+
+  it('rejects missing or disallowed normalized URLs even if unsafeUrl is present', () => {
+    expect(resolvePdfExternalUrl(undefined, 'https://example.org/only-unsafe')).toBeNull();
+    expect(resolvePdfExternalUrl('javascript:alert(1)', 'javascript:alert(1)')).toBeNull();
+    expect(resolvePdfExternalUrl('file:///etc/passwd', 'file:///etc/passwd')).toBeNull();
+    expect(resolvePdfExternalUrl('ftp://example.org/a', 'ftp://example.org/a')).toBeNull();
   });
 });

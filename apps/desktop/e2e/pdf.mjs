@@ -2321,7 +2321,9 @@ export async function pdfAnnotationsAndNoTextFlow(page, server) {
     origin: await page.evaluate('location.origin'),
   });
 
-  const externalPdfUrl = 'https://example.org/paper?ref=s08';
+  // Use uppercase host + explicit default port so pdf.js normalizes `raw.url` to
+  // `https://example.org/` while we assert Copy Link preserves the verbatim PDF URI (#236).
+  const externalPdfUrl = 'https://EXAMPLE.org:443';
   const markupAndLinksPdf = buildMixedSizePdf([
     {
       width: 612,
