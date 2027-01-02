@@ -1236,9 +1236,15 @@ export async function epubBilingualFlow(page) {
     'Scroll mode for Translation view and single-paragraph peek checks',
   );
   await page.waitFor(
-    `Boolean(${frameDocument}?.getElementById('p1-en'))`,
+    `Boolean(${frameDocument}?.getElementById('p1-en')) && Boolean(${frameDocument}?.getElementById('li-shared'))`,
     'Chapter One ready for Translation view',
   );
+
+  // Create an excerpt directly inside the bare-text primary segment of `<li id="li-shared">`
+  // before switching to Translation view so we verify CFI jump-back afterwards (#286).
+  await page.clickButton('Show MindMap');
+  await createExcerpt(page, 'Shared item original.');
+  await page.clickButton('Hide MindMap');
 
   await selectBilingualView(page, 'translation');
   await waitForElementStyle(
@@ -1261,12 +1267,23 @@ export async function epubBilingualFlow(page) {
     const p1En = doc.getElementById('p1-en');
     const p1Zh = doc.getElementById('p1-zh');
     const pre = doc.getElementById('code-sample');
+    const liShared = doc.getElementById('li-shared');
+    const liSharedBr = doc.getElementById('li-shared-br');
+    const liSharedZh = doc.getElementById('li-shared-zh');
+    const li1Zh = doc.getElementById('li1-zh');
     return {
       toggleLabel: document.querySelector('[data-testid="epub-translation-toggle"]')?.getAttribute('aria-label'),
       p1EnDisplay: getComputedStyle(p1En).display,
       p1ZhDisplay: getComputedStyle(p1Zh).display,
       p1ZhColor: getComputedStyle(p1Zh).color,
       preDisplay: pre ? getComputedStyle(pre).display : null,
+      liSharedFontSize: liShared ? getComputedStyle(liShared).fontSize : null,
+      liSharedVisibility: liShared ? getComputedStyle(liShared).visibility : null,
+      liSharedBrDisplay: liSharedBr ? getComputedStyle(liSharedBr).display : null,
+      liSharedZhFontSize: liSharedZh ? getComputedStyle(liSharedZh).fontSize : null,
+      liSharedZhVisibility: liSharedZh ? getComputedStyle(liSharedZh).visibility : null,
+      liSharedHeight: liShared ? liShared.getBoundingClientRect().height : 0,
+      li1ZhHeight: li1Zh ? li1Zh.getBoundingClientRect().height : 0,
     };
   })()`);
   assert(
@@ -1285,6 +1302,17 @@ export async function epubBilingualFlow(page) {
     transViewCheck.preDisplay !== 'none',
     `#286 untranslated code block must stay visible in Translation view: ${JSON.stringify(transViewCheck)}`,
   );
+  // Shared `<li id="li-shared">Shared item original.<br/><span lang="zh">...</span></li>`:
+  // bare original text and <br> are hidden while the Chinese span stays visible at normal size.
+  assert(
+    transViewCheck.liSharedFontSize === '0px' &&
+      transViewCheck.liSharedVisibility === 'hidden' &&
+      transViewCheck.liSharedBrDisplay === 'none' &&
+      transViewCheck.liSharedZhVisibility === 'visible' &&
+      parseFloat(transViewCheck.liSharedZhFontSize) >= 12 &&
+      Math.abs(transViewCheck.liSharedHeight - transViewCheck.li1ZhHeight) < 6,
+    `#286 shared <li> bare original must be hidden cleanly in Translation view: ${JSON.stringify(transViewCheck)}`,
+  );
 
   // Jump from MindMap to the excerpt in hidden original text (`luminous orbital beacon`) -> reveals temporarily.
   await page.clickButton('Show MindMap');
@@ -1298,6 +1326,27 @@ export async function epubBilingualFlow(page) {
   await page.waitFor(
     `document.querySelector('[data-testid="hidden-translation-revealed-notice"]')?.textContent?.includes('Original text was temporarily shown')`,
     '#286 hidden original reveal notice text',
+  );
+
+  // Jump from MindMap to the excerpt in bare original text of `<li id="li-shared">` -> reveals shared block + <br>.
+  await page.evaluate(
+    `document.querySelector('[aria-label^="Jump to source of Shared item original. ("]')?.click()`,
+  );
+  await page.waitFor(
+    `${frameDocument}?.getElementById('li-shared')?.getAttribute('data-synapse-bilingual-revealed') === 'true' && ${frameDocument}?.getElementById('li-shared-br')?.getAttribute('data-synapse-bilingual-revealed') === 'true'`,
+    '#286 bare-text shared <li> excerpt jump reveals shared block and <br>',
+  );
+  const revealedSharedLi = await page.evaluate(`(() => {
+    const doc = ${frameDocument};
+    const li = doc.getElementById('li-shared');
+    return {
+      visibility: getComputedStyle(li).visibility,
+      fontSize: getComputedStyle(li).fontSize,
+    };
+  })()`);
+  assert(
+    revealedSharedLi.visibility === 'visible' && parseFloat(revealedSharedLi.fontSize) >= 12,
+    `#286 revealed shared <li> must restore original text legibility: ${JSON.stringify(revealedSharedLi)}`,
   );
   await page.clickButton('Hide MindMap');
 

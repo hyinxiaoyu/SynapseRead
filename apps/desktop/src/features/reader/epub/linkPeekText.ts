@@ -6,6 +6,7 @@
 
 import {
   BILINGUAL_ATTR,
+  BILINGUAL_SHARED_BLOCK_ATTR,
   type BilingualVisibility,
   findHiddenBilingualAncestor,
   isElementHiddenByBilingualView,
@@ -99,6 +100,23 @@ export function plainText(
     const element = node as Element;
     if (SKIPPED.has(tagOf(element)) || isBacklink(element)) return;
     if (visibility && isElementHiddenByBilingualView(element, visibility, { ignoreReveal: true })) {
+      // A shared `<br>`-separated block (`<li>Original<br/><span lang="zh">译文</span></li>`)
+      // hides only its direct primary content in Translation view while its secondary
+      // child spans stay visible, so still walk visible secondary children.
+      if (visibility.view === 'translation' && element.hasAttribute(BILINGUAL_SHARED_BLOCK_ATTR)) {
+        const block = BLOCKS.has(tagOf(element));
+        if (block) parts.push(' ');
+        for (const child of Array.from(element.childNodes)) {
+          if (
+            child.nodeType === 1 &&
+            (child as Element).getAttribute(BILINGUAL_ATTR) === 'secondary' &&
+            !isElementHiddenByBilingualView(child as Element, visibility, { ignoreReveal: true })
+          ) {
+            walk(child);
+          }
+        }
+        if (block) parts.push(' ');
+      }
       return;
     }
     // Blocks and breaks separate words that markup alone kept apart.

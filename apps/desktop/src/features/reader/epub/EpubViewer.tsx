@@ -164,6 +164,7 @@ import {
 import {
   bookFraction,
   buildTextWeights,
+  countVisibleBilingualText,
   locateBookFraction,
   measureBook,
   minutesLeftInSection,
@@ -475,6 +476,7 @@ export function EpubViewer({
   );
   const hasHiddenBilingual =
     isBilingual && hasHiddenBilingualContent(bilingualVisibility, bilingualSecondaryLanguages);
+  const canPeekBilingual = isBilingual && bilingualView !== 'both';
   const hiddenMatchRole =
     isBilingual && hasHiddenBilingual
       ? (hiddenBilingualRole(bilingualVisibility, bilingualSecondaryLanguages) ?? 'translation')
@@ -2334,15 +2336,21 @@ export function EpubViewer({
     readouts.remaining = pagesLeftText(pageInfo.totalPages - pageInfo.page);
     readouts.position = `Page ${pageInfo.page} of ${pageInfo.totalPages} in chapter`;
   }
-  const activeBilingualView: EpubBilingualView = isBilingual ? bilingualView : 'both';
   const chapterText = (() => {
     if (
       textWeights &&
       currentLogicalChapter?.isSplitSpine &&
       currentLogicalChapter.endCharOffset !== null
     ) {
+      if (isBilingual && currentLogicalChapter.bilingualBreakdown) {
+        return countVisibleBilingualText(
+          currentLogicalChapter.bilingualBreakdown,
+          bilingualVisibility,
+        );
+      }
       if (
-        activeBilingualView !== 'both' &&
+        isBilingual &&
+        bilingualView !== 'both' &&
         currentLogicalChapter.primaryStartCharOffset !== undefined &&
         currentLogicalChapter.primaryEndCharOffset !== null &&
         currentLogicalChapter.primaryEndCharOffset !== undefined
@@ -2357,7 +2365,7 @@ export function EpubViewer({
             currentLogicalChapter.primaryStartCjkOffset ??
             0) - (currentLogicalChapter.primaryStartCjkOffset ?? 0),
         );
-        if (activeBilingualView === 'original') {
+        if (bilingualView === 'original') {
           return { characters: primaryChars, cjk: primaryCjk };
         }
         const totalChars = Math.max(
@@ -2387,7 +2395,9 @@ export function EpubViewer({
       };
     }
     const section = textWeights?.sections[currentChapterIndex];
-    return section ? sectionCountForMinutes(section, activeBilingualView) : undefined;
+    return section
+      ? sectionCountForMinutes(section, isBilingual ? bilingualVisibility : 'both')
+      : undefined;
   })();
   const chapterMinutesWithin = currentLogicalChapter?.isSplitSpine
     ? (logicalChapterPosition?.endFraction ??
@@ -2695,8 +2705,8 @@ export function EpubViewer({
           const target = handle?.peekBilingualParagraph?.(openTranslationPeek?.groupId ?? null);
           if (target) openBilingualPeek(target);
         },
-        enabled: ready && hasHiddenBilingual,
-        title: hiddenMatchRole === 'original' ? 'Show This Original' : 'Show This Translation',
+        enabled: ready && canPeekBilingual,
+        title: bilingualView === 'translation' ? 'Show This Original' : 'Show This Translation',
       },
       'view.swapTranslation': {
         run: () => updateBilingualSwapped(!bilingualSwapped),
@@ -2963,13 +2973,13 @@ export function EpubViewer({
             onReturnFocus={() => hostRef.current?.focus({ preventScroll: true })}
           />
           <TranslationPeekOverlay
-            hoveredTarget={hasHiddenBilingual ? hoveredBilingualParagraph : null}
-            openPeek={hasHiddenBilingual ? openTranslationPeek : null}
+            hoveredTarget={canPeekBilingual ? hoveredBilingualParagraph : null}
+            openPeek={canPeekBilingual ? openTranslationPeek : null}
             onOpenPeek={openBilingualPeek}
             onDismissPeek={dismissTranslationPeek}
             boundsRef={readerAreaRef}
             suppressed={
-              !hasHiddenBilingual ||
+              !canPeekBilingual ||
               popover.target !== null ||
               linkPeek !== null ||
               expandedCodeBlock !== null ||

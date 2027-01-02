@@ -9,6 +9,7 @@ import {
   BILINGUAL_PAIR_ATTR,
   BILINGUAL_PAIRED_LANGS_ATTR,
   BILINGUAL_REVEALED_ATTR,
+  BILINGUAL_SHARED_BLOCK_ATTR,
   analyzeBilingualChapter,
   applyBilingualSwap,
   buildBilingualCss,
@@ -17,6 +18,7 @@ import {
   extractOpfBilingualHint,
   extractOpfLanguages,
   findBilingualPeekMatch,
+  findHiddenBilingualAncestor,
   formatBilingualLanguageName,
   markBilingualChapter,
   normalizeLanguageTag,
@@ -921,5 +923,76 @@ describe('translation-only view, trilingual language selection (#286), and parag
     expect(formatBilingualLanguageName('en')).toBe('English');
     expect(formatBilingualLanguageName('zh-hans')).toMatch(/Chinese/i);
     expect(formatBilingualLanguageName('zh-hant')).toMatch(/Chinese/i);
+  });
+
+  it('hides bare original text in <br>-separated shared list items in Translation view without wrapping DOM nodes (#286)', () => {
+    const hint = extractOpfBilingualHint(opfWithLanguages(['en', 'zh-Hans']), false);
+    const doc = parseXhtml(
+      `
+      <ul>
+        <li id="li1">First original <em id="em1">term</em>.<br id="br1"/><span id="zh1" lang="zh-Hans">第一条译文。</span></li>
+        <li id="li2">Second original item.<br id="br2"/><span id="zh2" lang="zh-Hans">第二条译文。</span></li>
+      </ul>
+    `,
+      'lang="en"',
+    );
+    const li1 = doc.getElementById('li1')!;
+    const childCountBefore = li1.childNodes.length;
+    const info = resolveBookBilingualInfo(hint, [analyzeBilingualChapter(doc, hint)]);
+    expect(markBilingualChapter(doc, info, hint)).toBe(true);
+
+    // Zero DOM node wrapping: childNodes layout is preserved 100% for CFI stability.
+    expect(li1.childNodes.length).toBe(childCountBefore);
+    expect(li1.getAttribute(BILINGUAL_SHARED_BLOCK_ATTR)).toBe('zh');
+    expect(doc.getElementById('br1')?.getAttribute(BILINGUAL_PAIRED_LANGS_ATTR)).toBe('zh');
+
+    // Translation view CSS hides bare text & non-secondary children while keeping secondary spans visible.
+    const css = buildBilingualCss('light', 'translation', { allSecondaryLanguages: ['zh'] });
+    expect(css).toContain(
+      `[${BILINGUAL_SHARED_BLOCK_ATTR}~="zh"]:not([${BILINGUAL_REVEALED_ATTR}="true"])`,
+    );
+    expect(css).toContain('font-size: 0 !important;');
+    expect(css).toContain(`> [${BILINGUAL_ATTR}="secondary"]:not(br)`);
+
+    // Hidden-ancestor checks treat bare text & inline primary children as hidden,
+    // while keeping the visible secondary <span> unhidden.
+    const transVis = { view: 'translation' as const };
+    expect(findHiddenBilingualAncestor(li1, transVis)).toBe(li1);
+    expect(findHiddenBilingualAncestor(doc.getElementById('em1'), transVis)).toBe(li1);
+    expect(findHiddenBilingualAncestor(doc.getElementById('zh1'), transVis)).toBeNull();
+  });
+
+  it('never leaks unchecked trilingual languages when peeking original or translation (#282, #286)', () => {
+    const hint = extractOpfBilingualHint(opfWithLanguages(['en', 'zh-Hans', 'ja']), false);
+    const doc = parseXhtml(
+      `
+      <p id="p1-en" lang="en">Alpha sentence.</p>
+      <p id="p1-zh" lang="zh-Hans">阿尔法句子。</p>
+      <p id="p1-ja" lang="ja">アルファの文。</p>
+      <p id="p2-en" lang="en">Beta sentence.</p>
+      <p id="p2-zh" lang="zh-Hans">贝塔句子。</p>
+      <p id="p2-ja" lang="ja">ベータの文。</p>
+    `,
+      'lang="en"',
+    );
+    const info = resolveBookBilingualInfo(hint, [analyzeBilingualChapter(doc, hint)]);
+    expect(markBilingualChapter(doc, info, hint)).toBe(true);
+
+    // Translation view with only Chinese enabled: peeking from Chinese shows ONLY English, never disabled Japanese.
+    const transZhOnly = { view: 'translation' as const, enabledSecondaryLanguages: ['zh'] };
+    const peekOrig = findBilingualPeekMatch(doc.getElementById('p1-zh'), doc, transZhOnly);
+    expect(peekOrig?.kind).toBe('original');
+    expect(peekOrig?.hiddenElements.map((el) => el.id)).toEqual(['p1-en']);
+
+    // Original view with only Chinese enabled: peeking from English shows ONLY Chinese, never disabled Japanese.
+    const origZhOnly = { view: 'original' as const, enabledSecondaryLanguages: ['zh'] };
+    const peekTrans = findBilingualPeekMatch(doc.getElementById('p1-en'), doc, origZhOnly);
+    expect(peekTrans?.kind).toBe('translation');
+    expect(peekTrans?.hiddenElements.map((el) => el.id)).toEqual(['p1-zh']);
+
+    // Both view with Japanese disabled: no peek trigger is offered for the disabled language.
+    const bothZhOnly = { view: 'both' as const, enabledSecondaryLanguages: ['zh'] };
+    expect(findBilingualPeekMatch(doc.getElementById('p1-en'), doc, bothZhOnly)).toBeNull();
+    expect(collectChapterBilingualPeekMatches(doc, bothZhOnly)).toEqual([]);
   });
 });

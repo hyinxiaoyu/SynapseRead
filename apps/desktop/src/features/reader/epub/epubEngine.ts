@@ -62,6 +62,7 @@ import {
   BILINGUAL_LANG_ATTR,
   BILINGUAL_PAIR_ATTR,
   BILINGUAL_REVEALED_ATTR,
+  BILINGUAL_SHARED_BLOCK_ATTR,
   BILINGUAL_STYLE_ATTR,
   type ChapterBilingualAnalysis,
   analyzeBilingualChapter,
@@ -120,6 +121,7 @@ import {
 import { isNoteRef, noteTextAt, plainText } from './linkPeekText';
 import { sanitizeChapter } from './sanitizeChapter';
 import {
+  BilingualBreakdownAccumulator,
   type CachedBilingualSummary,
   countedOffsets,
   extractReadableRangeText,
@@ -692,6 +694,8 @@ body {
   ${stack ? `font-family: ${stack} !important;` : ''}
   font-size: ${bodyPx}px !important;
   line-height: ${lineSpacing} !important;
+  --synapse-body-font-size: ${bodyPx}px;
+  --synapse-line-height: ${lineSpacing};
 }
 p, li, dd, dt, blockquote {
   ${stack ? 'font-family: inherit !important;' : ''}
@@ -1118,10 +1122,14 @@ function countText(chapterDoc: Document): SectionTextCount {
   const counter = new TextCounter();
   const hasSecondary = chapterDoc.body?.querySelector(`[${BILINGUAL_ATTR}="secondary"]`) !== null;
   const primaryCounter = hasSecondary ? new TextCounter() : null;
+  const breakdownAcc = hasSecondary ? new BilingualBreakdownAccumulator() : null;
   forEachReadableText(chapterDoc, (node) => {
     counter.add(node.data);
     if (primaryCounter && node.parentElement?.closest(`[${BILINGUAL_ATTR}="secondary"]`) === null) {
       primaryCounter.add(node.data);
+    }
+    if (breakdownAcc) {
+      breakdownAcc.add(node.parentElement, node.data);
     }
   });
   const total = counter.result();
@@ -1132,6 +1140,7 @@ function countText(chapterDoc: Document): SectionTextCount {
       cjk: total.cjk,
       primaryCharacters: primary.characters,
       primaryCjk: primary.cjk,
+      ...(breakdownAcc ? { bilingualBreakdown: breakdownAcc.snapshot() } : {}),
     };
   }
   return total;
@@ -1932,6 +1941,17 @@ export async function openEpubDocument(
       : findHiddenBlockForFragment(target.fragment, chapterDoc, visibility);
 
   const revealAdjacentHiddenBr = (hiddenEl: Element, visibility: BilingualVisibility): void => {
+    if (hiddenEl.hasAttribute(BILINGUAL_SHARED_BLOCK_ATTR)) {
+      for (const child of Array.from(hiddenEl.children)) {
+        if (
+          child.localName.toLowerCase() === 'br' &&
+          isElementHiddenByBilingualView(child, visibility, { ignoreReveal: true })
+        ) {
+          child.setAttribute(BILINGUAL_REVEALED_ATTR, 'true');
+        }
+      }
+      return;
+    }
     const isMeaningful = (node: ChildNode): boolean => {
       if (node.nodeType === Node.COMMENT_NODE) return false;
       if (node.nodeType === Node.TEXT_NODE) return (node.textContent ?? '').trim().length > 0;
@@ -2203,7 +2223,9 @@ export async function openEpubDocument(
     const showLangLabels = distinctLangs.size >= 2;
     const parts: string[] = [];
     for (const el of hiddenElements) {
-      const text = plainText(el);
+      const text = el.hasAttribute(BILINGUAL_SHARED_BLOCK_ATTR)
+        ? plainText(el, { bilingualVisibility: { view: 'original' } })
+        : plainText(el);
       if (!text) continue;
       if (showLangLabels) {
         const lang = el.getAttribute(BILINGUAL_LANG_ATTR);
@@ -5611,6 +5633,9 @@ export async function openEpubDocument(
                   cjk: result.index.totalCjk,
                   primaryCharacters: result.index.primaryChars,
                   primaryCjk: result.index.primaryCjk,
+                  ...(result.index.bilingualBreakdown !== undefined
+                    ? { bilingualBreakdown: result.index.bilingualBreakdown }
+                    : {}),
                 }
               : { characters: result.index.totalChars, cjk: result.index.totalCjk };
           }

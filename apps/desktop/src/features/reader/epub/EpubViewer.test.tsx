@@ -5095,6 +5095,57 @@ describe('EpubViewer', () => {
       expect(screen.getByRole('slider')).toHaveAttribute('aria-valuenow', '0');
     });
 
+    it('recomputes minutes left when toggling trilingual languages and includes untranslated prose in Translation view (#286)', async () => {
+      engine.isBilingual = true;
+      engine.bilingualLanguages = { primary: 'en', secondary: ['zh', 'ja'] };
+      const triBreakdown = {
+        unpaired: { characters: 2_600, cjk: 0 },
+        pairedPrimary: { 'ja zh': { characters: 6_500, cjk: 0 } },
+        secondary: {
+          zh: { characters: 1_200, cjk: 1_200 },
+          ja: { characters: 6_000, cjk: 6_000 },
+        },
+      };
+      engine.measure = vi.fn(async () => ({
+        characters: 16_300,
+        cjk: 7_200,
+        primaryCharacters: 9_100,
+        primaryCjk: 0,
+        bilingualBreakdown: triBreakdown,
+      }));
+      const { store, documentId } = await setup();
+      render(<Harness store={store} documentId={documentId} />);
+      await opened();
+
+      act(() =>
+        engine.emitLocation({
+          cfi: CFI,
+          href: 'OEBPS/chapter1.xhtml',
+          page: 1,
+          totalPages: 10,
+          chapterIndex: 0,
+          totalChapters: 2,
+          chapterStart: 0,
+          chapterEnd: 0,
+        }),
+      );
+      await waitFor(() => expect(engine.measure).toHaveBeenCalledTimes(2));
+      const readout = screen.getByTestId('reader-footer-readout');
+      fireEvent.click(readout);
+      // Both with zh + ja: 9100 Latin (1300/min = 7) + 7200 CJK (300/min = 24) => 31 min.
+      await waitFor(() => expect(readout).toHaveTextContent('About 31 minutes left in chapter'));
+
+      // Uncheck long Japanese translation: drops immediately to 9100 Latin (7) + 1200 CJK (4) => 11 min.
+      fireEvent.click(screen.getByTestId('epub-translation-toggle'));
+      fireEvent.click(screen.getByTestId('bilingual-lang-ja'));
+      await waitFor(() => expect(readout).toHaveTextContent('About 11 minutes left in chapter'));
+
+      // Switch to Translation view (still only Chinese enabled):
+      // counts untranslated prose (2600 Latin = 2 min) + Chinese (1200 CJK = 4 min) => 6 min.
+      fireEvent.click(screen.getByTestId('bilingual-view-translation'));
+      await waitFor(() => expect(readout).toHaveTextContent('About 6 minutes left in chapter'));
+    });
+
     it('shows hidden translation match count in Find and navigates to a match on Show translation (#285)', async () => {
       engine.isBilingual = true;
       const originalChapters = engine.chapters;

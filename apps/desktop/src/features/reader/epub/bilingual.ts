@@ -11,6 +11,12 @@ export const BILINGUAL_STYLE_ATTR = 'data-synapse-bilingual';
 export const BILINGUAL_LANG_ATTR = 'data-synapse-bilingual-lang';
 export const BILINGUAL_GROUP_ATTR = 'data-synapse-bilingual-group';
 export const BILINGUAL_PAIRED_LANGS_ATTR = 'data-synapse-bilingual-paired-langs';
+/**
+ * Set on a shared block (`<li>Original<br/><span lang="zh">译文</span></li>`) whose
+ * original segment contains bare text nodes that cannot be wrapped without breaking
+ * EPUB CFIs. Carries space-separated paired secondary language keys (#286).
+ */
+export const BILINGUAL_SHARED_BLOCK_ATTR = 'data-synapse-bilingual-shared-block';
 
 /** Active visibility configuration for bilingual and multi-language EPUBs (#286). */
 export interface BilingualVisibility {
@@ -1268,13 +1274,14 @@ export function clearBilingualChapterMarkers(chapter: Document): void {
   const body = chapter.body;
   if (!body) return;
   for (const marked of body.querySelectorAll(
-    `[${BILINGUAL_ATTR}], [${BILINGUAL_PAIR_ATTR}], [${BILINGUAL_LANG_ATTR}], [${BILINGUAL_GROUP_ATTR}], [${BILINGUAL_PAIRED_LANGS_ATTR}]`,
+    `[${BILINGUAL_ATTR}], [${BILINGUAL_PAIR_ATTR}], [${BILINGUAL_LANG_ATTR}], [${BILINGUAL_GROUP_ATTR}], [${BILINGUAL_PAIRED_LANGS_ATTR}], [${BILINGUAL_SHARED_BLOCK_ATTR}]`,
   )) {
     marked.removeAttribute(BILINGUAL_ATTR);
     marked.removeAttribute(BILINGUAL_PAIR_ATTR);
     marked.removeAttribute(BILINGUAL_LANG_ATTR);
     marked.removeAttribute(BILINGUAL_GROUP_ATTR);
     marked.removeAttribute(BILINGUAL_PAIRED_LANGS_ATTR);
+    marked.removeAttribute(BILINGUAL_SHARED_BLOCK_ATTR);
   }
 }
 
@@ -1450,11 +1457,15 @@ export function markBilingualChapter(
     }
     if (markedAny) {
       block.setAttribute(BILINGUAL_GROUP_ATTR, groupId);
-      // When the primary segment is itself wrapped in inline elements (e.g.
-      // `<span lang="en">...</span>`), mark them as paired primary so Translation
-      // view can hide them without mutating DOM nodes or breaking CFIs (#286).
+      // Mark primary segments so Translation view hides originals without mutating
+      // DOM nodes or breaking CFIs (#286). When every primary segment consists of
+      // inline elements (`<span lang="en">...</span>`), mark each element directly;
+      // when any primary segment contains bare text nodes (`<li>Original<br/>...</li>`),
+      // mark the shared block itself with `BILINGUAL_SHARED_BLOCK_ATTR` so CSS hides
+      // the bare text and non-secondary children while keeping secondary spans visible.
       const pairedAttr = Array.from(secondaryLangsInBlock).join(' ');
       if (pairedAttr) {
+        let hasBarePrimaryText = false;
         for (let idx = 0; idx < segments.length; idx += 1) {
           if (segmentKinds[idx] !== 'primary') continue;
           const seg = segments[idx] ?? [];
@@ -1464,8 +1475,18 @@ export function markBilingualChapter(
               el.setAttribute(BILINGUAL_PAIRED_LANGS_ATTR, pairedAttr);
               el.setAttribute(BILINGUAL_GROUP_ATTR, groupId);
             }
-            const br = idx < separators.length ? separators[idx] : separators[idx - 1];
-            if (br) br.setAttribute(BILINGUAL_PAIRED_LANGS_ATTR, pairedAttr);
+          } else if (seg.length > 0) {
+            hasBarePrimaryText = true;
+          }
+          const br = idx < separators.length ? separators[idx] : separators[idx - 1];
+          if (br) br.setAttribute(BILINGUAL_PAIRED_LANGS_ATTR, pairedAttr);
+        }
+        if (hasBarePrimaryText) {
+          block.setAttribute(BILINGUAL_SHARED_BLOCK_ATTR, pairedAttr);
+          for (const br of separators) {
+            if (br.getAttribute(BILINGUAL_ATTR) === 'secondary') {
+              br.setAttribute(BILINGUAL_PAIRED_LANGS_ATTR, pairedAttr);
+            }
           }
         }
       }
@@ -1762,11 +1783,16 @@ export function isElementHiddenByBilingualView(
       const lang = element.getAttribute(BILINGUAL_LANG_ATTR);
       if (lang && !enabledSet.has(lang)) return true;
     }
-    return false;
+    // `<br>` separators inside shared blocks carry both `secondary` (hidden in
+    // Original view) and `paired-langs` (hidden in Translation view), so fall
+    // through to the Translation-view check below when not already hidden.
+    if (element.localName.toLowerCase() !== 'br') return false;
   }
 
   if (visibility.view === 'translation') {
-    const pairedAttr = element.getAttribute(BILINGUAL_PAIRED_LANGS_ATTR);
+    const pairedAttr =
+      element.getAttribute(BILINGUAL_PAIRED_LANGS_ATTR) ??
+      element.getAttribute(BILINGUAL_SHARED_BLOCK_ATTR);
     if (!pairedAttr) return false;
     if (enabledSet === null) return true;
     return pairedAttr.split(/\s+/).some((lang) => lang.length > 0 && enabledSet.has(lang));
@@ -1787,6 +1813,11 @@ export function findHiddenBilingualAncestor(
   for (let cur = element; cur; cur = cur.parentElement) {
     const tag = cur.localName.toLowerCase();
     if (tag === 'body' || tag === 'html') break;
+    // A secondary unit determines its own visibility; never let an enclosing
+    // `shared-block` parent misclassify a visible secondary span as hidden primary.
+    if (cur.getAttribute(BILINGUAL_ATTR) === 'secondary') {
+      return isElementHiddenByBilingualView(cur, visibility, options) ? cur : null;
+    }
     if (isElementHiddenByBilingualView(cur, visibility, options)) return cur;
   }
   return null;
@@ -1802,14 +1833,19 @@ export interface BilingualPeekMatch {
 /**
  * Resolves the visible paired paragraph/block containing `target` and its
  * currently-hidden counterpart elements under `visibility` (#282, #286).
- * Returns `null` for unpaired paragraphs or when nothing is hidden for this pair.
+ *
+ * - In `both` view, returns `null` (languages unchecked by the reader stay hidden).
+ * - In `original` view, returns only hidden *enabled* secondary translations.
+ * - In `translation` view, returns only the hidden primary original (never
+ *   secondary languages the reader explicitly disabled).
+ * - Returns `null` for unpaired paragraphs or when nothing eligible is hidden.
  */
 export function findBilingualPeekMatch(
   target: Element | null,
   chapterDoc: Document,
   visibility: BilingualVisibility,
 ): BilingualPeekMatch | null {
-  if (!target || !chapterDoc.body) return null;
+  if (!target || !chapterDoc.body || visibility.view === 'both') return null;
   if (findHiddenBilingualAncestor(target, visibility) !== null) return null;
 
   const anchor = target.closest(`[${BILINGUAL_GROUP_ATTR}]`);
@@ -1818,26 +1854,40 @@ export function findBilingualPeekMatch(
   if (!groupId) return null;
   if (findHiddenBilingualAncestor(anchor, visibility) !== null) return null;
 
-  // Shared `<br>`-separated block (`<li>Original<br/><span lang="zh">译文</span></li>`):
-  // anchor is the block itself; counterparts are its hidden descendants in the same group.
+  const enabled = visibility.enabledSecondaryLanguages;
+  const enabledSet = enabled && enabled.length > 0 ? new Set(enabled) : null;
   const members = Array.from(
     chapterDoc.body.querySelectorAll(`[${BILINGUAL_GROUP_ATTR}="${groupId}"]`),
   );
-  const hiddenElements = members.filter(
-    (el) =>
-      el !== anchor &&
-      el.localName.toLowerCase() !== 'br' &&
-      isElementHiddenByBilingualView(el, visibility),
-  );
+
+  if (visibility.view === 'translation') {
+    // Only peek the hidden original (primary), never secondary languages the
+    // reader explicitly disabled in a trilingual book (#282, #286).
+    const hiddenElements = members.filter(
+      (el) =>
+        el !== anchor &&
+        el.localName.toLowerCase() !== 'br' &&
+        el.getAttribute(BILINGUAL_ATTR) !== 'secondary' &&
+        isElementHiddenByBilingualView(el, visibility),
+    );
+    if (hiddenElements.length === 0) return null;
+    return { groupId, anchorElement: anchor, hiddenElements, kind: 'original' };
+  }
+
+  // `original` view: only peek enabled secondary translations, respecting any
+  // trilingual language selection.
+  const hiddenElements = members.filter((el) => {
+    if (el === anchor || el.localName.toLowerCase() === 'br') return false;
+    if (el.getAttribute(BILINGUAL_ATTR) !== 'secondary') return false;
+    if (!isElementHiddenByBilingualView(el, visibility)) return false;
+    if (enabledSet !== null) {
+      const lang = el.getAttribute(BILINGUAL_LANG_ATTR);
+      if (lang && !enabledSet.has(lang)) return false;
+    }
+    return true;
+  });
   if (hiddenElements.length === 0) return null;
-
-  const kind: 'translation' | 'original' = hiddenElements.some(
-    (el) => el.getAttribute(BILINGUAL_ATTR) === 'secondary',
-  )
-    ? 'translation'
-    : 'original';
-
-  return { groupId, anchorElement: anchor, hiddenElements, kind };
+  return { groupId, anchorElement: anchor, hiddenElements, kind: 'translation' };
 }
 
 /**
@@ -1948,8 +1998,41 @@ export function buildBilingualCss(
               `[${BILINGUAL_PAIRED_LANGS_ATTR}~="${lang}"]:not([${BILINGUAL_REVEALED_ATTR}="true"])`,
           )
         : [`[${BILINGUAL_PAIRED_LANGS_ATTR}]:not([${BILINGUAL_REVEALED_ATTR}="true"])`];
+    const sharedBlockBase =
+      safeActive.length > 0
+        ? safeActive.map(
+            (lang) =>
+              `[${BILINGUAL_SHARED_BLOCK_ATTR}~="${lang}"]:not([${BILINGUAL_REVEALED_ATTR}="true"])`,
+          )
+        : [`[${BILINGUAL_SHARED_BLOCK_ATTR}]:not([${BILINGUAL_REVEALED_ATTR}="true"])`];
+    const sharedBlockRules = `${sharedBlockBase.join(',\n')} {
+  font-size: 0 !important;
+  line-height: 0 !important;
+  letter-spacing: 0 !important;
+  word-spacing: 0 !important;
+  visibility: hidden !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
+${sharedBlockBase.map((sel) => `${sel}::marker`).join(',\n')} {
+  font-size: var(--synapse-body-font-size, 1rem) !important;
+  visibility: visible !important;
+}
+${sharedBlockBase.map((sel) => `${sel} > :not([${BILINGUAL_ATTR}="secondary"])`).join(',\n')} {
+  display: none !important;
+}
+${sharedBlockBase.map((sel) => `${sel} > [${BILINGUAL_ATTR}="secondary"]:not(br)`).join(',\n')} {
+  font-size: var(--synapse-body-font-size, 1rem) !important;
+  line-height: var(--synapse-line-height, 1.75) !important;
+  letter-spacing: normal !important;
+  word-spacing: normal !important;
+  visibility: visible !important;
+  user-select: text !important;
+  -webkit-user-select: text !important;
+}`;
     const rules = [
       `${hidePrimarySelectors.join(',\n')} {\n  display: none !important;\n}`,
+      sharedBlockRules,
       ...(hiddenSecondaryRule ? [hiddenSecondaryRule] : []),
     ];
     return rules.join('\n');
