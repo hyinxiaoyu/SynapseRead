@@ -787,6 +787,12 @@ export interface PageTurnGestures {
 
 export interface UsePageTurnGesturesOptions {
   enabled: boolean;
+  /**
+   * Whether left/right edge click zones and hover cursors are active.
+   * Defaults to `true`; continuous-scroll modes set `false` so only wheel
+   * boundary turns participate (#258).
+   */
+  clickZones?: boolean | undefined;
   /** Mirrors click zones and horizontal swipes for right-to-left books. */
   rtl?: boolean | undefined;
   areaRef: RefObject<HTMLElement | null>;
@@ -886,6 +892,7 @@ function now(): number {
  */
 export function usePageTurnGestures({
   enabled,
+  clickZones = true,
   rtl = false,
   areaRef,
   pageRef,
@@ -905,6 +912,7 @@ export function usePageTurnGestures({
   const verticalThresholds = resolveVerticalWheelThresholds(resolvedSensitivity);
   const latest = useRef({
     enabled,
+    clickZones,
     rtl,
     onTurn,
     canSwipe,
@@ -919,6 +927,7 @@ export function usePageTurnGestures({
   useEffect(() => {
     latest.current = {
       enabled,
+      clickZones,
       rtl,
       onTurn,
       canSwipe,
@@ -975,7 +984,7 @@ export function usePageTurnGestures({
 
   const handleSample = useCallback(
     (sample: PageGestureSample) => {
-      if (!latest.current.enabled) {
+      if (!latest.current.enabled || !latest.current.clickZones) {
         setZone(null);
         return;
       }
@@ -1304,6 +1313,7 @@ export function usePageTurnGestures({
     const onMouseDown = (event: MouseEvent) => {
       if (
         !latest.current.enabled ||
+        !latest.current.clickZones ||
         event.button !== 0 ||
         event.detail <= 1 ||
         event.defaultPrevented
@@ -1377,6 +1387,12 @@ export function usePageTurnGestures({
     if (!verticalActive) resetVerticalWheel();
   }, [resetVerticalWheel, verticalActive]);
 
+  // Switching between paginated and continuous-scroll modes must not carry over
+  // a paginated vertical-wheel settling latch into native scrolling (#258).
+  useEffect(() => {
+    resetVerticalWheel();
+  }, [clickZones, resetVerticalWheel]);
+
   useEffect(() => {
     if (appliedSensitivityRef.current !== resolvedSensitivity) {
       appliedSensitivityRef.current = resolvedSensitivity;
@@ -1396,7 +1412,7 @@ export function usePageTurnGestures({
     };
   }, []);
 
-  return { zone: enabled ? zone : null, handleSample, handleWheel };
+  return { zone: enabled && clickZones ? zone : null, handleSample, handleWheel };
 }
 
 /** The cursor that hints which way a click turns. */

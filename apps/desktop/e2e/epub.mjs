@@ -2398,4 +2398,110 @@ async function epubPolishFlow(page) {
   });
   await dropBinaryFile(page, obfuscatedFontEpub, 'font-obf.epub', 'application/epub+zip');
   await page.waitFor(chapterIs('Obfuscated Font Book'), 'font-obfuscated DRM-free EPUB to render');
+
+  // 4. Issue #260: EPUB furigana (<ruby>/<rt>/<rp>) omitted from highlights, excerpts, and Find.
+  const rubyEpub = buildCustomEpubBase64({
+    id: 'epub-ruby-furigana',
+    title: 'Ruby Furigana Book',
+    lang: 'ja',
+    bodyHtml: `<h1>第一章</h1>
+<p id="ruby-sentence"><ruby>漢字<rp>(</rp><rt>かんじ</rt><rp>)</rp></ruby>を読む。そして<ruby>漢<rt>かん</rt>字<rt>じ</rt></ruby>を書く。</p>`,
+  });
+  await dropBinaryFile(page, rubyEpub, 'ruby-furigana.epub', 'application/epub+zip');
+  await page.waitFor(chapterIs('第一章'), 'ruby furigana EPUB to render');
+  await page.waitForReaderLayout();
+
+  // Select across `<ruby>漢字<rp>(</rp><rt>かんじ</rt><rp>)</rp></ruby>を読む` and highlight it.
+  await page.evaluate(`(() => {
+    const doc = ${frameDocument};
+    const p = doc?.getElementById('ruby-sentence');
+    if (!p) throw new Error('missing ruby-sentence');
+    const ruby = p.querySelector('ruby');
+    const afterRuby = ruby?.nextSibling;
+    if (!ruby?.firstChild || !afterRuby) throw new Error('missing ruby nodes');
+    const range = doc.createRange();
+    range.setStart(ruby.firstChild, 0);
+    range.setEnd(afterRuby, 3); // "を読む"
+    const sel = doc.defaultView.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    doc.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0 }));
+  })()`);
+  await page.waitFor(
+    `document.querySelector('[data-testid="selection-popover"]')?.dataset.popoverMode === 'create'`,
+    'selection popover over ruby text',
+  );
+  await page.clickButton('Yellow highlight');
+  await page.waitFor(
+    `!document.querySelector('[data-testid="selection-popover"]')`,
+    'ruby highlight created',
+  );
+  await page.showSidebarTab('Highlights & Notes');
+  const rubyAnnText = await page.waitFor(
+    `(() => {
+      const items = [...${visibleViewer}.querySelectorAll('[data-testid="annotation-item"]')];
+      return items.length > 0 ? items[0].textContent : null;
+    })()`,
+    'ruby highlight listed in Highlights & Notes',
+  );
+  assert(
+    rubyAnnText.includes('漢字を読む') &&
+      !rubyAnnText.includes('かんじ') &&
+      !rubyAnnText.includes('(かんじ)'),
+    `ruby highlight must store only base text, got ${JSON.stringify(rubyAnnText)}`,
+  );
+  await page.hideSidebar();
+  await page.waitForReaderLayout();
+
+  // Excerpting ruby text to the MindMap stores only base text on the card.
+  await page.evaluate(`(() => {
+    const doc = ${frameDocument};
+    const p = doc?.getElementById('ruby-sentence');
+    const rubies = p?.querySelectorAll('ruby');
+    const secondRuby = rubies?.[1];
+    const afterSecond = secondRuby?.nextSibling;
+    if (!secondRuby?.firstChild || !afterSecond) throw new Error('missing second ruby nodes');
+    const range = doc.createRange();
+    range.setStart(secondRuby.firstChild, 0);
+    range.setEnd(afterSecond, 3); // "を書く"
+    const sel = doc.defaultView.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    doc.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0 }));
+  })()`);
+  await page.waitFor(
+    `document.querySelector('[data-testid="selection-popover"]')?.dataset.popoverMode === 'create'`,
+    'selection popover over second ruby word',
+  );
+  await page.clickButton('Excerpt to MindMap');
+  const rubyCardLabel = await page.waitFor(
+    `(() => {
+      const btn = document.querySelector('#mindmap [aria-label^="Jump to source of 漢字を書く"]');
+      return btn ? btn.getAttribute('aria-label') : null;
+    })()`,
+    'MindMap card created with ruby base text',
+  );
+  const rubyCardText = await page.evaluate(
+    `document.querySelector('#mindmap [aria-label^="Jump to source of 漢字を書く"]')?.closest('.react-flow__node')?.textContent ?? ''`,
+  );
+  assert(
+    rubyCardLabel.includes('漢字を書く') &&
+      rubyCardText.includes('漢字を書く') &&
+      !rubyCardText.includes('かん') &&
+      !rubyCardText.includes('じ'),
+    `ruby MindMap card must store only base text, got label=${JSON.stringify(rubyCardLabel)} text=${JSON.stringify(rubyCardText)}`,
+  );
+  if (await page.evaluate(`document.getElementById('mindmap').getBoundingClientRect().width > 0`)) {
+    await page.clickButton('Hide MindMap');
+  }
+  await page.waitForReaderLayout();
+
+  // Find matches a word containing ruby (`漢字を読む`) and draws a search mark on screen.
+  await page.setInputValue('[data-testid="search-input"]', '漢字を読む');
+  await page.waitFor(statusIs('1 of 1'), 'Find matches 1 of 1 for ruby-annotated word 漢字を読む');
+  await page.waitFor(
+    `${visibleHost}?.querySelector('g[data-annotation-id="__search_active__"] rect')`,
+    'Find highlight mark renders over ruby word on screen',
+  );
+  await page.setInputValue('[data-testid="search-input"]', '');
 }

@@ -1,4 +1,13 @@
-import { ArrowLeftRight, BookOpen, FileText, Languages, PanelLeft, ScrollText } from 'lucide-react';
+import {
+  ArrowLeftRight,
+  BookOpen,
+  ChevronLeft,
+  ChevronRight,
+  FileText,
+  Languages,
+  PanelLeft,
+  ScrollText,
+} from 'lucide-react';
 import {
   type CSSProperties,
   startTransition,
@@ -9,6 +18,7 @@ import {
   useRef,
   useState,
 } from 'react';
+import { createPortal } from 'react-dom';
 
 import { type SegmentedOption, SegmentedControl } from '@/components/ui/segmented-control';
 import { suppressFrameContextMenu } from '@/features/commands/contextMenu';
@@ -81,6 +91,7 @@ import {
   hasSelectionIn,
   isOverContent,
   type TurnDirection,
+  type TurnSource,
   usePageTurnGestures,
   zoneCursor,
 } from '@/features/reader/paging/pageTurn';
@@ -150,6 +161,7 @@ import {
 } from './textWeights';
 
 const CURSOR_DEBOUNCE_MS = 400;
+const SCROLL_EDGE_SETTLE_MS = 250;
 const FALLBACK_HIGHLIGHT = '#fde047';
 /** Marks are drawn just after a chapter displays, so a pulse waits for them this long. */
 const MARK_WAIT_MS = 2000;
@@ -1929,9 +1941,42 @@ export function EpubViewer({
     };
   }, [handle]);
 
-  const turnPage = (direction: TurnDirection) => {
+  const lastScrollStreamAtRef = useRef<number | null>(null);
+  const scrollBoundaryTurnInFlightRef = useRef(false);
+  const pendingScrollBottomRef = useRef(false);
+  const prevScrollChapterRef = useRef<number>(currentChapterIndex);
+
+  useLayoutEffect(() => {
+    const chapterChanged = prevScrollChapterRef.current !== currentChapterIndex;
+    prevScrollChapterRef.current = currentChapterIndex;
+    if (!paged && chapterChanged && pendingScrollBottomRef.current) {
+      pendingScrollBottomRef.current = false;
+      const scroller = hostRef.current?.querySelector<HTMLElement>('.epub-container');
+      if (scroller && scroller.clientHeight > 0) {
+        scroller.scrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+      }
+    }
+  }, [currentChapterIndex, paged]);
+
+  useEffect(() => {
+    lastScrollStreamAtRef.current = null;
+    scrollBoundaryTurnInFlightRef.current = false;
+    pendingScrollBottomRef.current = false;
+  }, [paged]);
+
+  const turnPage = (direction: TurnDirection, meta?: { source?: TurnSource }) => {
     if (!handle) return;
+    const isScrollWheelTurn = !paged && meta?.source === 'vertical-wheel';
+    if (isScrollWheelTurn && scrollBoundaryTurnInFlightRef.current) return;
     backChip.dismiss();
+    if (isScrollWheelTurn) {
+      scrollBoundaryTurnInFlightRef.current = true;
+    }
+    if (!paged && direction < 0) {
+      pendingScrollBottomRef.current = true;
+    } else {
+      pendingScrollBottomRef.current = false;
+    }
     // `slide` is the page's own motion: the engine mirrors the outgoing page across
     // the page area and carries the incoming one with it, so the whole page turns,
     // not just the reading measure. For `curl`, the engine captures the outgoing
@@ -1943,7 +1988,13 @@ export function EpubViewer({
       handle.turnPage(direction, { animate: slides, transition: effectiveTransition, spread }),
     )
       .then((turned) => {
-        if (!turned) return;
+        if (!turned) {
+          pendingScrollBottomRef.current = false;
+          return;
+        }
+        if (isScrollWheelTurn) {
+          lastScrollStreamAtRef.current = Date.now();
+        }
         if (!slides && !engineCurls && effectiveTransition !== 'none') {
           const visualDirection: TurnDirection = isRtl ? (direction > 0 ? -1 : 1) : direction;
           animatePageTurn(
@@ -1957,7 +2008,14 @@ export function EpubViewer({
           );
         }
       })
-      .catch(() => undefined);
+      .catch(() => {
+        pendingScrollBottomRef.current = false;
+      })
+      .finally(() => {
+        if (isScrollWheelTurn) {
+          scrollBoundaryTurnInFlightRef.current = false;
+        }
+      });
   };
 
   // ---- A two-finger swipe scrubs the strip the chapter is laid out on ----
@@ -2023,9 +2081,23 @@ export function EpubViewer({
     if (!handle || href === undefined) return;
     cancelTurnAnimation();
     backChip.dismiss();
+    lastScrollStreamAtRef.current = Date.now();
     void trackNavigation(handle.display(href, { revealHiddenTranslation: false })).catch(
       () => undefined,
     );
+  };
+
+  const goToSpineChapter = (spineIndex: number) => {
+    const href = handle?.spineHref(spineIndex);
+    if (!handle || href === undefined) return;
+    cancelTurnAnimation();
+    backChip.dismiss();
+    lastScrollStreamAtRef.current = Date.now();
+    void trackNavigation(handle.display(href, { revealHiddenTranslation: false }))
+      .then(() => {
+        hostRef.current?.focus({ preventScroll: true });
+      })
+      .catch(() => undefined);
   };
 
   const goToChapterEdge = (edge: 'start' | 'end') => {
@@ -2157,9 +2229,11 @@ export function EpubViewer({
 
   // ---- Page-turn gestures: edge clicks and swipes, also from inside the frame ----
 
-  const gesturesEnabled = handle !== null && isActive && paged && expandedCodeBlock === null;
+  const clickGesturesEnabled = handle !== null && isActive && paged && expandedCodeBlock === null;
+  const gesturesEnabled = handle !== null && isActive && expandedCodeBlock === null;
   const gestures = usePageTurnGestures({
     enabled: gesturesEnabled,
+    clickZones: paged,
     rtl: isRtl,
     areaRef,
     pageRef: pageFrameRef,
@@ -2182,12 +2256,50 @@ export function EpubViewer({
       );
     },
     onTurn: turnPage,
-    canTurn: (direction) =>
-      (handle?.canTurnInPlace(direction) ?? false) ||
-      (chapterCount > 0 &&
-        (direction > 0 ? currentChapterIndex < chapterCount - 1 : currentChapterIndex > 0)),
+    canSwipe: () => paged,
+    canTurn: (direction) => {
+      if (!paged) {
+        return (
+          !scrollBoundaryTurnInFlightRef.current &&
+          chapterCount > 0 &&
+          (direction > 0 ? currentChapterIndex < chapterCount - 1 : currentChapterIndex > 0)
+        );
+      }
+      return (
+        (handle?.canTurnInPlace(direction) ?? false) ||
+        (chapterCount > 0 &&
+          (direction > 0 ? currentChapterIndex < chapterCount - 1 : currentChapterIndex > 0))
+      );
+    },
     hasSelection: () => handle?.hasSelection() ?? false,
-    verticalWheel: paged,
+    verticalWheel: (direction) => {
+      if (paged) return true;
+      if (!handle || handle.scrollAxis?.() === 'horizontal') return false;
+      if (scrollBoundaryTurnInFlightRef.current) return true;
+      const hasTargetChapter =
+        chapterCount > 0 &&
+        (direction > 0 ? currentChapterIndex < chapterCount - 1 : currentChapterIndex > 0);
+      if (!hasTargetChapter) return false;
+      const scroller = hostRef.current?.querySelector<HTMLElement>('.epub-container');
+      if (!scroller || scroller.clientHeight <= 0) return false;
+      const canScrollChapter =
+        direction > 0
+          ? scroller.scrollTop + scroller.clientHeight < scroller.scrollHeight - 1
+          : scroller.scrollTop > 1;
+      const timestamp = Date.now();
+      if (canScrollChapter) {
+        lastScrollStreamAtRef.current = timestamp;
+        return false;
+      }
+      if (
+        lastScrollStreamAtRef.current !== null &&
+        timestamp - lastScrollStreamAtRef.current < SCROLL_EDGE_SETTLE_MS
+      ) {
+        lastScrollStreamAtRef.current = timestamp;
+        return false;
+      }
+      return true;
+    },
     wheelSensitivity: effectivePreferences.wheelSensitivity,
     onScrubStart: scrub.start,
     onScrubMove: scrub.move,
@@ -2218,10 +2330,11 @@ export function EpubViewer({
       });
     });
     handle.onWheel((sample) => {
-      if (!latest.current.paged && !sample.defaultPrevented && !sample.ctrlKey) {
+      const handled = handleWheel(sample);
+      if (!handled && !latest.current.paged && !sample.defaultPrevented && !sample.ctrlKey) {
         cancelTurnAnimation();
       }
-      return handleWheel(sample);
+      return handled;
     });
     return () => {
       handle.onGesture(() => undefined);
@@ -2231,7 +2344,7 @@ export function EpubViewer({
   }, [cancelTurnAnimation, handle, handleSample, handleWheel]);
   useEffect(() => {
     const area = areaRef.current;
-    if (!area || !gesturesEnabled) {
+    if (!area || !clickGesturesEnabled) {
       pendingAreaDownRef.current = null;
       pendingFrameDownRef.current = null;
       return;
@@ -2278,7 +2391,7 @@ export function EpubViewer({
       view?.removeEventListener('pointerup', clearPending);
       view?.removeEventListener('pointercancel', clearPending);
     };
-  }, [areaRef, gesturesEnabled, handleSample]);
+  }, [areaRef, clickGesturesEnabled, handleSample]);
   useEffect(() => {
     handle?.setCursor(zoneCursor(zone, isRtl));
   }, [handle, isRtl, zone]);
@@ -2432,6 +2545,24 @@ export function EpubViewer({
   }
 
   const showSidebar = navigator.open && !chromeHidden;
+  const prevSpineChapterTitle =
+    !paged && currentChapterIndex > 0
+      ? (logicalChapters.findLast((chapter) => chapter.spineIndex === currentChapterIndex - 1)
+          ?.label ??
+        chapterTitles[currentChapterIndex - 1] ??
+        `Chapter ${currentChapterIndex}`)
+      : null;
+  const nextSpineChapterTitle =
+    !paged && chapterCount > 0 && currentChapterIndex < chapterCount - 1
+      ? (logicalChapters.find((chapter) => chapter.spineIndex === currentChapterIndex + 1)?.label ??
+        chapterTitles[currentChapterIndex + 1] ??
+        `Chapter ${currentChapterIndex + 2}`)
+      : null;
+  const scrollNavButtonStyle: CSSProperties = {
+    color: PAGE_PALETTES[theme].text,
+    borderColor: PAGE_PALETTES[theme].border,
+    backgroundColor: PAGE_PALETTES[theme].background,
+  };
   return (
     <div
       className="flex h-full flex-col"
@@ -2803,6 +2934,52 @@ export function EpubViewer({
                 onNext={() => turnPage(1)}
               />
             )}
+            {!paged &&
+              handle?.scrollNavSlots &&
+              prevSpineChapterTitle !== null &&
+              createPortal(
+                <nav
+                  aria-label="Previous chapter"
+                  className="flex justify-start px-7 pt-3 pb-1"
+                  style={pageSurfaceStyle(theme)}
+                >
+                  <button
+                    type="button"
+                    data-testid="epub-scroll-prev-chapter"
+                    aria-label={`Previous chapter: ${prevSpineChapterTitle}`}
+                    onClick={() => goToSpineChapter(currentChapterIndex - 1)}
+                    style={scrollNavButtonStyle}
+                    className="inline-flex min-h-9 max-w-full items-center gap-1.5 rounded-md border px-3 py-1.5 text-sm font-medium transition-opacity hover:opacity-80 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                  >
+                    <ChevronLeft aria-hidden="true" className="h-4 w-4 shrink-0" />
+                    <span className="truncate">Previous: {prevSpineChapterTitle}</span>
+                  </button>
+                </nav>,
+                handle.scrollNavSlots.prev,
+              )}
+            {!paged &&
+              handle?.scrollNavSlots &&
+              nextSpineChapterTitle !== null &&
+              createPortal(
+                <nav
+                  aria-label="Next chapter"
+                  className="flex justify-end px-7 pt-4 pb-8"
+                  style={pageSurfaceStyle(theme)}
+                >
+                  <button
+                    type="button"
+                    data-testid="epub-scroll-next-chapter"
+                    aria-label={`Next chapter: ${nextSpineChapterTitle}`}
+                    onClick={() => goToSpineChapter(currentChapterIndex + 1)}
+                    style={scrollNavButtonStyle}
+                    className="inline-flex min-h-9 max-w-full items-center gap-1.5 rounded-md border px-3 py-1.5 text-sm font-medium transition-opacity hover:opacity-80 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                  >
+                    <span className="truncate">Next: {nextSpineChapterTitle}</span>
+                    <ChevronRight aria-hidden="true" className="h-4 w-4 shrink-0" />
+                  </button>
+                </nav>,
+                handle.scrollNavSlots.next,
+              )}
           </div>
           <ReaderFooter
             readouts={readouts}

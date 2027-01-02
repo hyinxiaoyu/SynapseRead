@@ -106,7 +106,9 @@ import { sanitizeChapter } from './sanitizeChapter';
 import {
   type CachedBilingualSummary,
   countedOffsets,
+  extractReadableRangeText,
   forEachReadableText,
+  rangeIntersectsRubyAnnotation,
   rawOffsetOfCounted,
   type SectionTextCount,
   TextCounter,
@@ -145,7 +147,13 @@ export interface EpubInternalLink {
  */
 interface ChapterView {
   element?: HTMLElement;
+  iframe?: HTMLIFrameElement;
   displayed?: boolean;
+  lockedWidth?: number;
+  settings?: { width?: number; height?: number };
+  pane?: { render?: () => void };
+  lock?: (what: string, width: number, height: number) => void;
+  expand?: (force?: boolean) => void;
   destroy?: () => void;
 }
 
@@ -399,6 +407,13 @@ export interface EpubHandle {
   onCodeBlockHover?(listener: (block: EpubCodeBlockHover | null) => void): void;
   /** Notifies when a jump temporarily reveals a hidden translation block, or when that reveal clears (#274). */
   onHiddenTranslationRevealed?(listener: (revealed: boolean) => void): void;
+  /**
+   * Stable in-flow slots inside `.epub-container` before and after the chapter frame
+   * in vertical Scroll mode so React can render Previous/Next chapter controls (#258).
+   */
+  readonly scrollNavSlots?: { readonly prev: HTMLElement; readonly next: HTMLElement };
+  /** Active scroll axis in Scroll mode (`horizontal` for vertical-rl chapters). */
+  scrollAxis?(): 'vertical' | 'horizontal';
   /** The cursor over the chapter frames, such as a page-turn hint. */
   setCursor(cursor: string): void;
   destroy(): void;
@@ -1657,13 +1672,21 @@ export async function openEpubDocument(
     hasTextSelection(
       contents.window?.getSelection?.() ?? contents.document?.getSelection?.() ?? null,
     );
+  const extractSelectionText = (selection: Selection | null, range: Range | null): string => {
+    if (range && rangeIntersectsRubyAnnotation(range)) {
+      return extractReadableRangeText(range, {
+        skipHiddenBilingual: hasMarkedBilingual && !currentPreferences.showEpubTranslation,
+      });
+    }
+    return selection?.toString().trim() ?? '';
+  };
   const selectionOf = (contents: Contents) => {
     const selection = contents.window.getSelection();
     if (!hasTextSelection(selection) || selection.rangeCount === 0) return null;
     try {
       const range = selection.getRangeAt(0);
       const cfiRange = contents.cfiFromRange(range);
-      const text = selection.toString().trim();
+      const text = extractSelectionText(selection, range);
       return text && cfiRange
         ? { cfiRange, text, range, document: contents.document ?? null }
         : null;
@@ -1995,6 +2018,106 @@ export async function openEpubDocument(
     if (!destroyed) codeBlockHoverListener(null);
   };
   const ownerDoc = element.ownerDocument;
+  const scrollPrevSlot = ownerDoc.createElement('div');
+  scrollPrevSlot.dataset.testid = 'epub-scroll-prev-slot';
+  scrollPrevSlot.dataset.noPageTurn = 'true';
+  scrollPrevSlot.style.width = '100%';
+  scrollPrevSlot.style.boxSizing = 'border-box';
+  scrollPrevSlot.style.lineHeight = 'normal';
+  scrollPrevSlot.style.wordSpacing = 'normal';
+
+  const scrollNextSlot = ownerDoc.createElement('div');
+  scrollNextSlot.dataset.testid = 'epub-scroll-next-slot';
+  scrollNextSlot.dataset.noPageTurn = 'true';
+  scrollNextSlot.style.width = '100%';
+  scrollNextSlot.style.boxSizing = 'border-box';
+  scrollNextSlot.style.lineHeight = 'normal';
+  scrollNextSlot.style.wordSpacing = 'normal';
+
+  let scrollContainerResizeObserver: ResizeObserver | null = null;
+  let observedScrollContainer: HTMLElement | null = null;
+  let syncingScrollContainer = false;
+  let appliedScrollOverflowX = false;
+
+  const currentScrollAxis = (): 'vertical' | 'horizontal' =>
+    viewManager()?.settings?.axis === 'horizontal' ? 'horizontal' : 'vertical';
+
+  /**
+   * Keeps Scroll-mode chapter frames sized to `.epub-container`'s visible width
+   * (`clientWidth`) so classic scrollbars never introduce horizontal overflow, and
+   * maintains the in-flow Previous/Next chapter nav slots around the chapter view (#258).
+   */
+  const syncScrollContainer = () => {
+    if (destroyed || syncingScrollContainer) return;
+    const manager = viewManager();
+    const scroller =
+      element.querySelector<HTMLElement>('.epub-container') ??
+      (manager?.container as HTMLElement | undefined) ??
+      null;
+    if (!scroller) return;
+
+    const isVerticalScroll =
+      currentMode === 'scroll' && !isFixedLayout && currentScrollAxis() !== 'horizontal';
+    if (!isVerticalScroll) {
+      if (scrollPrevSlot.parentNode) scrollPrevSlot.remove();
+      if (scrollNextSlot.parentNode) scrollNextSlot.remove();
+      if (appliedScrollOverflowX) {
+        scroller.style.overflowX = '';
+        appliedScrollOverflowX = false;
+      }
+      if (scrollContainerResizeObserver) {
+        scrollContainerResizeObserver.disconnect();
+        scrollContainerResizeObserver = null;
+        observedScrollContainer = null;
+      }
+      return;
+    }
+
+    syncingScrollContainer = true;
+    try {
+      if (scroller.style.overflowX !== 'hidden') {
+        scroller.style.overflowX = 'hidden';
+        appliedScrollOverflowX = true;
+      }
+      if (scroller.firstElementChild !== scrollPrevSlot) {
+        scroller.prepend(scrollPrevSlot);
+      }
+      if (scroller.lastElementChild !== scrollNextSlot) {
+        scroller.append(scrollNextSlot);
+      }
+
+      const visibleWidth = scroller.clientWidth;
+      if (visibleWidth > 0) {
+        const views = manager?.views?._views ?? [];
+        for (const view of views) {
+          if (!view.iframe) continue;
+          const elWidth = view.element?.offsetWidth ?? 0;
+          const lockedWidth = view.lockedWidth ?? 0;
+          if (
+            Math.abs(lockedWidth - visibleWidth) >= 1 ||
+            (elWidth > 0 && Math.abs(elWidth - visibleWidth) >= 1)
+          ) {
+            const height = view.settings?.height ?? scroller.clientHeight;
+            view.lock?.('width', visibleWidth, height);
+            view.expand?.();
+            view.pane?.render?.();
+          }
+        }
+      }
+
+      if (typeof ResizeObserver !== 'undefined' && observedScrollContainer !== scroller) {
+        scrollContainerResizeObserver?.disconnect();
+        observedScrollContainer = scroller;
+        scrollContainerResizeObserver = new ResizeObserver(() => {
+          syncScrollContainer();
+        });
+        scrollContainerResizeObserver.observe(scroller);
+      }
+    } finally {
+      syncingScrollContainer = false;
+    }
+  };
+
   const isCodeActionPillTarget = (target: EventTarget | null): boolean => {
     const targetElement = target as Element | null;
     return (
@@ -2591,15 +2714,10 @@ export async function openEpubDocument(
     // The iframe's load event has already run, so its stylesheets are applied.
     if (!isFixedLayout) applyReadableAuthorColors(contents.document, currentPreferences.theme);
     syncCodeBlockTabStops(contents);
+    if (currentMode === 'scroll') syncScrollContainer();
   });
   rendition.on('selected', (cfiRange: string, contents: Contents) => {
     const selection = contents.window.getSelection();
-    const text = selection?.toString().trim() ?? '';
-    if (!text) {
-      releasedSelection = null;
-      selectionListener(null);
-      return;
-    }
     let range: Range | null = null;
     if (selection && selection.rangeCount > 0) {
       try {
@@ -2614,6 +2732,12 @@ export async function openEpubDocument(
       } catch {
         range = null;
       }
+    }
+    const text = extractSelectionText(selection, range);
+    if (!text) {
+      releasedSelection = null;
+      selectionListener(null);
+      return;
     }
     reportSelection({ cfiRange, text, range, document: contents.document ?? null }, false);
   });
@@ -2822,9 +2946,16 @@ export async function openEpubDocument(
     });
   };
 
-  rendition.on('relocated', (location: Location) => emitRelocated(location));
+  rendition.on('relocated', (location: Location) => {
+    if (currentMode === 'scroll') syncScrollContainer();
+    emitRelocated(location);
+  });
+  rendition.on('rendered', () => {
+    if (currentMode === 'scroll') syncScrollContainer();
+  });
   rendition.on('resized', () => {
     lockReadingAnchor(pendingTarget ?? currentCfi);
+    if (currentMode === 'scroll') syncScrollContainer();
   });
 
   const contentsList = () => rendition.getContents() as unknown as Contents[];
@@ -4290,6 +4421,7 @@ export async function openEpubDocument(
           }
           await settled();
           if (epoch !== navigation || destroyed) return false;
+          syncScrollContainer();
           const nextScroller =
             element.querySelector<HTMLElement>('.epub-container') ??
             (viewManager()?.container as HTMLElement | undefined) ??
@@ -4300,6 +4432,8 @@ export async function openEpubDocument(
               nextScroller.scrollHeight - nextScroller.clientHeight,
             );
           }
+        } else {
+          syncScrollContainer();
         }
         if (seamEpoch === epoch) seamEpoch = null;
         return finishSeamTurn(epoch);
@@ -4917,7 +5051,10 @@ export async function openEpubDocument(
         (_section, chapterDoc) => {
           try {
             const range = cfi.toRange(chapterDoc);
-            return range ? range.toString() : null;
+            if (!range) return null;
+            return rangeIntersectsRubyAnnotation(range)
+              ? extractReadableRangeText(range)
+              : range.toString();
           } catch {
             return null;
           }
@@ -5248,8 +5385,10 @@ export async function openEpubDocument(
           return rendition.display() as unknown as Promise<void>;
         });
         if (epoch === navigation && !destroyed) {
+          syncScrollContainer();
           syncCurrentCfiFromScroll(false);
           await settled();
+          if (epoch === navigation && !destroyed) syncScrollContainer();
         }
       } finally {
         if (epoch === navigation) pendingTarget = undefined;
@@ -5467,6 +5606,7 @@ export async function openEpubDocument(
       const target = pendingTarget ?? currentCfi;
       lockReadingAnchor(target);
       resizeTo(width, height, target);
+      syncScrollContainer();
     },
     onSelection(listener) {
       selectionListener = listener;
@@ -5498,6 +5638,8 @@ export async function openEpubDocument(
     onHiddenTranslationRevealed(listener) {
       hiddenTranslationRevealedListener = listener;
     },
+    scrollNavSlots: { prev: scrollPrevSlot, next: scrollNextSlot },
+    scrollAxis: currentScrollAxis,
     setCursor(cursor) {
       if (cursor === frameCursor) return;
       frameCursor = cursor;
@@ -5525,6 +5667,11 @@ export async function openEpubDocument(
       pendingRevealTarget = undefined;
       for (const observer of codeTabObservers) observer.disconnect();
       codeTabObservers.clear();
+      scrollContainerResizeObserver?.disconnect();
+      scrollContainerResizeObserver = null;
+      observedScrollContainer = null;
+      scrollPrevSlot.remove();
+      scrollNextSlot.remove();
       ownerDoc.removeEventListener('pointermove', onOwnerPointerMove);
       ownerDoc.removeEventListener('pointerdown', onOwnerPointerDown);
       ownerDoc.removeEventListener('pointerup', onOwnerPointerUp);

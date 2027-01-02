@@ -10,6 +10,8 @@
  * the measurements into positions.
  */
 
+import { BILINGUAL_ATTR, BILINGUAL_REVEALED_ATTR } from './bilingual';
+
 /** One section's readable text, with whitespace runs counted once. */
 export interface SectionTextCount {
   characters: number;
@@ -61,6 +63,67 @@ function isSpace(code: number): boolean {
   );
 }
 
+const NON_READABLE_SELECTOR = 'head, style, script, noscript, title, rt, rp, rtc';
+const RUBY_ANNOTATION_SELECTOR = 'rt, rp, rtc';
+const BLOCK_BOUNDARY_TAGS = new Set([
+  'address',
+  'article',
+  'aside',
+  'blockquote',
+  'dd',
+  'details',
+  'div',
+  'dl',
+  'dt',
+  'figcaption',
+  'figure',
+  'footer',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'header',
+  'hr',
+  'li',
+  'main',
+  'nav',
+  'ol',
+  'p',
+  'pre',
+  'section',
+  'table',
+  'tr',
+  'ul',
+]);
+
+function elementFromNode(node: Node): Element | null {
+  return node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node.parentElement;
+}
+
+/**
+ * Whether `element` sits inside non-readable markup (`head`, `style`, `script`,
+ * `noscript`, `title`) or ruby reading annotations (`rt`, `rp`, `rtc`, #260).
+ */
+export function isNonReadableTextElement(element: Element | null): boolean {
+  if (!element) return false;
+  const tag = element.localName.toLowerCase();
+  if (
+    tag === 'head' ||
+    tag === 'style' ||
+    tag === 'script' ||
+    tag === 'noscript' ||
+    tag === 'title' ||
+    tag === 'rt' ||
+    tag === 'rp' ||
+    tag === 'rtc'
+  ) {
+    return true;
+  }
+  return element.closest(NON_READABLE_SELECTOR) !== null;
+}
+
 /**
  * Visits each text node a reader sees, in document order.
  * Shared with `epubEngine.ts` so section measurements, `collectText`, and Find
@@ -72,18 +135,174 @@ export function forEachReadableText(chapterDoc: Document, visit: (node: Text) =>
   const walker = chapterDoc.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   for (let current = walker.nextNode(); current; current = walker.nextNode()) {
     const textNode = current as Text;
-    const parentTag = textNode.parentElement?.tagName.toLowerCase();
-    if (
-      parentTag === 'style' ||
-      parentTag === 'script' ||
-      parentTag === 'noscript' ||
-      parentTag === 'title' ||
-      textNode.parentElement?.closest('head, style, script, noscript')
-    ) {
+    if (isNonReadableTextElement(textNode.parentElement)) {
       continue;
     }
     if (textNode.data) visit(textNode);
   }
+}
+
+/**
+ * Whether `range` touches any ruby annotation element (`rt`, `rp`, `rtc`).
+ * When false, live selections can use `Selection.toString()` unchanged.
+ */
+export function rangeIntersectsRubyAnnotation(range: Range): boolean {
+  if (range.collapsed) return false;
+  const startEl = elementFromNode(range.startContainer);
+  if (startEl?.closest(RUBY_ANNOTATION_SELECTOR) !== null && startEl !== null) return true;
+  const endEl = elementFromNode(range.endContainer);
+  if (endEl?.closest(RUBY_ANNOTATION_SELECTOR) !== null && endEl !== null) return true;
+  const ancestor = range.commonAncestorContainer;
+  if (ancestor.nodeType === Node.ELEMENT_NODE || ancestor.nodeType === Node.DOCUMENT_NODE) {
+    const candidates = (ancestor as ParentNode).querySelectorAll(RUBY_ANNOTATION_SELECTOR);
+    for (const candidate of candidates) {
+      try {
+        if (range.intersectsNode(candidate)) return true;
+      } catch {
+        // Ignore cross-document fallback failures.
+      }
+    }
+  }
+  return false;
+}
+
+function nearestBlockAncestor(element: Element | null): Element | null {
+  for (let current = element; current; current = current.parentElement) {
+    if (BLOCK_BOUNDARY_TAGS.has(current.localName.toLowerCase())) return current;
+  }
+  return null;
+}
+
+function isHiddenBilingualElement(element: Element | null): boolean {
+  if (!element) return false;
+  const secondary = element.closest(`[${BILINGUAL_ATTR}="secondary"]`);
+  return secondary !== null && secondary.getAttribute(BILINGUAL_REVEALED_ATTR) !== 'true';
+}
+
+/**
+ * Extracts plain readable text covered by `range`, excluding ruby annotations
+ * (`rt`, `rp`, `rtc`) and non-readable elements (`style`, `script`, etc.) while
+ * preserving block and `<br>` line breaks (#260).
+ */
+export function extractReadableRangeText(
+  range: Range,
+  options?: { skipHiddenBilingual?: boolean },
+): string {
+  if (range.collapsed) return '';
+  const skipHiddenBilingual = options?.skipHiddenBilingual === true;
+
+  if (
+    range.startContainer === range.endContainer &&
+    range.startContainer.nodeType === Node.TEXT_NODE
+  ) {
+    const textNode = range.startContainer as Text;
+    if (
+      isNonReadableTextElement(textNode.parentElement) ||
+      (skipHiddenBilingual && isHiddenBilingualElement(textNode.parentElement))
+    ) {
+      return '';
+    }
+    const raw = textNode.data.slice(range.startOffset, range.endOffset);
+    const inPre = textNode.parentElement?.closest('pre') !== null;
+    return (inPre ? raw : raw.replace(/[ \t\r\n]+/g, ' ')).trim();
+  }
+
+  const ancestor = range.commonAncestorContainer;
+  const doc =
+    ancestor.nodeType === Node.DOCUMENT_NODE ? (ancestor as Document) : ancestor.ownerDocument;
+  if (!doc) return '';
+
+  const walker = doc.createTreeWalker(ancestor, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+  const lines: string[] = [];
+  let currentLine = '';
+  let currentLineIsPre = false;
+  let lastBlock: Element | null = null;
+  let hasContent = false;
+
+  const flushLine = () => {
+    const finalized = currentLineIsPre
+      ? currentLine
+      : currentLine.replace(/[ \t\r\n]+/g, ' ').trim();
+    if (finalized !== '' || lines.length > 0) {
+      lines.push(finalized);
+    }
+    currentLine = '';
+    currentLineIsPre = false;
+  };
+
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (node.nodeType === Node.ELEMENT_NODE) {
+      const element = node as Element;
+      if (element.localName.toLowerCase() === 'br') {
+        if (
+          isNonReadableTextElement(element) ||
+          (skipHiddenBilingual && isHiddenBilingualElement(element))
+        ) {
+          continue;
+        }
+        try {
+          if (range.intersectsNode(element) && hasContent) {
+            flushLine();
+          }
+        } catch {
+          // Ignore nodes outside range comparison.
+        }
+      }
+      continue;
+    }
+
+    const textNode = node as Text;
+    if (!textNode.data) continue;
+    const parent = textNode.parentElement;
+    if (isNonReadableTextElement(parent)) continue;
+    if (skipHiddenBilingual && isHiddenBilingualElement(parent)) continue;
+
+    let start = 0;
+    let end = textNode.data.length;
+    if (textNode === range.startContainer) {
+      start = range.startOffset;
+    } else {
+      try {
+        if (range.comparePoint(textNode, 0) < 0) continue;
+      } catch {
+        continue;
+      }
+    }
+    if (textNode === range.endContainer) {
+      end = range.endOffset;
+    } else {
+      try {
+        if (range.comparePoint(textNode, textNode.data.length) > 0) break;
+      } catch {
+        continue;
+      }
+    }
+    if (start >= end) continue;
+
+    const slice = textNode.data.slice(start, end);
+    const inPre = parent?.closest('pre') !== null;
+    if (!inPre && /^[ \t\r\n]+$/.test(slice) && !hasContent) continue;
+
+    const block = nearestBlockAncestor(parent);
+    if (hasContent && block !== lastBlock && (currentLine.trim() !== '' || currentLineIsPre)) {
+      flushLine();
+    }
+    lastBlock = block;
+    if (inPre) currentLineIsPre = true;
+    currentLine += slice;
+    if (inPre || !/^[ \t\r\n]+$/.test(slice)) {
+      hasContent = true;
+    }
+  }
+
+  if (currentLine !== '') {
+    const finalized = currentLineIsPre
+      ? currentLine
+      : currentLine.replace(/[ \t\r\n]+/g, ' ').trim();
+    if (finalized !== '') lines.push(finalized);
+  }
+  while (lines.length > 0 && lines.at(-1) === '') lines.pop();
+  return lines.join('\n').trim();
 }
 
 /**
@@ -362,7 +581,7 @@ export async function measureBook(
  * Bump this whenever any of those rules change so old cached section weights
  * are treated as misses rather than mixing metrics (#68).
  */
-export const TEXT_WEIGHT_RULES_VERSION = 2;
+export const TEXT_WEIGHT_RULES_VERSION = 3;
 
 /**
  * Outer map storage key (`synapseread.epubTextWeights.v1`); per-entry counting

@@ -254,7 +254,10 @@ const fake = vi.hoisted(() => {
   return { state, settle, rendition, book, spineItems };
 });
 
-vi.mock('epubjs', () => ({ default: () => fake.book }));
+vi.mock('epubjs', async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return { EpubCFI: actual['EpubCFI'], default: () => fake.book };
+});
 
 /** jsdom's animation frames do not reliably tick here, and the engine waits on one. */
 vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) =>
@@ -6360,5 +6363,163 @@ describe('EPUB polish: typography (#257), open errors (#237), dark figures (#251
     expect(clipped[1]?.width).toBe(20);
 
     handle.destroy();
+  });
+
+  it('excludes ruby furigana from selections, Find, text weights, and resolveCfiText (#260)', async () => {
+    const prevSpineItems = [...fake.spineItems];
+    const prevSpineGet = fake.book.spine.get;
+    try {
+      const host = document.createElement('div');
+      const handle = await openEpubDocument(
+        { kind: 'bytes', bytes: VALID_EPUB_BYTES },
+        host,
+        'spread',
+      );
+      const initial = handle.display('epubcfi(/6/2!/4/2/1:0)');
+      fake.settle('epubcfi(/6/2!/4/2/1:0)');
+      await initial;
+
+      const chapterDoc = fake.state.contents[0]!.document;
+      chapterDoc.body.innerHTML =
+        '<p id="ruby-line"><ruby>漢字<rp>(</rp><rt>かんじ</rt><rp>)</rp></ruby>を読む。</p>';
+
+      const paragraph = chapterDoc.getElementById('ruby-line')!;
+      const range = chapterDoc.createRange();
+      range.selectNodeContents(paragraph);
+
+      const section = {
+        href: 'OEBPS/chapter1.xhtml',
+        document: chapterDoc,
+        contents: chapterDoc.documentElement,
+        load: async () => chapterDoc.documentElement,
+        unload: () => undefined,
+        cfiFromRange: () => 'epubcfi(/6/2!/4/2/1:0,/4/2/2:4)',
+      };
+      fake.spineItems.splice(0, fake.spineItems.length, section as never);
+      fake.book.spine.get = ((target?: string | number) =>
+        target === 0 || target === 'OEBPS/chapter1.xhtml' || String(target).startsWith('epubcfi(')
+          ? section
+          : null) as typeof fake.book.spine.get;
+
+      // Selection reporting strips <rt> and <rp> while keeping the original CFI range.
+      const selections: Array<{ cfiRange: string; text: string }> = [];
+      handle.onSelection((sel) => {
+        if (sel) selections.push({ cfiRange: sel.cfiRange, text: sel.text });
+      });
+      // Simulate Chromium's Selection.toString() including furigana inline.
+      const getSelectionSpy = vi
+        .spyOn(fake.state.contents[0]!.window, 'getSelection')
+        .mockReturnValue({
+          isCollapsed: false,
+          rangeCount: 1,
+          getRangeAt: () => range,
+          toString: () => '漢字かんじを読む。',
+        } as unknown as Selection);
+      try {
+        fake.state.listeners.selected?.('epubcfi(/6/2!/4/2/1:0,/4/2/2:4)', fake.state.contents[0]);
+        expect(selections).toEqual([
+          { cfiRange: 'epubcfi(/6/2!/4/2/1:0,/4/2/2:4)', text: '漢字を読む。' },
+        ]);
+      } finally {
+        getSelectionSpy.mockRestore();
+      }
+
+      // Find matches base text spanning ruby, and snippet omits furigana.
+      const matches = await handle.searchChapter?.(0, '漢字を読む');
+      expect(matches).toHaveLength(1);
+      expect(matches?.[0]?.matchText).toBe('漢字を読む');
+      expect(matches?.[0]?.contextBefore).not.toContain('かんじ');
+      expect(matches?.[0]?.contextAfter).not.toContain('かんじ');
+
+      // Chapter text weights count only the base text ("漢字を読む。", 6 chars, 5 CJK).
+      const measured = await handle.measureChapter?.(0);
+      expect(measured).toEqual({ characters: 6, cjk: 5 });
+
+      // resolveCfiText also strips ruby so anchor verification matches saved excerpts.
+      const rubyTextNode = paragraph.querySelector('ruby')!.firstChild as Text;
+      const afterRubyNode = paragraph.querySelector('ruby')!.nextSibling as Text;
+      const realRange = chapterDoc.createRange();
+      realRange.setStart(rubyTextNode, 0);
+      realRange.setEnd(afterRubyNode, afterRubyNode.data.length);
+      const { EpubCFI } = await import('epubjs');
+      const realCfi = new EpubCFI(realRange, '/6/2').toString();
+      expect(await handle.resolveCfiText?.(realCfi)).toBe('漢字を読む。');
+
+      handle.destroy();
+    } finally {
+      fake.book.spine.get = prevSpineGet;
+      fake.spineItems.splice(0, fake.spineItems.length, ...prevSpineItems);
+    }
+  });
+
+  it('sizes Scroll-mode views to container clientWidth and mounts chapter nav slots only in Scroll mode (#258)', async () => {
+    const host = document.createElement('div');
+    const scroller = document.createElement('div');
+    scroller.className = 'epub-container';
+    // Simulate a 15 px classic scrollbar reducing clientWidth from 719 to 704.
+    Object.defineProperty(scroller, 'clientWidth', { configurable: true, value: 704 });
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 600 });
+    host.appendChild(scroller);
+
+    const lock = vi.fn();
+    const expand = vi.fn();
+    const paneRender = vi.fn();
+    const viewEl = document.createElement('div');
+    viewEl.className = 'epub-view';
+    Object.defineProperty(viewEl, 'offsetWidth', { configurable: true, value: 719 });
+    scroller.appendChild(viewEl);
+    const fakeView = {
+      element: viewEl,
+      iframe: document.createElement('iframe'),
+      lockedWidth: 719,
+      settings: { width: 719, height: 600 },
+      lock,
+      expand,
+      pane: { render: paneRender },
+    };
+
+    Reflect.set(fake.rendition, 'manager', {
+      container: scroller,
+      settings: { axis: 'vertical' },
+      views: { _views: [fakeView], length: 1, clear: vi.fn(), destroy: vi.fn() },
+    });
+
+    try {
+      const handle = await openEpubDocument(
+        { kind: 'bytes', bytes: VALID_EPUB_BYTES },
+        host,
+        'scroll',
+      );
+      const initial = handle.display('epubcfi(/6/2!/4/2/1:0)');
+      fake.settle('epubcfi(/6/2!/4/2/1:0)');
+      await initial;
+
+      fake.state.listeners.rendered?.();
+
+      expect(scroller.style.overflowX).toBe('hidden');
+      expect(lock).toHaveBeenCalledWith('width', 704, 600);
+      expect(expand).toHaveBeenCalled();
+      expect(paneRender).toHaveBeenCalled();
+      expect(scroller.firstElementChild).toBe(handle.scrollNavSlots?.prev);
+      expect(scroller.lastElementChild).toBe(handle.scrollNavSlots?.next);
+
+      // Switching back to paginated detaches Scroll nav slots and restores overflowX
+      // without clobbering epub.js' own paginated `overflow: hidden` on subsequent resizes.
+      const toSpread = handle.setReadingMode('spread');
+      fake.settle('epubcfi(/6/2!/4/2/1:0)');
+      await toSpread;
+      expect(handle.scrollNavSlots?.prev.parentNode).toBeNull();
+      expect(handle.scrollNavSlots?.next.parentNode).toBeNull();
+      expect(scroller.style.overflowX).toBe('');
+
+      scroller.style.overflow = 'hidden';
+      scroller.style.overflowX = 'hidden';
+      handle.resize(800, 600);
+      expect(scroller.style.overflowX).toBe('hidden');
+
+      handle.destroy();
+    } finally {
+      Reflect.set(fake.rendition, 'manager', undefined);
+    }
   });
 });

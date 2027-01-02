@@ -5,11 +5,13 @@ import {
   buildTextWeights,
   countedOffsets,
   countSectionText,
+  extractReadableRangeText,
   forEachReadableText,
   locateBookFraction,
   measureBook,
   minutesLeftInSection,
   minutesLeftText,
+  rangeIntersectsRubyAnnotation,
   rawOffsetOfCounted,
   readCachedWeights,
   sectionCountForMinutes,
@@ -192,7 +194,7 @@ describe('cached weights', () => {
       `<?xml version="1.0" encoding="UTF-8"?>
 <html xmlns="http://www.w3.org/1999/xhtml">
 <head><title>t</title><style>s</style></head>
-<body><p>  a\u00a0b </p><script>x</script><noscript>y</noscript><style>z</style><svg><title>v</title><text>g</text></svg><div><!--c--><![CDATA[d]]><span></span>e</div></body>
+<body><p>  a\u00a0b <ruby>漢字<rp>(</rp><rt>かんじ</rt><rp>)</rp></ruby><ruby><rb>音</rb><rtc>おん</rtc></ruby></p><script>x</script><noscript>y</noscript><style>z</style><svg><title>v</title><text>g</text></svg><div><!--c--><![CDATA[d]]><span></span>e</div></body>
 </html>`,
       'application/xhtml+xml',
     );
@@ -202,11 +204,11 @@ describe('cached weights', () => {
     mix(domCounter.cjk);
 
     const digest = fnv.toString(16).padStart(8, '0');
-    expect(TEXT_WEIGHT_RULES_VERSION).toBe(2);
+    expect(TEXT_WEIGHT_RULES_VERSION).toBe(3);
     expect(
       digest,
       'Counting rules changed; bump TEXT_WEIGHT_RULES_VERSION and update this digest.',
-    ).toBe('675487bf');
+    ).toBe('ca764c14');
   });
 
   it('caches bilingual split counts and summary separately for normal and swapped modes (#277, #284)', () => {
@@ -299,6 +301,79 @@ describe('minutes left', () => {
     expect(minutesLeftText(12.6)).toBe('About 13 minutes left in chapter');
     expect(minutesLeftText(60)).toBe('About 1 h left in chapter');
     expect(minutesLeftText(95)).toBe('About 1 h 35 min left in chapter');
+  });
+});
+
+describe('ruby furigana filtering (#260)', () => {
+  const parseXhtml = (body: string) =>
+    new DOMParser().parseFromString(
+      `<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><body>${body}</body></html>`,
+      'application/xhtml+xml',
+    );
+
+  it('skips rt, rp, rtc, and nested ruby markup in forEachReadableText', () => {
+    const doc = parseXhtml(
+      '<p><ruby>漢字<rp>(</rp><rt><span>かん</span>じ</rt><rp>)</rp></ruby>を読む。<ruby><rb>音</rb><rtc>おん</rtc></ruby>と<ruby>漢<rt>かん</rt>字<rt>じ</rt></ruby></p>',
+    );
+    let collected = '';
+    forEachReadableText(doc, (node) => {
+      collected += node.data;
+    });
+    expect(collected).toBe('漢字を読む。音と漢字');
+  });
+
+  it('extracts base text from ranges spanning ruby, rp, compound ruby, and multiple blocks', () => {
+    const doc = parseXhtml(
+      '<p id="p1"><ruby>漢字<rp>(</rp><rt>かんじ</rt><rp>)</rp></ruby>を読む。</p><p id="p2"><ruby>漢<rt>かん</rt>字<rt>じ</rt></ruby>を書く。</p>',
+    );
+    const p1 = doc.getElementById('p1')!;
+    const p2 = doc.getElementById('p2')!;
+
+    const singlePara = doc.createRange();
+    singlePara.selectNodeContents(p1);
+    expect(rangeIntersectsRubyAnnotation(singlePara)).toBe(true);
+    expect(extractReadableRangeText(singlePara)).toBe('漢字を読む。');
+
+    const multiPara = doc.createRange();
+    multiPara.setStart(p1, 0);
+    multiPara.setEnd(p2, p2.childNodes.length);
+    expect(extractReadableRangeText(multiPara)).toBe('漢字を読む。\n漢字を書く。');
+
+    // Selecting strictly inside <rt> produces no base text.
+    const rtText = p1.querySelector('rt')!.firstChild!;
+    const rtOnly = doc.createRange();
+    rtOnly.setStart(rtText, 0);
+    rtOnly.setEnd(rtText, 2);
+    expect(rangeIntersectsRubyAnnotation(rtOnly)).toBe(true);
+    expect(extractReadableRangeText(rtOnly)).toBe('');
+  });
+
+  it('handles partial base text ranges and skips hidden bilingual secondary text when requested', () => {
+    const doc = parseXhtml(
+      '<p id="en">Read <ruby>漢字<rt>かんじ</rt></ruby> now</p><p id="zh" data-synapse-bilingual="secondary">阅读<ruby>汉字<rt>hànzì</rt></ruby></p>',
+    );
+    const en = doc.getElementById('en')!;
+    const zh = doc.getElementById('zh')!;
+
+    const partial = doc.createRange();
+    partial.setStart(en.firstChild!, 5);
+    partial.setEnd(en.lastChild!, 4);
+    expect(extractReadableRangeText(partial)).toBe('漢字 now');
+
+    const both = doc.createRange();
+    both.setStart(en, 0);
+    both.setEnd(zh, zh.childNodes.length);
+    expect(extractReadableRangeText(both, { skipHiddenBilingual: false })).toBe(
+      'Read 漢字 now\n阅读汉字',
+    );
+    expect(extractReadableRangeText(both, { skipHiddenBilingual: true })).toBe('Read 漢字 now');
+  });
+
+  it('reports false from rangeIntersectsRubyAnnotation when a range has no ruby', () => {
+    const doc = parseXhtml('<p id="plain">Plain paragraph text.</p>');
+    const range = doc.createRange();
+    range.selectNodeContents(doc.getElementById('plain')!);
+    expect(rangeIntersectsRubyAnnotation(range)).toBe(false);
   });
 });
 

@@ -119,6 +119,7 @@ const engine = vi.hoisted(() => ({
   resolveTocEntryForCfi: null as
     ((cfi: string, chapterHref: string) => EpubTocItem | null | undefined) | null,
   displayedEndBefore: [] as [number, string][],
+  scrollNavSlots: undefined as { prev: HTMLElement; next: HTMLElement } | undefined,
 }));
 
 vi.mock('./epubEngine', () => ({
@@ -305,6 +306,9 @@ vi.mock('./epubEngine', () => ({
     },
     onHiddenTranslationRevealed(listener: (revealed: boolean) => void) {
       engine.emitHiddenTranslationRevealed = listener;
+    },
+    get scrollNavSlots() {
+      return engine.scrollNavSlots;
     },
     setCursor(cursor: string) {
       engine.cursor = cursor;
@@ -5020,6 +5024,110 @@ describe('EpubViewer', () => {
       expect(drmAlert).toHaveTextContent(
         'This book is protected by DRM, and SynapseRead can only open DRM-free EPUBs.',
       );
+    });
+
+    it('scrolls across chapter boundaries with edge-settle latch and shows Previous/Next buttons in Scroll mode (#258)', async () => {
+      const { store, documentId } = await setup();
+      const prevSlot = document.createElement('div');
+      const nextSlot = document.createElement('div');
+      const baseScrollNavSlots = engine.scrollNavSlots;
+      engine.scrollNavSlots = { prev: prevSlot, next: nextSlot };
+
+      try {
+        render(<Harness store={store} documentId={documentId} />);
+        await opened();
+
+        // Switch to Scroll mode and attach a mocked `.epub-container` with slots.
+        fireEvent.click(screen.getByRole('radio', { name: 'Scroll' }));
+        const host = screen.getByTestId('epub-host');
+        const scroller = document.createElement('div');
+        scroller.className = 'epub-container';
+        let scrollTop = 0;
+        Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 600 });
+        Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 1800 });
+        Object.defineProperty(scroller, 'scrollTop', {
+          configurable: true,
+          get: () => scrollTop,
+          set: (v: number) => {
+            scrollTop = v;
+          },
+        });
+        scroller.append(prevSlot, nextSlot);
+        host.appendChild(scroller);
+
+        // Chapter 1: shows Next button, no Previous button.
+        act(() =>
+          engine.emitLocation({
+            cfi: CFI,
+            href: 'OEBPS/chapter1.xhtml',
+            chapterIndex: 0,
+            totalChapters: 2,
+          }),
+        );
+        expect(screen.queryByTestId('epub-scroll-prev-chapter')).not.toBeInTheDocument();
+        const nextBtn = screen.getByTestId('epub-scroll-next-chapter');
+        expect(nextBtn).toHaveTextContent('Next: Two');
+
+        // Mid-chapter wheel down scrolls natively without turning chapter.
+        scrollTop = 400;
+        const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1000);
+        try {
+          expect(engine.emitWheel({ deltaX: 0, deltaY: 120, ctrlKey: false })).toBe(false);
+          expect(engine.next).not.toHaveBeenCalled();
+
+          // Arriving at bottom within EDGE_SETTLE_MS (250 ms) stays latched on Chapter 1.
+          scrollTop = 1200;
+          nowSpy.mockReturnValue(1100);
+          expect(engine.emitWheel({ deltaX: 0, deltaY: 120, ctrlKey: false })).toBe(false);
+          expect(engine.next).not.toHaveBeenCalled();
+
+          // After pausing past 250 ms at bottom, scrolling down crosses to Chapter 2.
+          nowSpy.mockReturnValue(1400);
+          let turned = false;
+          act(() => {
+            turned = engine.emitWheel({ deltaX: 0, deltaY: 120, ctrlKey: false });
+          });
+          expect(turned).toBe(true);
+          await waitFor(() => expect(engine.next).toHaveBeenCalledTimes(1));
+
+          // Simulate landing at top of Chapter 2: Previous button visible, no Next button.
+          scrollTop = 0;
+          act(() =>
+            engine.emitLocation({
+              cfi: FAR_CFI,
+              href: 'OEBPS/chapter2.xhtml',
+              chapterIndex: 1,
+              totalChapters: 2,
+            }),
+          );
+          expect(screen.queryByTestId('epub-scroll-next-chapter')).not.toBeInTheDocument();
+          const prevBtn = screen.getByTestId('epub-scroll-prev-chapter');
+          expect(prevBtn).toHaveTextContent('Previous: One');
+
+          // Scrolling up past top after edge settle crosses back to Chapter 1.
+          nowSpy.mockReturnValue(2000);
+          let turnedBack = false;
+          act(() => {
+            turnedBack = engine.emitWheel({ deltaX: 0, deltaY: -120, ctrlKey: false });
+          });
+          expect(turnedBack).toBe(true);
+          await waitFor(() => expect(engine.previous).toHaveBeenCalledTimes(1));
+
+          // Clicking Previous button navigates directly to Chapter 1.
+          engine.displayed.length = 0;
+          fireEvent.click(prevBtn);
+          await waitFor(() => expect(engine.displayed).toContain('OEBPS/chapter1.xhtml'));
+
+          // Returning to Two pages hides Scroll chapter nav buttons.
+          fireEvent.click(screen.getByRole('radio', { name: 'Two pages' }));
+          expect(screen.queryByTestId('epub-scroll-prev-chapter')).not.toBeInTheDocument();
+          expect(screen.queryByTestId('epub-scroll-next-chapter')).not.toBeInTheDocument();
+        } finally {
+          nowSpy.mockRestore();
+        }
+      } finally {
+        engine.scrollNavSlots = baseScrollNavSlots;
+      }
     });
   });
 });

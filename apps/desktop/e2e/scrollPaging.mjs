@@ -669,6 +669,155 @@ export async function scrollPagingFlow(page) {
   );
   assertNoFade(await finishFadeProbe(page), 'EPUB Scroll normal wheel scroll');
 
+  // #258: Classic scrollbars must not cause horizontal overflow in EPUB Scroll mode.
+  const scrollWidthCheck = await page.evaluate(`(() => {
+    const s = ${visibleEpubHost}?.querySelector('.epub-container');
+    if (!s) return null;
+    return {
+      scrollWidth: s.scrollWidth,
+      clientWidth: s.clientWidth,
+      overflowX: getComputedStyle(s).overflowX,
+    };
+  })()`);
+  assert(
+    scrollWidthCheck &&
+      scrollWidthCheck.scrollWidth <= scrollWidthCheck.clientWidth + 1 &&
+      scrollWidthCheck.overflowX === 'hidden',
+    `EPUB Scroll must not have a horizontal scrollbar (got ${JSON.stringify(scrollWidthCheck)})`,
+  );
+
+  // #258: Top chapter button ("Previous: One") is visible & keyboard-reachable in Chapter Two,
+  // and scrolling up past the top edge crosses to the bottom of Chapter One (with 250 ms latch).
+  await settleEpubScroll(page, { expectedChapter: 'Chapter Two', edge: 'top' });
+  const prevBtnState = await page.evaluate(`(() => {
+    const btn = ${visibleEpubHost}?.querySelector('[data-testid="epub-scroll-prev-chapter"]');
+    return btn ? { text: btn.textContent?.trim() ?? '', tag: btn.tagName } : null;
+  })()`);
+  assert(
+    prevBtnState && prevBtnState.tag === 'BUTTON' && prevBtnState.text.includes('Previous:'),
+    `expected Previous chapter button at top of Chapter Two (got ${JSON.stringify(prevBtnState)})`,
+  );
+
+  // Scroll into top edge from slightly below: immediate wheel within 250 ms stays latched on Chapter Two.
+  await page.evaluate(`(() => {
+    const s = ${visibleEpubHost}?.querySelector('.epub-container');
+    if (s) s.scrollTop = 40;
+  })()`);
+  await new Promise((done) => setTimeout(done, 60));
+  await page.wheel(endMetrics.rect, -120);
+  const topLatchOk = await page.evaluate(`new Promise((resolve, reject) => {
+    const s = ${visibleEpubHost}?.querySelector('.epub-container');
+    if (!s) return reject(new Error('missing EPUB scroller'));
+    const deadline = performance.now() + 5000;
+    const probe = () => {
+      if (s.scrollTop <= 1) {
+        s.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, bubbles: true, cancelable: true }));
+        resolve(true);
+        return;
+      }
+      if (performance.now() >= deadline) {
+        reject(new Error('timed out waiting for EPUB Scroll to hit top edge'));
+        return;
+      }
+      requestAnimationFrame(probe);
+    };
+    probe();
+  })`);
+  assert(topLatchOk === true, 'EPUB Scroll hits top edge and probes latch');
+  await new Promise((done) => setTimeout(done, 80));
+  assert(
+    await page.evaluate(chapterIs('Chapter Two')),
+    'wheel up within 250 ms of hitting top edge must stay latched on Chapter Two',
+  );
+
+  // After pausing past 250 ms at top of Chapter Two, scrolling up crosses to bottom of Chapter One.
+  await new Promise((done) => setTimeout(done, 310));
+  await page.wheel(endMetrics.rect, -120);
+  await page.waitFor(
+    chapterIs('Chapter One'),
+    'wheel up past top of Chapter Two crosses to Chapter One',
+  );
+  await settleEpubScroll(page, { expectedChapter: 'Chapter One' });
+  const wheelBackPos = await page.evaluate(`(() => {
+    const s = ${visibleEpubHost}?.querySelector('.epub-container');
+    return s ? { scrollTop: s.scrollTop, clientHeight: s.clientHeight, scrollHeight: s.scrollHeight } : null;
+  })()`);
+  assert(
+    wheelBackPos &&
+      wheelBackPos.scrollTop > 0 &&
+      wheelBackPos.scrollTop + wheelBackPos.clientHeight >= wheelBackPos.scrollHeight - 4,
+    `wheel up into Chapter One must land at its bottom (got ${JSON.stringify(wheelBackPos)})`,
+  );
+
+  // Bottom chapter button ("Next: Two") is visible at end of Chapter One.
+  const nextBtnState = await page.evaluate(`(() => {
+    const btn = ${visibleEpubHost}?.querySelector('[data-testid="epub-scroll-next-chapter"]');
+    return btn ? { text: btn.textContent?.trim() ?? '', tag: btn.tagName } : null;
+  })()`);
+  assert(
+    nextBtnState && nextBtnState.tag === 'BUTTON' && nextBtnState.text.includes('Next:'),
+    `expected Next chapter button at bottom of Chapter One (got ${JSON.stringify(nextBtnState)})`,
+  );
+
+  // Scroll into bottom edge from slightly above: immediate wheel within 250 ms stays latched on Chapter One.
+  await page.evaluate(`(() => {
+    const s = ${visibleEpubHost}?.querySelector('.epub-container');
+    if (s) s.scrollTop = Math.max(0, s.scrollHeight - s.clientHeight - 40);
+  })()`);
+  await new Promise((done) => setTimeout(done, 60));
+  await page.wheel(endMetrics.rect, 120);
+  const bottomLatchOk = await page.evaluate(`new Promise((resolve, reject) => {
+    const s = ${visibleEpubHost}?.querySelector('.epub-container');
+    if (!s) return reject(new Error('missing EPUB scroller'));
+    const deadline = performance.now() + 5000;
+    const probe = () => {
+      if (s.scrollTop + s.clientHeight >= s.scrollHeight - 2) {
+        s.dispatchEvent(new WheelEvent('wheel', { deltaY: 120, bubbles: true, cancelable: true }));
+        resolve(true);
+        return;
+      }
+      if (performance.now() >= deadline) {
+        reject(new Error('timed out waiting for EPUB Scroll to hit bottom edge'));
+        return;
+      }
+      requestAnimationFrame(probe);
+    };
+    probe();
+  })`);
+  assert(bottomLatchOk === true, 'EPUB Scroll hits bottom edge and probes latch');
+  await new Promise((done) => setTimeout(done, 80));
+  assert(
+    await page.evaluate(chapterIs('Chapter One')),
+    'wheel down within 250 ms of hitting bottom edge must stay latched on Chapter One',
+  );
+
+  // After pausing past 250 ms at bottom of Chapter One, scrolling down crosses to top of Chapter Two.
+  await new Promise((done) => setTimeout(done, 310));
+  await page.wheel(endMetrics.rect, 120);
+  await page.waitFor(
+    chapterIs('Chapter Two'),
+    'wheel down past bottom of Chapter One crosses to Chapter Two',
+  );
+  await settleEpubScroll(page, { expectedChapter: 'Chapter Two' });
+  assert(
+    await page.evaluate(
+      `(${visibleEpubHost}?.querySelector('.epub-container')?.scrollTop ?? -1) === 0`,
+    ),
+    'wheel down into Chapter Two must land at top (scrollTop === 0)',
+  );
+
+  // Clicking Previous chapter button returns to Chapter One; clicking Next returns to Chapter Two.
+  await page.evaluate(
+    `${visibleEpubHost}?.querySelector('[data-testid="epub-scroll-prev-chapter"]')?.click()`,
+  );
+  await page.waitFor(chapterIs('Chapter One'), 'Previous chapter button navigates to Chapter One');
+  await settleEpubScroll(page, { expectedChapter: 'Chapter One', edge: 'bottom' });
+  await page.evaluate(
+    `${visibleEpubHost}?.querySelector('[data-testid="epub-scroll-next-chapter"]')?.click()`,
+  );
+  await page.waitFor(chapterIs('Chapter Two'), 'Next chapter button navigates to Chapter Two');
+  await settleEpubScroll(page, { expectedChapter: 'Chapter Two', edge: 'top' });
+
   // Reduced motion disables fade in EPUB Scroll while still stepping cleanly.
   await page.emulateMedia([{ name: 'prefers-reduced-motion', value: 'reduce' }]);
   const beforeReducedEpub = await page.evaluate(
