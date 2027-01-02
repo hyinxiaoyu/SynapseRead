@@ -93,6 +93,42 @@ describe('hardWrap (#259)', () => {
       expect(result.isHardWrapped).toBe(false);
     });
 
+    it('does not trigger on or merge 60-66 char Chinese paragraphs lacking spaces and terminal punctuation', () => {
+      const base =
+        '清晨的微风拂过静谧的湖面远山笼罩在淡青色的薄雾之中岸边垂柳轻轻摇曳水面泛起细碎的银光行船缓缓驶过古桥留下长长的水纹';
+      const lines = Array.from({ length: 16 }, (_, i) => {
+        const suffix = `第${String(i + 1).padStart(2, '0')}节记录`;
+        // 60..66 chars per paragraph, no spaces, no trailing sentence punctuation.
+        return `${base.slice(0, 54 + (i % 7))}${suffix}`;
+      });
+      for (const line of lines) {
+        expect(line.length).toBeGreaterThanOrEqual(60);
+        expect(line.length).toBeLessThanOrEqual(66);
+      }
+
+      const analysis = detectHardWrappedText(lines.length, (row) => lines[row] ?? '');
+      expect(analysis.isHardWrapped).toBe(false);
+
+      const blocks = buildTxtDisplayBlocks(0, lines.length, (row) => lines[row] ?? '', {
+        wrapColumn: 66,
+      });
+      expect(blocks).toHaveLength(16);
+    });
+
+    it('does not merge unspaced 60-66 char Latin token lines', () => {
+      const lines = Array.from(
+        { length: 16 },
+        (_, i) =>
+          `record_${String(i + 1).padStart(2, '0')}_${'abcdefghij'.repeat(5)}${'xyz'.slice(0, i % 4)}`,
+      );
+      expect(detectHardWrappedText(lines.length, (row) => lines[row] ?? '').isHardWrapped).toBe(
+        false,
+      );
+      expect(
+        buildTxtDisplayBlocks(0, lines.length, (row) => lines[row] ?? '', { wrapColumn: 66 }),
+      ).toHaveLength(16);
+    });
+
     it('does not trigger on verse or short lines', () => {
       const lines = [
         'Shall I compare thee to a summer’s day?',

@@ -343,12 +343,19 @@ export async function buildMultiPagePdfSelection({
 
   for (let pageIndex = firstPage + 1; pageIndex < lastPage; pageIndex += 1) {
     const mounted = mountedPages.get(pageIndex);
-    if (mounted) {
-      append(pageIndex, readFullMountedPage(mounted, rotation));
-      continue;
+    const mountedLayer = mounted?.querySelector<HTMLElement>('.textLayer') ?? null;
+    // Trust a mounted page's DOM only once its `.textLayer` has finished rendering
+    // and yields text; otherwise fall back to the PDF engine so a mounted page whose
+    // text layer is still loading is never silently skipped (#238).
+    if (mounted && mountedLayer?.dataset.textLayerReady === 'true') {
+      const mountedSpan = readFullMountedPage(mounted, rotation);
+      if (mountedSpan) {
+        append(pageIndex, mountedSpan);
+        continue;
+      }
     }
     if (!loadPageText) {
-      // Cannot honor unmounted intermediate pages without a text extractor; refuse truncation.
+      // Cannot verify or load an unmounted/unready intermediate page; refuse truncation.
       return null;
     }
     try {

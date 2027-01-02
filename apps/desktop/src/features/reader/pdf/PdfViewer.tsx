@@ -696,15 +696,18 @@ function PdfPage({
     const layer = textLayerRef.current;
     if (!layer) return;
     let cancelled = false;
+    delete layer.dataset.textLayerReady;
     const task = engine.renderTextLayer(pageIndex, layer, scale, rotation);
     task.promise
       .then(() => {
         if (cancelled) return;
+        layer.dataset.textLayerReady = 'true';
         onPageTextLayerLoaded(pageIndex, textLayerHasSelectableText(layer));
       })
       .catch(() => undefined);
     return () => {
       cancelled = true;
+      delete layer.dataset.textLayerReady;
       task.cancel();
     };
   }, [engine, pageIndex, scale, rotation, onPageTextLayerLoaded]);

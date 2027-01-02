@@ -27,7 +27,11 @@ const DIVIDER_RE = /^[-=_*~#+|.:]{3,}$/;
 const LIST_ITEM_RE = /^(?:[-*+•▪◦]|\(?\d{1,3}[.)]|[A-Za-z][.)])\s+/;
 const TERMINAL_SENTENCE_RE = /[.!?。！？…]["”'’)\]]*$/;
 const LEADING_INDENT_RE = /^[ \t\u3000]/;
-const CJK_CHAR_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]/;
+const CJK_CHAR_RE =
+  /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]/;
+const MAX_SINGLE_WORD_LINE_LEN = 24;
+const MAX_FIRST_WORD_LEN = 30;
+const MIN_PROSE_INTERNAL_SPACES = 2;
 
 function leadingSpacesCount(text: string): number {
   let count = 0;
@@ -52,10 +56,50 @@ function isTableOrDividerLine(trimmed: string, raw: string): boolean {
   return multiSpaceRuns !== null && multiSpaceRuns.length >= 2;
 }
 
-function firstWordLength(text: string): number {
-  const trimmed = text.trimStart();
-  const match = /^\S+/.exec(trimmed);
-  return match ? match[0].length : 0;
+function isCjkDominant(text: string): boolean {
+  let nonSpace = 0;
+  let cjk = 0;
+  for (const ch of text) {
+    if (/\s/.test(ch)) continue;
+    nonSpace += 1;
+    if (CJK_CHAR_RE.test(ch)) cjk += 1;
+  }
+  return nonSpace > 0 && cjk / nonSpace >= 0.25;
+}
+
+/**
+ * Whether a trimmed line looks like space-delimited prose that can be word-wrapped
+ * at a right margin. Rejects CJK-dominant lines (whose glyphs are ~2 columns wide
+ * and do not wrap on spaces) and unspaced strings (URLs, tokens, hashes).
+ */
+function isSpaceWrappedProseLine(trimmed: string): boolean {
+  if (isCjkDominant(trimmed)) return false;
+  let spaces = 0;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    if (trimmed[i] === ' ') {
+      spaces += 1;
+      if (spaces >= MIN_PROSE_INTERNAL_SPACES) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Length of the first word on `nextTrimmed` for wrap-fit testing, or `null` when
+ * `nextTrimmed` lacks space-delimited word evidence (e.g. a CJK line or a long
+ * unspaced line whose entire contents would otherwise masquerade as one giant word).
+ */
+function firstWordForWrapFit(nextTrimmed: string): number | null {
+  if (nextTrimmed.length === 0 || isCjkDominant(nextTrimmed)) return null;
+  const match = /^\S+/.exec(nextTrimmed);
+  if (!match) return null;
+  const wordLen = match[0].length;
+  // A single-word final line of a paragraph (e.g. "daughters.") has no internal spaces
+  // and is short; an entire unspaced paragraph/token must not be treated as one word.
+  if (wordLen === nextTrimmed.length) {
+    return wordLen <= MAX_SINGLE_WORD_LINE_LEN ? wordLen : null;
+  }
+  return wordLen <= MAX_FIRST_WORD_LEN ? wordLen : null;
 }
 
 function percentile(sorted: readonly number[], fraction: number): number {
@@ -97,7 +141,12 @@ export function detectHardWrappedText(
     if (trimmed.length === 0) continue;
     allNonBlankLengths.push(trimmedEnd.length);
     if (trimmedEnd.length > 95) longLineCount += 1;
-    if (!isHeavilyIndented(raw) && !isTableOrDividerLine(trimmed, raw) && trimmedEnd.length <= 92) {
+    if (
+      !isHeavilyIndented(raw) &&
+      !isTableOrDividerLine(trimmed, raw) &&
+      isSpaceWrappedProseLine(trimmed) &&
+      trimmedEnd.length <= 92
+    ) {
       unindentedProseLengths.push(trimmedEnd.length);
     }
   }
@@ -145,10 +194,13 @@ export function detectHardWrappedText(
     ) {
       continue;
     }
+    if (!isSpaceWrappedProseLine(currentTrimmed)) continue;
     if (current.length > wrapColumn + 2) continue;
 
+    const nextWord = firstWordForWrapFit(nextTrimmed);
+    if (nextWord === null) continue;
+
     candidatePairs += 1;
-    const nextWord = firstWordLength(rawNext);
     if (current.length >= minWrappedLen && current.length + 1 + nextWord > wrapColumn - 2) {
       wrappedPairs += 1;
       if (!TERMINAL_SENTENCE_RE.test(current)) {
@@ -200,13 +252,15 @@ export function shouldJoinWrappedRows(
   ) {
     return false;
   }
+  if (!isSpaceWrappedProseLine(currentTrimmed)) return false;
 
   const wrapColumn = options.wrapColumn;
   if (current.length > wrapColumn + 16) return false;
   const minWrappedLen = Math.max(40, Math.floor(wrapColumn * 0.62));
   if (current.length < minWrappedLen) return false;
 
-  const nextWord = firstWordLength(nextText);
+  const nextWord = firstWordForWrapFit(nextTrimmed);
+  if (nextWord === null) return false;
   return current.length + 1 + nextWord > wrapColumn - 4;
 }
 

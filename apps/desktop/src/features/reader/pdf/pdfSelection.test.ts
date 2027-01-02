@@ -9,11 +9,18 @@ import {
   spanFromPdfPageText,
 } from '@/features/reader/pdf/pdfSelection';
 
-function mockPageElement(pageIndex: number, lines: string[]): HTMLElement {
+function mockPageElement(
+  pageIndex: number,
+  lines: string[],
+  { textLayerReady = true }: { textLayerReady?: boolean } = {},
+): HTMLElement {
   const page = document.createElement('div');
   page.dataset.pageIndex = String(pageIndex);
   const layer = document.createElement('div');
   layer.className = 'textLayer';
+  if (textLayerReady) {
+    layer.dataset.textLayerReady = 'true';
+  }
   for (const line of lines) {
     const span = document.createElement('span');
     span.textContent = line;
@@ -201,6 +208,95 @@ describe('pdfSelection (#238)', () => {
       loadPageText: undefined,
     });
     expect(missingLoader).toBeNull();
+  });
+
+  it('falls back to loadPageText for a mounted intermediate page whose text layer has not loaded yet, and aborts if fallback fails', async () => {
+    const page0 = mockPageElement(0, ['Page 1 opening line']);
+    const anchor0 = capturePdfCaretAnchor(
+      page0,
+      page0.querySelector('span')!.firstChild as Text,
+      0,
+      0,
+    );
+    // Page 2 (index 1) is mounted in the DOM, but its `.textLayer` has not rendered yet.
+    const page1Unloaded = mockPageElement(1, [], { textLayerReady: false });
+    const page2 = mockPageElement(2, ['Page 3 closing line']);
+    const mounted = new Map<number, HTMLElement>([
+      [0, page0],
+      [1, page1Unloaded],
+      [2, page2],
+    ]);
+
+    const loadPageText = vi.fn(async (pageIndex: number): Promise<PdfPageText> => ({
+      pageIndex,
+      hasGlyphGeometry: false,
+      runs: [
+        {
+          text: 'Page 2 fetched from engine',
+          rect: { x: 0.1, y: 0.2, width: 0.5, height: 0.03 },
+        },
+      ],
+    }));
+
+    const recovered = await buildMultiPagePdfSelection({
+      anchor: anchor0!,
+      targetPageElement: page2,
+      targetPageIndex: 2,
+      targetPoint: {
+        node: page2.querySelector('span')!.firstChild as Text,
+        offset: 'Page 3 closing line'.length,
+      },
+      rotation: 0,
+      mountedPages: mounted,
+      loadPageText,
+    });
+
+    expect(loadPageText).toHaveBeenCalledWith(1);
+    expect(recovered).not.toBeNull();
+    expect(recovered!.spans.map((span) => span.pageIndex)).toEqual([0, 1, 2]);
+    expect(recovered!.text).toContain('Page 2 fetched from engine');
+
+    // If the engine fallback fails for that mounted-but-unloaded page, never return a partial excerpt.
+    const aborted = await buildMultiPagePdfSelection({
+      anchor: anchor0!,
+      targetPageElement: page2,
+      targetPageIndex: 2,
+      targetPoint: {
+        node: page2.querySelector('span')!.firstChild as Text,
+        offset: 'Page 3 closing line'.length,
+      },
+      rotation: 0,
+      mountedPages: mounted,
+      loadPageText: async () => {
+        throw new Error('engine read failed');
+      },
+    });
+    expect(aborted).toBeNull();
+
+    // Also falls back if a mounted page is mid-stream (not marked ready yet) with partial DOM text.
+    const page1Partial = mockPageElement(1, ['Only first partial span'], {
+      textLayerReady: false,
+    });
+    const partialMounted = new Map<number, HTMLElement>([
+      [0, page0],
+      [1, page1Partial],
+      [2, page2],
+    ]);
+    const fromEngine = await buildMultiPagePdfSelection({
+      anchor: anchor0!,
+      targetPageElement: page2,
+      targetPageIndex: 2,
+      targetPoint: {
+        node: page2.querySelector('span')!.firstChild as Text,
+        offset: 'Page 3 closing line'.length,
+      },
+      rotation: 0,
+      mountedPages: partialMounted,
+      loadPageText,
+    });
+    expect(fromEngine).not.toBeNull();
+    expect(fromEngine!.text).toContain('Page 2 fetched from engine');
+    expect(fromEngine!.text).not.toContain('Only first partial span');
   });
 
   it('extracts text and merged line rects via spanFromPdfPageText', () => {
