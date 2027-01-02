@@ -96,7 +96,7 @@ import type { FooterReadouts } from '@/features/reader/progress/useFooterReadout
 import { useMarkupToolbar, useReaderCommands } from '@/features/reader/useReaderCommands';
 import { useJumpHistory, useSearchTrip } from '@/features/reader/useJumpHistory';
 import { documentDisplayName, normalizeMetadataTitle } from '@/lib/documentTitles';
-import { cn, describeError } from '@/lib/utils';
+import { cn } from '@/lib/utils';
 import {
   type AnchorVerificationStatus,
   type Annotation,
@@ -116,6 +116,7 @@ import {
   verifyEpubAnnotation,
   verifyEpubBookmark,
 } from './epubAnchorVerification';
+import { describeEpubOpenError, type EpubOpenErrorInfo } from './epubArchive';
 import {
   type EpubCodeBlockHover,
   type EpubHandle,
@@ -127,6 +128,7 @@ import {
   type EpubTocItem,
   openEpubDocument,
 } from './epubEngine';
+import { EpubOpenErrorView } from './EpubOpenErrorView';
 import {
   collectChapterTocItems,
   findLogicalChapterForSpineFraction,
@@ -332,6 +334,9 @@ export function EpubViewer({
   onDocumentTitle,
   onAnchorVerificationChange,
   onReanchorAnnotation,
+  onCloseTab,
+  onRelinkFile,
+  isRelinking,
 }: DocumentViewerProps<'epub'>) {
   const documentId = document.id;
   // Snapshot the source hash this EPUB handle was opened from (#181).
@@ -491,7 +496,7 @@ export function EpubViewer({
   const backChip = useBackChip(history.canGoBack);
   const offerBackChip = backChip.offer;
   const markup = useMarkupToolbar();
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<EpubOpenErrorInfo | null>(null);
   const [missedJump, setMissedJump] = useState(false);
   const [hiddenTranslationRevealNonce, setHiddenTranslationRevealNonce] = useState<number | null>(
     null,
@@ -742,7 +747,7 @@ export function EpubViewer({
         restored.current = true;
         setHandle(engine);
       } catch (cause) {
-        if (!cancelled) setError(describeError(cause));
+        if (!cancelled) setError(describeEpubOpenError(cause));
       }
     })();
 
@@ -2414,9 +2419,15 @@ export function EpubViewer({
   const displayTitle = documentDisplayName(document);
   if (error) {
     return (
-      <div role="alert" className="p-6 text-sm text-destructive">
-        Could not open {displayTitle}: {error}
-      </div>
+      <EpubOpenErrorView
+        documentStem={document.title}
+        displayTitle={displayTitle}
+        isActive={isActive}
+        error={error}
+        isRelinking={isRelinking}
+        onRelinkFile={onRelinkFile}
+        onCloseTab={onCloseTab}
+      />
     );
   }
 

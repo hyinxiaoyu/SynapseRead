@@ -12,6 +12,7 @@ import {
   computePaperCurl,
   directionOf,
   easeOut,
+  hasHorizontalScrollableAncestor,
   hasScrollableAncestor,
   hasSelectionIn,
   hasTextSelection,
@@ -2767,5 +2768,72 @@ describe('usePageTurnGestures RTL mirroring (#249)', () => {
     // Vertical wheel down (deltaY > 0) still advances forward (+1).
     fireEvent.wheel(area, { deltaX: 0, deltaY: 120, deltaMode: 0 });
     expect(onTurn).toHaveBeenLastCalledWith(1, { source: 'vertical-wheel' });
+  });
+});
+
+describe('horizontal wheel gestures over wide tables (#252)', () => {
+  afterEach(cleanup);
+
+  it('lets a horizontally scrollable table consume swipes until its edge, then turns the page', () => {
+    const onTurn = vi.fn();
+    function Harness() {
+      const areaRef = useRef<HTMLDivElement>(null);
+      usePageTurnGestures({
+        enabled: true,
+        areaRef,
+        onTurn,
+      });
+      return (
+        <div ref={areaRef} data-testid="table-area">
+          <table
+            data-testid="wide-table"
+            data-synapse-wide-table="true"
+            style={{ display: 'block', overflowX: 'auto', width: '400px' }}
+          >
+            <tbody>
+              <tr>
+                <td data-testid="wide-cell">Wide data cell</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      );
+    }
+    render(<Harness />);
+    const area = screen.getByTestId('table-area');
+    const table = screen.getByTestId('wide-table');
+    const cell = screen.getByTestId('wide-cell');
+
+    let scrollLeft = 0;
+    Object.defineProperty(table, 'clientWidth', { value: 400, configurable: true });
+    Object.defineProperty(table, 'scrollWidth', { value: 1200, configurable: true });
+    Object.defineProperty(table, 'scrollLeft', {
+      get: () => scrollLeft,
+      set: (value: number) => {
+        scrollLeft = value;
+      },
+      configurable: true,
+    });
+
+    // At left edge (scrollLeft = 0): right swipe scrolls table (not page turn), left swipe turns page back.
+    expect(hasHorizontalScrollableAncestor(cell, area, 1)).toBe(true);
+    expect(hasHorizontalScrollableAncestor(cell, area, -1)).toBe(false);
+    fireEvent.wheel(cell, { deltaX: 120, deltaY: 0, deltaMode: 0 });
+    expect(onTurn).not.toHaveBeenCalled();
+
+    // Mid-table (scrollLeft = 400): both directions scroll table.
+    scrollLeft = 400;
+    expect(hasHorizontalScrollableAncestor(cell, area, 1)).toBe(true);
+    expect(hasHorizontalScrollableAncestor(cell, area, -1)).toBe(true);
+    fireEvent.wheel(cell, { deltaX: 120, deltaY: 0, deltaMode: 0 });
+    fireEvent.wheel(cell, { deltaX: -120, deltaY: 0, deltaMode: 0 });
+    expect(onTurn).not.toHaveBeenCalled();
+
+    // At right edge (scrollLeft = 800): right swipe now turns page forward.
+    scrollLeft = 800;
+    expect(hasHorizontalScrollableAncestor(cell, area, 1)).toBe(false);
+    expect(hasHorizontalScrollableAncestor(cell, area, -1)).toBe(true);
+    fireEvent.wheel(cell, { deltaX: 120, deltaY: 0, deltaMode: 0 });
+    expect(onTurn).toHaveBeenCalledWith(1, { source: 'swipe' });
   });
 });

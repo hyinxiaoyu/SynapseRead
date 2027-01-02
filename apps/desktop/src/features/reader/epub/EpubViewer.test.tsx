@@ -21,6 +21,7 @@ import {
   selectHighlights,
 } from '@/stores/useStudySyncStore';
 
+import { EpubOpenError } from './epubArchive';
 import {
   type EpubCodeBlockHover,
   type EpubFramePointerUp,
@@ -325,12 +326,16 @@ function Harness({
   isActive = true,
   chromeHidden = false,
   onDocumentTitle,
+  onCloseTab,
+  onRelinkFile,
 }: {
   store: Store;
   documentId: string;
   isActive?: boolean;
   chromeHidden?: boolean;
   onDocumentTitle?: (title: string, sourceFileHash: string) => void;
+  onCloseTab?: () => void;
+  onRelinkFile?: () => void;
 }) {
   const state = store();
   const document = state.documents.find((candidate) => candidate.id === documentId);
@@ -380,6 +385,8 @@ function Harness({
         state.reanchorAnnotation(annotationId, anchor, locationLabel, expectedFileHash, excerptText)
       }
       {...(onDocumentTitle ? { onDocumentTitle } : {})}
+      {...(onCloseTab ? { onCloseTab } : {})}
+      {...(onRelinkFile ? { onRelinkFile } : {})}
     />
   );
 }
@@ -4956,6 +4963,63 @@ describe('EpubViewer', () => {
       } finally {
         engine.chapters = originalChapters;
       }
+    });
+
+    it('renders plain-language error views with Close tab and Relink file for damaged and DRM EPUBs (#237)', async () => {
+      const { store, documentId } = await setup();
+      const onCloseTab = vi.fn();
+      const onRelinkFile = vi.fn();
+
+      // 1. Damaged EPUB error
+      vi.mocked(openEpubDocument).mockRejectedValueOnce(
+        new EpubOpenError(
+          'invalid-epub',
+          "This file isn't a readable EPUB. It may be damaged or incomplete.",
+          'ZIP end-of-central-directory record not found.',
+        ),
+      );
+      const damaged = render(
+        <Harness
+          store={store}
+          documentId={documentId}
+          onCloseTab={onCloseTab}
+          onRelinkFile={onRelinkFile}
+        />,
+      );
+      const damagedAlert = await screen.findByTestId('epub-open-error');
+      expect(damagedAlert).toHaveAttribute('role', 'alert');
+      expect(damagedAlert).toHaveAttribute('data-error-kind', 'invalid-epub');
+      expect(damagedAlert).toHaveTextContent('Could not open book');
+      expect(damagedAlert).toHaveTextContent(
+        "This file isn't a readable EPUB. It may be damaged or incomplete.",
+      );
+      fireEvent.click(screen.getByTestId('epub-error-close-tab'));
+      fireEvent.click(screen.getByTestId('epub-error-relink-button'));
+      expect(onCloseTab).toHaveBeenCalledTimes(1);
+      expect(onRelinkFile).toHaveBeenCalledTimes(1);
+      damaged.unmount();
+
+      // 2. DRM EPUB error
+      vi.mocked(openEpubDocument).mockRejectedValueOnce(
+        new EpubOpenError(
+          'drm',
+          'This book is protected by DRM, and SynapseRead can only open DRM-free EPUBs.',
+          'META-INF/encryption.xml declares encrypted content documents.',
+        ),
+      );
+      render(
+        <Harness
+          store={store}
+          documentId={documentId}
+          onCloseTab={onCloseTab}
+          onRelinkFile={onRelinkFile}
+        />,
+      );
+      const drmAlert = await screen.findByTestId('epub-open-error');
+      expect(drmAlert).toHaveAttribute('data-error-kind', 'drm');
+      expect(drmAlert).toHaveTextContent(
+        'This book is protected by DRM, and SynapseRead can only open DRM-free EPUBs.',
+      );
     });
   });
 });
