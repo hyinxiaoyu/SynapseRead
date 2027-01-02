@@ -113,8 +113,10 @@ export interface ReaderNavigatorProps<TMatch extends DocumentSearchResultItem, T
   search: DocumentSearchController<TMatch>;
   /** Group search results under their location (chapters, pages). */
   groupSearchResults: boolean;
-  /** Reveals hidden bilingual translations and jumps to a match (#285). */
+  /** Reveals hidden bilingual passages and jumps to a match (#285, #286). */
   onShowHiddenSearchMatches?: () => void;
+  /** Whether hidden search matches live in hidden translations or hidden originals (#286). */
+  hiddenSearchMatchRole?: 'translation' | 'original';
   /**
    * Where the keyboard goes when a list is done with it: the reading page. Forcing
    * it takes the keyboard from a field the reader is leaving, such as the filter.
@@ -141,6 +143,7 @@ export function ReaderNavigator<TMatch extends DocumentSearchResultItem, T>({
   search,
   groupSearchResults,
   onShowHiddenSearchMatches,
+  hiddenSearchMatchRole,
   onReturnFocus,
   contents,
   renderThumbnails,
@@ -271,6 +274,7 @@ export function ReaderNavigator<TMatch extends DocumentSearchResultItem, T>({
           search={search}
           grouped={groupSearchResults}
           {...(onShowHiddenSearchMatches ? { onShowHiddenMatches: onShowHiddenSearchMatches } : {})}
+          {...(hiddenSearchMatchRole ? { hiddenMatchRole: hiddenSearchMatchRole } : {})}
         />
       );
       break;

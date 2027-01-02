@@ -1,4 +1,4 @@
-import { BILINGUAL_ATTR } from './bilingual';
+import { BILINGUAL_ATTR, type BilingualVisibility, findHiddenBilingualAncestor } from './bilingual';
 import { forEachReadableText, TextCounter } from './textWeights';
 
 export interface EpubTocItem {
@@ -1171,18 +1171,27 @@ export function findFirstReadablePointInOrAfter(doc: Document, target: Element):
 export function findLastReadablePointBefore(
   doc: Document,
   boundary: Element,
-  options?: { skipHiddenBilingual?: boolean },
+  options?: {
+    skipHiddenBilingual?: boolean;
+    hiddenBilingualVisibility?: BilingualVisibility;
+  },
 ): TextPoint | null {
   const boundaryRange = createTargetStartRange(doc, boundary);
   const startToStart = doc.defaultView?.Range?.START_TO_START ?? 0;
   const nodeRange = doc.createRange();
-  const skipSecondary = options?.skipHiddenBilingual === true;
+  const hiddenVisibility =
+    options?.hiddenBilingualVisibility ??
+    (options?.skipHiddenBilingual ? { view: 'original' as const } : undefined);
   let last: TextPoint | null = null;
   let pastBoundary = false;
 
   forEachReadableText(doc, (node) => {
     if (pastBoundary) return;
-    if (skipSecondary && node.parentElement?.closest(`[${BILINGUAL_ATTR}="secondary"]`) !== null) {
+    if (
+      hiddenVisibility &&
+      findHiddenBilingualAncestor(node.parentElement, hiddenVisibility, { ignoreReveal: true }) !==
+        null
+    ) {
       return;
     }
     const trimmedEnd = node.data.search(/\s*$/);

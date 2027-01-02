@@ -4,14 +4,20 @@ import { PAGE_PALETTES } from '@/features/reader/appearance/themes';
 
 import {
   BILINGUAL_ATTR,
+  BILINGUAL_GROUP_ATTR,
+  BILINGUAL_LANG_ATTR,
   BILINGUAL_PAIR_ATTR,
+  BILINGUAL_PAIRED_LANGS_ATTR,
   BILINGUAL_REVEALED_ATTR,
   analyzeBilingualChapter,
   applyBilingualSwap,
   buildBilingualCss,
+  collectChapterBilingualPeekMatches,
   detectBilingualBook,
   extractOpfBilingualHint,
   extractOpfLanguages,
+  findBilingualPeekMatch,
+  formatBilingualLanguageName,
   markBilingualChapter,
   normalizeLanguageTag,
   parseLanguageTag,
@@ -777,5 +783,143 @@ describe('content-based bilingual detection and packaging shapes (#277)', () => 
     expect(analysis.pairs).toEqual([]);
     expect(analysis.totalBlocks).toBe(count);
     expect(resolveBookBilingualInfo(hint, [analysis]).isBilingual).toBe(false);
+  });
+});
+
+describe('translation-only view, trilingual language selection (#286), and paragraph peek (#282)', () => {
+  it('detects and marks three-language stacked EPUB chapters with per-language tags and group ids', () => {
+    const hint = extractOpfBilingualHint(opfWithLanguages(['en', 'zh-Hans', 'ja']), false);
+    const doc = parseXhtml(
+      `
+      <h1 id="solo-h1" lang="en">Untranslated Prologue</h1>
+      <p id="p1-en" lang="en">The lantern glows at dusk.</p>
+      <p id="p1-zh" lang="zh-Hans">黄昏时灯火微亮。</p>
+      <p id="p1-ja" lang="ja">夕暮れに灯りがともる。</p>
+      <p id="p2-en" lang="en">The harbor grows quiet.</p>
+      <p id="p2-zh" lang="zh-Hans">港口渐渐安静下来。</p>
+      <p id="p2-ja" lang="ja">港はしだいに静かになる。</p>
+      <p id="p3-en" lang="en">English and Chinese only.</p>
+      <p id="p3-zh" lang="zh-Hans">只有中英双语。</p>
+      <pre id="code-only"><code>const x = 1;</code></pre>
+      <figure id="fig-only"><img src="a.png" alt="fig" /></figure>
+    `,
+      'lang="en"',
+    );
+
+    const analysis = analyzeBilingualChapter(doc, hint);
+    const resolved = resolveBookBilingualInfo(hint, [analysis]);
+    expect(resolved.isBilingual).toBe(true);
+    expect(resolved.primary).toBe('en');
+    expect(resolved.secondary).toEqual(['zh', 'ja']);
+
+    expect(markBilingualChapter(doc, resolved, hint)).toBe(true);
+
+    // Paired primary carries paired language list + group id, never `data-synapse-bilingual="secondary"`.
+    const p1En = doc.getElementById('p1-en')!;
+    const p1Zh = doc.getElementById('p1-zh')!;
+    const p1Ja = doc.getElementById('p1-ja')!;
+    expect(p1En.getAttribute(BILINGUAL_ATTR)).toBeNull();
+    expect(p1En.getAttribute(BILINGUAL_PAIR_ATTR)).toBe('lead');
+    expect(p1En.getAttribute(BILINGUAL_PAIRED_LANGS_ATTR)).toBe('zh ja');
+    expect(p1Zh.getAttribute(BILINGUAL_ATTR)).toBe('secondary');
+    expect(p1Zh.getAttribute(BILINGUAL_LANG_ATTR)).toBe('zh');
+    expect(p1Zh.getAttribute(BILINGUAL_PAIR_ATTR)).toBe('middle');
+    expect(p1Ja.getAttribute(BILINGUAL_ATTR)).toBe('secondary');
+    expect(p1Ja.getAttribute(BILINGUAL_LANG_ATTR)).toBe('ja');
+    expect(p1Ja.getAttribute(BILINGUAL_PAIR_ATTR)).toBe('follow');
+    expect(p1En.getAttribute(BILINGUAL_GROUP_ATTR)).toBe(p1Zh.getAttribute(BILINGUAL_GROUP_ATTR));
+    expect(p1En.getAttribute(BILINGUAL_GROUP_ATTR)).toBe(p1Ja.getAttribute(BILINGUAL_GROUP_ATTR));
+
+    // Paragraph with only zh translation pairs only with `zh` (stays visible if only `ja` is enabled).
+    expect(doc.getElementById('p3-en')?.getAttribute(BILINGUAL_PAIRED_LANGS_ATTR)).toBe('zh');
+
+    // Untranslated heading, code block, and figure have no paired-langs attr so they never disappear in Translation view.
+    expect(doc.getElementById('solo-h1')?.getAttribute(BILINGUAL_PAIRED_LANGS_ATTR)).toBeNull();
+    expect(doc.getElementById('code-only')?.getAttribute(BILINGUAL_PAIRED_LANGS_ATTR)).toBeNull();
+    expect(doc.getElementById('fig-only')?.getAttribute(BILINGUAL_PAIRED_LANGS_ATTR)).toBeNull();
+  });
+
+  it('generates Translation-only CSS with normal text color and supports trilingual filtering', () => {
+    const transCss = buildBilingualCss('light', 'translation', {
+      allSecondaryLanguages: ['zh'],
+    });
+    expect(transCss).toContain(
+      `[${BILINGUAL_PAIRED_LANGS_ATTR}~="zh"]:not([${BILINGUAL_REVEALED_ATTR}="true"])`,
+    );
+    expect(transCss).toContain('display: none !important;');
+    // Translations use normal text color in Translation view (no muted secondaryText override).
+    expect(transCss).not.toContain(PAGE_PALETTES.light.secondaryText);
+
+    // Trilingual `both` view with only Japanese selected hides Chinese while muting Japanese.
+    const trilingualBothJa = buildBilingualCss('light', 'both', {
+      allSecondaryLanguages: ['zh', 'ja'],
+      enabledSecondaryLanguages: ['ja'],
+    });
+    expect(trilingualBothJa).toContain(
+      `[${BILINGUAL_ATTR}="secondary"][${BILINGUAL_LANG_ATTR}="zh"]:not([${BILINGUAL_REVEALED_ATTR}="true"])`,
+    );
+    expect(trilingualBothJa).not.toContain(`[${BILINGUAL_LANG_ATTR}="ja"]`);
+    expect(trilingualBothJa).toContain(PAGE_PALETTES.light.secondaryText);
+
+    // Trilingual `translation` view with only Japanese hides Chinese and only originals paired with Japanese.
+    const trilingualTransJa = buildBilingualCss('dark', 'translation', {
+      allSecondaryLanguages: ['zh', 'ja'],
+      enabledSecondaryLanguages: ['ja'],
+    });
+    expect(trilingualTransJa).toContain(`[${BILINGUAL_PAIRED_LANGS_ATTR}~="ja"]`);
+    expect(trilingualTransJa).not.toContain(`[${BILINGUAL_PAIRED_LANGS_ATTR}~="zh"]`);
+    expect(trilingualTransJa).toContain(
+      `[${BILINGUAL_ATTR}="secondary"][${BILINGUAL_LANG_ATTR}="zh"]:not([${BILINGUAL_REVEALED_ATTR}="true"])`,
+    );
+  });
+
+  it('resolves paired hidden counterparts for single-paragraph peek and returns null for unpaired blocks (#282)', () => {
+    const hint = extractOpfBilingualHint(opfWithLanguages(['en', 'zh-Hans']), false);
+    const doc = parseXhtml(
+      `
+      <h1 id="solo">Untranslated Heading</h1>
+      <p id="p1-en" lang="en"><span>First original sentence.</span></p>
+      <p id="p1-zh" lang="zh-Hans">第一句译文。</p>
+      <p id="p2-en" lang="en">Second original sentence.</p>
+      <p id="p2-zh" lang="zh-Hans">第二句译文。</p>
+    `,
+      'lang="en"',
+    );
+    const info = resolveBookBilingualInfo(hint, [analyzeBilingualChapter(doc, hint)]);
+    expect(markBilingualChapter(doc, info, hint)).toBe(true);
+
+    // In `both` view with all languages shown, nothing is hidden to peek.
+    expect(findBilingualPeekMatch(doc.getElementById('p1-en'), doc, { view: 'both' })).toBeNull();
+    expect(collectChapterBilingualPeekMatches(doc, { view: 'both' })).toEqual([]);
+
+    // In `original` view, hovering a child inside p1-en finds p1-zh, while solo heading offers nothing.
+    expect(
+      findBilingualPeekMatch(doc.getElementById('solo'), doc, { view: 'original' }),
+    ).toBeNull();
+    const peekOrig = findBilingualPeekMatch(doc.getElementById('p1-en')!.firstElementChild, doc, {
+      view: 'original',
+    });
+    expect(peekOrig?.kind).toBe('translation');
+    expect(peekOrig?.anchorElement.id).toBe('p1-en');
+    expect(peekOrig?.hiddenElements.map((el) => el.id)).toEqual(['p1-zh']);
+
+    const allOrig = collectChapterBilingualPeekMatches(doc, { view: 'original' });
+    expect(allOrig.map((m) => m.anchorElement.id)).toEqual(['p1-en', 'p2-en']);
+
+    // In `translation` view, hovering p1-zh peeks the hidden original p1-en.
+    const peekTrans = findBilingualPeekMatch(doc.getElementById('p1-zh'), doc, {
+      view: 'translation',
+    });
+    expect(peekTrans?.kind).toBe('original');
+    expect(peekTrans?.anchorElement.id).toBe('p1-zh');
+    expect(peekTrans?.hiddenElements.map((el) => el.id)).toEqual(['p1-en']);
+  });
+
+  it('formats normalized language keys into readable display names (#286)', () => {
+    expect(formatBilingualLanguageName('zh')).toBe('Chinese');
+    expect(formatBilingualLanguageName('ja')).toBe('Japanese');
+    expect(formatBilingualLanguageName('en')).toBe('English');
+    expect(formatBilingualLanguageName('zh-hans')).toMatch(/Chinese/i);
+    expect(formatBilingualLanguageName('zh-hant')).toMatch(/Chinese/i);
   });
 });

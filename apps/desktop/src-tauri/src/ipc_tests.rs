@@ -864,7 +864,7 @@ fn reading_preferences_round_trip_and_reject_invalid_values() {
             "tintPdfPages": false,
             "focusModeFullScreen": false,
             "wheelSensitivity": 3,
-            "showEpubTranslation": true,
+            "epubBilingualView": "both",
         })
     );
 
@@ -883,7 +883,7 @@ fn reading_preferences_round_trip_and_reject_invalid_values() {
         "tintPdfPages": true,
         "focusModeFullScreen": true,
         "wheelSensitivity": 4,
-        "showEpubTranslation": false,
+        "epubBilingualView": "original",
     });
     let saved = h.ok(
         "save_reading_preferences",
@@ -993,17 +993,50 @@ fn reading_preferences_round_trip_and_reject_invalid_values() {
         .unwrap()
         .remove("focusModeFullScreen");
     legacy.as_object_mut().unwrap().remove("wheelSensitivity");
-    legacy
-        .as_object_mut()
-        .unwrap()
-        .remove("showEpubTranslation");
+    legacy.as_object_mut().unwrap().remove("epubBilingualView");
     let saved_legacy = h.ok("save_reading_preferences", json!({ "preferences": legacy }));
     assert_eq!(saved_legacy["pageWidth"], "standard");
     assert_eq!(saved_legacy["scrollPageTransition"], json!(null));
     assert_eq!(saved_legacy["tintPdfPages"], false);
     assert_eq!(saved_legacy["focusModeFullScreen"], false);
     assert_eq!(saved_legacy["wheelSensitivity"], 3);
-    assert_eq!(saved_legacy["showEpubTranslation"], true);
+    assert_eq!(saved_legacy["epubBilingualView"], "both");
+
+    // All three bilingual views survive the wire, unknown ones are rejected,
+    // and legacy `showEpubTranslation` upgrades cleanly (#286).
+    for view in ["both", "original", "translation"] {
+        let mut with_view = updated.clone();
+        with_view["epubBilingualView"] = json!(view);
+        assert_eq!(
+            h.ok(
+                "save_reading_preferences",
+                json!({ "preferences": with_view })
+            ),
+            with_view
+        );
+        assert_eq!(h.ok("get_reading_preferences", json!({})), with_view);
+    }
+    let mut bad_view = updated.clone();
+    bad_view["epubBilingualView"] = json!("split");
+    assert!(
+        h.call(
+            "save_reading_preferences",
+            json!({ "preferences": bad_view })
+        )
+        .is_err()
+    );
+    let mut legacy_hidden = updated.clone();
+    legacy_hidden
+        .as_object_mut()
+        .unwrap()
+        .remove("epubBilingualView");
+    legacy_hidden["showEpubTranslation"] = json!(false);
+    let upgraded = h.ok(
+        "save_reading_preferences",
+        json!({ "preferences": legacy_hidden }),
+    );
+    assert_eq!(upgraded["epubBilingualView"], "original");
+    assert!(upgraded.get("showEpubTranslation").is_none());
 
     let bad = h
         .call(

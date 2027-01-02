@@ -10,7 +10,14 @@
  * the measurements into positions.
  */
 
-import { BILINGUAL_ATTR, BILINGUAL_REVEALED_ATTR } from './bilingual';
+import {
+  BILINGUAL_ATTR,
+  BILINGUAL_PAIRED_LANGS_ATTR,
+  BILINGUAL_REVEALED_ATTR,
+  type BilingualVisibility,
+  findHiddenBilingualAncestor,
+} from './bilingual';
+import type { EpubBilingualView } from '@/types/domain';
 
 /** One section's readable text, with whitespace runs counted once. */
 export interface SectionTextCount {
@@ -174,8 +181,14 @@ function nearestBlockAncestor(element: Element | null): Element | null {
   return null;
 }
 
-function isHiddenBilingualElement(element: Element | null): boolean {
+function isHiddenBilingualElement(
+  element: Element | null,
+  visibility?: BilingualVisibility,
+): boolean {
   if (!element) return false;
+  if (visibility) {
+    return findHiddenBilingualAncestor(element, visibility) !== null;
+  }
   const secondary = element.closest(`[${BILINGUAL_ATTR}="secondary"]`);
   return secondary !== null && secondary.getAttribute(BILINGUAL_REVEALED_ATTR) !== 'true';
 }
@@ -207,7 +220,8 @@ export function isSubtreeUnrendered(
       const style = view.getComputedStyle(cur);
       const hiddenByBilingualToggle =
         ignoreHiddenBilingual &&
-        cur.getAttribute(BILINGUAL_ATTR) === 'secondary' &&
+        (cur.getAttribute(BILINGUAL_ATTR) === 'secondary' ||
+          cur.hasAttribute(BILINGUAL_PAIRED_LANGS_ATTR)) &&
         cur.getAttribute(BILINGUAL_REVEALED_ATTR) !== 'true';
       if (
         (style.display === 'none' && !hiddenByBilingualToggle) ||
@@ -255,10 +269,16 @@ export function isElementRenderedVisible(
  */
 export function extractReadableRangeText(
   range: Range,
-  options?: { skipHiddenBilingual?: boolean; ignoreHiddenBilingual?: boolean },
+  options?: {
+    skipHiddenBilingual?: boolean;
+    hiddenBilingualVisibility?: BilingualVisibility;
+    ignoreHiddenBilingual?: boolean;
+  },
 ): string {
   if (range.collapsed) return '';
-  const skipHiddenBilingual = options?.skipHiddenBilingual === true;
+  const hiddenVisibility =
+    options?.hiddenBilingualVisibility ??
+    (options?.skipHiddenBilingual ? { view: 'original' as const } : undefined);
   const visibilityOptions =
     options?.ignoreHiddenBilingual === true ? { ignoreHiddenBilingual: true } : undefined;
 
@@ -274,7 +294,7 @@ export function extractReadableRangeText(
       (parent !== null &&
         doc !== null &&
         !isElementRenderedVisible(parent, doc, visibilityOptions)) ||
-      (skipHiddenBilingual && isHiddenBilingualElement(parent))
+      (hiddenVisibility !== undefined && isHiddenBilingualElement(parent, hiddenVisibility))
     ) {
       return '';
     }
@@ -313,7 +333,7 @@ export function extractReadableRangeText(
         if (
           isNonReadableTextElement(element) ||
           !isElementRenderedVisible(element, doc, visibilityOptions) ||
-          (skipHiddenBilingual && isHiddenBilingualElement(element))
+          (hiddenVisibility !== undefined && isHiddenBilingualElement(element, hiddenVisibility))
         ) {
           continue;
         }
@@ -333,7 +353,8 @@ export function extractReadableRangeText(
     const parent = textNode.parentElement;
     if (isNonReadableTextElement(parent)) continue;
     if (parent !== null && !isElementRenderedVisible(parent, doc, visibilityOptions)) continue;
-    if (skipHiddenBilingual && isHiddenBilingualElement(parent)) continue;
+    if (hiddenVisibility !== undefined && isHiddenBilingualElement(parent, hiddenVisibility))
+      continue;
 
     let start = 0;
     let end = textNode.data.length;
@@ -492,16 +513,34 @@ export function buildTextWeights(
 }
 
 /**
- * Selects the character count to use for "minutes left in chapter" (#284):
- * total text when translations are shown or the chapter is monolingual, or
- * primary-only text when translations are hidden.
+ * Selects the character count to use for "minutes left in chapter" (#284, #286):
+ * total text when both languages are shown or the chapter is monolingual,
+ * primary-only text in `original` view, and translation+untranslated text in
+ * `translation` view.
  */
 export function sectionCountForMinutes(
   count: SectionTextCount,
-  hideTranslation: boolean,
+  viewOrHide: EpubBilingualView | boolean,
 ): SectionTextCount {
-  if (hideTranslation && count.primaryCharacters !== undefined && count.primaryCjk !== undefined) {
+  const view: EpubBilingualView =
+    typeof viewOrHide === 'boolean' ? (viewOrHide ? 'original' : 'both') : viewOrHide;
+  if (
+    view === 'original' &&
+    count.primaryCharacters !== undefined &&
+    count.primaryCjk !== undefined
+  ) {
     return { characters: count.primaryCharacters, cjk: count.primaryCjk };
+  }
+  if (
+    view === 'translation' &&
+    count.primaryCharacters !== undefined &&
+    count.primaryCjk !== undefined
+  ) {
+    const secondaryChars = Math.max(0, count.characters - count.primaryCharacters);
+    const secondaryCjk = Math.max(0, count.cjk - count.primaryCjk);
+    if (secondaryChars > 0) {
+      return { characters: secondaryChars, cjk: secondaryCjk };
+    }
   }
   return { characters: count.characters, cjk: count.cjk };
 }

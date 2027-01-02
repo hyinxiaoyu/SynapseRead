@@ -4,7 +4,6 @@ import {
   ChevronLeft,
   ChevronRight,
   FileText,
-  Languages,
   PanelLeft,
   ScrollText,
 } from 'lucide-react';
@@ -117,11 +116,18 @@ import {
   DEFAULT_READING_PREFERENCES,
   type DocumentViewerProps,
   type EpubAnchor,
+  type EpubBilingualView,
   type ReaderSelection,
   type ReadingPreferences,
   type ReanchorSuggestion,
 } from '@/types/domain';
 
+import {
+  hasHiddenBilingualContent,
+  hiddenBilingualRole,
+  normalizeEnabledSecondaryLanguages,
+} from './bilingual';
+import { BilingualViewMenu } from './BilingualViewMenu';
 import { CodeBlockOverlay, type ExpandedCodeBlock } from './CodeBlockOverlay';
 import {
   findEpubReanchorSuggestion,
@@ -130,6 +136,8 @@ import {
 } from './epubAnchorVerification';
 import { describeEpubOpenError, type EpubOpenErrorInfo } from './epubArchive';
 import {
+  type EpubBilingualLanguages,
+  type EpubBilingualPeekTarget,
   type EpubCodeBlockHover,
   type EpubHandle,
   type EpubLocation,
@@ -141,6 +149,11 @@ import {
   openEpubDocument,
 } from './epubEngine';
 import { EpubOpenErrorView } from './EpubOpenErrorView';
+import {
+  type OpenTranslationPeek,
+  TranslationPeekOverlay,
+  type TranslationPeekSource,
+} from './TranslationPeekOverlay';
 import {
   collectChapterTocItems,
   findLogicalChapterForSpineFraction,
@@ -364,7 +377,37 @@ export function EpubViewer({
   const [bilingualState, setBilingualState] = useState<{
     book: EpubHandle;
     value: boolean;
+    languages: EpubBilingualLanguages;
   } | null>(null);
+  const [bilingualMenuOpen, setBilingualMenuOpen] = useState(false);
+  const [enabledSecondaryLanguages, setEnabledSecondaryLanguages] = useState<
+    readonly string[] | null
+  >(() => {
+    try {
+      const raw = window.localStorage.getItem(`synapseread.bilingualLangs.${sourceFileHash}`);
+      if (!raw) return null;
+      const parsed: unknown = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.every((item) => typeof item === 'string')) {
+        return parsed.length > 0 ? parsed : null;
+      }
+    } catch {
+      // Ignore storage access errors.
+    }
+    return null;
+  });
+  const updateEnabledSecondaryLanguages = useCallback(
+    (next: readonly string[] | null) => {
+      setEnabledSecondaryLanguages(next);
+      try {
+        const key = `synapseread.bilingualLangs.${sourceFileHash}`;
+        if (next === null) window.localStorage.removeItem(key);
+        else window.localStorage.setItem(key, JSON.stringify(next));
+      } catch {
+        // Ignore storage access errors.
+      }
+    },
+    [sourceFileHash],
+  );
   const [localBilingualSwapped, setLocalBilingualSwapped] = useState<boolean>(() =>
     Boolean(document.epubBilingualSwapped),
   );
@@ -381,9 +424,17 @@ export function EpubViewer({
   const isBilingual =
     handle !== null &&
     (bilingualState?.book === handle ? bilingualState.value : Boolean(handle.isBilingual));
+  const bilingualSecondaryLanguages = useMemo<readonly string[]>(() => {
+    if (!handle) return [];
+    if (bilingualState?.book === handle) return bilingualState.languages.secondary;
+    return handle.bilingualLanguages?.secondary ?? [];
+  }, [handle, bilingualState]);
   const [activeSelection, setActiveSelection] = useState<ReaderSelection | null>(null);
   const [hoveredCodeBlock, setHoveredCodeBlock] = useState<EpubCodeBlockHover | null>(null);
   const [expandedCodeBlock, setExpandedCodeBlock] = useState<ExpandedCodeBlock | null>(null);
+  const [hoveredBilingualParagraph, setHoveredBilingualParagraph] =
+    useState<EpubBilingualPeekTarget | null>(null);
+  const [openTranslationPeek, setOpenTranslationPeek] = useState<OpenTranslationPeek | null>(null);
   const [staleAnnotationIds, setStaleAnnotationIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
@@ -391,6 +442,43 @@ export function EpubViewer({
     () => preferences ?? DEFAULT_READING_PREFERENCES,
   );
   const effectivePreferences = preferences ?? localPreferences;
+  const bilingualView = effectivePreferences.epubBilingualView;
+  const [lastSingleBilingualView, setLastSingleBilingualView] = useState<
+    'original' | 'translation'
+  >(bilingualView === 'translation' ? 'translation' : 'original');
+  if (
+    (bilingualView === 'original' || bilingualView === 'translation') &&
+    lastSingleBilingualView !== bilingualView
+  ) {
+    setLastSingleBilingualView(bilingualView);
+  }
+  const effectiveSecondaryLanguages = useMemo(
+    () =>
+      bilingualSecondaryLanguages.length > 1
+        ? normalizeEnabledSecondaryLanguages(bilingualSecondaryLanguages, enabledSecondaryLanguages)
+        : bilingualSecondaryLanguages,
+    [bilingualSecondaryLanguages, enabledSecondaryLanguages],
+  );
+  const bilingualVisibility = useMemo(
+    () => ({
+      view: bilingualView,
+      ...(bilingualSecondaryLanguages.length > 1 && enabledSecondaryLanguages !== null
+        ? { enabledSecondaryLanguages: effectiveSecondaryLanguages }
+        : {}),
+    }),
+    [
+      bilingualView,
+      bilingualSecondaryLanguages.length,
+      enabledSecondaryLanguages,
+      effectiveSecondaryLanguages,
+    ],
+  );
+  const hasHiddenBilingual =
+    isBilingual && hasHiddenBilingualContent(bilingualVisibility, bilingualSecondaryLanguages);
+  const hiddenMatchRole =
+    isBilingual && hasHiddenBilingual
+      ? (hiddenBilingualRole(bilingualVisibility, bilingualSecondaryLanguages) ?? 'translation')
+      : 'translation';
   const readingMode = effectivePreferences.epubReadingMode;
   const paged = readingMode !== 'scroll';
   const cancelTurnAnimation = useCallback(() => {
@@ -511,9 +599,10 @@ export function EpubViewer({
   const markup = useMarkupToolbar();
   const [error, setError] = useState<EpubOpenErrorInfo | null>(null);
   const [missedJump, setMissedJump] = useState(false);
-  const [hiddenTranslationRevealNonce, setHiddenTranslationRevealNonce] = useState<number | null>(
-    null,
-  );
+  const [hiddenTranslationReveal, setHiddenTranslationReveal] = useState<{
+    nonce: number;
+    kind: 'translation' | 'original';
+  } | null>(null);
   const hiddenRevealSeqRef = useRef(0);
   // Taken once: the store feeds every cursor report back through this prop.
   const [initialCursor] = useState(() => asEpubAnchor(document.lastCursorAnchor));
@@ -613,6 +702,7 @@ export function EpubViewer({
           enginePreferences,
           columnsRef.current,
           bilingualSwapped,
+          enabledSecondaryLanguages,
         );
         if (cancelled) {
           engine.destroy();
@@ -620,16 +710,25 @@ export function EpubViewer({
         }
         opened = engine;
         setPageDirection(engine.direction ?? 'ltr');
-        engine.onBilingualChange?.((next) => {
-          if (!cancelled) setBilingualState({ book: engine, value: next });
+        engine.onBilingualChange?.((next, langs) => {
+          if (!cancelled) {
+            setBilingualState({
+              book: engine,
+              value: next,
+              languages: langs ?? engine.bilingualLanguages ?? { primary: null, secondary: [] },
+            });
+          }
         });
-        engine.onHiddenTranslationRevealed?.((revealed) => {
+        engine.onHiddenTranslationRevealed?.((revealed, kind) => {
           if (cancelled) return;
           if (revealed) {
             hiddenRevealSeqRef.current += 1;
-            setHiddenTranslationRevealNonce(hiddenRevealSeqRef.current);
+            setHiddenTranslationReveal({
+              nonce: hiddenRevealSeqRef.current,
+              kind: kind ?? 'translation',
+            });
           } else {
-            setHiddenTranslationRevealNonce(null);
+            setHiddenTranslationReveal(null);
           }
         });
 
@@ -775,7 +874,7 @@ export function EpubViewer({
       flushCursor();
       restored.current = false;
       flushCursorRef.current = () => undefined;
-      setHiddenTranslationRevealNonce(null);
+      setHiddenTranslationReveal(null);
       opened?.destroy();
     };
     // Only the file matters: `document` changes each time the cursor is reported.
@@ -972,8 +1071,9 @@ export function EpubViewer({
 
   const handleShowHiddenSearchMatches = useCallback(() => {
     navigateAfterShowTranslationRef.current = true;
-    updatePreferences({ showEpubTranslation: true });
-  }, [updatePreferences]);
+    updateEnabledSecondaryLanguages(null);
+    updatePreferences({ epubBilingualView: 'both' });
+  }, [updateEnabledSecondaryLanguages, updatePreferences]);
 
   const runEpubSearch = useCallback(
     async (
@@ -1013,7 +1113,7 @@ export function EpubViewer({
     consumeAutoNavigateOnRevision,
     searchRevision: handle
       ? isBilingual
-        ? `${effectivePreferences.showEpubTranslation}:${bilingualSwapped}`
+        ? `${bilingualView}:${bilingualSwapped}:${effectiveSecondaryLanguages.join(',')}`
         : true
       : false,
   });
@@ -1462,6 +1562,34 @@ export function EpubViewer({
       },
     },
   );
+  const dismissTranslationPeek = useCallback(() => {
+    setOpenTranslationPeek(null);
+  }, []);
+  const openBilingualPeek = useCallback(
+    (source: TranslationPeekSource) => {
+      const text = source.getText().trim();
+      if (!text) return;
+      dismissLinkPeek();
+      setHoveredBilingualParagraph(null);
+      setOpenTranslationPeek({
+        groupId: source.groupId,
+        rect: source.rect,
+        kind: source.kind,
+        text,
+        revealInPage: source.revealInPage,
+      });
+    },
+    [dismissLinkPeek],
+  );
+  const peekContext = `${isActive}|${currentCfi ?? ''}|${readingMode}|${layout.columns}|${layout.pageWidth}|${preferencesKey}|${bilingualSwapped}|${effectiveSecondaryLanguages.join(',')}|${chromeHidden}`;
+  const [seenPeekContext, setSeenPeekContext] = useState(peekContext);
+  if (seenPeekContext !== peekContext) {
+    setSeenPeekContext(peekContext);
+    setOpenTranslationPeek(null);
+    setHoveredBilingualParagraph(null);
+    if (!isActive || chromeHidden) setBilingualMenuOpen(false);
+  }
+
   useEffect(() => {
     if (!handle) return;
     handle.onMarkClick((annotationId, rect) => {
@@ -1473,6 +1601,7 @@ export function EpubViewer({
       if (down) {
         if (reportPointer(true)) return true;
         dismissLinkPeek();
+        dismissTranslationPeek();
         return false;
       }
       pendingFrameDownRef.current = null;
@@ -1482,10 +1611,15 @@ export function EpubViewer({
       if (!latest.current.isActive) return;
       setHoveredCodeBlock(block);
     });
+    handle.onBilingualParagraphHover?.((target) => {
+      if (!latest.current.isActive) return;
+      setHoveredBilingualParagraph(target);
+    });
     return () => {
       handle.onCodeBlockHover?.(() => undefined);
+      handle.onBilingualParagraphHover?.(() => undefined);
     };
-  }, [handle, openForAnnotation, reportPointer, dismissLinkPeek]);
+  }, [handle, openForAnnotation, reportPointer, dismissLinkPeek, dismissTranslationPeek]);
 
   useEffect(() => {
     if (!handle) return;
@@ -1712,6 +1846,14 @@ export function EpubViewer({
     const pending = handle.setBilingualSwapped(bilingualSwapped);
     if (pending) void trackNavigation(pending).catch(() => undefined);
   }, [handle, bilingualSwapped, trackNavigation]);
+
+  useEffect(() => {
+    if (!handle?.setBilingualActiveLanguages) return;
+    const pending = handle.setBilingualActiveLanguages(
+      bilingualSecondaryLanguages.length > 1 ? enabledSecondaryLanguages : null,
+    );
+    if (pending) void trackNavigation(pending).catch(() => undefined);
+  }, [handle, bilingualSecondaryLanguages.length, enabledSecondaryLanguages, trackNavigation]);
 
   useEffect(() => {
     if (!handle) return;
@@ -2192,7 +2334,7 @@ export function EpubViewer({
     readouts.remaining = pagesLeftText(pageInfo.totalPages - pageInfo.page);
     readouts.position = `Page ${pageInfo.page} of ${pageInfo.totalPages} in chapter`;
   }
-  const hideTranslation = isBilingual && !effectivePreferences.showEpubTranslation;
+  const activeBilingualView: EpubBilingualView = isBilingual ? bilingualView : 'both';
   const chapterText = (() => {
     if (
       textWeights &&
@@ -2200,24 +2342,37 @@ export function EpubViewer({
       currentLogicalChapter.endCharOffset !== null
     ) {
       if (
-        hideTranslation &&
+        activeBilingualView !== 'both' &&
         currentLogicalChapter.primaryStartCharOffset !== undefined &&
         currentLogicalChapter.primaryEndCharOffset !== null &&
         currentLogicalChapter.primaryEndCharOffset !== undefined
       ) {
-        return {
-          characters: Math.max(
-            0,
-            currentLogicalChapter.primaryEndCharOffset -
-              currentLogicalChapter.primaryStartCharOffset,
-          ),
-          cjk: Math.max(
-            0,
-            (currentLogicalChapter.primaryEndCjkOffset ??
-              currentLogicalChapter.primaryStartCjkOffset ??
-              0) - (currentLogicalChapter.primaryStartCjkOffset ?? 0),
-          ),
-        };
+        const primaryChars = Math.max(
+          0,
+          currentLogicalChapter.primaryEndCharOffset - currentLogicalChapter.primaryStartCharOffset,
+        );
+        const primaryCjk = Math.max(
+          0,
+          (currentLogicalChapter.primaryEndCjkOffset ??
+            currentLogicalChapter.primaryStartCjkOffset ??
+            0) - (currentLogicalChapter.primaryStartCjkOffset ?? 0),
+        );
+        if (activeBilingualView === 'original') {
+          return { characters: primaryChars, cjk: primaryCjk };
+        }
+        const totalChars = Math.max(
+          0,
+          currentLogicalChapter.endCharOffset - currentLogicalChapter.startCharOffset,
+        );
+        const totalCjk = Math.max(
+          0,
+          (currentLogicalChapter.endCjkOffset ?? currentLogicalChapter.startCjkOffset) -
+            currentLogicalChapter.startCjkOffset,
+        );
+        const translationChars = Math.max(0, totalChars - primaryChars);
+        if (translationChars > 0) {
+          return { characters: translationChars, cjk: Math.max(0, totalCjk - primaryCjk) };
+        }
       }
       return {
         characters: Math.max(
@@ -2232,7 +2387,7 @@ export function EpubViewer({
       };
     }
     const section = textWeights?.sections[currentChapterIndex];
-    return section ? sectionCountForMinutes(section, hideTranslation) : undefined;
+    return section ? sectionCountForMinutes(section, activeBilingualView) : undefined;
   })();
   const chapterMinutesWithin = currentLogicalChapter?.isSplitSpine
     ? (logicalChapterPosition?.endFraction ??
@@ -2504,10 +2659,44 @@ export function EpubViewer({
         enabled: ready,
       },
       'view.toggleTranslation': {
-        run: () =>
-          updatePreferences({ showEpubTranslation: !effectivePreferences.showEpubTranslation }),
+        run: () => {
+          const next: EpubBilingualView =
+            bilingualView === 'both' ? lastSingleBilingualView : 'both';
+          updatePreferences({ epubBilingualView: next });
+        },
         enabled: ready && isBilingual,
-        title: effectivePreferences.showEpubTranslation ? 'Hide Translation' : 'Show Translation',
+        title:
+          bilingualView === 'both'
+            ? lastSingleBilingualView === 'translation'
+              ? 'Show Translation Only'
+              : 'Show Original Only'
+            : 'Show Both Languages',
+      },
+      'view.bilingualBoth': {
+        run: () => updatePreferences({ epubBilingualView: 'both' }),
+        enabled: ready && isBilingual,
+      },
+      'view.bilingualOriginal': {
+        run: () => {
+          setLastSingleBilingualView('original');
+          updatePreferences({ epubBilingualView: 'original' });
+        },
+        enabled: ready && isBilingual,
+      },
+      'view.bilingualTranslation': {
+        run: () => {
+          setLastSingleBilingualView('translation');
+          updatePreferences({ epubBilingualView: 'translation' });
+        },
+        enabled: ready && isBilingual,
+      },
+      'view.peekTranslation': {
+        run: () => {
+          const target = handle?.peekBilingualParagraph?.(openTranslationPeek?.groupId ?? null);
+          if (target) openBilingualPeek(target);
+        },
+        enabled: ready && hasHiddenBilingual,
+        title: hiddenMatchRole === 'original' ? 'Show This Original' : 'Show This Translation',
       },
       'view.swapTranslation': {
         run: () => updateBilingualSwapped(!bilingualSwapped),
@@ -2635,7 +2824,10 @@ export function EpubViewer({
           <>
             <AppearanceMenu
               open={preferencesPanel.open}
-              onToggle={preferencesPanel.toggle}
+              onToggle={() => {
+                setBilingualMenuOpen(false);
+                preferencesPanel.toggle();
+              }}
               onClose={preferencesPanel.close}
               preferences={effectivePreferences}
               onChange={updatePreferences}
@@ -2645,22 +2837,26 @@ export function EpubViewer({
             />
             {isBilingual && (
               <>
-                <ToolbarButton
-                  icon={Languages}
-                  label={
-                    effectivePreferences.showEpubTranslation
-                      ? 'Hide Translation'
-                      : 'Show Translation'
-                  }
-                  command="view.toggleTranslation"
-                  pressed={effectivePreferences.showEpubTranslation}
-                  testId="epub-translation-toggle"
+                <BilingualViewMenu
+                  open={bilingualMenuOpen}
+                  onToggle={() => {
+                    preferencesPanel.close();
+                    setBilingualMenuOpen((open) => !open);
+                  }}
+                  onClose={() => setBilingualMenuOpen(false)}
+                  view={bilingualView}
+                  onViewChange={(next) => {
+                    if (next !== 'both') setLastSingleBilingualView(next);
+                    updatePreferences({ epubBilingualView: next });
+                  }}
+                  secondaryLanguages={bilingualSecondaryLanguages}
+                  enabledSecondaryLanguages={enabledSecondaryLanguages}
+                  onEnabledSecondaryChange={(langs) => {
+                    updateEnabledSecondaryLanguages(
+                      langs.length >= bilingualSecondaryLanguages.length ? null : langs,
+                    );
+                  }}
                   disabled={!handle}
-                  onClick={() =>
-                    updatePreferences({
-                      showEpubTranslation: !effectivePreferences.showEpubTranslation,
-                    })
-                  }
                 />
                 <ToolbarButton
                   icon={ArrowLeftRight}
@@ -2698,7 +2894,9 @@ export function EpubViewer({
               disabled={!handle}
               onReturnFocus={() => hostRef.current?.focus({ preventScroll: true })}
               onShowResults={() => navigator.show('search')}
-              {...(isBilingual ? { onShowHiddenMatches: handleShowHiddenSearchMatches } : {})}
+              {...(isBilingual
+                ? { onShowHiddenMatches: handleShowHiddenSearchMatches, hiddenMatchRole }
+                : {})}
             />
           </>
         }
@@ -2711,7 +2909,12 @@ export function EpubViewer({
             annotations={annotationsController}
             search={search}
             groupSearchResults
-            {...(isBilingual ? { onShowHiddenSearchMatches: handleShowHiddenSearchMatches } : {})}
+            {...(isBilingual
+              ? {
+                  onShowHiddenSearchMatches: handleShowHiddenSearchMatches,
+                  hiddenSearchMatchRole: hiddenMatchRole,
+                }
+              : {})}
             onReturnFocus={focusPage}
             contents={{
               items: outlineItems,
@@ -2759,6 +2962,23 @@ export function EpubViewer({
             onDismiss={dismissLinkPeek}
             onReturnFocus={() => hostRef.current?.focus({ preventScroll: true })}
           />
+          <TranslationPeekOverlay
+            hoveredTarget={hasHiddenBilingual ? hoveredBilingualParagraph : null}
+            openPeek={hasHiddenBilingual ? openTranslationPeek : null}
+            onOpenPeek={openBilingualPeek}
+            onDismissPeek={dismissTranslationPeek}
+            boundsRef={readerAreaRef}
+            suppressed={
+              !hasHiddenBilingual ||
+              popover.target !== null ||
+              linkPeek !== null ||
+              expandedCodeBlock !== null ||
+              hoveredCodeBlock !== null ||
+              !isActive
+            }
+            invalidationKey={peekContext}
+            onReturnFocus={() => hostRef.current?.focus({ preventScroll: true })}
+          />
           <CodeBlockOverlay
             hoveredBlock={hoveredCodeBlock}
             expandedBlock={expandedCodeBlock}
@@ -2771,6 +2991,7 @@ export function EpubViewer({
             suppressed={
               popover.target !== null ||
               linkPeek !== null ||
+              openTranslationPeek !== null ||
               expandedCodeBlock !== null ||
               !isActive
             }
@@ -2780,21 +3001,25 @@ export function EpubViewer({
             onReturnFocus={() => hostRef.current?.focus({ preventScroll: true })}
           />
           <ReaderPopoverLayer hidden={chromeHidden}>
-            {hiddenTranslationRevealNonce !== null && !effectivePreferences.showEpubTranslation && (
+            {hiddenTranslationReveal !== null && hasHiddenBilingual && (
               <ReaderNotice
-                key={`hidden-translation-revealed-${hiddenTranslationRevealNonce}`}
+                key={`hidden-translation-revealed-${hiddenTranslationReveal.nonce}`}
                 tone="info"
                 testId="hidden-translation-revealed-notice"
-                onDismiss={() => setHiddenTranslationRevealNonce(null)}
+                onDismiss={() => setHiddenTranslationReveal(null)}
                 action={{
-                  label: 'Show translation',
+                  label:
+                    hiddenTranslationReveal.kind === 'original' ? 'Show both' : 'Show translation',
                   onClick: () => {
-                    setHiddenTranslationRevealNonce(null);
-                    updatePreferences({ showEpubTranslation: true });
+                    setHiddenTranslationReveal(null);
+                    updateEnabledSecondaryLanguages(null);
+                    updatePreferences({ epubBilingualView: 'both' });
                   },
                 }}
               >
-                Translation was temporarily shown for this passage.
+                {hiddenTranslationReveal.kind === 'original'
+                  ? 'Original text was temporarily shown for this passage.'
+                  : 'Translation was temporarily shown for this passage.'}
               </ReaderNotice>
             )}
             {missedJump && (

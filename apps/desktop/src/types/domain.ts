@@ -545,6 +545,9 @@ export const MIN_WHEEL_SENSITIVITY = 1;
 export const MAX_WHEEL_SENSITIVITY = 5;
 export const DEFAULT_WHEEL_SENSITIVITY: WheelSensitivity = 3;
 
+/** Which languages are visible in a bilingual or multi-language EPUB (#286). */
+export type EpubBilingualView = 'both' | 'original' | 'translation';
+
 export interface ReadingPreferences {
   theme: ReadingTheme;
   fontFamily: ReadingFontFamily;
@@ -574,8 +577,8 @@ export interface ReadingPreferences {
   focusModeFullScreen: boolean;
   /** Vertical wheel page-turn sensitivity (`1..=5`, default `3`); higher turns with less movement. */
   wheelSensitivity: number;
-  /** Whether secondary-language translation blocks are visible in bilingual EPUB 3 books (#271). */
-  showEpubTranslation: boolean;
+  /** Which languages are shown in bilingual/multi-language EPUB books (#286). */
+  epubBilingualView: EpubBilingualView;
 }
 
 export const DEFAULT_READING_PREFERENCES: ReadingPreferences = {
@@ -593,7 +596,7 @@ export const DEFAULT_READING_PREFERENCES: ReadingPreferences = {
   tintPdfPages: false,
   focusModeFullScreen: false,
   wheelSensitivity: DEFAULT_WHEEL_SENSITIVITY,
-  showEpubTranslation: true,
+  epubBilingualView: 'both',
 };
 
 /** How a PDF lays out its pages. */

@@ -20,8 +20,8 @@ use crate::domain::{
     CreateCardForAnnotationInput, CreateCardInput, CreateExcerptInput, CreatedCard, CreatedExcerpt,
     CursorSnapshot, DeleteManagedCopyResult, DeletedCard, DeletedEdge, Document, DocumentFormat,
     DocumentSourceState, DocumentSourceStatus, DuplicatePdfLayoutChoice,
-    DuplicatePdfLayoutConflict, DuplicatePdfLayoutResolution, ExportBookmark, ExportCatalogBook,
-    ExportPosition, ImportBookmarkEntry, ImportDocumentResult, ImportLimits,
+    DuplicatePdfLayoutConflict, DuplicatePdfLayoutResolution, EpubBilingualView, ExportBookmark,
+    ExportCatalogBook, ExportPosition, ImportBookmarkEntry, ImportDocumentResult, ImportLimits,
     LanRecentSourceAddress, LanSavedSourcePairing, LanTrustedReceiver, LanTrustedReceiverRecord,
     MAX_LAN_SAVED_SOURCE_PAIRINGS, MAX_LAN_TRUSTED_RECEIVERS, MAX_RECENT_LAN_SOURCE_ADDRESSES,
     MindMapEdge, MindMapNode, NodeLayoutPatch, NoteCard, NotebookGraph, OpenAsNewDocumentResult,
@@ -5877,6 +5877,8 @@ fn reading_preferences_from_stored(
             object,
             "scrollPageTransition",
         );
+        drop_invalid_preference_field::<EpubBilingualView>(object, "epubBilingualView");
+        drop_invalid_preference_field::<bool>(object, "showEpubTranslation");
         if object.get("wheelSensitivity").is_some_and(|value| {
             !matches!(
                 serde_json::from_value::<u8>(value.clone()),
@@ -7473,7 +7475,7 @@ mod tests {
             tint_pdf_pages: true,
             focus_mode_full_screen: true,
             wheel_sensitivity: 4,
-            show_epub_translation: false,
+            epub_bilingual_view: EpubBilingualView::Original,
         };
         let saved = db.save_reading_preferences(&updated).unwrap();
         assert_eq!(saved, updated);
@@ -7616,13 +7618,85 @@ mod tests {
         let prefs = db.get_reading_preferences().unwrap();
         assert!(prefs.tint_pdf_pages);
         assert!(prefs.focus_mode_full_screen);
-        assert!(prefs.show_epub_translation);
+        assert_eq!(prefs.epub_bilingual_view, EpubBilingualView::Both);
 
         let mut hidden = prefs.clone();
-        hidden.show_epub_translation = false;
+        hidden.epub_bilingual_view = EpubBilingualView::Original;
         let saved = db.save_reading_preferences(&hidden).unwrap();
-        assert!(!saved.show_epub_translation);
-        assert!(!db.get_reading_preferences().unwrap().show_epub_translation);
+        assert_eq!(saved.epub_bilingual_view, EpubBilingualView::Original);
+        assert_eq!(
+            db.get_reading_preferences().unwrap().epub_bilingual_view,
+            EpubBilingualView::Original
+        );
+
+        let mut translation_only = prefs.clone();
+        translation_only.epub_bilingual_view = EpubBilingualView::Translation;
+        let saved_trans = db.save_reading_preferences(&translation_only).unwrap();
+        assert_eq!(
+            saved_trans.epub_bilingual_view,
+            EpubBilingualView::Translation
+        );
+        assert_eq!(
+            db.get_reading_preferences().unwrap().epub_bilingual_view,
+            EpubBilingualView::Translation
+        );
+
+        // Legacy stored `showEpubTranslation` boolean upgrades on load (#286).
+        for (legacy_bool, expected) in [
+            (false, EpubBilingualView::Original),
+            (true, EpubBilingualView::Both),
+        ] {
+            let legacy_row = serde_json::json!({
+                "theme": "dark",
+                "fontFamily": "original",
+                "fontSize": 100,
+                "lineSpacing": 1.75,
+                "margins": "normal",
+                "pageWidth": "standard",
+                "justify": true,
+                "dimImages": false,
+                "epubReadingMode": "spread",
+                "pageTransition": "slide",
+                "showEpubTranslation": legacy_bool,
+            });
+            db.conn
+                .execute(
+                    "INSERT INTO reading_preferences (id, preferences_json) VALUES (1, ?1)
+                     ON CONFLICT (id) DO UPDATE SET preferences_json = excluded.preferences_json",
+                    params![legacy_row.to_string()],
+                )
+                .unwrap();
+            assert_eq!(
+                db.get_reading_preferences().unwrap().epub_bilingual_view,
+                expected
+            );
+        }
+
+        // Unknown future `epubBilingualView` stored value falls back cleanly.
+        let future_row = serde_json::json!({
+            "theme": "dark",
+            "fontFamily": "original",
+            "fontSize": 100,
+            "lineSpacing": 1.75,
+            "margins": "normal",
+            "pageWidth": "standard",
+            "justify": true,
+            "dimImages": false,
+            "epubReadingMode": "spread",
+            "pageTransition": "slide",
+            "epubBilingualView": "side-by-side",
+        });
+        db.conn
+            .execute(
+                "INSERT INTO reading_preferences (id, preferences_json) VALUES (1, ?1)
+                 ON CONFLICT (id) DO UPDATE SET preferences_json = excluded.preferences_json",
+                params![future_row.to_string()],
+            )
+            .unwrap();
+        assert_eq!(
+            db.get_reading_preferences().unwrap().epub_bilingual_view,
+            EpubBilingualView::Both
+        );
     }
 
     #[test]

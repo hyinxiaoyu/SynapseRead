@@ -8,6 +8,19 @@ const excerptEnabled = `![...document.querySelectorAll('button')].find((b) => b.
 const titleStemIs = (stem) =>
   `document.querySelector('[data-testid="unified-toolbar"] [data-testid="reader-toolbar-title"]')?.dataset.documentStem === ${JSON.stringify(stem)}`;
 
+async function selectBilingualView(page, view) {
+  await page.evaluate(`document.querySelector('[data-testid="epub-translation-toggle"]')?.click()`);
+  await page.waitFor(
+    `Boolean(document.querySelector('[data-testid="bilingual-view-${view}"]'))`,
+    `bilingual menu option ${view}`,
+  );
+  await page.evaluate(`document.querySelector('[data-testid="bilingual-view-${view}"]')?.click()`);
+  await page.waitFor(
+    `!document.querySelector('[data-testid="epub-bilingual-menu"]')`,
+    `bilingual menu closed after selecting ${view}`,
+  );
+}
+
 /**
  * Captures current document stem, chapter subtitle, and body element IDs for
  * actionable failure diagnostics when a frame element is missing or times out.
@@ -222,7 +235,7 @@ export async function epubBilingualFlow(page) {
     const ruby = doc.querySelector('ruby');
     const ref1 = doc.getElementById('ref1');
     return {
-      togglePressed: toggle?.getAttribute('aria-pressed'),
+      toggleLabel: toggle?.getAttribute('aria-label'),
       biAfterPrefs: prefsStyle?.nextElementSibling === biStyle,
       p1EnPair: p1En?.getAttribute('data-synapse-bilingual-pair'),
       p1ZhRole: p1Zh?.getAttribute('data-synapse-bilingual'),
@@ -250,8 +263,8 @@ export async function epubBilingualFlow(page) {
     };
   })()`);
   assert(
-    initialVisual.togglePressed === 'true',
-    `expected toggle pressed=true: ${JSON.stringify(initialVisual)}`,
+    initialVisual.toggleLabel === 'Bilingual view: Both',
+    `expected initial bilingual view Both: ${JSON.stringify(initialVisual)}`,
   );
   assert(initialVisual.biAfterPrefs, 'bilingual <style> must follow preferences <style>');
   assert(
@@ -417,8 +430,8 @@ export async function epubBilingualFlow(page) {
     'search match in visible translation',
   );
 
-  // Toggle translations OFF via toolbar button.
-  await page.evaluate(`document.querySelector('[data-testid="epub-translation-toggle"]')?.click()`);
+  // Switch to Original view via toolbar menu.
+  await selectBilingualView(page, 'original');
   await waitForElementStyle(page, 'p1-zh', 'display', "=== 'none'", 'secondary blocks to hide');
   await page.waitFor(
     `Boolean(${frameDocument}?.getElementById('tbl-zh')) && Boolean(${frameDocument}?.getElementById('li-shared'))`,
@@ -442,7 +455,7 @@ export async function epubBilingualFlow(page) {
       .filter((r) => r.width > 0 && r.height > 0);
     return {
       missing: [],
-      togglePressed: document.querySelector('[data-testid="epub-translation-toggle"]')?.getAttribute('aria-pressed'),
+      toggleLabel: document.querySelector('[data-testid="epub-translation-toggle"]')?.getAttribute('aria-label'),
       p1ZhDisplay: getComputedStyle(doc.getElementById('p1-zh')).display,
       pInlineZhDisplay: getComputedStyle(doc.getElementById('p-inline-zh')).display,
       inlineForeignZhDisplay: getComputedStyle(doc.getElementById('inline-foreign-zh')).display,
@@ -460,7 +473,10 @@ export async function epubBilingualFlow(page) {
     hiddenCheck.missing.length === 0,
     `missing expected Chapter One elements after hiding translations: ${JSON.stringify(hiddenCheck)}`,
   );
-  assert(hiddenCheck.togglePressed === 'false', 'toggle must show unpressed when hidden');
+  assert(
+    hiddenCheck.toggleLabel === 'Bilingual view: Original',
+    `expected toggle label Original when hidden: ${JSON.stringify(hiddenCheck)}`,
+  );
   assert(hiddenCheck.p1ZhDisplay === 'none', 'secondary block must be display:none');
   assert(
     hiddenCheck.pInlineZhDisplay === 'none' &&
@@ -497,13 +513,13 @@ export async function epubBilingualFlow(page) {
     'Show translation action in Find bar',
   );
 
-  // Clicking Show translation in Find turns translations back on and resolves the match (#285).
+  // Clicking Show translation in Find switches back to Both and resolves the match (#285).
   await page.evaluate(
     `document.querySelector('[data-testid="unified-toolbar"] [data-testid="search-show-translation"]')?.click()`,
   );
   await page.waitFor(
-    `document.querySelector('[data-testid="epub-translation-toggle"]')?.getAttribute('aria-pressed') === 'true'`,
-    'Show translation from Find re-enabled translations',
+    `document.querySelector('[data-testid="epub-translation-toggle"]')?.getAttribute('aria-label') === 'Bilingual view: Both'`,
+    'Show translation from Find re-enabled Both view',
   );
   await page.waitFor(
     `document.querySelector('[data-testid="unified-toolbar"] [data-testid="search-status"]')?.textContent === '1 of 1'`,
@@ -511,8 +527,8 @@ export async function epubBilingualFlow(page) {
   );
   await page.setInputValue('[data-testid="search-input"]', '');
 
-  // Hide translations again for footnote card and hidden-anchor jump checks (#284).
-  await page.evaluate(`document.querySelector('[data-testid="epub-translation-toggle"]')?.click()`);
+  // Switch back to Original view for footnote card and hidden-anchor jump checks (#284).
+  await selectBilingualView(page, 'original');
   await waitForElementStyle(page, 'p1-zh', 'display', "=== 'none'", 'secondary blocks re-hidden');
   // Wait for the relayout triggered by toggling translations to settle so its scroll
   // event cannot race and dismiss the footnote peek card opened below.
@@ -688,14 +704,14 @@ export async function epubBilingualFlow(page) {
     `expected mid-chapter secondary anchor past page 1, got scrollLeft=${beforeHideScrollLeft}`,
   );
 
-  // Toggle translations OFF while anchored on the secondary paragraph.
-  await page.evaluate(`document.querySelector('[data-testid="epub-translation-toggle"]')?.click()`);
+  // Switch to Original view while anchored on the secondary paragraph.
+  await selectBilingualView(page, 'original');
   await waitForElementStyle(
     page,
     'c2-anchor-zh',
     'display',
     "=== 'none'",
-    'mid-chapter secondary anchor hidden after toggle off',
+    'mid-chapter secondary anchor hidden after switching to Original',
   );
   await page.waitForReaderLayout();
   await page.waitFor(
@@ -735,13 +751,14 @@ export async function epubBilingualFlow(page) {
     const doc = ${frameDocument};
     const sec = doc.querySelector('[data-synapse-bilingual="secondary"]');
     return {
-      togglePressed: document.querySelector('[data-testid="epub-translation-toggle"]')?.getAttribute('aria-pressed'),
+      toggleLabel: document.querySelector('[data-testid="epub-translation-toggle"]')?.getAttribute('aria-label'),
       secondaryDisplay: sec ? getComputedStyle(sec).display : null,
     };
   })()`);
   assert(
-    persistedState.togglePressed === 'false' && persistedState.secondaryDisplay === 'none',
-    `expected showEpubTranslation=false to persist across reopen: ${JSON.stringify(persistedState)}`,
+    persistedState.toggleLabel === 'Bilingual view: Original' &&
+      persistedState.secondaryDisplay === 'none',
+    `expected epubBilingualView=original to persist across reopen: ${JSON.stringify(persistedState)}`,
   );
 
   // ---- 7. #280 & #278: #fragment link reveal, non-skipping turns, Go to %, End & reopen ----
@@ -1020,11 +1037,11 @@ export async function epubBilingualFlow(page) {
     '#279 jumping to an excerpt in an unpaired foreign chapter must not show temporary reveal notice',
   );
 
-  // Turning translations ON leaves unpaired French chapter unmuted.
-  await page.evaluate(`document.querySelector('[data-testid="epub-translation-toggle"]')?.click()`);
+  // Switching back to Both leaves unpaired French chapter unmuted.
+  await selectBilingualView(page, 'both');
   await page.waitFor(
-    `document.querySelector('[data-testid="epub-translation-toggle"]')?.getAttribute('aria-pressed') === 'true'`,
-    'translations turned back on in anthology',
+    `document.querySelector('[data-testid="epub-translation-toggle"]')?.getAttribute('aria-label') === 'Bilingual view: Both'`,
+    'Both view restored in anthology',
   );
   await page.waitFor(
     `Boolean(${frameDocument}?.getElementById('anth-fr-1'))`,
@@ -1096,10 +1113,10 @@ export async function epubBilingualFlow(page) {
     `document.querySelector('[data-testid="epub-viewer"][data-reading-mode="paged"]')`,
     'Single page mode restored before reopening bilingual book',
   );
-  await page.evaluate(`document.querySelector('[data-testid="epub-translation-toggle"]')?.click()`);
+  await selectBilingualView(page, 'original');
   await page.waitFor(
-    `document.querySelector('[data-testid="epub-translation-toggle"]')?.getAttribute('aria-pressed') === 'false'`,
-    'global translations turned off before reopening bilingual book',
+    `document.querySelector('[data-testid="epub-translation-toggle"]')?.getAttribute('aria-label') === 'Bilingual view: Original'`,
+    'global view set to Original before reopening bilingual book',
   );
 
   // Reopen `sample-bilingual` from Recent documents.
@@ -1205,10 +1222,178 @@ export async function epubBilingualFlow(page) {
     "=== 'none'",
     'English remains hidden after reopening swapped book',
   );
-  // Restore unswapped state and visible translations cleanly.
+  // Restore unswapped state cleanly.
   await page.evaluate(`document.querySelector('[data-testid="epub-translation-swap"]')?.click()`);
   await page.waitFor(
     `document.querySelector('[data-testid="epub-translation-swap"]')?.getAttribute('aria-pressed') === 'false'`,
     'swap toggled back off',
   );
+
+  // ---- 11. #286: Translation-only view & hidden-original jump reveal --------
+  await page.clickButton('Scroll');
+  await page.waitFor(
+    `document.querySelector('[data-testid="epub-viewer"][data-reading-mode="scroll"]')`,
+    'Scroll mode for Translation view and single-paragraph peek checks',
+  );
+  await page.waitFor(
+    `Boolean(${frameDocument}?.getElementById('p1-en'))`,
+    'Chapter One ready for Translation view',
+  );
+
+  await selectBilingualView(page, 'translation');
+  await waitForElementStyle(
+    page,
+    'p1-en',
+    'display',
+    "=== 'none'",
+    'paired original hidden in Translation view',
+  );
+  await waitForElementStyle(
+    page,
+    'p1-zh',
+    'display',
+    "!== 'none'",
+    'translation stays visible in Translation view',
+  );
+
+  const transViewCheck = await page.evaluate(`(() => {
+    const doc = ${frameDocument};
+    const p1En = doc.getElementById('p1-en');
+    const p1Zh = doc.getElementById('p1-zh');
+    const pre = doc.getElementById('code-sample');
+    return {
+      toggleLabel: document.querySelector('[data-testid="epub-translation-toggle"]')?.getAttribute('aria-label'),
+      p1EnDisplay: getComputedStyle(p1En).display,
+      p1ZhDisplay: getComputedStyle(p1Zh).display,
+      p1ZhColor: getComputedStyle(p1Zh).color,
+      preDisplay: pre ? getComputedStyle(pre).display : null,
+    };
+  })()`);
+  assert(
+    transViewCheck.toggleLabel === 'Bilingual view: Translation',
+    `expected Translation view label: ${JSON.stringify(transViewCheck)}`,
+  );
+  assert(
+    transViewCheck.p1EnDisplay === 'none' && transViewCheck.p1ZhDisplay !== 'none',
+    `expected paired original hidden and translation visible: ${JSON.stringify(transViewCheck)}`,
+  );
+  assert(
+    transViewCheck.p1ZhColor !== 'rgb(107, 100, 92)',
+    `#286 translation must use normal text color (not muted secondaryText): ${JSON.stringify(transViewCheck)}`,
+  );
+  assert(
+    transViewCheck.preDisplay !== 'none',
+    `#286 untranslated code block must stay visible in Translation view: ${JSON.stringify(transViewCheck)}`,
+  );
+
+  // Jump from MindMap to the excerpt in hidden original text (`luminous orbital beacon`) -> reveals temporarily.
+  await page.clickButton('Show MindMap');
+  await page.evaluate(
+    `document.querySelector('[aria-label^="Jump to source of luminous orbital beacon ("]')?.click()`,
+  );
+  await page.waitFor(
+    `${frameDocument}?.getElementById('p1-en')?.getAttribute('data-synapse-bilingual-revealed') === 'true'`,
+    '#286 hidden original block temporarily revealed on MindMap jump',
+  );
+  await page.waitFor(
+    `document.querySelector('[data-testid="hidden-translation-revealed-notice"]')?.textContent?.includes('Original text was temporarily shown')`,
+    '#286 hidden original reveal notice text',
+  );
+  await page.clickButton('Hide MindMap');
+
+  // ---- 12. #282: Single-paragraph translation peek card without reflow ------
+  await selectBilingualView(page, 'original');
+  await waitForElementStyle(
+    page,
+    'p1-zh',
+    'display',
+    "=== 'none'",
+    'translations hidden for single-paragraph peek check',
+  );
+  await page.waitForReaderLayout();
+
+  // Trigger keyboard command Shift+Alt+Cmd+T (macOS) / Shift+Alt+Ctrl+T.
+  const isMac = await page.evaluate(`navigator.platform.toLowerCase().includes('mac')`);
+  await page.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', {
+    key: 'T',
+    code: 'KeyT',
+    shiftKey: true,
+    altKey: true,
+    metaKey: ${isMac},
+    ctrlKey: ${!isMac},
+    bubbles: true,
+    cancelable: true,
+  }))`);
+  await page.waitFor(
+    `Boolean(document.querySelector('[data-testid="translation-peek"]'))`,
+    '#282 translation peek card opened via keyboard',
+  );
+  const peekCheck = await page.evaluate(`(() => {
+    const doc = ${frameDocument};
+    const card = document.querySelector('[data-testid="translation-peek"]');
+    const text = document.querySelector('[data-testid="translation-peek-text"]')?.textContent ?? '';
+    return {
+      role: card?.getAttribute('role'),
+      text,
+      p1ZhDisplay: getComputedStyle(doc.getElementById('p1-zh')).display,
+      p2ZhDisplay: getComputedStyle(doc.getElementById('p2-zh')).display,
+      p1ZhRevealed: doc.getElementById('p1-zh').getAttribute('data-synapse-bilingual-revealed'),
+    };
+  })()`);
+  assert(
+    peekCheck.role === 'dialog' && peekCheck.text.length > 0,
+    `#282 peek card must be a dialog with plain text: ${JSON.stringify(peekCheck)}`,
+  );
+  assert(
+    peekCheck.p1ZhDisplay === 'none' &&
+      peekCheck.p2ZhDisplay === 'none' &&
+      peekCheck.p1ZhRevealed === null,
+    `#282 peek card must not unhide or reflow translations in the page: ${JSON.stringify(peekCheck)}`,
+  );
+
+  // Esc closes the card cleanly.
+  await page.press('Escape');
+  await page.waitFor(
+    `!document.querySelector('[data-testid="translation-peek"]')`,
+    '#282 translation peek card dismissed on Esc',
+  );
+
+  // Open again via keyboard and click "Show in page" to reveal ONLY that paragraph's translation.
+  await page.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', {
+    key: 'T',
+    code: 'KeyT',
+    shiftKey: true,
+    altKey: true,
+    metaKey: ${isMac},
+    ctrlKey: ${!isMac},
+    bubbles: true,
+    cancelable: true,
+  }))`);
+  await page.waitFor(
+    `Boolean(document.querySelector('[data-testid="translation-peek-show-in-page"]'))`,
+    '#282 Show in page button inside peek card',
+  );
+  await page.evaluate(
+    `document.querySelector('[data-testid="translation-peek-show-in-page"]')?.click()`,
+  );
+  await page.waitFor(
+    `!document.querySelector('[data-testid="translation-peek"]')`,
+    '#282 peek card closed after Show in page',
+  );
+  const showInPageCheck = await page.evaluate(`(() => {
+    const doc = ${frameDocument};
+    const revealed = [...doc.querySelectorAll('[data-synapse-bilingual-revealed="true"]')].map((el) => el.id);
+    return {
+      revealed,
+      toggleLabel: document.querySelector('[data-testid="epub-translation-toggle"]')?.getAttribute('aria-label'),
+    };
+  })()`);
+  assert(
+    showInPageCheck.revealed.length === 1 &&
+      showInPageCheck.toggleLabel === 'Bilingual view: Original',
+    `#282 Show in page must reveal only one paragraph while keeping Original view: ${JSON.stringify(showInPageCheck)}`,
+  );
+
+  // Restore Both view cleanly at the end of the suite.
+  await selectBilingualView(page, 'both');
 }

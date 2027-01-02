@@ -504,8 +504,11 @@ export function formatPagesWithoutText(count: number): string {
   return count === 1 ? '1 page has no text' : `${count} pages have no text`;
 }
 
-export function formatHiddenTranslationMatches(count: number): string {
-  return `${count} in hidden translation`;
+export function formatHiddenTranslationMatches(
+  count: number,
+  role: 'translation' | 'original' = 'translation',
+): string {
+  return role === 'original' ? `${count} in hidden original` : `${count} in hidden translation`;
 }
 
 export function searchStatusLabel(
@@ -517,6 +520,7 @@ export function searchStatusLabel(
     textCoverage?: DocumentSearchTextCoverage | null;
     hiddenMatchCount?: number;
   },
+  hiddenMatchRole: 'translation' | 'original' = 'translation',
 ): string {
   if (!search.active) return '';
   const count = search.results.length;
@@ -546,7 +550,7 @@ export function searchStatusLabel(
           return `No matches · ${formatPagesWithoutText(partialNoTextCount)}`;
         }
         if (hiddenCount > 0) {
-          return `No matches · ${formatHiddenTranslationMatches(hiddenCount)}`;
+          return `No matches · ${formatHiddenTranslationMatches(hiddenCount, hiddenMatchRole)}`;
         }
         return 'No matches';
       }
@@ -554,7 +558,9 @@ export function searchStatusLabel(
       if (partialNoTextCount > 0) {
         return `${base} · ${formatPagesWithoutText(partialNoTextCount)}`;
       }
-      return hiddenCount > 0 ? `${base} · ${formatHiddenTranslationMatches(hiddenCount)}` : base;
+      return hiddenCount > 0
+        ? `${base} · ${formatHiddenTranslationMatches(hiddenCount, hiddenMatchRole)}`
+        : base;
     }
   }
 }
@@ -571,6 +577,7 @@ export function ToolbarSearchField<TMatch extends DocumentSearchResultItem>({
   onReturnFocus,
   onShowResults,
   onShowHiddenMatches,
+  hiddenMatchRole = 'translation',
 }: {
   search: DocumentSearchController<TMatch>;
   disabled?: boolean;
@@ -578,8 +585,10 @@ export function ToolbarSearchField<TMatch extends DocumentSearchResultItem>({
   onReturnFocus?: () => void;
   /** Opens the Navigator on this search's results. */
   onShowResults?: () => void;
-  /** Reveals hidden bilingual translations and jumps to a match (#285). */
+  /** Reveals hidden bilingual passages and jumps to a match (#285, #286). */
   onShowHiddenMatches?: () => void;
+  /** Whether hidden matches live in hidden translations or hidden originals (#286). */
+  hiddenMatchRole?: 'translation' | 'original';
 }) {
   const inputRef = useRef<HTMLInputElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -600,7 +609,7 @@ export function ToolbarSearchField<TMatch extends DocumentSearchResultItem>({
 
   const hasResults = search.results.length > 0;
   const searching = search.status === 'searching';
-  const statusText = searchStatusLabel(search);
+  const statusText = searchStatusLabel(search, hiddenMatchRole);
   const hasHiddenMatches =
     search.active && search.status === 'done' && (search.hiddenMatchCount ?? 0) > 0;
   const hasCoverageNotice =
@@ -732,7 +741,7 @@ export function ToolbarSearchField<TMatch extends DocumentSearchResultItem>({
             onClick={onShowHiddenMatches}
             className="mx-0.5 shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap text-primary outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
           >
-            Show translation
+            {hiddenMatchRole === 'original' ? 'Show original' : 'Show translation'}
           </button>
         )}
         {search.active && (
@@ -807,12 +816,15 @@ export function SearchResultsList<TMatch extends DocumentSearchResultItem>({
   search,
   grouped,
   onShowHiddenMatches,
+  hiddenMatchRole = 'translation',
 }: {
   search: DocumentSearchController<TMatch>;
   /** Group consecutive matches under their location (chapter, page). */
   grouped: boolean;
-  /** Reveals hidden bilingual translations and jumps to a match (#285). */
+  /** Reveals hidden bilingual passages and jumps to a match (#285, #286). */
   onShowHiddenMatches?: () => void;
+  /** Whether hidden matches live in hidden translations or hidden originals (#286). */
+  hiddenMatchRole?: 'translation' | 'original';
 }) {
   const roving = useRovingList(search.results.length);
   const searching = search.status === 'searching';
@@ -891,7 +903,7 @@ export function SearchResultsList<TMatch extends DocumentSearchResultItem>({
             data-testid="search-results-hidden-translation"
             className="flex flex-col items-start gap-2 px-3 py-3 text-[13px] text-muted-foreground"
           >
-            <p>No matches · {formatHiddenTranslationMatches(hiddenCount)}.</p>
+            <p>No matches · {formatHiddenTranslationMatches(hiddenCount, hiddenMatchRole)}.</p>
             {onShowHiddenMatches && (
               <Button
                 type="button"
@@ -901,7 +913,7 @@ export function SearchResultsList<TMatch extends DocumentSearchResultItem>({
                 className="h-7 px-2.5 text-xs"
                 onClick={onShowHiddenMatches}
               >
-                Show translation
+                {hiddenMatchRole === 'original' ? 'Show original' : 'Show translation'}
               </Button>
             )}
           </div>
@@ -927,7 +939,7 @@ export function SearchResultsList<TMatch extends DocumentSearchResultItem>({
               data-testid="search-results-hidden-translation"
               className="flex items-center justify-between gap-2 border-b bg-muted/40 px-3 py-1.5 text-[11px] text-muted-foreground"
             >
-              <span>{formatHiddenTranslationMatches(hiddenCount)}.</span>
+              <span>{formatHiddenTranslationMatches(hiddenCount, hiddenMatchRole)}.</span>
               {onShowHiddenMatches && (
                 <button
                   type="button"
@@ -935,7 +947,7 @@ export function SearchResultsList<TMatch extends DocumentSearchResultItem>({
                   onClick={onShowHiddenMatches}
                   className="shrink-0 font-medium text-primary hover:underline"
                 >
-                  Show translation
+                  {hiddenMatchRole === 'original' ? 'Show original' : 'Show translation'}
                 </button>
               )}
             </div>

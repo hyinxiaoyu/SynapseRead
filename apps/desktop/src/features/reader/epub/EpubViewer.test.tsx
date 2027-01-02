@@ -10,7 +10,7 @@ import {
   searchMatchId,
 } from '@/features/reader/DocumentSearch';
 import { suppressDefaultContextMenu } from '@/features/commands/contextMenu';
-import { commandState } from '@/features/commands/registry';
+import { commandState, runCommand } from '@/features/commands/registry';
 import type { PageGestureSample, WheelSample } from '@/features/reader/paging/pageTurn';
 import { PULSE_MS } from '@/features/reader/pulse';
 import { createMemoryBackend } from '@/lib/backend/memoryBackend';
@@ -23,6 +23,7 @@ import {
 
 import { EpubOpenError } from './epubArchive';
 import {
+  type EpubBilingualPeekTarget,
   type EpubCodeBlockHover,
   type EpubFramePointerUp,
   type EpubInternalLink,
@@ -88,7 +89,13 @@ const engine = vi.hoisted(() => ({
   emitMarkClick: (() => undefined) as (annotationId: string, rect: null) => void,
   emitPointer: (() => false) as (down: boolean) => boolean | void,
   emitCodeBlockHover: (() => undefined) as (block: EpubCodeBlockHover | null) => void,
-  emitHiddenTranslationRevealed: (() => undefined) as (revealed: boolean) => void,
+  emitBilingualParagraphHover: (() => undefined) as (
+    target: EpubBilingualPeekTarget | null,
+  ) => void,
+  emitHiddenTranslationRevealed: (() => undefined) as (
+    revealed: boolean,
+    kind?: 'translation' | 'original',
+  ) => void,
   cursor: '',
   displayedFractions: [] as [number, number][],
   /** The engine's text measurement; null leaves it out, as the old seam did. */
@@ -112,7 +119,15 @@ const engine = vi.hoisted(() => ({
   setPreferences: vi.fn(),
   setColumns: vi.fn<(columns: 1 | 2) => void>(),
   setBilingualSwapped: vi.fn<(swapped: boolean) => void>(),
-  emitBilingualChange: (() => undefined) as (isBilingual: boolean) => void,
+  setBilingualActiveLanguages: vi.fn<(languages: readonly string[] | null) => void>(),
+  bilingualLanguages: { primary: 'en' as string | null, secondary: ['zh'] as readonly string[] },
+  peekBilingualParagraph: vi.fn<(afterGroupId?: string | null) => EpubBilingualPeekTarget | null>(
+    () => null,
+  ),
+  emitBilingualChange: (() => undefined) as (
+    isBilingual: boolean,
+    languages?: { primary: string | null; secondary: readonly string[] },
+  ) => void,
   hiddenMatchCounts: new Map<number, number>(),
   lastSearchOptions: null as { includeHiddenBilingual?: boolean } | null,
   metadataTitle: null as string | null,
@@ -143,10 +158,23 @@ vi.mock('./epubEngine', () => ({
     get isBilingual() {
       return engine.isBilingual;
     },
+    get bilingualLanguages() {
+      return engine.bilingualLanguages;
+    },
     setBilingualSwapped: engine.setBilingualSwapped,
-    onBilingualChange(listener: (isBilingual: boolean) => void) {
+    setBilingualActiveLanguages: engine.setBilingualActiveLanguages,
+    onBilingualChange(
+      listener: (
+        isBilingual: boolean,
+        languages?: { primary: string | null; secondary: readonly string[] },
+      ) => void,
+    ) {
       engine.emitBilingualChange = listener;
     },
+    onBilingualParagraphHover(listener: (target: EpubBilingualPeekTarget | null) => void) {
+      engine.emitBilingualParagraphHover = listener;
+    },
+    peekBilingualParagraph: engine.peekBilingualParagraph,
     get metadataTitle() {
       return engine.metadataTitle;
     },
@@ -467,8 +495,13 @@ describe('EpubViewer', () => {
     engine.displayed = [];
     engine.displayCalls = [];
     engine.isBilingual = false;
+    engine.bilingualLanguages = { primary: 'en', secondary: ['zh'] };
     engine.emitHiddenTranslationRevealed = () => undefined;
     engine.emitBilingualChange = () => undefined;
+    engine.emitBilingualParagraphHover = () => undefined;
+    engine.peekBilingualParagraph.mockReset();
+    engine.peekBilingualParagraph.mockReturnValue(null);
+    engine.setBilingualActiveLanguages.mockClear();
     engine.hiddenMatchCounts = new Map();
     engine.lastSearchOptions = null;
     engine.direction = 'ltr';
@@ -909,7 +942,7 @@ describe('EpubViewer', () => {
         tintPdfPages: false,
         focusModeFullScreen: false,
         wheelSensitivity: 3,
-        showEpubTranslation: true,
+        epubBilingualView: 'both',
       }),
     );
     expect(engine.setPreferences).toHaveBeenLastCalledWith(
@@ -4735,80 +4768,216 @@ describe('EpubViewer', () => {
     });
   });
 
-  describe('EPUB 3 bilingual translation toggle and hidden-anchor reveal notice (#275)', () => {
-    it('omits the translation toggle button and disables view.toggleTranslation on monolingual EPUBs', async () => {
+  describe('EPUB 3 bilingual views (#275, #286) and single-paragraph translation peek (#282)', () => {
+    it('omits bilingual controls and disables bilingual commands on monolingual EPUBs', async () => {
       engine.isBilingual = false;
       const { store, documentId } = await setup();
       render(<Harness store={store} documentId={documentId} />);
       await opened();
 
       expect(screen.queryByTestId('epub-translation-toggle')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('bilingual-peek-trigger')).not.toBeInTheDocument();
       expect(commandState('view.toggleTranslation').enabled).toBe(false);
+      expect(commandState('view.bilingualBoth').enabled).toBe(false);
+      expect(commandState('view.bilingualOriginal').enabled).toBe(false);
+      expect(commandState('view.bilingualTranslation').enabled).toBe(false);
+      expect(commandState('view.peekTranslation').enabled).toBe(false);
     });
 
-    it('renders the translation toggle beside AppearanceMenu on bilingual EPUBs and toggles via button or shortcut', async () => {
+    it('switches between Both, Original, and Translation via toolbar menu, View menu commands, and ⌥⌘T (#286)', async () => {
       engine.isBilingual = true;
       const { store, documentId } = await setup();
       render(<Harness store={store} documentId={documentId} />);
       await opened();
 
       const toggle = screen.getByTestId('epub-translation-toggle');
-      expect(toggle).toHaveAttribute('aria-pressed', 'true');
-      expect(toggle).toHaveAttribute('aria-label', 'Hide Translation');
+      expect(toggle).toHaveAttribute('aria-haspopup', 'menu');
       expect(commandState('view.toggleTranslation')).toMatchObject({
         enabled: true,
-        title: 'Hide Translation',
+        title: 'Show Original Only',
       });
+      expect(commandState('view.bilingualBoth').enabled).toBe(true);
+      expect(commandState('view.bilingualOriginal').enabled).toBe(true);
+      expect(commandState('view.bilingualTranslation').enabled).toBe(true);
+      // In `both` view with all translations visible, single-paragraph peek is disabled (#282).
+      expect(commandState('view.peekTranslation').enabled).toBe(false);
 
-      // Clicking the button turns translations off and persists to readingPreferences.
+      // Open the toolbar menu and pick Translation.
       fireEvent.click(toggle);
+      const menu = screen.getByTestId('epub-bilingual-menu');
+      expect(within(menu).getByTestId('bilingual-view-both')).toHaveAttribute(
+        'aria-checked',
+        'true',
+      );
+      fireEvent.click(within(menu).getByTestId('bilingual-view-translation'));
       await waitFor(() =>
-        expect(store.getState().readingPreferences.showEpubTranslation).toBe(false),
+        expect(store.getState().readingPreferences.epubBilingualView).toBe('translation'),
       );
-      expect(toggle).toHaveAttribute('aria-pressed', 'false');
-      expect(toggle).toHaveAttribute('aria-label', 'Show Translation');
-      expect(commandState('view.toggleTranslation')).toMatchObject({
-        enabled: true,
-        title: 'Show Translation',
-      });
       expect(engine.setPreferences).toHaveBeenLastCalledWith(
-        expect.objectContaining({ showEpubTranslation: false }),
+        expect.objectContaining({ epubBilingualView: 'translation' }),
       );
+      expect(commandState('view.peekTranslation').enabled).toBe(true);
 
-      // Keyboard shortcut (Alt+CmdOrCtrl+T) toggles translations back on.
+      // ⌥⌘T toggles between Both and the single view used last (Translation).
       fireEvent.keyDown(window, { key: 't', code: 'KeyT', altKey: true, metaKey: true });
       await waitFor(() =>
-        expect(store.getState().readingPreferences.showEpubTranslation).toBe(true),
+        expect(store.getState().readingPreferences.epubBilingualView).toBe('both'),
       );
-      expect(toggle).toHaveAttribute('aria-pressed', 'true');
+      expect(commandState('view.toggleTranslation')).toMatchObject({
+        enabled: true,
+        title: 'Show Translation Only',
+      });
+
+      fireEvent.keyDown(window, { key: 't', code: 'KeyT', altKey: true, metaKey: true });
+      await waitFor(() =>
+        expect(store.getState().readingPreferences.epubBilingualView).toBe('translation'),
+      );
+
+      // View menu commands switch directly to Original and back to Both.
+      act(() => runCommand('view.bilingualOriginal', 'menu'));
+      await waitFor(() =>
+        expect(store.getState().readingPreferences.epubBilingualView).toBe('original'),
+      );
+      act(() => runCommand('view.bilingualBoth', 'menu'));
+      await waitFor(() =>
+        expect(store.getState().readingPreferences.epubBilingualView).toBe('both'),
+      );
     });
 
-    it('shows a dismissible notice when a hidden translation is revealed and lets the user re-enable translations in one click', async () => {
+    it('lets readers choose individual translation languages by name in a three-language EPUB (#286)', async () => {
+      engine.isBilingual = true;
+      engine.bilingualLanguages = { primary: 'en', secondary: ['zh', 'ja'] };
+      const { store, documentId } = await setup();
+      render(<Harness store={store} documentId={documentId} />);
+      await opened();
+
+      fireEvent.click(screen.getByTestId('epub-translation-toggle'));
+      const menu = screen.getByTestId('epub-bilingual-menu');
+      const zhItem = within(menu).getByTestId('bilingual-lang-zh');
+      const jaItem = within(menu).getByTestId('bilingual-lang-ja');
+      expect(zhItem).toHaveTextContent('Chinese');
+      expect(jaItem).toHaveTextContent('Japanese');
+      expect(zhItem).toHaveAttribute('aria-checked', 'true');
+      expect(jaItem).toHaveAttribute('aria-checked', 'true');
+
+      // Uncheck Chinese so the book shows English + Japanese only.
+      fireEvent.click(zhItem);
+      await waitFor(() =>
+        expect(engine.setBilingualActiveLanguages).toHaveBeenLastCalledWith(['ja']),
+      );
+      expect(zhItem).toHaveAttribute('aria-checked', 'false');
+      expect(jaItem).toHaveAttribute('aria-checked', 'true');
+      // Sole remaining translation cannot be unchecked.
+      expect(jaItem).toBeDisabled();
+    });
+
+    it('opens single-paragraph translation peek by margin button and keyboard, renders plain text only, closes on Esc, and supports Show in page (#282)', async () => {
       engine.isBilingual = true;
       const { store, documentId } = await setup();
-      await store.getState().updateReadingPreferences({ showEpubTranslation: false });
+      await store.getState().updateReadingPreferences({ epubBilingualView: 'original' });
+      render(<Harness store={store} documentId={documentId} />);
+      await opened();
+
+      const revealFirst = vi.fn();
+      const firstTarget: EpubBilingualPeekTarget = {
+        groupId: '1',
+        rect: { top: 120, left: 200, right: 640, bottom: 160 },
+        kind: 'translation',
+        getText: () => '第一段译文 <b>not html</b> <script>alert(1)</script>',
+        revealInPage: revealFirst,
+      };
+      const secondTarget: EpubBilingualPeekTarget = {
+        groupId: '2',
+        rect: { top: 200, left: 200, right: 640, bottom: 240 },
+        kind: 'translation',
+        getText: () => '第二段译文。',
+        revealInPage: vi.fn(),
+      };
+
+      // Mouse path: hovering a paired paragraph reveals the margin trigger button.
+      act(() => engine.emitBilingualParagraphHover(firstTarget));
+      const trigger = screen.getByTestId('bilingual-peek-trigger');
+      fireEvent.click(trigger);
+
+      const card = screen.getByTestId('translation-peek');
+      expect(card).toHaveAttribute('role', 'dialog');
+      expect(card).toHaveAttribute('aria-label', 'Translation');
+      const cardText = screen.getByTestId('translation-peek-text');
+      expect(cardText).toHaveTextContent('第一段译文 <b>not html</b> <script>alert(1)</script>');
+      // Plain text only (ADR 0005): zero injected <b> or <script> elements.
+      expect(cardText.querySelector('b, script')).toBeNull();
+
+      // Esc closes the card without changing the global preference.
+      fireEvent.keyDown(card, { key: 'Escape' });
+      expect(screen.queryByTestId('translation-peek')).not.toBeInTheDocument();
+      expect(store.getState().readingPreferences.epubBilingualView).toBe('original');
+
+      // Keyboard path: ⇧⌥⌘T opens first paragraph, repeating advances to the next paragraph.
+      engine.peekBilingualParagraph.mockImplementation((afterGroupId?: string | null) =>
+        afterGroupId === '1' ? secondTarget : firstTarget,
+      );
+      fireEvent.keyDown(window, {
+        key: 'T',
+        code: 'KeyT',
+        shiftKey: true,
+        altKey: true,
+        metaKey: true,
+      });
+      expect(screen.getByTestId('translation-peek-text')).toHaveTextContent('第一段译文');
+
+      fireEvent.keyDown(window, {
+        key: 'T',
+        code: 'KeyT',
+        shiftKey: true,
+        altKey: true,
+        metaKey: true,
+      });
+      expect(screen.getByTestId('translation-peek-text')).toHaveTextContent('第二段译文。');
+
+      // Show in page closes the card and reveals only that paragraph in place.
+      const revealSecond = secondTarget.revealInPage;
+      fireEvent.click(screen.getByTestId('translation-peek-show-in-page'));
+      expect(revealSecond).toHaveBeenCalledTimes(1);
+      expect(screen.queryByTestId('translation-peek')).not.toBeInTheDocument();
+      expect(store.getState().readingPreferences.epubBilingualView).toBe('original');
+    });
+
+    it('shows a dismissible notice when a hidden translation or original is revealed and lets the user show both in one click', async () => {
+      engine.isBilingual = true;
+      const { store, documentId } = await setup();
+      await store.getState().updateReadingPreferences({ epubBilingualView: 'original' });
       render(<Harness store={store} documentId={documentId} />);
       await opened();
 
       expect(screen.queryByTestId('hidden-translation-revealed-notice')).not.toBeInTheDocument();
 
-      act(() => engine.emitHiddenTranslationRevealed(true));
+      act(() => engine.emitHiddenTranslationRevealed(true, 'translation'));
       const notice = screen.getByTestId('hidden-translation-revealed-notice');
       expect(notice).toHaveTextContent(/temporarily shown/i);
 
       // Dismissing closes the notice without changing the global preference.
       fireEvent.click(within(notice).getByRole('button', { name: 'Close notice' }));
       expect(screen.queryByTestId('hidden-translation-revealed-notice')).not.toBeInTheDocument();
-      expect(store.getState().readingPreferences.showEpubTranslation).toBe(false);
+      expect(store.getState().readingPreferences.epubBilingualView).toBe('original');
 
-      // A subsequent reveal shows the notice again; clicking "Show translation" turns the toggle back on.
-      act(() => engine.emitHiddenTranslationRevealed(true));
+      // A subsequent reveal shows the notice again; clicking "Show translation" restores Both.
+      act(() => engine.emitHiddenTranslationRevealed(true, 'translation'));
       const reopenedNotice = screen.getByTestId('hidden-translation-revealed-notice');
       fireEvent.click(within(reopenedNotice).getByRole('button', { name: 'Show translation' }));
       await waitFor(() =>
-        expect(store.getState().readingPreferences.showEpubTranslation).toBe(true),
+        expect(store.getState().readingPreferences.epubBilingualView).toBe('both'),
       );
       expect(screen.queryByTestId('hidden-translation-revealed-notice')).not.toBeInTheDocument();
+
+      // In Translation view, revealing a hidden original says "Original text was temporarily shown" + "Show both".
+      await store.getState().updateReadingPreferences({ epubBilingualView: 'translation' });
+      act(() => engine.emitHiddenTranslationRevealed(true, 'original'));
+      const origNotice = screen.getByTestId('hidden-translation-revealed-notice');
+      expect(origNotice).toHaveTextContent(/Original text was temporarily shown/i);
+      fireEvent.click(within(origNotice).getByRole('button', { name: 'Show both' }));
+      await waitFor(() =>
+        expect(store.getState().readingPreferences.epubBilingualView).toBe('both'),
+      );
     });
 
     it('passes revealHiddenTranslation=false for reopen and history Back/Forward, and allows reveal for TOC/links (#280)', async () => {
@@ -4919,8 +5088,9 @@ describe('EpubViewer', () => {
       await waitFor(() => expect(readout).toHaveTextContent('About 17 minutes left in chapter'));
       expect(screen.getByRole('slider')).toHaveAttribute('aria-valuenow', '0');
 
-      // Hide translations: minutes left drops immediately from 17 to 7 while % of book stays 0%.
+      // Hide translations via bilingual menu: minutes left drops immediately from 17 to 7 while % of book stays 0%.
       fireEvent.click(screen.getByTestId('epub-translation-toggle'));
+      fireEvent.click(screen.getByTestId('bilingual-view-original'));
       await waitFor(() => expect(readout).toHaveTextContent('About 7 minutes left in chapter'));
       expect(screen.getByRole('slider')).toHaveAttribute('aria-valuenow', '0');
     });
@@ -4945,7 +5115,7 @@ describe('EpubViewer', () => {
         ];
         engine.hiddenMatchCounts.set(0, 3);
         const { store, documentId } = await setup();
-        await store.getState().updateReadingPreferences({ showEpubTranslation: false });
+        await store.getState().updateReadingPreferences({ epubBilingualView: 'original' });
         render(<Harness store={store} documentId={documentId} />);
         await opened();
 
@@ -4957,7 +5127,7 @@ describe('EpubViewer', () => {
           ),
         );
 
-        // Clicking Show translation enables translations, updates chapter text to match, and jumps.
+        // Clicking Show translation enables both views, updates chapter text to match, and jumps.
         engine.hiddenMatchCounts.clear();
         engine.chapters = [
           {
@@ -4976,7 +5146,7 @@ describe('EpubViewer', () => {
         engine.displayed.length = 0;
         fireEvent.click(screen.getByTestId('search-show-translation'));
         await waitFor(() =>
-          expect(store.getState().readingPreferences.showEpubTranslation).toBe(true),
+          expect(store.getState().readingPreferences.epubBilingualView).toBe('both'),
         );
         await waitFor(() =>
           expect(screen.getByTestId('search-status')).toHaveTextContent('1 of 1'),
