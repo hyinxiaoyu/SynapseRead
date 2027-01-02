@@ -108,6 +108,8 @@ import {
   countedOffsets,
   extractReadableRangeText,
   forEachReadableText,
+  isElementRenderedVisible,
+  isSubtreeUnrendered,
   rangeIntersectsRubyAnnotation,
   rawOffsetOfCounted,
   type SectionTextCount,
@@ -836,60 +838,6 @@ async function loadOpfXml(book: ReturnType<typeof ePub>): Promise<string | Docum
 const isSecondaryElement = (el: Element): boolean =>
   el.getAttribute(BILINGUAL_ATTR) === 'secondary' ||
   el.closest(`[${BILINGUAL_ATTR}="secondary"]`) !== null;
-
-const NON_RENDERED_ANCESTOR_SELECTOR = 'head, style, script, noscript, template, [hidden]';
-
-/**
- * True when `el` sits inside a non-rendered subtree (`[hidden]`, `display: none`,
- * `content-visibility: hidden`, closed `<details>`, or metadata tags) whose
- * descendants can never paint regardless of their own styles.
- */
-function isSubtreeUnrendered(el: Element, chapterDoc: Document): boolean {
-  if (el.closest(NON_RENDERED_ANCESTOR_SELECTOR) !== null) return true;
-  const closedDetails = el.closest('details:not([open])');
-  if (closedDetails !== null) {
-    const summary = el.closest('summary');
-    if (summary === null || summary.parentElement !== closedDetails) return true;
-  }
-  const view = chapterDoc.defaultView;
-  for (let cur: Element | null = el; cur; cur = cur.parentElement) {
-    if (view) {
-      const style = view.getComputedStyle(cur);
-      if (style.display === 'none' || style.getPropertyValue('content-visibility') === 'hidden') {
-        return true;
-      }
-    } else {
-      const inline = (cur as HTMLElement).style;
-      const display = inline?.display?.trim().toLowerCase();
-      const contentVis = inline?.getPropertyValue?.('content-visibility')?.trim().toLowerCase();
-      if (display === 'none' || contentVis === 'hidden') return true;
-    }
-    if (cur === chapterDoc.body || cur === chapterDoc.documentElement) break;
-  }
-  return false;
-}
-
-/**
- * True when `el` is actually rendered and visible (not hidden by `[hidden]`,
- * `display: none`, `content-visibility: hidden`, `visibility: hidden`/`collapse`,
- * or a closed `<details>`).
- */
-function isElementRenderedVisible(el: Element, chapterDoc: Document): boolean {
-  if (isSubtreeUnrendered(el, chapterDoc)) return false;
-  const view = chapterDoc.defaultView;
-  if (view) {
-    const vis = view.getComputedStyle(el).visibility;
-    return vis !== 'hidden' && vis !== 'collapse';
-  }
-  // Detached/JSDOM fallback when `defaultView` is unavailable: resolve inherited
-  // inline `visibility` from `el` up to `body`.
-  for (let cur: Element | null = el; cur; cur = cur.parentElement) {
-    const vis = (cur as HTMLElement).style?.visibility?.trim().toLowerCase();
-    if (vis) return vis !== 'hidden' && vis !== 'collapse';
-    if (cur === chapterDoc.body || cur === chapterDoc.documentElement) break;
-  }
-  return true;
-}
 
 /**
  * Finds the first rendered, visible primary-language text point inside `el`,
@@ -5053,7 +5001,7 @@ export async function openEpubDocument(
             const range = cfi.toRange(chapterDoc);
             if (!range) return null;
             return rangeIntersectsRubyAnnotation(range)
-              ? extractReadableRangeText(range)
+              ? extractReadableRangeText(range, { ignoreHiddenBilingual: true })
               : range.toString();
           } catch {
             return null;

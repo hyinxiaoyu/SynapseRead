@@ -2087,9 +2087,8 @@ export function EpubViewer({
     );
   };
 
-  const goToSpineChapter = (spineIndex: number) => {
-    const href = handle?.spineHref(spineIndex);
-    if (!handle || href === undefined) return;
+  const goToScrollChapter = (href: string) => {
+    if (!handle) return;
     cancelTurnAnimation();
     backChip.dismiss();
     lastScrollStreamAtRef.current = Date.now();
@@ -2545,19 +2544,29 @@ export function EpubViewer({
   }
 
   const showSidebar = navigator.open && !chromeHidden;
-  const prevSpineChapterTitle =
-    !paged && currentChapterIndex > 0
-      ? (logicalChapters.findLast((chapter) => chapter.spineIndex === currentChapterIndex - 1)
-          ?.label ??
-        chapterTitles[currentChapterIndex - 1] ??
-        `Chapter ${currentChapterIndex}`)
-      : null;
-  const nextSpineChapterTitle =
-    !paged && chapterCount > 0 && currentChapterIndex < chapterCount - 1
-      ? (logicalChapters.find((chapter) => chapter.spineIndex === currentChapterIndex + 1)?.label ??
-        chapterTitles[currentChapterIndex + 1] ??
-        `Chapter ${currentChapterIndex + 2}`)
-      : null;
+  // Derive Scroll-mode Previous/Next labels and target hrefs together from the
+  // same logical chapter so shared-XHTML books (where chapters A and B share one
+  // spine file before C) land directly on the chapter named on the button (#258).
+  const prevScrollChapter = (() => {
+    if (paged || currentChapterIndex <= 0) return null;
+    const prevSpineIndex = currentChapterIndex - 1;
+    const logical = logicalChapters.findLast((chapter) => chapter.spineIndex === prevSpineIndex);
+    const href = logical?.targetHref ?? handle?.spineHref(prevSpineIndex);
+    if (href === undefined) return null;
+    const label =
+      logical?.label ?? chapterTitles[prevSpineIndex] ?? `Chapter ${prevSpineIndex + 1}`;
+    return { label, href };
+  })();
+  const nextScrollChapter = (() => {
+    if (paged || chapterCount <= 0 || currentChapterIndex >= chapterCount - 1) return null;
+    const nextSpineIndex = currentChapterIndex + 1;
+    const logical = logicalChapters.find((chapter) => chapter.spineIndex === nextSpineIndex);
+    const href = logical?.targetHref ?? handle?.spineHref(nextSpineIndex);
+    if (href === undefined) return null;
+    const label =
+      logical?.label ?? chapterTitles[nextSpineIndex] ?? `Chapter ${nextSpineIndex + 1}`;
+    return { label, href };
+  })();
   const scrollNavButtonStyle: CSSProperties = {
     color: PAGE_PALETTES[theme].text,
     borderColor: PAGE_PALETTES[theme].border,
@@ -2936,7 +2945,7 @@ export function EpubViewer({
             )}
             {!paged &&
               handle?.scrollNavSlots &&
-              prevSpineChapterTitle !== null &&
+              prevScrollChapter !== null &&
               createPortal(
                 <nav
                   aria-label="Previous chapter"
@@ -2946,20 +2955,20 @@ export function EpubViewer({
                   <button
                     type="button"
                     data-testid="epub-scroll-prev-chapter"
-                    aria-label={`Previous chapter: ${prevSpineChapterTitle}`}
-                    onClick={() => goToSpineChapter(currentChapterIndex - 1)}
+                    aria-label={`Previous chapter: ${prevScrollChapter.label}`}
+                    onClick={() => goToScrollChapter(prevScrollChapter.href)}
                     style={scrollNavButtonStyle}
                     className="inline-flex min-h-9 max-w-full items-center gap-1.5 rounded-md border px-3 py-1.5 text-sm font-medium transition-opacity hover:opacity-80 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
                   >
                     <ChevronLeft aria-hidden="true" className="h-4 w-4 shrink-0" />
-                    <span className="truncate">Previous: {prevSpineChapterTitle}</span>
+                    <span className="truncate">Previous: {prevScrollChapter.label}</span>
                   </button>
                 </nav>,
                 handle.scrollNavSlots.prev,
               )}
             {!paged &&
               handle?.scrollNavSlots &&
-              nextSpineChapterTitle !== null &&
+              nextScrollChapter !== null &&
               createPortal(
                 <nav
                   aria-label="Next chapter"
@@ -2969,12 +2978,12 @@ export function EpubViewer({
                   <button
                     type="button"
                     data-testid="epub-scroll-next-chapter"
-                    aria-label={`Next chapter: ${nextSpineChapterTitle}`}
-                    onClick={() => goToSpineChapter(currentChapterIndex + 1)}
+                    aria-label={`Next chapter: ${nextScrollChapter.label}`}
+                    onClick={() => goToScrollChapter(nextScrollChapter.href)}
                     style={scrollNavButtonStyle}
                     className="inline-flex min-h-9 max-w-full items-center gap-1.5 rounded-md border px-3 py-1.5 text-sm font-medium transition-opacity hover:opacity-80 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
                   >
-                    <span className="truncate">Next: {nextSpineChapterTitle}</span>
+                    <span className="truncate">Next: {nextScrollChapter.label}</span>
                     <ChevronRight aria-hidden="true" className="h-4 w-4 shrink-0" />
                   </button>
                 </nav>,

@@ -64,6 +64,7 @@ function isSpace(code: number): boolean {
 }
 
 const NON_READABLE_SELECTOR = 'head, style, script, noscript, title, rt, rp, rtc';
+const NON_RENDERED_ANCESTOR_SELECTOR = 'head, style, script, noscript, template, [hidden]';
 const RUBY_ANNOTATION_SELECTOR = 'rt, rp, rtc';
 const BLOCK_BOUNDARY_TAGS = new Set([
   'address',
@@ -180,30 +181,105 @@ function isHiddenBilingualElement(element: Element | null): boolean {
 }
 
 /**
+ * True when `el` sits inside a non-rendered subtree (`[hidden]`, `display: none`,
+ * `content-visibility: hidden`, closed `<details>`, or metadata tags) whose
+ * descendants can never paint regardless of their own styles.
+ */
+export function isSubtreeUnrendered(
+  el: Element,
+  chapterDoc: Document,
+  options?: { ignoreHiddenBilingual?: boolean },
+): boolean {
+  if (el.closest(NON_RENDERED_ANCESTOR_SELECTOR) !== null) return true;
+  const closedDetails = el.closest('details:not([open])');
+  if (closedDetails !== null) {
+    const summary = el.closest('summary');
+    if (summary === null || summary.parentElement !== closedDetails) return true;
+  }
+  const ignoreHiddenBilingual = options?.ignoreHiddenBilingual === true;
+  const view = chapterDoc.defaultView;
+  for (let cur: Element | null = el; cur; cur = cur.parentElement) {
+    const inline = (cur as HTMLElement).style;
+    const inlineDisplay = inline?.display?.trim().toLowerCase();
+    const inlineContentVis = inline?.getPropertyValue?.('content-visibility')?.trim().toLowerCase();
+    if (inlineDisplay === 'none' || inlineContentVis === 'hidden') return true;
+    if (view) {
+      const style = view.getComputedStyle(cur);
+      const hiddenByBilingualToggle =
+        ignoreHiddenBilingual &&
+        cur.getAttribute(BILINGUAL_ATTR) === 'secondary' &&
+        cur.getAttribute(BILINGUAL_REVEALED_ATTR) !== 'true';
+      if (
+        (style.display === 'none' && !hiddenByBilingualToggle) ||
+        style.getPropertyValue('content-visibility') === 'hidden'
+      ) {
+        return true;
+      }
+    }
+    if (cur === chapterDoc.body || cur === chapterDoc.documentElement) break;
+  }
+  return false;
+}
+
+/**
+ * True when `el` is actually rendered and visible (not hidden by `[hidden]`,
+ * `display: none`, `content-visibility: hidden`, `visibility: hidden`/`collapse`,
+ * or a closed `<details>`).
+ */
+export function isElementRenderedVisible(
+  el: Element,
+  chapterDoc: Document,
+  options?: { ignoreHiddenBilingual?: boolean },
+): boolean {
+  if (isSubtreeUnrendered(el, chapterDoc, options)) return false;
+  const view = chapterDoc.defaultView;
+  if (view) {
+    const vis = view.getComputedStyle(el).visibility;
+    return vis !== 'hidden' && vis !== 'collapse';
+  }
+  // Detached/JSDOM fallback when `defaultView` is unavailable: resolve inherited
+  // inline `visibility` from `el` up to `body`.
+  for (let cur: Element | null = el; cur; cur = cur.parentElement) {
+    const vis = (cur as HTMLElement).style?.visibility?.trim().toLowerCase();
+    if (vis) return vis !== 'hidden' && vis !== 'collapse';
+    if (cur === chapterDoc.body || cur === chapterDoc.documentElement) break;
+  }
+  return true;
+}
+
+/**
  * Extracts plain readable text covered by `range`, excluding ruby annotations
- * (`rt`, `rp`, `rtc`) and non-readable elements (`style`, `script`, etc.) while
- * preserving block and `<br>` line breaks (#260).
+ * (`rt`, `rp`, `rtc`), non-readable elements (`style`, `script`, etc.), and
+ * hidden/non-rendered elements (`[hidden]`, `display: none`, `visibility: hidden`)
+ * while preserving block and `<br>` line breaks (#260).
  */
 export function extractReadableRangeText(
   range: Range,
-  options?: { skipHiddenBilingual?: boolean },
+  options?: { skipHiddenBilingual?: boolean; ignoreHiddenBilingual?: boolean },
 ): string {
   if (range.collapsed) return '';
   const skipHiddenBilingual = options?.skipHiddenBilingual === true;
+  const visibilityOptions =
+    options?.ignoreHiddenBilingual === true ? { ignoreHiddenBilingual: true } : undefined;
 
   if (
     range.startContainer === range.endContainer &&
     range.startContainer.nodeType === Node.TEXT_NODE
   ) {
     const textNode = range.startContainer as Text;
+    const parent = textNode.parentElement;
+    const doc = textNode.ownerDocument;
     if (
-      isNonReadableTextElement(textNode.parentElement) ||
-      (skipHiddenBilingual && isHiddenBilingualElement(textNode.parentElement))
+      isNonReadableTextElement(parent) ||
+      (parent !== null &&
+        doc !== null &&
+        !isElementRenderedVisible(parent, doc, visibilityOptions)) ||
+      (skipHiddenBilingual && isHiddenBilingualElement(parent))
     ) {
       return '';
     }
     const raw = textNode.data.slice(range.startOffset, range.endOffset);
-    const inPre = textNode.parentElement?.closest('pre') !== null;
+    const inPre = parent?.closest('pre') !== null;
     return (inPre ? raw : raw.replace(/[ \t\r\n]+/g, ' ')).trim();
   }
 
@@ -236,6 +312,7 @@ export function extractReadableRangeText(
       if (element.localName.toLowerCase() === 'br') {
         if (
           isNonReadableTextElement(element) ||
+          !isElementRenderedVisible(element, doc, visibilityOptions) ||
           (skipHiddenBilingual && isHiddenBilingualElement(element))
         ) {
           continue;
@@ -255,6 +332,7 @@ export function extractReadableRangeText(
     if (!textNode.data) continue;
     const parent = textNode.parentElement;
     if (isNonReadableTextElement(parent)) continue;
+    if (parent !== null && !isElementRenderedVisible(parent, doc, visibilityOptions)) continue;
     if (skipHiddenBilingual && isHiddenBilingualElement(parent)) continue;
 
     let start = 0;

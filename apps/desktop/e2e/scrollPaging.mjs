@@ -1,6 +1,8 @@
 import { assert } from './harness.mjs';
 import {
   chapterIs,
+  createSyntheticEpubBase64,
+  dropBinaryFile,
   dropTextFile,
   pdfPageField,
   readPageTurnOptions,
@@ -816,6 +818,112 @@ export async function scrollPagingFlow(page) {
     `${visibleEpubHost}?.querySelector('[data-testid="epub-scroll-next-chapter"]')?.click()`,
   );
   await page.waitFor(chapterIs('Chapter Two'), 'Next chapter button navigates to Chapter Two');
+  await settleEpubScroll(page, { expectedChapter: 'Chapter Two', edge: 'top' });
+
+  // #258 shared-XHTML regression: when Chapters A and B share one XHTML file and Chapter C
+  // is in the next spine file, clicking "Previous: Chapter B" from Chapter C must land on
+  // Chapter B (with Chapter B's heading visible in the viewport), not Chapter A at file start.
+  const sharedPartFiller = Array.from(
+    { length: 45 },
+    (_, i) =>
+      `<p>Chapter A paragraph ${i + 1}: enough vertical content to push Chapter B well below the first viewport.</p>`,
+  ).join('\n');
+  const sharedPartBFiller = Array.from(
+    { length: 30 },
+    (_, i) =>
+      `<p>Chapter B paragraph ${i + 1}: content belonging to the second chapter in the shared XHTML file.</p>`,
+  ).join('\n');
+  const sharedPartCFiller = Array.from(
+    { length: 20 },
+    (_, i) => `<p>Chapter C paragraph ${i + 1}: content in the following spine file.</p>`,
+  ).join('\n');
+  const sharedScrollEpub = createSyntheticEpubBase64({
+    id: 'epub-scroll-shared-xhtml',
+    title: 'Shared Scroll Chapters',
+    toc: [
+      { href: 'part1.xhtml#ch-a', title: 'Chapter A' },
+      { href: 'part1.xhtml#ch-b', title: 'Chapter B' },
+      { href: 'part2.xhtml', title: 'Chapter C' },
+    ],
+    chapters: [
+      {
+        id: 'part1',
+        href: 'part1.xhtml',
+        title: 'Part 1',
+        body: `<section id="ch-a"><h1>Chapter A</h1>${sharedPartFiller}</section>
+<section id="ch-b"><h1>Chapter B</h1>${sharedPartBFiller}</section>`,
+      },
+      {
+        id: 'part2',
+        href: 'part2.xhtml',
+        title: 'Chapter C',
+        body: `<section id="ch-c"><h1>Chapter C</h1>${sharedPartCFiller}</section>`,
+      },
+    ],
+  });
+  await dropBinaryFile(
+    page,
+    sharedScrollEpub,
+    'shared-scroll-chapters.epub',
+    'application/epub+zip',
+  );
+  await page.waitFor(chapterIs('Chapter A'), 'shared-XHTML Scroll test EPUB to load');
+  await page.waitFor(
+    `${visibleEpubViewer}?.dataset.readingMode === 'scroll'`,
+    'shared-XHTML EPUB opens in Scroll mode',
+  );
+  await page.showSidebarTab('Table of Contents');
+  await page.clickTreeItem('Chapter C');
+  await page.waitFor(chapterIs('Chapter C'), 'TOC jump to Chapter C in shared-XHTML EPUB');
+  await page.hideSidebar();
+  await settleEpubScroll(page, { expectedChapter: 'Chapter C', edge: 'top' });
+
+  const sharedPrevLabel = await page.waitFor(
+    `${visibleEpubHost}?.querySelector('[data-testid="epub-scroll-prev-chapter"]')?.textContent?.trim() ?? null`,
+    'Previous chapter button at top of Chapter C',
+  );
+  assert(
+    sharedPrevLabel === 'Previous: Chapter B',
+    `expected Previous button on Chapter C to name "Previous: Chapter B", got ${JSON.stringify(sharedPrevLabel)}`,
+  );
+
+  await page.evaluate(
+    `${visibleEpubHost}?.querySelector('[data-testid="epub-scroll-prev-chapter"]')?.click()`,
+  );
+  await page.waitFor(
+    `(() => {
+      const host = ${visibleEpubHost};
+      const scroller = host?.querySelector('.epub-container');
+      const iframe = host?.querySelector('iframe');
+      const heading = iframe?.contentDocument?.querySelector('#ch-b h1');
+      if (!scroller || !iframe || !heading) return false;
+      const scrollerRect = scroller.getBoundingClientRect();
+      const iframeRect = iframe.getBoundingClientRect();
+      const headingRect = heading.getBoundingClientRect();
+      const relTop = iframeRect.top + headingRect.top - scrollerRect.top;
+      const relBottom = iframeRect.top + headingRect.bottom - scrollerRect.top;
+      const toolbarSubtitle =
+        document.querySelector('[data-testid="unified-toolbar"] [data-testid="reader-toolbar-subtitle"]')?.textContent ?? '';
+      return (
+        scroller.scrollTop > 200 &&
+        relTop >= -4 &&
+        relBottom <= scroller.clientHeight + 4 &&
+        toolbarSubtitle.trim() === 'Chapter B'
+      );
+    })()`,
+    'clicking Previous: Chapter B from Chapter C lands with Chapter B heading visible in viewport',
+  );
+
+  // Switch back to the original sample EPUB tab so downstream reduced-motion checks stay on sample.epub.
+  await page.evaluate(`(() => {
+    const tabs = [...document.querySelectorAll('[aria-label="Open documents"] [role="tab"]')];
+    const sampleTab = tabs.find((t) => t.textContent?.includes('SynapseRead EPUB fixture'));
+    sampleTab?.click();
+  })()`);
+  await page.waitFor(
+    `${visibleEpubHost} && ${titleIs('sample')}`,
+    'return to sample EPUB tab after shared-XHTML Scroll check',
+  );
   await settleEpubScroll(page, { expectedChapter: 'Chapter Two', edge: 'top' });
 
   // Reduced motion disables fade in EPUB Scroll while still stepping cleanly.

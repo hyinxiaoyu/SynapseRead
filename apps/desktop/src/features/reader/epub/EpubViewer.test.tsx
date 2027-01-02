@@ -5129,5 +5129,119 @@ describe('EpubViewer', () => {
         engine.scrollNavSlots = baseScrollNavSlots;
       }
     });
+
+    it('keeps Scroll Previous button label and target href aligned when two chapters share an XHTML file (#258)', async () => {
+      const { store, documentId } = await setup();
+      const prevSlot = document.createElement('div');
+      const nextSlot = document.createElement('div');
+      const baseScrollNavSlots = engine.scrollNavSlots;
+      const baseLogicalChapters = engine.logicalChapters;
+      const baseChapters = engine.chapters;
+      engine.scrollNavSlots = { prev: prevSlot, next: nextSlot };
+      engine.chapters = [
+        { href: 'OEBPS/part1.xhtml', label: 'Chapter A', cfi: CFI, text: 'Chapter A and B' },
+        { href: 'OEBPS/part2.xhtml', label: 'Chapter C', cfi: FAR_CFI, text: 'Chapter C' },
+      ];
+      engine.logicalChapters = [
+        {
+          index: 0,
+          spineIndex: 0,
+          spineHref: 'OEBPS/part1.xhtml',
+          targetHref: 'OEBPS/part1.xhtml#ch-a',
+          tocId: 'toc-a',
+          label: 'Chapter A',
+          isSplitSpine: true,
+          subIndex: 0,
+          subCount: 2,
+          startFragment: 'ch-a',
+          nextChapterFragment: 'ch-b',
+          startCfi: CFI,
+          nextChapterStartCfi: null,
+          startCharOffset: 0,
+          endCharOffset: 500,
+          startCjkOffset: 0,
+          endCjkOffset: 0,
+          spineTotalChars: 1000,
+          spineTotalCjk: 0,
+        },
+        {
+          index: 1,
+          spineIndex: 0,
+          spineHref: 'OEBPS/part1.xhtml',
+          targetHref: 'OEBPS/part1.xhtml#ch-b',
+          tocId: 'toc-b',
+          label: 'Chapter B',
+          isSplitSpine: true,
+          subIndex: 1,
+          subCount: 2,
+          startFragment: 'ch-b',
+          nextChapterFragment: null,
+          startCfi: null,
+          nextChapterStartCfi: null,
+          startCharOffset: 500,
+          endCharOffset: 1000,
+          startCjkOffset: 0,
+          endCjkOffset: 0,
+          spineTotalChars: 1000,
+          spineTotalCjk: 0,
+        },
+        {
+          index: 2,
+          spineIndex: 1,
+          spineHref: 'OEBPS/part2.xhtml',
+          targetHref: 'OEBPS/part2.xhtml',
+          tocId: 'toc-c',
+          label: 'Chapter C',
+          isSplitSpine: false,
+          subIndex: 0,
+          subCount: 1,
+          startFragment: null,
+          nextChapterFragment: null,
+          startCfi: FAR_CFI,
+          nextChapterStartCfi: null,
+          startCharOffset: 0,
+          endCharOffset: 600,
+          startCjkOffset: 0,
+          endCjkOffset: 0,
+          spineTotalChars: 600,
+          spineTotalCjk: 0,
+        },
+      ];
+
+      try {
+        render(<Harness store={store} documentId={documentId} />);
+        await opened();
+
+        fireEvent.click(screen.getByRole('radio', { name: 'Scroll' }));
+        const host = screen.getByTestId('epub-host');
+        const scroller = document.createElement('div');
+        scroller.className = 'epub-container';
+        scroller.append(prevSlot, nextSlot);
+        host.appendChild(scroller);
+
+        // On Chapter C (spine 1), Previous must both say "Chapter B" and jump to `part1.xhtml#ch-b`.
+        act(() =>
+          engine.emitLocation({
+            cfi: FAR_CFI,
+            href: 'OEBPS/part2.xhtml',
+            chapterIndex: 1,
+            totalChapters: 2,
+            tocChapterIndex: 2,
+            tocTotalChapters: 3,
+            tocEntryId: 'toc-c',
+            tocEntryLabel: 'Chapter C',
+          }),
+        );
+        const prevBtn = screen.getByTestId('epub-scroll-prev-chapter');
+        expect(prevBtn).toHaveTextContent('Previous: Chapter B');
+        engine.displayed.length = 0;
+        fireEvent.click(prevBtn);
+        await waitFor(() => expect(engine.displayed).toContain('OEBPS/part1.xhtml#ch-b'));
+      } finally {
+        engine.scrollNavSlots = baseScrollNavSlots;
+        engine.logicalChapters = baseLogicalChapters;
+        engine.chapters = baseChapters;
+      }
+    });
   });
 });

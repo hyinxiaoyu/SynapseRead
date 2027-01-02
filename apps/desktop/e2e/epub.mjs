@@ -2399,13 +2399,22 @@ async function epubPolishFlow(page) {
   await dropBinaryFile(page, obfuscatedFontEpub, 'font-obf.epub', 'application/epub+zip');
   await page.waitFor(chapterIs('Obfuscated Font Book'), 'font-obfuscated DRM-free EPUB to render');
 
-  // 4. Issue #260: EPUB furigana (<ruby>/<rt>/<rp>) omitted from highlights, excerpts, and Find.
+  // 4. Issue #260: EPUB furigana (<ruby>/<rt>/<rp>) omitted from highlights, excerpts, and Find,
+  // and hidden editor notes inside ruby selections are excluded while jump-back preserves anchor.
+  const rubyFiller = Array.from(
+    { length: 40 },
+    (_, i) =>
+      `<p>補足段落 ${i + 1}: 複数ページにまたがる日本語テキストでジャンプ戻りを検証するための文章です。</p>`,
+  ).join('\n');
   const rubyEpub = buildCustomEpubBase64({
     id: 'epub-ruby-furigana',
     title: 'Ruby Furigana Book',
     lang: 'ja',
+    headExtra: `<style>.editor-note { display: none; }</style>`,
     bodyHtml: `<h1>第一章</h1>
-<p id="ruby-sentence"><ruby>漢字<rp>(</rp><rt>かんじ</rt><rp>)</rp></ruby>を読む。そして<ruby>漢<rt>かん</rt>字<rt>じ</rt></ruby>を書く。</p>`,
+<p id="ruby-sentence"><ruby>漢字<rp>(</rp><rt>かんじ</rt><rp>)</rp></ruby>を読む。そして<ruby>漢<rt>かん</rt>字<rt>じ</rt></ruby>を書く。</p>
+<p id="ruby-hidden-note">A<ruby>漢<rp>(</rp><rt>かん</rt><rp>)</rp></ruby><span class="editor-note">EDITOR ONLY</span><span hidden="hidden">SECRET</span>B</p>
+${rubyFiller}`,
   });
   await dropBinaryFile(page, rubyEpub, 'ruby-furigana.epub', 'application/epub+zip');
   await page.waitFor(chapterIs('第一章'), 'ruby furigana EPUB to render');
@@ -2453,17 +2462,15 @@ async function epubPolishFlow(page) {
   await page.hideSidebar();
   await page.waitForReaderLayout();
 
-  // Excerpting ruby text to the MindMap stores only base text on the card.
+  // Excerpting ruby text spanning a hidden editor note stores only visible base text ("A漢B")
+  // and jumping back from a later spread returns to the exact original passage.
   await page.evaluate(`(() => {
     const doc = ${frameDocument};
-    const p = doc?.getElementById('ruby-sentence');
-    const rubies = p?.querySelectorAll('ruby');
-    const secondRuby = rubies?.[1];
-    const afterSecond = secondRuby?.nextSibling;
-    if (!secondRuby?.firstChild || !afterSecond) throw new Error('missing second ruby nodes');
+    const p = doc?.getElementById('ruby-hidden-note');
+    if (!p?.firstChild || !p.lastChild) throw new Error('missing ruby-hidden-note nodes');
     const range = doc.createRange();
-    range.setStart(secondRuby.firstChild, 0);
-    range.setEnd(afterSecond, 3); // "を書く"
+    range.setStart(p.firstChild, 0); // "A"
+    range.setEnd(p.lastChild, p.lastChild.data.length); // "B"
     const sel = doc.defaultView.getSelection();
     sel.removeAllRanges();
     sel.addRange(range);
@@ -2471,25 +2478,42 @@ async function epubPolishFlow(page) {
   })()`);
   await page.waitFor(
     `document.querySelector('[data-testid="selection-popover"]')?.dataset.popoverMode === 'create'`,
-    'selection popover over second ruby word',
+    'selection popover over ruby + hidden editor note',
+  );
+  const originRubyScrollLeft = await page.evaluate(
+    `${visibleHost}?.querySelector('.epub-container')?.scrollLeft ?? 0`,
   );
   await page.clickButton('Excerpt to MindMap');
   const rubyCardLabel = await page.waitFor(
     `(() => {
-      const btn = document.querySelector('#mindmap [aria-label^="Jump to source of 漢字を書く"]');
+      const btn = document.querySelector('#mindmap [aria-label^="Jump to source of A漢B"]');
       return btn ? btn.getAttribute('aria-label') : null;
     })()`,
-    'MindMap card created with ruby base text',
+    'MindMap card created with visible ruby base text only (A漢B)',
   );
   const rubyCardText = await page.evaluate(
-    `document.querySelector('#mindmap [aria-label^="Jump to source of 漢字を書く"]')?.closest('.react-flow__node')?.textContent ?? ''`,
+    `document.querySelector('#mindmap [aria-label^="Jump to source of A漢B"]')?.closest('.react-flow__node')?.textContent ?? ''`,
   );
   assert(
-    rubyCardLabel.includes('漢字を書く') &&
-      rubyCardText.includes('漢字を書く') &&
+    rubyCardLabel.includes('A漢B') &&
+      rubyCardText.includes('A漢B') &&
       !rubyCardText.includes('かん') &&
-      !rubyCardText.includes('じ'),
-    `ruby MindMap card must store only base text, got label=${JSON.stringify(rubyCardLabel)} text=${JSON.stringify(rubyCardText)}`,
+      !rubyCardText.includes('EDITOR ONLY') &&
+      !rubyCardText.includes('SECRET'),
+    `ruby + hidden note card must store only visible base text "A漢B", got label=${JSON.stringify(rubyCardLabel)} text=${JSON.stringify(rubyCardText)}`,
+  );
+  // Turn forward to a later spread, then jump back from the MindMap card to verify anchor fidelity.
+  await page.clickButton('Next Page');
+  await page.waitFor(
+    `(${visibleHost}?.querySelector('.epub-container')?.scrollLeft ?? 0) > ${originRubyScrollLeft}`,
+    'turn away from A漢B spread before jumping back',
+  );
+  await page.evaluate(
+    `document.querySelector('#mindmap [aria-label^="Jump to source of A漢B"]')?.click()`,
+  );
+  await page.waitFor(
+    `Math.abs((${visibleHost}?.querySelector('.epub-container')?.scrollLeft ?? -1) - ${originRubyScrollLeft}) <= 2`,
+    'MindMap jump returns to original A漢B spread',
   );
   if (await page.evaluate(`document.getElementById('mindmap').getBoundingClientRect().width > 0`)) {
     await page.clickButton('Hide MindMap');

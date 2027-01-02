@@ -375,6 +375,44 @@ describe('ruby furigana filtering (#260)', () => {
     range.selectNodeContents(doc.getElementById('plain')!);
     expect(rangeIntersectsRubyAnnotation(range)).toBe(false);
   });
+
+  it('excludes hidden editor notes (display:none, [hidden], visibility:hidden, template, closed details) alongside ruby (#260)', () => {
+    // Detached DOMParser document (inline styles & attributes).
+    const detached = parseXhtml(
+      '<p id="p">A<ruby>漢<rt>かん</rt></ruby><span style="display:none">EDITOR ONLY</span><span hidden="hidden">HIDDEN ATTR</span><span style="visibility:hidden">INVISIBLE<span style="visibility:visible">!</span></span><template>TPL</template><details><summary>S</summary>CLOSED</details>B</p>',
+    );
+    const detachedRange = detached.createRange();
+    detachedRange.selectNodeContents(detached.getElementById('p')!);
+    expect(extractReadableRangeText(detachedRange)).toBe('A漢!\nS\nB');
+
+    // Live document with stylesheet-driven `.editor-note { display: none; }` rule.
+    const style = document.createElement('style');
+    style.textContent =
+      '.ruby-test-editor-note { display: none; } .ruby-test-vis-hidden { visibility: hidden; } .ruby-test-bilingual-hidden { display: none; }';
+    const container = document.createElement('div');
+    container.innerHTML =
+      '<p id="live-ruby">A<ruby>漢<rp>(</rp><rt>かん</rt><rp>)</rp></ruby><span class="ruby-test-editor-note"><em>EDITOR ONLY</em></span><span class="ruby-test-vis-hidden">GHOST</span>B</p>' +
+      '<p id="live-bilingual-ruby" class="ruby-test-bilingual-hidden" data-synapse-bilingual="secondary"><ruby>漢字<rt>かんじ</rt></ruby><span class="ruby-test-editor-note">SECRET</span></p>';
+    document.head.appendChild(style);
+    document.body.appendChild(container);
+    try {
+      const liveRange = document.createRange();
+      liveRange.selectNodeContents(container.querySelector('#live-ruby')!);
+      expect(extractReadableRangeText(liveRange)).toBe('A漢B');
+
+      // Re-anchoring (`ignoreHiddenBilingual: true`) still reads bilingual text
+      // toggled off by the reader, while continuing to skip real hidden editor notes.
+      const bilingualRange = document.createRange();
+      bilingualRange.selectNodeContents(container.querySelector('#live-bilingual-ruby')!);
+      expect(extractReadableRangeText(bilingualRange)).toBe('');
+      expect(extractReadableRangeText(bilingualRange, { ignoreHiddenBilingual: true })).toBe(
+        '漢字',
+      );
+    } finally {
+      style.remove();
+      container.remove();
+    }
+  });
 });
 
 describe('measureBook', () => {
