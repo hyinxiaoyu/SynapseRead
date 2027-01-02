@@ -270,7 +270,7 @@ export class Page {
     }
   }
 
-  async mouse(type, x, y, button = 'left', clickCount = 1) {
+  async mouse(type, x, y, button = 'left', clickCount = 1, modifiers = 0) {
     await this.cdp.send('Input.dispatchMouseEvent', {
       type,
       x,
@@ -278,6 +278,7 @@ export class Page {
       button: type === 'mouseMoved' ? 'none' : button,
       buttons: type === 'mouseReleased' ? 0 : 1,
       clickCount,
+      modifiers,
     });
   }
 
@@ -343,6 +344,13 @@ export class Page {
     await this.mouse('mouseMoved', x, y);
     await this.mouse('mousePressed', x, y);
     await this.mouse('mouseReleased', x, y);
+  }
+
+  /** A real Shift-click (`modifiers: 8`), as used to extend a selection (#238). */
+  async shiftClick({ x, y }) {
+    await this.mouse('mouseMoved', x, y, 'left', 1, 8);
+    await this.mouse('mousePressed', x, y, 'left', 1, 8);
+    await this.mouse('mouseReleased', x, y, 'left', 1, 8);
   }
 
   /**

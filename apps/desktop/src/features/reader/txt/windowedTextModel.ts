@@ -86,6 +86,7 @@ export interface TxtReaderModelBase extends RowSource {
   readonly headings: readonly TxtHeading[];
   rowAtSourceOffset(byte: number): number | null;
   unitAtSourceOffset(byte: number, rounding: 'down' | 'up'): number | null;
+  sourceOffsetAt(unit: number): number | null;
   slice(startUnit: number, endUnit: number): string;
   selectionFor(startUnit: number, endUnit: number): { anchor: TxtAnchor; text: string } | null;
   rangeFor(anchor: TxtAnchor): { startUnit: number; endUnit: number } | null;
@@ -169,6 +170,12 @@ export class WindowedTxtModel implements TxtReaderModelBase {
     const row = this.findRowByByte(byte);
     if (!row) return null;
     return this.rowStart(row.rowIndex) + unitInRowAtByte(row, byte, rounding);
+  }
+
+  sourceOffsetAt(unit: number): number | null {
+    const row = this.rowByIndex(this.rowAtUnit(unit));
+    if (!row) return null;
+    return sourceOffsetInRow(row, unit - this.rowStart(row.rowIndex));
   }
 
   private codeAt(unit: number): number {

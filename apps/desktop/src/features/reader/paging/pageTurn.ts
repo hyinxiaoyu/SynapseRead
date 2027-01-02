@@ -1315,6 +1315,7 @@ export function usePageTurnGestures({
         !latest.current.enabled ||
         !latest.current.clickZones ||
         event.button !== 0 ||
+        event.shiftKey ||
         event.detail <= 1 ||
         event.defaultPrevented
       ) {
@@ -1338,7 +1339,7 @@ export function usePageTurnGestures({
       handleSample({ kind: 'leave' });
     };
     const onClick = (event: MouseEvent) => {
-      if (event.button !== 0 || event.defaultPrevented) return;
+      if (event.button !== 0 || event.shiftKey || event.defaultPrevented) return;
       handleSample({
         kind: 'click',
         x: event.clientX,

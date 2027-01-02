@@ -829,5 +829,188 @@ export async function txtFlow(page) {
       '#253: Ctrl+Z back in sample.txt restores its deleted highlight',
     );
     await page.hideSidebar();
+
+    // #238: Shift-click extends a TXT selection accurately even after its start row has scrolled out of view.
+    await page.evaluate(`${visibleScroller}.scrollTop = 0`);
+    await page.waitFor(
+      `[...${visibleScroller}.querySelectorAll('[data-unit]')].some((e) => e.textContent.includes('The last line of the first section'))`,
+      '#238: sample.txt scrolled to top before Shift-click',
+    );
+    const shiftStartRect = await page.textRect(visibleSeg, 'The last line of the first section');
+    assert(shiftStartRect, '#238: measurable start point on line 10');
+    await page.click(shiftStartRect.start);
+
+    // Scroll to the bottom so line 10 unmounts completely from the virtualizer.
+    await page.evaluate(`${visibleScroller}.scrollTop = ${visibleScroller}.scrollHeight`);
+    await page.waitFor(
+      `![...${visibleScroller}.querySelectorAll('[data-unit]')].some((e) => e.textContent.includes('The last line of the first section')) && [...${visibleScroller}.querySelectorAll('[data-unit]')].some((e) => e.textContent.includes('Filler line 115'))`,
+      '#238: start row unmounted and end row rendered',
+    );
+    const shiftEndRect = await page.textRect(visibleSeg, 'Filler line 115');
+    assert(shiftEndRect, '#238: measurable end point on Filler line 115');
+    await page.shiftClick(shiftEndRect.end);
+
+    await page.waitFor(
+      `document.querySelector('[data-testid="selection-popover"]')?.dataset.popoverMode === 'create'`,
+      '#238: selection popover appears after virtualized TXT Shift-click',
+    );
+    await page.waitFor(
+      `![...document.querySelectorAll('button')].find((b) => b.textContent.includes('Excerpt to MindMap')).disabled`,
+      '#238: Excerpt to MindMap enabled after virtualized TXT Shift-click',
+    );
+    await page.clickButton('Excerpt to MindMap');
+    await page.showSidebarTab('Highlights & Notes');
+    await page.waitFor(
+      `${visibleItems}.some((item) => item.textContent.includes('The last line of the first section') && item.textContent.includes('Filler line 115'))`,
+      '#238: saved TXT excerpt spans from unmounted start row through Shift-clicked end row',
+    );
+    await page.hideSidebar();
+  }
+
+  // #259: Hard-wrapped Gutenberg-style TXT (~70 chars/line) reflows smoothly at 100% and 130%
+  // without comb-like long/short stubs, preserves verse/tables, and keeps highlights exact.
+  {
+    const gutenbergContent = [
+      'CHAPTER I',
+      '',
+      'It is a truth universally acknowledged, that a single man in',
+      'possession of a good fortune, must be in want of a wife. However',
+      'little known the feelings or views of such a man may be on his',
+      'first entering a neighbourhood, this truth is so well fixed in the',
+      'minds of the surrounding families, that he is considered the rightful',
+      'property of some one or other of their daughters.',
+      '',
+      'My dear Mr. Bennet, said his lady to him one day, have you heard',
+      'that Netherfield Park is let at last? Mr. Bennet replied that he',
+      'had not. But it is, returned she, for Mrs. Long has just been',
+      'here, and she told me all about it in considerable detail today.',
+      '',
+      'Why, my dear, you must know, Mrs. Long says that Netherfield is',
+      'taken by a young man of large fortune from the north of England;',
+      'that he came down on Monday in a chaise and four to see the',
+      'place, and was so much delighted with it that he agreed with',
+      'Mr. Morris immediately and is to take possession before Michaelmas.',
+      '',
+      '    Whose woods these are I think I know.',
+      '    His house is in the village though;',
+      '',
+      '| Name   | Role   |',
+      '| ------ | ------ |',
+      '| Bennet | Father |',
+    ].join('\n');
+
+    await page.evaluate(`(() => {
+      const dt = new DataTransfer();
+      dt.items.add(new File([${JSON.stringify(gutenbergContent)}], 'gutenberg-wrapped.txt', { type: 'text/plain' }));
+      const main = document.querySelector('main');
+      main.dispatchEvent(new DragEvent('dragenter', { bubbles: true, cancelable: true, dataTransfer: dt }));
+      main.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+    })()`);
+    await page.waitFor(
+      `[...document.querySelectorAll('[role="tab"]')].some((t) => t.textContent.includes('gutenberg-wrapped') && t.getAttribute('aria-selected') === 'true')`,
+      '#259: hard-wrapped Gutenberg TXT tab opens',
+    );
+    await page.waitFor(
+      `${visibleTxtViewer}?.dataset.joinWrapped === 'on'`,
+      '#259: hard-wrapped TXT automatically enables Join wrapped lines',
+    );
+
+    // Ensure Standard page width at 100%, then check 100% and 130% for absence of comb stubs.
+    await page.clickButton('Reading appearance');
+    await page.clickButton('Standard');
+    await page.press('Escape');
+
+    const measureFirstParagraphLines = () =>
+      page.evaluate(`(() => {
+        const block = ${visibleTxtViewer}.querySelector('[data-start-row="2"][data-end-row="7"]');
+        if (!block) return null;
+        const range = document.createRange();
+        range.selectNodeContents(block);
+        const rects = [...range.getClientRects()].filter((r) => r.width > 1 && r.height > 1);
+        const lines = [];
+        for (const r of rects) {
+          const existing = lines.find((l) => Math.abs(l.top - r.top) < 4);
+          if (existing) {
+            existing.left = Math.min(existing.left, r.left);
+            existing.right = Math.max(existing.right, r.right);
+          } else {
+            lines.push({ top: r.top, left: r.left, right: r.right });
+          }
+        }
+        return lines.map((l) => Math.round(l.right - l.left));
+      })()`);
+
+    const widths100 = await measureFirstParagraphLines();
+    assert(
+      Array.isArray(widths100) && widths100.length >= 3,
+      `#259: joined paragraph renders multiple lines at 100%, got ${JSON.stringify(widths100)}`,
+    );
+    const max100 = Math.max(...widths100);
+    for (const width of widths100.slice(0, -1)) {
+      assert(
+        width >= max100 * 0.65,
+        `#259: no stub line at 100% (line width ${width} vs max ${max100}, all: ${JSON.stringify(widths100)})`,
+      );
+    }
+
+    await page.clickButton('Reading appearance');
+    for (let step = 0; step < 3; step += 1) {
+      await page.clickButton('Increase font size');
+    }
+    await page.waitFor(
+      `document.querySelector('[data-testid="reading-font-size"]')?.textContent === '130%'`,
+      '#259: TXT font size reaches 130%',
+    );
+    await page.press('Escape');
+
+    const widths130 = await measureFirstParagraphLines();
+    assert(
+      Array.isArray(widths130) && widths130.length >= 4,
+      `#259: joined paragraph reflows cleanly at 130%, got ${JSON.stringify(widths130)}`,
+    );
+    const max130 = Math.max(...widths130);
+    for (const width of widths130.slice(0, -1)) {
+      assert(
+        width >= max130 * 0.65,
+        `#259: no comb stub line at 130% (line width ${width} vs max ${max130}, all: ${JSON.stringify(widths130)})`,
+      );
+    }
+
+    // Verse and table rows remain unjoined on their own blocks.
+    const preserved = await page.evaluate(`(() => ({
+      verse1: Boolean(${visibleTxtViewer}.querySelector('[data-start-row="20"][data-end-row="20"]')),
+      verse2: Boolean(${visibleTxtViewer}.querySelector('[data-start-row="21"][data-end-row="21"]')),
+      table1: Boolean(${visibleTxtViewer}.querySelector('[data-start-row="23"][data-end-row="23"]')),
+    }))()`);
+    assert(
+      preserved.verse1 && preserved.verse2 && preserved.table1,
+      `#259: verse and table keep line breaks: ${JSON.stringify(preserved)}`,
+    );
+
+    // Highlight across a joined line break paints cleanly and restores when toggled off.
+    const joinStart = await page.textRect(SEGMENT, 'single man in');
+    const joinEnd = await page.textRect(SEGMENT, 'possession of');
+    assert(joinStart && joinEnd, '#259: joined segments measurable');
+    await page.drag(joinStart.start, joinEnd.end);
+    await page.clickButton('Yellow highlight');
+    await page.waitFor(
+      `${visibleTxtViewer}.querySelectorAll('[data-annotation-id]').length >= 2`,
+      '#259: highlight spans seamlessly across joined line break',
+    );
+
+    // Restore 100% font size and verify Aa Customize switch toggles Join wrapped lines.
+    await page.clickButton('Reading appearance');
+    for (let step = 0; step < 3; step += 1) {
+      await page.clickButton('Decrease font size');
+    }
+    await page.clickButton('Customize');
+    await page.evaluate(
+      `document.querySelector('[data-testid="join-wrapped-lines-switch"]').click()`,
+    );
+    await page.waitFor(
+      `${visibleTxtViewer}?.dataset.joinWrapped === 'off'`,
+      '#259: Join wrapped lines switch turns reflow off',
+    );
+    await page.press('Escape');
   }
 }

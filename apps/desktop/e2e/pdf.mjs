@@ -796,6 +796,109 @@ export async function pdfFlow(page) {
     `document.querySelector('[data-testid="unified-toolbar"]').dataset.immersive !== 'true'`,
     'Esc to leave PDF focus mode',
   );
+
+  // #238: Shift-click in PDF Continuous extends across 7 pages even after page 1 unmounts,
+  // saving a highlight that covers every page from A to B (never silently truncated).
+  {
+    const multiPagePdf = buildMixedSizePdf(
+      Array.from({ length: 8 }, (_, index) => ({
+        width: 612,
+        height: 792,
+        runs: [
+          { x: 72, y: 700, text: `ShiftPage ${index + 1} line one alpha beta`, size: 16 },
+          { x: 72, y: 660, text: `ShiftPage ${index + 1} line two gamma delta`, size: 16 },
+        ],
+      })),
+    );
+    await page.evaluate(`(() => {
+      const bytes = new Uint8Array(${JSON.stringify(Array.from(multiPagePdf))});
+      const dt = new DataTransfer();
+      dt.items.add(new File([bytes], 'shift-select-8p.pdf', { type: 'application/pdf' }));
+      const main = document.querySelector('main');
+      main.dispatchEvent(new DragEvent('dragenter', { bubbles: true, cancelable: true, dataTransfer: dt }));
+      main.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+    })()`);
+    await page.waitFor(
+      `[...document.querySelectorAll('[role="tab"]')].some((t) => t.textContent.includes('shift-select-8p') && t.getAttribute('aria-selected') === 'true')`,
+      '#238: 8-page PDF opens in a new tab',
+    );
+    const activePdfViewer = `[...document.querySelectorAll('[data-testid="pdf-viewer"]')].find((e) => e.checkVisibility({ visibilityProperty: true }))`;
+    await page.waitFor(
+      `${activePdfViewer}?.dataset.displayMode === 'continuous'`,
+      '#238: 8-page PDF is in Continuous mode',
+    );
+    const activeText = `[data-testid="pdf-viewer"]:not([hidden]) [data-page-index="0"] .textLayer span`;
+    await page.waitFor(
+      `[...${activePdfViewer}.querySelectorAll('[data-page-index="0"] .textLayer span')].some((e) => e.textContent.includes('ShiftPage 1 line one'))`,
+      '#238: page 1 text layer rendered',
+    );
+
+    const startRect = await page.textRect(activeText, 'ShiftPage 1 line one');
+    assert(startRect, '#238: measurable click point on PDF page 1');
+    await page.click(startRect.start);
+
+    // Scroll to page 7 (index 6) so page 1 (index 0) unmounts from the virtualizer.
+    await page.waitFor(
+      `(() => {
+        const scroller = ${visibleScroller};
+        const target = ${activePdfViewer}.querySelector('[data-page-index="6"]');
+        if (target) {
+          target.scrollIntoView({ block: 'start' });
+          return !${activePdfViewer}.querySelector('[data-page-index="0"]');
+        }
+        scroller.scrollTop = (scroller.scrollHeight * 6) / 8;
+        return false;
+      })()`,
+      '#238: scrolled to page 7 and page 1 unmounted',
+    );
+    await page.waitFor(
+      `[...${activePdfViewer}.querySelectorAll('[data-page-index="6"] .textLayer span')].some((e) => e.textContent.includes('ShiftPage 7 line two'))`,
+      '#238: page 7 text layer rendered',
+    );
+
+    const endRect = await page.textRect(
+      `[data-page-index="6"] .textLayer span`,
+      'ShiftPage 7 line two',
+    );
+    assert(endRect, '#238: measurable Shift-click point on PDF page 7');
+    await page.shiftClick(endRect.end);
+
+    await page.waitFor(
+      `document.querySelector('[data-testid="selection-popover"]')?.dataset.popoverMode === 'create'`,
+      '#238: selection popover appears after virtualized PDF Continuous Shift-click',
+    );
+    await page.clickButton('Yellow highlight');
+    await page.waitFor(
+      `${activePdfViewer}.querySelector('[data-page-index="6"] [data-annotation-id]')`,
+      '#238: saved cross-page PDF highlight paints on page 7',
+    );
+
+    // Scroll back to page 1 and verify the SAME highlight paints on page 1 (not truncated to pages 5–7!).
+    await page.evaluate(`${visibleScroller}.scrollTop = 0`);
+    await page.waitFor(
+      `${activePdfViewer}.querySelector('[data-page-index="0"] [data-annotation-id]')`,
+      '#238: saved cross-page PDF highlight paints on page 1 after scrolling back',
+    );
+    const page1Id = await page.evaluate(
+      `${activePdfViewer}.querySelector('[data-page-index="0"] [data-annotation-id]')?.dataset.annotationId`,
+    );
+    assert(Boolean(page1Id), '#238: page 1 carries the saved highlight annotation id');
+
+    // Also verify page 4 (an intermediate page that was unmounted during Shift-click) is highlighted.
+    await page.waitFor(
+      `(() => {
+        const scroller = ${visibleScroller};
+        const target = ${activePdfViewer}.querySelector('[data-page-index="3"]');
+        if (target) {
+          target.scrollIntoView({ block: 'start' });
+          return Boolean(target.querySelector('[data-annotation-id="' + ${JSON.stringify(page1Id)} + '"]'));
+        }
+        scroller.scrollTop = (scroller.scrollHeight * 3) / 8;
+        return false;
+      })()`,
+      '#238: intermediate unmounted page 4 carries the same highlight annotation id',
+    );
+  }
 }
 
 /**
