@@ -4818,21 +4818,16 @@ describe('PdfViewer', () => {
       expect(trigger.className).toContain('z-10');
     }
 
-    // Visual overlays stay pointer-events-none so underlying text remains selectable.
+    // Visual overlays stay pointer-events-none and visually transparent so pdf.js's
+    // canvas rendering is the single visual renderer with no double fills or extra lines (#250).
     const visuals = within(page0).getAllByTestId('pdf-embedded-annotation');
     for (const visual of visuals) {
       expect(visual.className).toContain('pointer-events-none');
+      expect(visual.className).not.toContain('mix-blend-multiply');
+      expect(visual.className).not.toContain('border-b-2');
+      expect(visual.style.backgroundColor).toBe('');
     }
-
-    // StrikeOut renders a centered horizontal line (no border-b-2 underline) and rotates vertically at 90°.
-    const strikeVisual = visuals.find(
-      (el) => el.getAttribute('data-annotation-subtype') === 'StrikeOut',
-    );
-    expect(strikeVisual).toBeDefined();
-    expect(strikeVisual?.className).not.toContain('border-b-2');
-    const strikeLine = within(strikeVisual!).getByTestId('pdf-embedded-strikeout-line');
-    expect(strikeLine.className).toContain('top-1/2');
-    expect(strikeLine.className).not.toContain('border-b-2');
+    expect(within(page0).queryByTestId('pdf-embedded-strikeout-line')).toBeNull();
 
     // Hovering the Highlight trigger reveals author and comment text.
     const highlightTrigger = triggers.find(
@@ -4870,11 +4865,10 @@ describe('PdfViewer', () => {
     select([node, 0], [node, 10]);
     expect(await screen.findByRole('button', { name: 'Yellow highlight' })).toBeInTheDocument();
 
-    // Rotating 90° turns the StrikeOut line vertical through the horizontal midpoint.
+    // Rotating 90° still leaves pdf.js canvas as the single renderer (no extra StrikeOut DOM line).
     fireEvent.click(screen.getByTestId('pdf-rotate-button'));
     expect(screen.getByTestId('pdf-viewer')).toHaveAttribute('data-rotation', '90');
-    const rotatedStrikeLine = within(page0).getByTestId('pdf-embedded-strikeout-line');
-    expect(rotatedStrikeLine.className).toContain('left-1/2');
+    expect(within(page0).queryByTestId('pdf-embedded-strikeout-line')).toBeNull();
   });
 
   it('announces image-only PDFs with a Capture Area action and reports no searchable text in Find (#216)', async () => {
@@ -5016,14 +5010,10 @@ describe('PdfViewer', () => {
     render(<Harness store={store} documentId={documentId} />);
     const page0 = await pageElement(0);
 
-    // Intrinsic /Rotate 90 at 0° reader view renders vertical StrikeOut; rotating +90° (total 180°) flips it horizontal.
-    const strikeLine = await within(page0).findByTestId('pdf-embedded-strikeout-line');
-    expect(strikeLine).toHaveAttribute('data-orientation', 'vertical');
-    expect(strikeLine.className).toContain('left-1/2');
-
     // Overlapping Highlight + StrikeOut merge into one trigger while the separate Text note stays its own trigger.
     const triggers = await within(page0).findAllByTestId('pdf-embedded-annotation-trigger');
     expect(triggers).toHaveLength(2);
+    expect(within(page0).queryByTestId('pdf-embedded-strikeout-line')).toBeNull();
     const mergedTrigger = triggers[0]!;
     const secondTrigger = triggers[1]!;
     expect(mergedTrigger).toHaveAttribute('data-embedded-annotation-count', '2');
@@ -5058,7 +5048,7 @@ describe('PdfViewer', () => {
     await waitFor(() => expect(screen.queryByTestId('pdf-embedded-annotation-popover')).toBeNull());
     expect(document.activeElement).toBe(searchInput);
 
-    // Rotating via keyboard shortcut Cmd+R while pinned closes the stale popover and flips StrikeOut to horizontal.
+    // Rotating via keyboard shortcut Cmd+R while pinned closes the stale popover.
     fireEvent.click(mergedTrigger);
     await screen.findByTestId('pdf-embedded-annotation-popover');
     fireEvent.keyDown(window, { key: 'r', code: 'KeyR', metaKey: true });
@@ -5066,10 +5056,6 @@ describe('PdfViewer', () => {
       expect(screen.getByTestId('pdf-viewer')).toHaveAttribute('data-rotation', '90'),
     );
     expect(screen.queryByTestId('pdf-embedded-annotation-popover')).toBeNull();
-    expect(within(page0).getByTestId('pdf-embedded-strikeout-line')).toHaveAttribute(
-      'data-orientation',
-      'horizontal',
-    );
 
     // Resizing the window while a popover is pinned closes it immediately so it never anchors at stale coordinates.
     const triggersAfterRotate = await within(page0).findAllByTestId(
@@ -5342,5 +5328,109 @@ describe('PdfViewer', () => {
     expect(screen.getByTestId('pdf-error-close-tab')).toBeInTheDocument();
     expect(screen.getByTestId('pdf-error-details')).toHaveTextContent('Worker crashed');
     view2.unmount();
+  });
+
+  it('shows interactive triggers for commented Square, Ink, and Squiggly annotations with no unsupported notice (#250)', async () => {
+    engineState.pageAnnotations.set(0, {
+      links: [],
+      externalLinks: [],
+      embeddedAnnotations: [
+        {
+          id: 'sq-1',
+          subtype: 'Square',
+          rects: [{ x: 0.1, y: 0.2, width: 0.4, height: 0.1 }],
+          contents: 'Rewrite this paragraph before submission',
+          author: 'Supervisor',
+          color: '#2563eb',
+        },
+        {
+          id: 'ink-1',
+          subtype: 'Ink',
+          rects: [{ x: 0.1, y: 0.4, width: 0.3, height: 0.08 }],
+          contents: 'Check diagram arrow',
+          author: 'Reviewer',
+          color: '#dc2626',
+        },
+        {
+          id: 'sqg-1',
+          subtype: 'Squiggly',
+          rects: [{ x: 0.1, y: 0.6, width: 0.35, height: 0.03 }],
+          contents: 'Awkward phrasing',
+          author: 'Copyeditor',
+          color: '#16a34a',
+        },
+      ],
+      unsupportedSubtypes: [],
+    });
+
+    const { store, documentId } = await setup();
+    render(<Harness store={store} documentId={documentId} />);
+    const page0 = await pageElement(0);
+
+    expect(screen.queryByTestId('pdf-unsupported-annotations-notice')).toBeNull();
+    const triggers = await within(page0).findAllByTestId('pdf-embedded-annotation-trigger');
+    expect(triggers).toHaveLength(3);
+
+    const squareTrigger = triggers.find(
+      (el) => el.getAttribute('data-annotation-subtype') === 'Square',
+    )!;
+    fireEvent.click(squareTrigger);
+    const popover = await screen.findByTestId('pdf-embedded-annotation-popover');
+    expect(within(popover).getByTestId('pdf-embedded-annotation-author')).toHaveTextContent(
+      'Supervisor',
+    );
+    expect(
+      within(popover).getByTestId('pdf-embedded-annotation-popover-contents'),
+    ).toHaveTextContent('Rewrite this paragraph before submission');
+
+    // Text underneath the Square stays selectable.
+    const node = textNode(page0, 0);
+    select([node, 0], [node, 10]);
+    expect(await screen.findByRole('button', { name: 'Yellow highlight' })).toBeInTheDocument();
+  });
+
+  it('shows the external link card with Copy Link when clicking a PDF URI link (#236)', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    engineState.pageAnnotations.set(0, {
+      links: [],
+      externalLinks: [
+        {
+          id: 'ext-1',
+          rect: { x: 0.15, y: 0.3, width: 0.3, height: 0.04 },
+          url: 'https://example.org/paper',
+          title: 'Cited dataset',
+        },
+      ],
+      embeddedAnnotations: [],
+      unsupportedSubtypes: [],
+    });
+
+    const { store, documentId } = await setup();
+    render(<Harness store={store} documentId={documentId} />);
+    const page0 = await pageElement(0);
+
+    const extLink = await within(page0).findByTestId('pdf-external-link');
+    expect(extLink.className).toContain('cursor-pointer');
+    expect(extLink).toHaveAttribute('aria-label', 'Cited dataset (https://example.org/paper)');
+
+    fireEvent.click(extLink);
+    const card = await screen.findByTestId('external-link-card');
+    expect(within(card).getByTestId('external-link-url')).toHaveTextContent(
+      'https://example.org/paper',
+    );
+
+    const copyBtn = within(card).getByTestId('external-link-copy');
+    fireEvent.click(copyBtn);
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith('https://example.org/paper'));
+    await waitFor(() => expect(copyBtn).toHaveTextContent('Copied'));
+
+    fireEvent.keyDown(copyBtn, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByTestId('external-link-card')).toBeNull());
+    expect(document.activeElement).toBe(extLink);
   });
 });

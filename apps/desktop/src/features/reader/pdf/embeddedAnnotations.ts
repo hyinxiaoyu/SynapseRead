@@ -1,6 +1,6 @@
 import type { NormalizedRect } from '@/types/domain';
 
-import type { PdfEmbeddedAnnotation, PdfInternalLink } from './pdfEngine';
+import type { PdfEmbeddedAnnotation, PdfExternalLink, PdfInternalLink } from './pdfEngine';
 import {
   noteMarkerPoint,
   type PdfRotation,
@@ -417,7 +417,7 @@ function placeMarkerAvoidingObstacles(
  */
 export function buildEmbeddedAnnotationTriggers(
   annotations: readonly PdfEmbeddedAnnotation[],
-  links: readonly PdfInternalLink[],
+  links: readonly (PdfInternalLink | PdfExternalLink)[],
   pageIndex: number,
   rotation: PdfRotation,
   pageWidthPx: number,

@@ -51,6 +51,8 @@ import {
 } from '@/features/reader/appearance/themes';
 import { resolvePageTransition } from '@/features/reader/appearance/transition';
 import { useResolvedReadingTheme } from '@/features/reader/appearance/useResolvedTheme';
+import { ExternalLinkCard } from '@/features/reader/markup/ExternalLinkCard';
+import { formatExternalLinkAriaLabel } from '@/features/reader/markup/externalLinks';
 import {
   annotationAtPoint,
   focusInReaderPopover,
@@ -166,7 +168,6 @@ import {
   type EmbeddedAnnotationTriggerGroup,
 } from './embeddedAnnotations';
 import {
-  effectivePdfRotation,
   mergeLineRects,
   normalizeBoxes,
   type NormalizedBounds,
@@ -623,6 +624,7 @@ function PdfPage({
   captureBox,
   onCapture,
   onNavigateLink,
+  onOpenExternalLink,
   onPageAnnotationsLoaded,
   onPageTextLayerLoaded,
   onPageDockedAnnotationsChange,
@@ -645,6 +647,8 @@ function PdfPage({
   onCapture: (canvas: HTMLCanvasElement, rect: NormalizedRect) => void;
   /** A link was clicked, with its page and its box in the top window. */
   onNavigateLink: (link: PdfInternalLink, pageIndex: number, rect: ViewportRect) => void;
+  /** An external URI link was clicked, with its URL, box in the top window, and trigger button. */
+  onOpenExternalLink: (url: string, rect: ViewportRect, triggerElement: HTMLButtonElement) => void;
   onPageAnnotationsLoaded: (pageIndex: number, annotations: PdfPageAnnotations) => void;
   onPageTextLayerLoaded: (pageIndex: number, hasText: boolean) => void;
   onPageDockedAnnotationsChange: (
@@ -749,15 +753,15 @@ function PdfPage({
   };
 
   const rotatedCaptureBox = captureBox ? rotateNormalizedRect(captureBox, rotation) : null;
-  // pdf.js already applies the page's intrinsic /Rotate to annotation rects, so rects
-  // take only the reader delta while StrikeOut line orientation follows total rotation.
-  const effectiveRotation = effectivePdfRotation(pageAnnotations.pageRotate, rotation);
-  const isVerticalStrikeLine = effectiveRotation === 90 || effectiveRotation === 270;
+  const allLinkRects = useMemo(
+    () => [...pageAnnotations.links, ...(pageAnnotations.externalLinks ?? [])],
+    [pageAnnotations.externalLinks, pageAnnotations.links],
+  );
   const embeddedTriggers = useMemo(
     () =>
       buildEmbeddedAnnotationTriggers(
         pageAnnotations.embeddedAnnotations,
-        pageAnnotations.links,
+        allLinkRects,
         pageIndex,
         rotation,
         pageWidthPx,
@@ -765,7 +769,7 @@ function PdfPage({
       ),
     [
       pageAnnotations.embeddedAnnotations,
-      pageAnnotations.links,
+      allLinkRects,
       pageIndex,
       rotation,
       pageWidthPx,
@@ -814,10 +818,16 @@ function PdfPage({
         style={tint ? { filter: tint.filter } : undefined}
       />
 
+      {/*
+        pdf.js paints every embedded annotation appearance onto the page canvas
+        (AnnotationMode.ENABLE), preserving the PDF's own colors, opacity, lines,
+        shapes, and Dark/Sepia canvas tinting. Keep this overlay visually transparent
+        so embedded markup is never drawn twice (#250), carrying only accessibility
+        metadata while interactive triggers render above the text layer below.
+      */}
       {pageAnnotations.embeddedAnnotations.map((annot) =>
         annot.rects.map((rawRect, index) => {
           const rect = rotateNormalizedRect(rawRect, rotation);
-          const isLineStyle = annot.subtype === 'Underline' || annot.subtype === 'StrikeOut';
           return (
             <div
               key={`embedded-${annot.id}-${index}`}
@@ -833,39 +843,14 @@ function PdfPage({
                   ? `Embedded ${annot.subtype}: ${annot.contents}`
                   : `Embedded ${annot.subtype}`
               }
-              className={cn(
-                'pointer-events-none absolute',
-                annot.subtype === 'Underline'
-                  ? 'border-b-2 border-amber-600/80'
-                  : annot.subtype === 'StrikeOut'
-                    ? undefined
-                    : // Multiply goes black on a tinted page; a translucent fill keeps
-                      // the inverted text visible instead.
-                      tint === null
-                      ? 'mix-blend-multiply'
-                      : 'opacity-40',
-              )}
+              className="pointer-events-none absolute"
               style={{
                 left: `${rect.x * 100}%`,
                 top: `${rect.y * 100}%`,
                 width: `${rect.width * 100}%`,
                 height: `${rect.height * 100}%`,
-                backgroundColor: isLineStyle ? 'transparent' : annot.color,
               }}
             >
-              {annot.subtype === 'StrikeOut' && (
-                <span
-                  aria-hidden="true"
-                  data-testid="pdf-embedded-strikeout-line"
-                  data-orientation={isVerticalStrikeLine ? 'vertical' : 'horizontal'}
-                  className={cn(
-                    'pointer-events-none absolute bg-rose-600/80',
-                    isVerticalStrikeLine
-                      ? 'inset-y-0 left-1/2 w-[2px] -translate-x-1/2'
-                      : 'inset-x-0 top-1/2 h-[2px] -translate-y-1/2',
-                  )}
-                />
-              )}
               {index === 0 && annot.contents && (
                 <span data-testid="pdf-embedded-annotation-note" className="sr-only">
                   {annot.contents}
@@ -967,7 +952,12 @@ function PdfPage({
               onMouseEnter={(event) => openHover(event.currentTarget)}
               onMouseLeave={onLeaveEmbeddedAnnotation}
               onClick={togglePinned}
-              className="absolute z-10 flex min-h-4 min-w-4 cursor-pointer items-center justify-center gap-0.5 rounded-xs border border-amber-700/45 bg-amber-300/20 text-amber-950 transition-colors hover:border-amber-700/80 hover:bg-amber-300/35 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none dark:border-amber-400/50 dark:text-amber-100"
+              className={cn(
+                'absolute z-10 flex min-h-4 min-w-4 cursor-pointer items-center justify-center gap-0.5 rounded-xs border transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
+                hasTextNote
+                  ? 'border-amber-700/45 bg-amber-300/20 text-amber-950 hover:border-amber-700/80 hover:bg-amber-300/35 dark:border-amber-400/50 dark:text-amber-100'
+                  : 'border-transparent bg-transparent text-amber-950 hover:border-amber-700/70 hover:bg-amber-300/20 focus-visible:border-amber-700/70 dark:text-amber-100',
+              )}
               style={{
                 left: `${group.rect.x * 100}%`,
                 top: `${group.rect.y * 100}%`,
@@ -1035,6 +1025,35 @@ function PdfPage({
                 link,
                 pageIndex,
                 toViewportRect(event.currentTarget.getBoundingClientRect()),
+              );
+            }}
+            className="absolute z-10 cursor-pointer rounded-xs border border-transparent transition-colors hover:border-primary/50 hover:bg-primary/10 focus-visible:border-primary focus-visible:outline-none"
+            style={{
+              left: `${rect.x * 100}%`,
+              top: `${rect.y * 100}%`,
+              width: `${rect.width * 100}%`,
+              height: `${rect.height * 100}%`,
+            }}
+          />
+        );
+      })}
+
+      {(pageAnnotations.externalLinks ?? []).map((link) => {
+        const rect = rotateNormalizedRect(link.rect, rotation);
+        return (
+          <button
+            key={link.id}
+            type="button"
+            data-testid="pdf-external-link"
+            data-external-url={link.url}
+            title={link.url}
+            aria-label={formatExternalLinkAriaLabel(link.url, link.title)}
+            onClick={(event) => {
+              event.stopPropagation();
+              onOpenExternalLink(
+                link.url,
+                toViewportRect(event.currentTarget.getBoundingClientRect()),
+                event.currentTarget,
               );
             }}
             className="absolute z-10 cursor-pointer rounded-xs border border-transparent transition-colors hover:border-primary/50 hover:bg-primary/10 focus-visible:border-primary focus-visible:outline-none"
@@ -2436,14 +2455,21 @@ function PdfPages({
     [currentPageIndex, navigateToPage, offerBackChip],
   );
 
-  /** A footnote shown beside its marker, and the link Go to Note follows (#49). */
+  /** A footnote or external URI card shown beside its link (#49, #236). */
   // Turning the page, zooming, rotating or changing the layout can move the marker
   // without a scroll event, and a background tab must not keep its card (or its Esc).
+  type PdfLinkCard =
+    | (LinkPeekTarget & { kind: 'internal'; link: PdfInternalLink })
+    | (LinkPeekTarget & {
+        kind: 'external';
+        url: string;
+        triggerElement: HTMLButtonElement;
+      });
   const {
     peek: linkPeek,
     begin: beginLinkPeek,
     dismiss: dismissLinkPeek,
-  } = useLinkPeek<LinkPeekTarget & { link: PdfInternalLink }>(
+  } = useLinkPeek<PdfLinkCard>(
     `${isActive}|${currentPageIndex}|${displayMode}|${zoomMode}|${customScale}|${rotation}`,
   );
   // A link whose own text is a note marker, with a point destination, shows the text
@@ -2465,11 +2491,28 @@ function PdfPages({
       })()
         .catch(() => '')
         .then((text) => {
-          if (!request.finish(text ? { text, rect, link } : null)) return;
+          if (!request.finish(text ? { kind: 'internal', text, rect, link } : null)) return;
           if (!text) navigateToInternalLink(link);
         });
     },
     [beginLinkPeek, engine, navigateToInternalLink],
+  );
+
+  const activateExternalLink = useCallback(
+    (url: string, rect: ViewportRect, triggerElement: HTMLButtonElement) => {
+      if (linkPeek?.kind === 'external' && linkPeek.triggerElement === triggerElement) {
+        dismissLinkPeek();
+        return;
+      }
+      beginLinkPeek().finish({
+        kind: 'external',
+        text: url,
+        url,
+        rect,
+        triggerElement,
+      });
+    },
+    [beginLinkPeek, dismissLinkPeek, linkPeek],
   );
 
   const handleReturnBack = () => {
@@ -4448,12 +4491,18 @@ function PdfPages({
             onReturnFocus={() => scrollRef.current?.focus({ preventScroll: true })}
           />
           <LinkPeek
-            peek={linkPeek}
+            peek={linkPeek?.kind === 'internal' ? linkPeek : null}
             boundsRef={readerAreaRef}
             onGo={() => {
-              if (linkPeek) navigateToInternalLink(linkPeek.link);
+              if (linkPeek?.kind === 'internal') navigateToInternalLink(linkPeek.link);
               scrollRef.current?.focus({ preventScroll: true });
             }}
+            onDismiss={dismissLinkPeek}
+            onReturnFocus={() => scrollRef.current?.focus({ preventScroll: true })}
+          />
+          <ExternalLinkCard
+            target={linkPeek?.kind === 'external' ? linkPeek : null}
+            boundsRef={readerAreaRef}
             onDismiss={dismissLinkPeek}
             onReturnFocus={() => scrollRef.current?.focus({ preventScroll: true })}
           />
@@ -4623,6 +4672,7 @@ function PdfPages({
                                 }
                                 onCapture={(canvas, rect) => onCapture(pageIndex, canvas, rect)}
                                 onNavigateLink={activateInternalLink}
+                                onOpenExternalLink={activateExternalLink}
                                 onPageAnnotationsLoaded={handlePageAnnotationsLoaded}
                                 onPageTextLayerLoaded={handlePageTextLayerLoaded}
                                 onPageDockedAnnotationsChange={handlePageDockedAnnotationsChange}
@@ -4703,6 +4753,7 @@ function PdfPages({
                               }
                               onCapture={(canvas, rect) => onCapture(pageIndex, canvas, rect)}
                               onNavigateLink={activateInternalLink}
+                              onOpenExternalLink={activateExternalLink}
                               onPageAnnotationsLoaded={handlePageAnnotationsLoaded}
                               onPageTextLayerLoaded={handlePageTextLayerLoaded}
                               onPageDockedAnnotationsChange={handlePageDockedAnnotationsChange}

@@ -548,42 +548,81 @@ describe('EPUB navigation', () => {
     expect(rightClick).toHaveBeenCalledTimes(1);
   });
 
-  it('resolves a link against its chapter, not the frame, and says if it is a noteref', async () => {
+  it('resolves internal links against the chapter, routes validated external links to onExternalLink with focus restore, and blocks unsafe schemes (#236)', async () => {
     const handle = await open();
     const links: [string, boolean][] = [];
+    const externalLinks: { url: string; restoreFocus?: () => boolean }[] = [];
     handle.onInternalLink((href, link) => links.push([href, link.noteref]));
-    const chapterDoc = document.implementation.createHTMLDocument('');
-    // A `srcdoc` frame inherits its parent page's URL as its base.
-    const base = chapterDoc.createElement('base');
-    base.href = 'http://127.0.0.1:1420/';
-    chapterDoc.head.append(base);
-    chapterDoc.body.innerHTML = `
+    handle.onExternalLink?.((url, link) =>
+      externalLinks.push({
+        url,
+        ...(link.restoreFocus ? { restoreFocus: link.restoreFocus } : {}),
+      }),
+    );
+    const iframe = document.createElement('iframe');
+    document.body.appendChild(iframe);
+    try {
+      const chapterDoc = iframe.contentDocument as Document;
+      const chapterWin = iframe.contentWindow as Window;
+      const frameFocusSpy = vi.spyOn(chapterWin, 'focus').mockImplementation(() => undefined);
+      // A `srcdoc` frame inherits its parent page's URL as its base.
+      const base = chapterDoc.createElement('base');
+      base.href = 'http://127.0.0.1:1420/';
+      chapterDoc.head.append(base);
+      chapterDoc.body.innerHTML = `
       <a id="same" href="#aside">*</a>
       <a id="note" epub:type="noteref" href="chapter1.xhtml#fn1">1</a>
-      <a id="away" href="https://example.com/">out</a>`;
-    // A `srcdoc` chapter's base is the app's page, so only its spine index places it.
-    for (const hook of fake.state.renditionHooks) {
-      hook({
-        document: chapterDoc,
-        window,
-        expand: vi.fn<() => void>(),
-        sectionIndex: 1,
-      } as unknown as Parameters<(typeof fake.state.renditionHooks)[number]>[0]);
+      <a id="away" href="https://example.com/">out</a>
+      <a id="mail" href="mailto:author@example.org">Email author</a>
+      <a id="badjs" href="javascript:alert(1)">bad js</a>
+      <a id="badfile" href="file:///etc/passwd">bad file</a>`;
+      // A `srcdoc` chapter's base is the app's page, so only its spine index places it.
+      for (const hook of fake.state.renditionHooks) {
+        hook({
+          document: chapterDoc,
+          window: chapterWin,
+          expand: vi.fn<() => void>(),
+          sectionIndex: 1,
+        } as unknown as Parameters<(typeof fake.state.renditionHooks)[number]>[0]);
+      }
+      const click = (id: string) => {
+        const event = new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 });
+        chapterDoc.getElementById(id)?.dispatchEvent(event);
+        return event.defaultPrevented;
+      };
+      expect(click('same')).toBe(true);
+      expect(click('note')).toBe(true);
+      // Validated external links are captured for the address card with accessible names and pointer cursor.
+      const awayEl = chapterDoc.getElementById('away') as HTMLElement;
+      expect(awayEl.getAttribute('aria-label')).toBe('out (https://example.com/)');
+      expect(awayEl.getAttribute('title')).toBe('https://example.com/');
+      expect(awayEl.style.cursor).toBe('pointer');
+      expect(click('away')).toBe(true);
+      expect(click('mail')).toBe(true);
+      // Disallowed schemes are suppressed and never emitted to onExternalLink.
+      expect(click('badjs')).toBe(true);
+      expect(click('badfile')).toBe(true);
+      expect(
+        chapterDoc.getElementById('badjs')?.getAttribute('data-synapse-external-link'),
+      ).toBeNull();
+      expect(links).toEqual([
+        ['/chapter2.xhtml#aside', false],
+        ['/chapter1.xhtml#fn1', true],
+      ]);
+      expect(externalLinks.map((entry) => entry.url)).toEqual([
+        'https://example.com/',
+        'mailto:author@example.org',
+      ]);
+      // restoreFocus returns focus to the clicked link while mounted, and returns false once unloaded.
+      expect(externalLinks[0]?.restoreFocus?.()).toBe(true);
+      expect(frameFocusSpy).toHaveBeenCalledTimes(1);
+      expect(chapterDoc.activeElement).toBe(awayEl);
+      iframe.remove();
+      expect(externalLinks[0]?.restoreFocus?.()).toBe(false);
+      expect(handle.spineIndexOf(links[0]?.[0] ?? '')).toBe(1);
+    } finally {
+      iframe.remove();
     }
-    const click = (id: string) => {
-      const event = new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 });
-      chapterDoc.getElementById(id)?.dispatchEvent(event);
-      return event.defaultPrevented;
-    };
-    expect(click('same')).toBe(true);
-    expect(click('note')).toBe(true);
-    // An absolute link keeps epub.js' own handling.
-    expect(click('away')).toBe(false);
-    expect(links).toEqual([
-      ['/chapter2.xhtml#aside', false],
-      ['/chapter1.xhtml#fn1', true],
-    ]);
-    expect(handle.spineIndexOf(links[0]?.[0] ?? '')).toBe(1);
   });
 
   it('resolves links the same way under a packaged app, whose origin is "null"', async () => {

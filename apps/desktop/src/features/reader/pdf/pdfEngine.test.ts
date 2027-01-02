@@ -7,6 +7,7 @@ const events = vi.hoisted(() => ({
   taskMode: 'hang' as 'hang' | 'password' | 'resolve' | 'reject',
   rejectError: null as unknown,
   lastOnPassword: null as ((updatePassword: (pw: string) => void, reason: number) => void) | null,
+  mockAnnotations: [] as readonly Record<string, unknown>[],
 }));
 
 vi.mock('pdfjs-dist/legacy/build/pdf.mjs', () => {
@@ -50,7 +51,20 @@ vi.mock('pdfjs-dist/legacy/build/pdf.mjs', () => {
           events.lastOnPassword = task.onPassword;
           task.onPassword?.(() => {}, 1);
         } else if (events.taskMode === 'resolve') {
-          resolveDoc({ numPages: 1 });
+          resolveDoc({
+            numPages: 2,
+            async getPage() {
+              return {
+                rotate: 0,
+                getViewport: () => ({
+                  width: 600,
+                  height: 800,
+                  convertToViewportPoint: (x: number, y: number) => [x, 800 - y],
+                }),
+                getAnnotations: async () => events.mockAnnotations,
+              };
+            },
+          });
         } else if (events.taskMode === 'reject') {
           rejectDoc(events.rejectError);
         }
@@ -73,6 +87,7 @@ describe('openPdfDocument teardown ordering and abort settlement', () => {
     events.taskMode = 'hang';
     events.rejectError = null;
     events.lastOnPassword = null;
+    events.mockAnnotations = [];
   });
 
   it('awaits task.destroy() before calling worker.destroy() and settles with AbortError when aborted', async () => {
@@ -220,5 +235,166 @@ describe('openPdfDocument teardown ordering and abort settlement', () => {
     releaseStalledDestroy();
     await vi.advanceTimersByTimeAsync(0);
     expect(events.workerDestroyCount).toBe(1);
+  });
+});
+
+describe('getPageAnnotations (#250, #236)', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    events.order = [];
+    events.workerDestroyCount = 0;
+    events.taskDestroyGate = null;
+    events.taskMode = 'hang';
+    events.rejectError = null;
+    events.lastOnPassword = null;
+    events.mockAnnotations = [];
+  });
+
+  it('keeps URI links (http/https/mailto), rejects unsafe schemes, reads all markup subtypes, and discloses only unrendered annotations', async () => {
+    vi.stubGlobal('Worker', class MockWorker {});
+    events.taskMode = 'resolve';
+    events.mockAnnotations = [
+      {
+        id: 'link-internal',
+        subtype: 'Link',
+        rect: [60, 700, 180, 720],
+        dest: [1, { name: 'Fit' }],
+      },
+      {
+        id: 'link-https',
+        subtype: 'Link',
+        rect: [60, 660, 240, 680],
+        url: 'https://example.org/',
+        unsafeUrl: 'https://EXAMPLE.org:443',
+        contentsObj: { str: 'Dataset DOI' },
+      },
+      {
+        id: 'link-mailto',
+        subtype: 'Link',
+        rect: [60, 630, 240, 650],
+        url: 'mailto:author@example.org',
+      },
+      {
+        id: 'link-js',
+        subtype: 'Link',
+        rect: [60, 600, 200, 620],
+        url: 'javascript:alert(1)',
+        unsafeUrl: 'javascript:alert(1)',
+      },
+      {
+        id: 'link-file',
+        subtype: 'Link',
+        rect: [60, 570, 200, 590],
+        url: 'file:///etc/passwd',
+      },
+      {
+        id: 'link-unsafe-only',
+        subtype: 'Link',
+        rect: [60, 540, 200, 560],
+        unsafeUrl: 'https://should-never-be-used.example',
+      },
+      {
+        id: 'annot-square',
+        subtype: 'Square',
+        rect: [60, 460, 260, 520],
+        hasAppearance: true,
+        contentsObj: { str: 'Rewrite this paragraph' },
+        titleObj: { str: 'Supervisor' },
+        color: [0, 0, 255],
+      },
+      {
+        id: 'annot-ink',
+        subtype: 'Ink',
+        rect: [60, 400, 200, 440],
+        hasAppearance: true,
+        contentsObj: { str: 'Handwritten arrow' },
+        titleObj: { str: 'Reviewer' },
+        color: [255, 0, 0],
+      },
+      {
+        id: 'annot-squiggly',
+        subtype: 'Squiggly',
+        rect: [60, 360, 220, 380],
+        hasAppearance: false,
+        contentsObj: { str: 'Awkward phrasing' },
+        titleObj: { str: 'Editor' },
+        color: [0, 180, 0],
+      },
+      {
+        id: 'annot-widget',
+        subtype: 'Widget',
+        rect: [60, 300, 220, 330],
+        hasAppearance: true,
+      },
+      {
+        id: 'annot-stamp-ap',
+        subtype: 'Stamp',
+        rect: [300, 460, 420, 510],
+        hasAppearance: true,
+        contentsObj: { str: 'Approved stamp' },
+      },
+      {
+        id: 'annot-stamp-no-ap',
+        subtype: 'Stamp',
+        rect: [300, 390, 420, 440],
+        hasAppearance: false,
+      },
+      {
+        id: 'annot-rich-with-ap',
+        subtype: 'RichMedia',
+        rect: [300, 320, 420, 360],
+        hasAppearance: true,
+      },
+      {
+        id: 'annot-sound-no-ap',
+        subtype: 'Sound',
+        rect: [300, 260, 420, 300],
+        hasAppearance: false,
+      },
+    ];
+
+    const handle = await openPdfDocument({ kind: 'bytes', bytes: new Uint8Array([1, 2, 3]) });
+    const result = await handle.getPageAnnotations?.(0);
+    expect(result).toBeDefined();
+
+    // Internal link kept; only validated http/https/mailto external links kept.
+    expect(result!.links).toHaveLength(1);
+    expect(result!.links[0]!.targetPageIndex).toBe(1);
+    expect(result!.externalLinks).toEqual([
+      expect.objectContaining({
+        id: 'link-https',
+        url: 'https://EXAMPLE.org:443',
+        title: 'Dataset DOI',
+      }),
+      expect.objectContaining({
+        id: 'link-mailto',
+        url: 'mailto:author@example.org',
+      }),
+    ]);
+
+    // All markup subtypes (including Square, Ink, Squiggly, Stamp) keep contents and author.
+    expect(result!.embeddedAnnotations.map((a) => a.subtype)).toEqual([
+      'Square',
+      'Ink',
+      'Squiggly',
+      'Stamp',
+      'Stamp',
+    ]);
+    expect(result!.embeddedAnnotations[0]).toMatchObject({
+      subtype: 'Square',
+      author: 'Supervisor',
+      contents: 'Rewrite this paragraph',
+    });
+    expect(result!.embeddedAnnotations[2]).toMatchObject({
+      subtype: 'Squiggly',
+      author: 'Editor',
+      contents: 'Awkward phrasing',
+    });
+
+    // Only genuinely unrendered annotations without appearances appear in unsupportedSubtypes;
+    // Square, Ink, Squiggly, Widget, Stamp-with-AP, and RichMedia-with-AP are excluded.
+    expect(result!.unsupportedSubtypes).toEqual(['Sound', 'Stamp']);
+
+    handle.destroy();
   });
 });
