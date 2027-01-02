@@ -15,8 +15,19 @@ export const PEEK_MAX_CHARS = 800;
 
 const NOTE_TYPES = ['footnote', 'endnote', 'rearnote', 'note'];
 const NOTE_ROLES = ['doc-footnote', 'doc-endnote'];
-/** Never part of a note's text: code, styling, embedded content, and the way back. */
-const SKIPPED = new Set(['script', 'style', 'template', 'noscript', 'svg', 'math', 'head']);
+/** Never part of a note's text: code, styling, embedded content, ruby readings, and the way back. */
+const SKIPPED = new Set([
+  'script',
+  'style',
+  'template',
+  'noscript',
+  'svg',
+  'math',
+  'head',
+  'rt',
+  'rp',
+  'rtc',
+]);
 /** Targets that start a part of the book or a code listing, not a note, so a link to one jumps. */
 const STRUCTURAL = new Set([
   'h1',

@@ -179,4 +179,11 @@ describe('plainText', () => {
     const doc = chapter(`<p id="p">One<!-- hidden --> <![CDATA[two]]></p>`);
     expect(plainText(doc.getElementById('p') as Element)).toBe('One two');
   });
+
+  it('skips ruby furigana readings (rt, rp, rtc) in footnote text (#260)', () => {
+    const doc = chapter(
+      `<aside id="fn-ruby" epub:type="footnote"><p><ruby>漢字<rp>(</rp><rt>かんじ</rt><rp>)</rp></ruby>を読む。</p></aside>`,
+    );
+    expect(noteTextAt(doc, 'fn-ruby', { noteref: true })).toBe('漢字を読む。');
+  });
 });

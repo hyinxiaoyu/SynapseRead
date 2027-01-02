@@ -127,9 +127,10 @@ export function buildUncompressedZip(entries) {
   return Buffer.concat([...localChunks, centralDir, end]);
 }
 
-export function createSyntheticEpubBase64({ id, title, chapters }) {
-  const navItems = chapters
-    .map((ch) => `      <li><a href="${ch.href}">${ch.title}</a></li>`)
+export function createSyntheticEpubBase64({ id, title, chapters, toc }) {
+  const tocEntries = toc ?? chapters.map((ch) => ({ href: ch.href, title: ch.title }));
+  const navItems = tocEntries
+    .map((entry) => `      <li><a href="${entry.href}">${entry.title}</a></li>`)
     .join('\n');
   const nav = `<?xml version="1.0" encoding="utf-8"?>
 <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">

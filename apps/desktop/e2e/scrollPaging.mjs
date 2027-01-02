@@ -1,6 +1,8 @@
 import { assert } from './harness.mjs';
 import {
   chapterIs,
+  createSyntheticEpubBase64,
+  dropBinaryFile,
   dropTextFile,
   pdfPageField,
   readPageTurnOptions,
@@ -668,6 +670,261 @@ export async function scrollPagingFlow(page) {
     'wheel scroll in EPUB Scroll',
   );
   assertNoFade(await finishFadeProbe(page), 'EPUB Scroll normal wheel scroll');
+
+  // #258: Classic scrollbars must not cause horizontal overflow in EPUB Scroll mode.
+  const scrollWidthCheck = await page.evaluate(`(() => {
+    const s = ${visibleEpubHost}?.querySelector('.epub-container');
+    if (!s) return null;
+    return {
+      scrollWidth: s.scrollWidth,
+      clientWidth: s.clientWidth,
+      overflowX: getComputedStyle(s).overflowX,
+    };
+  })()`);
+  assert(
+    scrollWidthCheck &&
+      scrollWidthCheck.scrollWidth <= scrollWidthCheck.clientWidth + 1 &&
+      scrollWidthCheck.overflowX === 'hidden',
+    `EPUB Scroll must not have a horizontal scrollbar (got ${JSON.stringify(scrollWidthCheck)})`,
+  );
+
+  // #258: Top chapter button ("Previous: One") is visible & keyboard-reachable in Chapter Two,
+  // and scrolling up past the top edge crosses to the bottom of Chapter One (with 250 ms latch).
+  await settleEpubScroll(page, { expectedChapter: 'Chapter Two', edge: 'top' });
+  const prevBtnState = await page.evaluate(`(() => {
+    const btn = ${visibleEpubHost}?.querySelector('[data-testid="epub-scroll-prev-chapter"]');
+    return btn ? { text: btn.textContent?.trim() ?? '', tag: btn.tagName } : null;
+  })()`);
+  assert(
+    prevBtnState && prevBtnState.tag === 'BUTTON' && prevBtnState.text.includes('Previous:'),
+    `expected Previous chapter button at top of Chapter Two (got ${JSON.stringify(prevBtnState)})`,
+  );
+
+  // Scroll into top edge from slightly below: immediate wheel within 250 ms stays latched on Chapter Two.
+  await page.evaluate(`(() => {
+    const s = ${visibleEpubHost}?.querySelector('.epub-container');
+    if (s) s.scrollTop = 40;
+  })()`);
+  await new Promise((done) => setTimeout(done, 60));
+  await page.wheel(endMetrics.rect, -120);
+  const topLatchOk = await page.evaluate(`new Promise((resolve, reject) => {
+    const s = ${visibleEpubHost}?.querySelector('.epub-container');
+    if (!s) return reject(new Error('missing EPUB scroller'));
+    const deadline = performance.now() + 5000;
+    const probe = () => {
+      if (s.scrollTop <= 1) {
+        s.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, bubbles: true, cancelable: true }));
+        resolve(true);
+        return;
+      }
+      if (performance.now() >= deadline) {
+        reject(new Error('timed out waiting for EPUB Scroll to hit top edge'));
+        return;
+      }
+      requestAnimationFrame(probe);
+    };
+    probe();
+  })`);
+  assert(topLatchOk === true, 'EPUB Scroll hits top edge and probes latch');
+  await new Promise((done) => setTimeout(done, 80));
+  assert(
+    await page.evaluate(chapterIs('Chapter Two')),
+    'wheel up within 250 ms of hitting top edge must stay latched on Chapter Two',
+  );
+
+  // After pausing past 250 ms at top of Chapter Two, scrolling up crosses to bottom of Chapter One.
+  await new Promise((done) => setTimeout(done, 310));
+  await page.wheel(endMetrics.rect, -120);
+  await page.waitFor(
+    chapterIs('Chapter One'),
+    'wheel up past top of Chapter Two crosses to Chapter One',
+  );
+  await settleEpubScroll(page, { expectedChapter: 'Chapter One' });
+  const wheelBackPos = await page.evaluate(`(() => {
+    const s = ${visibleEpubHost}?.querySelector('.epub-container');
+    return s ? { scrollTop: s.scrollTop, clientHeight: s.clientHeight, scrollHeight: s.scrollHeight } : null;
+  })()`);
+  assert(
+    wheelBackPos &&
+      wheelBackPos.scrollTop > 0 &&
+      wheelBackPos.scrollTop + wheelBackPos.clientHeight >= wheelBackPos.scrollHeight - 4,
+    `wheel up into Chapter One must land at its bottom (got ${JSON.stringify(wheelBackPos)})`,
+  );
+
+  // Bottom chapter button ("Next: Two") is visible at end of Chapter One.
+  const nextBtnState = await page.evaluate(`(() => {
+    const btn = ${visibleEpubHost}?.querySelector('[data-testid="epub-scroll-next-chapter"]');
+    return btn ? { text: btn.textContent?.trim() ?? '', tag: btn.tagName } : null;
+  })()`);
+  assert(
+    nextBtnState && nextBtnState.tag === 'BUTTON' && nextBtnState.text.includes('Next:'),
+    `expected Next chapter button at bottom of Chapter One (got ${JSON.stringify(nextBtnState)})`,
+  );
+
+  // Scroll into bottom edge from slightly above: immediate wheel within 250 ms stays latched on Chapter One.
+  await page.evaluate(`(() => {
+    const s = ${visibleEpubHost}?.querySelector('.epub-container');
+    if (s) s.scrollTop = Math.max(0, s.scrollHeight - s.clientHeight - 40);
+  })()`);
+  await new Promise((done) => setTimeout(done, 60));
+  await page.wheel(endMetrics.rect, 120);
+  const bottomLatchOk = await page.evaluate(`new Promise((resolve, reject) => {
+    const s = ${visibleEpubHost}?.querySelector('.epub-container');
+    if (!s) return reject(new Error('missing EPUB scroller'));
+    const deadline = performance.now() + 5000;
+    const probe = () => {
+      if (s.scrollTop + s.clientHeight >= s.scrollHeight - 2) {
+        s.dispatchEvent(new WheelEvent('wheel', { deltaY: 120, bubbles: true, cancelable: true }));
+        resolve(true);
+        return;
+      }
+      if (performance.now() >= deadline) {
+        reject(new Error('timed out waiting for EPUB Scroll to hit bottom edge'));
+        return;
+      }
+      requestAnimationFrame(probe);
+    };
+    probe();
+  })`);
+  assert(bottomLatchOk === true, 'EPUB Scroll hits bottom edge and probes latch');
+  await new Promise((done) => setTimeout(done, 80));
+  assert(
+    await page.evaluate(chapterIs('Chapter One')),
+    'wheel down within 250 ms of hitting bottom edge must stay latched on Chapter One',
+  );
+
+  // After pausing past 250 ms at bottom of Chapter One, scrolling down crosses to top of Chapter Two.
+  await new Promise((done) => setTimeout(done, 310));
+  await page.wheel(endMetrics.rect, 120);
+  await page.waitFor(
+    chapterIs('Chapter Two'),
+    'wheel down past bottom of Chapter One crosses to Chapter Two',
+  );
+  await settleEpubScroll(page, { expectedChapter: 'Chapter Two' });
+  assert(
+    await page.evaluate(
+      `(${visibleEpubHost}?.querySelector('.epub-container')?.scrollTop ?? -1) === 0`,
+    ),
+    'wheel down into Chapter Two must land at top (scrollTop === 0)',
+  );
+
+  // Clicking Previous chapter button returns to Chapter One; clicking Next returns to Chapter Two.
+  await page.evaluate(
+    `${visibleEpubHost}?.querySelector('[data-testid="epub-scroll-prev-chapter"]')?.click()`,
+  );
+  await page.waitFor(chapterIs('Chapter One'), 'Previous chapter button navigates to Chapter One');
+  await settleEpubScroll(page, { expectedChapter: 'Chapter One', edge: 'bottom' });
+  await page.evaluate(
+    `${visibleEpubHost}?.querySelector('[data-testid="epub-scroll-next-chapter"]')?.click()`,
+  );
+  await page.waitFor(chapterIs('Chapter Two'), 'Next chapter button navigates to Chapter Two');
+  await settleEpubScroll(page, { expectedChapter: 'Chapter Two', edge: 'top' });
+
+  // #258 shared-XHTML regression: when Chapters A and B share one XHTML file and Chapter C
+  // is in the next spine file, clicking "Previous: Chapter B" from Chapter C must land on
+  // Chapter B (with Chapter B's heading visible in the viewport), not Chapter A at file start.
+  const sharedPartFiller = Array.from(
+    { length: 45 },
+    (_, i) =>
+      `<p>Chapter A paragraph ${i + 1}: enough vertical content to push Chapter B well below the first viewport.</p>`,
+  ).join('\n');
+  const sharedPartBFiller = Array.from(
+    { length: 30 },
+    (_, i) =>
+      `<p>Chapter B paragraph ${i + 1}: content belonging to the second chapter in the shared XHTML file.</p>`,
+  ).join('\n');
+  const sharedPartCFiller = Array.from(
+    { length: 20 },
+    (_, i) => `<p>Chapter C paragraph ${i + 1}: content in the following spine file.</p>`,
+  ).join('\n');
+  const sharedScrollEpub = createSyntheticEpubBase64({
+    id: 'epub-scroll-shared-xhtml',
+    title: 'Shared Scroll Chapters',
+    toc: [
+      { href: 'part1.xhtml#ch-a', title: 'Chapter A' },
+      { href: 'part1.xhtml#ch-b', title: 'Chapter B' },
+      { href: 'part2.xhtml', title: 'Chapter C' },
+    ],
+    chapters: [
+      {
+        id: 'part1',
+        href: 'part1.xhtml',
+        title: 'Part 1',
+        body: `<section id="ch-a"><h1>Chapter A</h1>${sharedPartFiller}</section>
+<section id="ch-b"><h1>Chapter B</h1>${sharedPartBFiller}</section>`,
+      },
+      {
+        id: 'part2',
+        href: 'part2.xhtml',
+        title: 'Chapter C',
+        body: `<section id="ch-c"><h1>Chapter C</h1>${sharedPartCFiller}</section>`,
+      },
+    ],
+  });
+  await dropBinaryFile(
+    page,
+    sharedScrollEpub,
+    'shared-scroll-chapters.epub',
+    'application/epub+zip',
+  );
+  await page.waitFor(chapterIs('Chapter A'), 'shared-XHTML Scroll test EPUB to load');
+  await page.waitFor(
+    `${visibleEpubViewer}?.dataset.readingMode === 'scroll'`,
+    'shared-XHTML EPUB opens in Scroll mode',
+  );
+  await page.showSidebarTab('Table of Contents');
+  await page.clickTreeItem('Chapter C');
+  await page.waitFor(chapterIs('Chapter C'), 'TOC jump to Chapter C in shared-XHTML EPUB');
+  await page.hideSidebar();
+  await settleEpubScroll(page, { expectedChapter: 'Chapter C', edge: 'top' });
+
+  const sharedPrevLabel = await page.waitFor(
+    `${visibleEpubHost}?.querySelector('[data-testid="epub-scroll-prev-chapter"]')?.textContent?.trim() ?? null`,
+    'Previous chapter button at top of Chapter C',
+  );
+  assert(
+    sharedPrevLabel === 'Previous: Chapter B',
+    `expected Previous button on Chapter C to name "Previous: Chapter B", got ${JSON.stringify(sharedPrevLabel)}`,
+  );
+
+  await page.evaluate(
+    `${visibleEpubHost}?.querySelector('[data-testid="epub-scroll-prev-chapter"]')?.click()`,
+  );
+  await page.waitFor(
+    `(() => {
+      const host = ${visibleEpubHost};
+      const scroller = host?.querySelector('.epub-container');
+      const iframe = host?.querySelector('iframe');
+      const heading = iframe?.contentDocument?.querySelector('#ch-b h1');
+      if (!scroller || !iframe || !heading) return false;
+      const scrollerRect = scroller.getBoundingClientRect();
+      const iframeRect = iframe.getBoundingClientRect();
+      const headingRect = heading.getBoundingClientRect();
+      const relTop = iframeRect.top + headingRect.top - scrollerRect.top;
+      const relBottom = iframeRect.top + headingRect.bottom - scrollerRect.top;
+      const toolbarSubtitle =
+        document.querySelector('[data-testid="unified-toolbar"] [data-testid="reader-toolbar-subtitle"]')?.textContent ?? '';
+      return (
+        scroller.scrollTop > 200 &&
+        relTop >= -4 &&
+        relBottom <= scroller.clientHeight + 4 &&
+        toolbarSubtitle.trim() === 'Chapter B'
+      );
+    })()`,
+    'clicking Previous: Chapter B from Chapter C lands with Chapter B heading visible in viewport',
+  );
+
+  // Switch back to the original sample EPUB tab so downstream reduced-motion checks stay on sample.epub.
+  await page.evaluate(`(() => {
+    const tabs = [...document.querySelectorAll('[aria-label="Open documents"] [role="tab"]')];
+    const sampleTab = tabs.find((t) => t.textContent?.includes('SynapseRead EPUB fixture'));
+    sampleTab?.click();
+  })()`);
+  await page.waitFor(
+    `${visibleEpubHost} && ${titleIs('sample')}`,
+    'return to sample EPUB tab after shared-XHTML Scroll check',
+  );
+  await settleEpubScroll(page, { expectedChapter: 'Chapter Two', edge: 'top' });
 
   // Reduced motion disables fade in EPUB Scroll while still stepping cleanly.
   await page.emulateMedia([{ name: 'prefers-reduced-motion', value: 'reduce' }]);
