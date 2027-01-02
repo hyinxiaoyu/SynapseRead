@@ -1772,7 +1772,15 @@ function buildTransparentBlackStrokePng() {
   ]);
 }
 
-function buildCustomEpubBase64({ id, title, headExtra = '', bodyHtml, extraEntries = [] }) {
+function buildCustomEpubBase64({
+  id,
+  title,
+  headExtra = '',
+  bodyHtml,
+  extraEntries = [],
+  direction,
+  lang = 'en',
+}) {
   const manifestExtras = extraEntries
     .filter((entry) => entry.manifestId)
     .map(
@@ -1780,6 +1788,8 @@ function buildCustomEpubBase64({ id, title, headExtra = '', bodyHtml, extraEntri
         `    <item id="${entry.manifestId}" href="${entry.manifestHref}" media-type="${entry.mediaType}"/>`,
     )
     .join('\n');
+  const spineDirAttr = direction ? ` page-progression-direction="${direction}"` : '';
+  const htmlDirAttr = direction ? ` dir="${direction}"` : '';
   const containerXml = `<?xml version="1.0" encoding="utf-8"?>
 <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
   <rootfiles>
@@ -1791,24 +1801,24 @@ function buildCustomEpubBase64({ id, title, headExtra = '', bodyHtml, extraEntri
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
     <dc:identifier id="uid">${id}</dc:identifier>
     <dc:title>${title}</dc:title>
-    <dc:language>en</dc:language>
+    <dc:language>${lang}</dc:language>
   </metadata>
   <manifest>
     <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
     <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
 ${manifestExtras}
   </manifest>
-  <spine>
+  <spine${spineDirAttr}>
     <itemref idref="ch1"/>
   </spine>
 </package>`;
   const nav = `<?xml version="1.0" encoding="utf-8"?>
-<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"${htmlDirAttr}>
 <head><title>Contents</title></head>
 <body><nav epub:type="toc"><ol><li><a href="ch1.xhtml">${title}</a></li></ol></nav></body>
 </html>`;
   const ch1 = `<?xml version="1.0" encoding="utf-8"?>
-<html xmlns="http://www.w3.org/1999/xhtml">
+<html xmlns="http://www.w3.org/1999/xhtml"${htmlDirAttr}>
 <head><title>${title}</title>${headExtra}</head>
 <body>${bodyHtml}</body>
 </html>`;
@@ -2178,6 +2188,137 @@ async function epubPolishFlow(page) {
     `${visibleViewer}?.dataset.readingMode === 'spread'`,
     'restored Two Pages after wide table check',
   );
+
+  // 2b. RTL wide table jump regression: jumping from rightmost edge to an offscreen
+  // leftmost cell scrolls negative scrollLeft into view without turning the page (#252).
+  const rtlHeaderCells = Array.from(
+    { length: 8 },
+    (_, i) => `<th>RTL_Col_${i + 1}_Header</th>`,
+  ).join('');
+  const rtlRowCells = Array.from(
+    { length: 8 },
+    (_, i) =>
+      `<td id="rtl-cell-${i + 1}">${i === 7 ? 'rtl_c8_leftmost_cell' : `rtl_c${i + 1}_wide_value_0${i + 1}`}</td>`,
+  ).join('');
+  const rtlFiller = Array.from(
+    { length: 30 },
+    (_, i) =>
+      `<p>فقرة عربية رقم ${i + 1} لملء صفحات متعددة بعد الجدول العريض حتى نتحقق من عدم حدوث قلب صفحة عند القفز.</p>`,
+  ).join('\n');
+  const rtlWideTableEpub = buildCustomEpubBase64({
+    id: 'epub-polish-rtl-wide-table',
+    title: 'RTL Wide Table Fixture',
+    direction: 'rtl',
+    lang: 'ar',
+    headExtra: `<style>
+      table { border-collapse: collapse; direction: rtl; }
+      th, td { border: 1px solid #999; padding: 6px 10px; white-space: nowrap; }
+    </style>`,
+    bodyHtml: `
+      <h1>RTL Wide Table Fixture</h1>
+      <table id="rtl-wide-table" dir="rtl">
+        <thead><tr>${rtlHeaderCells}</tr></thead>
+        <tbody><tr>${rtlRowCells}</tr></tbody>
+      </table>
+      ${rtlFiller}
+    `,
+  });
+
+  await dropBinaryFile(page, rtlWideTableEpub, 'rtl-wide-table.epub', 'application/epub+zip');
+  await page.waitFor(chapterIs('RTL Wide Table Fixture'), 'RTL wide-table EPUB to render');
+  await page.waitFor(
+    `${frameDocument}?.getElementById('rtl-wide-table')?.getAttribute('data-synapse-wide-table') === 'true'`,
+    'RTL wide table to be contained in Two Pages',
+  );
+  await page.waitForReaderLayout();
+
+  // Scroll RTL wide table leftward (negative scrollLeft) to expose leftmost cell and excerpt it.
+  await page.evaluate(`(() => {
+    const wide = ${frameDocument}.getElementById('rtl-wide-table');
+    wide.scrollLeft = -(wide.scrollWidth - wide.clientWidth);
+  })()`);
+  await page.waitFor(
+    `(${frameDocument}?.getElementById('rtl-wide-table')?.scrollLeft ?? 0) < -50`,
+    'RTL wide table to scroll into negative scrollLeft',
+  );
+  const rtlCellPoints = await textPoints(page, 'rtl_c8_leftmost_cell');
+  await page.drag(rtlCellPoints.start, rtlCellPoints.end);
+  await page.waitFor(excerptEnabled, 'selecting leftmost RTL table cell to enable excerpting');
+  await page.clickButton('Excerpt to MindMap');
+  await page.waitFor(
+    `document.querySelector('[aria-label^="Jump to source of rtl_c8_leftmost_cell ("]')`,
+    'card excerpted from leftmost RTL wide-table cell',
+  );
+  await page.waitForReaderLayout();
+
+  // Scroll back to the rightmost edge (scrollLeft = 0) so the leftmost cell is offscreen left.
+  await page.evaluate(`(() => {
+    const wide = ${frameDocument}.getElementById('rtl-wide-table');
+    wide.scrollLeft = 0;
+  })()`);
+  const beforeRtlJump = await page.evaluate(`(() => {
+    const doc = ${frameDocument};
+    const wide = doc.getElementById('rtl-wide-table');
+    const cell = doc.getElementById('rtl-cell-8');
+    const wRect = wide.getBoundingClientRect();
+    const cRect = cell.getBoundingClientRect();
+    return {
+      tableScrollLeft: wide.scrollLeft,
+      scrollerLeft: ${scroller}?.scrollLeft ?? 0,
+      cellOffscreenLeft: cRect.right < wRect.left + 1,
+    };
+  })()`);
+  assert(
+    beforeRtlJump.tableScrollLeft === 0 && beforeRtlJump.cellOffscreenLeft,
+    `expected leftmost RTL cell to start offscreen left at scrollLeft=0: ${JSON.stringify(beforeRtlJump)}`,
+  );
+
+  // Jump from the MindMap card back to the offscreen leftmost RTL table cell.
+  await page.evaluate(
+    `document.querySelector('[aria-label^="Jump to source of rtl_c8_leftmost_cell ("]').click()`,
+  );
+  await page.waitFor(
+    `(() => {
+      const doc = ${frameDocument};
+      const wide = doc?.getElementById('rtl-wide-table');
+      const cell = doc?.getElementById('rtl-cell-8');
+      if (!wide || !cell) return false;
+      const wRect = wide.getBoundingClientRect();
+      const cRect = cell.getBoundingClientRect();
+      return wide.scrollLeft < 0 && cRect.left >= wRect.left - 1 && cRect.right <= wRect.right + 1;
+    })()`,
+    'jumping to leftmost RTL wide-table cell to bring it into the table viewport',
+  );
+  const afterRtlJump = await page.evaluate(`(() => {
+    const doc = ${frameDocument};
+    const wide = doc.getElementById('rtl-wide-table');
+    const cell = doc.getElementById('rtl-cell-8');
+    const wRect = wide.getBoundingClientRect();
+    const cRect = cell.getBoundingClientRect();
+    return {
+      tableScrollLeft: wide.scrollLeft,
+      scrollerLeft: ${scroller}?.scrollLeft ?? 0,
+      cellLeft: cRect.left,
+      cellRight: cRect.right,
+      tableLeft: wRect.left,
+      tableRight: wRect.right,
+    };
+  })()`);
+  assert(
+    afterRtlJump.tableScrollLeft < 0 &&
+      afterRtlJump.cellLeft >= afterRtlJump.tableLeft - 1 &&
+      afterRtlJump.cellRight <= afterRtlJump.tableRight + 1 &&
+      afterRtlJump.scrollerLeft === beforeRtlJump.scrollerLeft,
+    `RTL wide-table jump must reveal leftmost cell without turning page: before=${JSON.stringify(beforeRtlJump)} after=${JSON.stringify(afterRtlJump)}`,
+  );
+
+  const mindmapOpenAfterRtl = await page.evaluate(
+    `document.getElementById('mindmap').getBoundingClientRect().width > 0`,
+  );
+  if (mindmapOpenAfterRtl) {
+    await page.clickButton('Hide MindMap');
+  }
+  await page.waitForReaderLayout();
 
   // 3. Issue #237: damaged EPUB, synthetic DRM EPUB, and DRM-free font-obfuscated EPUB.
   const damagedBytes = Buffer.alloc(4000, 0xab).toString('base64');

@@ -74,6 +74,7 @@ import {
   applyChapterFontScale,
   applyChapterJustify,
   calibrateChapterTypography,
+  computeWideTableScrollLeft,
   DEFAULT_EPUB_BODY_PX,
   measureClippedTextWidth,
   syncWideTables,
@@ -1888,6 +1889,7 @@ export async function openEpubDocument(
   let nextCodeBlockId = 0;
   const wiredChapterDocs = new WeakSet<Document>();
   const wrappedTextWidthContents = new WeakSet<Contents>();
+  const wrappedLocationOfContents = new WeakSet<Contents>();
   const hoveredCodeDocs = new WeakSet<Document>();
   const codeTabObservers = new Set<MutationObserver>();
   let lastHoveredBlock: {
@@ -2510,6 +2512,44 @@ export async function openEpubDocument(
         };
       }
     }
+    if (!wrappedLocationOfContents.has(contents)) {
+      const locatable = contents as unknown as {
+        locationOf?: (target: string, ignoreClass?: string) => { left: number; top: number };
+      };
+      if (typeof locatable.locationOf === 'function') {
+        wrappedLocationOfContents.add(contents);
+        const originalLocationOf = locatable.locationOf.bind(contents);
+        locatable.locationOf = (target: string, ignoreClass?: string) => {
+          const pos = originalLocationOf(target, ignoreClass);
+          if (currentMode === 'scroll' || isFixedLayout) return pos;
+          const chapterDoc = contents.document;
+          let targetEl: Element | null = null;
+          if (target.startsWith('epubcfi(')) {
+            const range = rangeFromCfi(target, contents, chapterDoc);
+            if (range) {
+              const node = range.startContainer;
+              targetEl =
+                node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node.parentElement;
+            }
+          } else {
+            const frag = extractFragment(target);
+            if (frag !== null) targetEl = findFragmentTarget(chapterDoc, frag);
+          }
+          const wideTable = targetEl?.closest?.(`table[${WIDE_TABLE_ATTR}="true"]`);
+          if (!wideTable) return pos;
+          const tableRect = wideTable.getBoundingClientRect();
+          if (tableRect.width <= 0) return pos;
+          // Clamp horizontal target coordinates to the table's own column box so
+          // jumping to a scrolled-off cell stays on the table's page instead of
+          // turning to a phantom page (#252).
+          const clampedLeft = Math.min(
+            Math.max(pos.left, tableRect.left),
+            Math.max(tableRect.left, tableRect.right - 1),
+          );
+          return { left: clampedLeft, top: pos.top };
+        };
+      }
+    }
     const wideTableChanged = syncWideTables(contents.document, {
       paginated: currentMode !== 'scroll' && !isFixedLayout,
       columnWidth: viewManager()?.layout?.columnWidth,
@@ -2888,10 +2928,19 @@ export async function openEpubDocument(
       const rangeRect = range.getClientRects()[0] ?? range.getBoundingClientRect();
       const tableRect = wideTable.getBoundingClientRect();
       if (tableRect.width <= 0) continue;
-      if (rangeRect.left < tableRect.left || rangeRect.right > tableRect.right) {
-        const delta = rangeRect.left - tableRect.left - 16;
-        const maxScroll = Math.max(0, wideTable.scrollWidth - wideTable.clientWidth);
-        wideTable.scrollLeft = Math.min(Math.max(wideTable.scrollLeft + delta, 0), maxScroll);
+      const isRtlTable = chapterDoc.defaultView?.getComputedStyle(wideTable).direction === 'rtl';
+      const nextScrollLeft = computeWideTableScrollLeft({
+        currentScrollLeft: wideTable.scrollLeft,
+        scrollWidth: wideTable.scrollWidth,
+        clientWidth: wideTable.clientWidth,
+        tableLeft: tableRect.left,
+        tableRight: tableRect.right,
+        targetLeft: rangeRect.left,
+        targetRight: rangeRect.right,
+        isRtl: isRtlTable,
+      });
+      if (nextScrollLeft !== null) {
+        wideTable.scrollLeft = nextScrollLeft;
         renderViewPane(chapterDoc, activeContents);
       }
       return;

@@ -331,12 +331,12 @@ export function applyChapterFontScale(
         changed = true;
       }
     } else {
-      const target = `${(entry.basePx * scale).toFixed(3)}px`;
-      if (
-        style.getPropertyValue('font-size') !== target ||
-        style.getPropertyPriority('font-size') !== 'important'
-      ) {
-        style.setProperty('font-size', target, 'important');
+      const targetPx = entry.basePx * scale;
+      const currentRaw = style.getPropertyValue('font-size').trim().toLowerCase();
+      const currentPx = currentRaw.endsWith('px') ? Number.parseFloat(currentRaw) : Number.NaN;
+      const sameSize = Number.isFinite(currentPx) && Math.abs(currentPx - targetPx) < 1e-3;
+      if (!sameSize || style.getPropertyPriority('font-size') !== 'important') {
+        style.setProperty('font-size', `${targetPx.toFixed(3)}px`, 'important');
         changed = true;
       }
       el.setAttribute(SCALED_FONT_ATTR, 'true');
@@ -543,6 +543,46 @@ export function measureClippedTextWidth(chapterDoc: Document): number | null {
     (Number.parseFloat(computed.borderRightWidth) || 0);
 
   return Math.round(Math.max(0, maxRight - minLeft) + extraHorizontal);
+}
+
+/**
+ * Computes the next `scrollLeft` needed to bring an offscreen target range into
+ * view inside a horizontally scrollable wide table (#252).
+ *
+ * LTR containers scroll within `[0, maxScroll]`, whereas RTL containers in
+ * Chromium/WebKit/Firefox start at `0` on the right edge and scroll leftward
+ * into `[-maxScroll, 0]`. Returns `null` when the target is already visible or
+ * the table cannot scroll.
+ */
+export function computeWideTableScrollLeft(params: {
+  currentScrollLeft: number;
+  scrollWidth: number;
+  clientWidth: number;
+  tableLeft: number;
+  tableRight: number;
+  targetLeft: number;
+  targetRight: number;
+  isRtl: boolean;
+  padding?: number;
+}): number | null {
+  const {
+    currentScrollLeft,
+    scrollWidth,
+    clientWidth,
+    tableLeft,
+    tableRight,
+    targetLeft,
+    targetRight,
+    isRtl,
+    padding = 16,
+  } = params;
+  if (targetLeft >= tableLeft && targetRight <= tableRight) return null;
+  const maxScroll = Math.max(0, scrollWidth - clientWidth);
+  if (maxScroll <= 0) return null;
+  const delta = isRtl ? targetRight - tableRight + padding : targetLeft - tableLeft - padding;
+  const minBound = isRtl ? -maxScroll : 0;
+  const maxBound = isRtl ? 0 : maxScroll;
+  return Math.min(Math.max(currentScrollLeft + delta, minBound), maxBound);
 }
 
 export { WIDE_TABLE_ATTR };

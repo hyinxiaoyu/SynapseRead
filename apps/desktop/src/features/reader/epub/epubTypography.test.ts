@@ -4,6 +4,7 @@ import {
   applyChapterFontScale,
   applyChapterJustify,
   calibrateChapterTypography,
+  computeWideTableScrollLeft,
   DEFAULT_EPUB_BODY_PX,
   measureClippedTextWidth,
   parseComputedFontSizePx,
@@ -263,5 +264,95 @@ describe('epubTypography (#257, #252)', () => {
     } finally {
       doc.defaultView?.frameElement?.remove();
     }
+  });
+
+  it('compares scaled font sizes numerically so re-applying the same size reports no change (#257)', () => {
+    const { doc, prefsStyle } = createChapterWithCss(
+      'p.para { font-size: 12pt; }',
+      '<p class="para">Body</p>',
+    );
+    try {
+      const cal = calibrateChapterTypography(doc, prefsStyle, buildTestPrefsCss);
+      expect(cal).not.toBeNull();
+      // 16px * 1.2 = 19.2px; CSSOM normalizes "19.200px" to "19.2px".
+      expect(applyChapterFontScale(cal, 120)).toBe(true);
+      const para = doc.querySelector('p.para') as HTMLElement;
+      expect(para.style.getPropertyValue('font-size')).toBe('19.2px');
+      // Re-applying identical 120% must detect no change instead of triggering relayout.
+      expect(applyChapterFontScale(cal, 120)).toBe(false);
+      // Changing to another size reports true, then repeating it reports false.
+      expect(applyChapterFontScale(cal, 130)).toBe(true);
+      expect(applyChapterFontScale(cal, 130)).toBe(false);
+    } finally {
+      doc.defaultView?.frameElement?.remove();
+    }
+  });
+
+  it('clamps wide-table jump scrollLeft for both LTR ([0, max]) and RTL ([-max, 0]) tables (#252)', () => {
+    // RTL table starting at right edge (scrollLeft = 0) jumping to an offscreen left cell.
+    const rtlLeftJump = computeWideTableScrollLeft({
+      currentScrollLeft: 0,
+      scrollWidth: 1200,
+      clientWidth: 400,
+      tableLeft: 100,
+      tableRight: 500,
+      targetLeft: -350,
+      targetRight: -200,
+      isRtl: true,
+    });
+    expect(rtlLeftJump).toBe(-684);
+
+    // RTL jump past the leftmost edge clamps to -maxScroll (-800), never 0.
+    const rtlFarLeftJump = computeWideTableScrollLeft({
+      currentScrollLeft: 0,
+      scrollWidth: 1200,
+      clientWidth: 400,
+      tableLeft: 100,
+      tableRight: 500,
+      targetLeft: -700,
+      targetRight: -550,
+      isRtl: true,
+    });
+    expect(rtlFarLeftJump).toBe(-800);
+
+    // RTL table scrolled left (-800) jumping back to an offscreen right cell clamps <= 0.
+    const rtlRightJump = computeWideTableScrollLeft({
+      currentScrollLeft: -800,
+      scrollWidth: 1200,
+      clientWidth: 400,
+      tableLeft: 100,
+      tableRight: 500,
+      targetLeft: 1150,
+      targetRight: 1300,
+      isRtl: true,
+    });
+    expect(rtlRightJump).toBe(0);
+
+    // LTR table starting at left edge (0) jumping to an offscreen right cell clamps in [0, max].
+    const ltrRightJump = computeWideTableScrollLeft({
+      currentScrollLeft: 0,
+      scrollWidth: 1200,
+      clientWidth: 400,
+      tableLeft: 100,
+      tableRight: 500,
+      targetLeft: 800,
+      targetRight: 950,
+      isRtl: false,
+    });
+    expect(ltrRightJump).toBe(684);
+
+    // Already-visible target returns null.
+    expect(
+      computeWideTableScrollLeft({
+        currentScrollLeft: -200,
+        scrollWidth: 1200,
+        clientWidth: 400,
+        tableLeft: 100,
+        tableRight: 500,
+        targetLeft: 150,
+        targetRight: 300,
+        isRtl: true,
+      }),
+    ).toBeNull();
   });
 });
