@@ -177,6 +177,41 @@ describe('AppearanceMenu', () => {
     expect(screen.queryByRole('radio', { name: 'Original' })).not.toBeInTheDocument();
   });
 
+  it('shows the Join wrapped lines switch in TXT Customize when provided (#259)', () => {
+    const onChange = vi.fn();
+    function TxtHarness() {
+      const panel = useAppearancePanel();
+      const [checked, setChecked] = useState(true);
+      return (
+        <AppearanceMenu
+          open={panel.open}
+          onToggle={panel.toggle}
+          onClose={panel.close}
+          preferences={DEFAULT_READING_PREFERENCES}
+          onChange={() => {}}
+          format="txt"
+          txtJoinWrappedLines={{
+            checked,
+            detected: true,
+            onChange: (next) => {
+              setChecked(next);
+              onChange(next);
+            },
+          }}
+        />
+      );
+    }
+    render(<TxtHarness />);
+    fireEvent.click(trigger());
+    fireEvent.click(screen.getByRole('button', { name: 'Customize' }));
+    const toggle = screen.getByTestId('join-wrapped-lines-switch');
+    expect(toggle).toHaveAttribute('aria-checked', 'true');
+    expect(toggle).toHaveAccessibleName('Join wrapped lines');
+    fireEvent.click(toggle);
+    expect(onChange).toHaveBeenCalledWith(false);
+    expect(toggle).toHaveAttribute('aria-checked', 'false');
+  });
+
   it.each(['txt', 'epub'] as const)(
     'adjusts page width by keyboard in %s without changing margins',
     (format) => {

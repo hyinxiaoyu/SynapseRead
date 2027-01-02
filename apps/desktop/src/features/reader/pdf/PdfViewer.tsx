@@ -168,7 +168,6 @@ import {
   type EmbeddedAnnotationTriggerGroup,
 } from './embeddedAnnotations';
 import {
-  mergeLineRects,
   normalizeBoxes,
   type NormalizedBounds,
   type PdfRotation,
@@ -179,12 +178,20 @@ import {
 } from './pdfGeometry';
 import {
   findPdfReanchorSuggestion,
-  hasWordGapBetweenRuns,
   type PdfSearchMatch,
   searchPdfPage,
   verifyPdfAnnotation,
   verifyPdfBookmark,
 } from './pdfAnchorVerification';
+import {
+  buildMultiPagePdfSelection,
+  capturePdfCaretAnchor,
+  charOffsetInTextLayer,
+  domPointAtTextLayerOffset,
+  firstAndLastTextLayerPoints,
+  type PdfCaretAnchor,
+  readPageSelection,
+} from './pdfSelection';
 import { isNoteMarker, linkLabel, textNearDestination } from './pdfLinkPeek';
 import {
   getNoTextPdfNoticeScope,
@@ -212,6 +219,7 @@ import {
   type Point,
   unscalePoint,
 } from './pdfZoom';
+import { caretPointFromClient } from '@/features/reader/txt/selectionMapping';
 import { type PinchZoomCommit, usePinchZoom } from './usePinchZoom';
 
 const PAGE_GAP_PX = 12;
@@ -688,15 +696,18 @@ function PdfPage({
     const layer = textLayerRef.current;
     if (!layer) return;
     let cancelled = false;
+    delete layer.dataset.textLayerReady;
     const task = engine.renderTextLayer(pageIndex, layer, scale, rotation);
     task.promise
       .then(() => {
         if (cancelled) return;
+        layer.dataset.textLayerReady = 'true';
         onPageTextLayerLoaded(pageIndex, textLayerHasSelectableText(layer));
       })
       .catch(() => undefined);
     return () => {
       cancelled = true;
+      delete layer.dataset.textLayerReady;
       task.cancel();
     };
   }, [engine, pageIndex, scale, rotation, onPageTextLayerLoaded]);
@@ -1112,62 +1123,6 @@ function PdfPage({
   );
 }
 
-/** The selected text on one page, and where it is, read from the text layer's runs. */
-function readPageSelection(
-  range: Range,
-  pageElement: HTMLElement,
-  rotation: PdfRotation = 0,
-): { rects: NormalizedRect[]; text: string } | null {
-  const layer = pageElement.querySelector('.textLayer');
-  if (!layer) return null;
-  const view = layer.ownerDocument;
-  const box = pageElement.getBoundingClientRect();
-  const walker = view.createTreeWalker(layer, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
-
-  const boxes: DOMRect[] = [];
-  let text = '';
-  let prevPartRect: NormalizedRect | null = null;
-  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-    if (node.nodeType === Node.ELEMENT_NODE) {
-      if ((node as Element).tagName === 'BR' && text && range.intersectsNode(node)) {
-        text += '\n';
-        prevPartRect = null;
-      }
-      continue;
-    }
-    if (!range.intersectsNode(node)) continue;
-    const textNode = node as Text;
-    const part = view.createRange();
-    part.selectNodeContents(textNode);
-    if (range.startContainer === textNode) part.setStart(textNode, range.startOffset);
-    if (range.endContainer === textNode) part.setEnd(textNode, range.endOffset);
-    if (part.collapsed) continue;
-    const partClientRects = Array.from(part.getClientRects());
-    boxes.push(...partClientRects);
-    const partText = part.toString();
-    const partNormalized = mergeLineRects(normalizeBoxes(partClientRects, box)).map((rect) =>
-      unrotateNormalizedRect(rect, rotation),
-    );
-    const firstPartRect = partNormalized[0] ?? null;
-    if (
-      prevPartRect &&
-      firstPartRect &&
-      hasWordGapBetweenRuns({ text, rect: prevPartRect }, { text: partText, rect: firstPartRect })
-    ) {
-      text += ' ';
-    }
-    text += partText;
-    if (partNormalized.length > 0) {
-      prevPartRect = partNormalized[partNormalized.length - 1] ?? null;
-    }
-  }
-
-  const viewportRects = mergeLineRects(normalizeBoxes(boxes, box));
-  const rects = viewportRects.map((rect) => unrotateNormalizedRect(rect, rotation));
-  const cleaned = text.replace(/\n{2,}/g, '\n').trim();
-  return rects.length > 0 && cleaned ? { rects, text: cleaned } : null;
-}
-
 function restoreStageSlots(stage: HTMLElement): void {
   for (const slot of stage.querySelectorAll<HTMLElement>('[data-stage-row]')) {
     if (slot.dataset.stageLeft !== undefined) slot.style.left = `${slot.dataset.stageLeft}px`;
@@ -1553,6 +1508,30 @@ function PdfPages({
   const hasSelection = useRef(false);
   const selectionTokenRef = useRef(0);
   const activeSelectionRef = useRef<{ token: number; selection: ReaderSelection } | null>(null);
+  /**
+   * Reader-coordinate caret anchor captured on plain click so Shift-click in
+   * Continuous mode still extends from the clicked point after its page unmounts (#238).
+   */
+  const caretAnchorRef = useRef<PdfCaretAnchor | null>(null);
+  const extendedSelectionRef = useRef(false);
+  const applyingDomSelectionRef = useRef(false);
+  const shiftSelectSeqRef = useRef(0);
+  const lastShiftRectRef = useRef<ViewportRect | null>(null);
+
+  useEffect(() => {
+    caretAnchorRef.current = null;
+    extendedSelectionRef.current = false;
+    shiftSelectSeqRef.current += 1;
+    lastShiftRectRef.current = null;
+  }, [displayMode]);
+
+  useEffect(() => {
+    if (!paged) return;
+    caretAnchorRef.current = null;
+    extendedSelectionRef.current = false;
+    shiftSelectSeqRef.current += 1;
+    lastShiftRectRef.current = null;
+  }, [paged, currentRow]);
 
   const publishSelection = useCallback(
     (nextSelection: ReaderSelection) => {
@@ -1586,17 +1565,275 @@ function PdfPages({
     if (!isActive) {
       if (selection?.anchorNode && root.contains(selection.anchorNode)) selection.removeAllRanges();
       hasSelection.current = false;
+      caretAnchorRef.current = null;
+      extendedSelectionRef.current = false;
+      shiftSelectSeqRef.current += 1;
+      lastShiftRectRef.current = null;
       dropSelection(false);
       return;
     }
 
     const clear = () => {
+      extendedSelectionRef.current = false;
+      lastShiftRectRef.current = null;
       if (!hasSelection.current) return;
       hasSelection.current = false;
       setPinnedPages([]);
       dropSelection(true);
     };
+
+    const paintVisibleShiftSelection = (
+      mountedPages: ReadonlyMap<number, HTMLElement>,
+      anchor: PdfCaretAnchor,
+      targetPageElement: HTMLElement,
+      targetPageIndex: number,
+      targetPoint: { node: Node; offset: number },
+    ) => {
+      const sel = view.getSelection();
+      const targetLayer = targetPageElement.querySelector('.textLayer');
+      if (!sel || !targetLayer) return;
+      const targetCharOffset = charOffsetInTextLayer(
+        targetLayer,
+        targetPoint.node,
+        targetPoint.offset,
+      );
+      if (targetCharOffset === null) return;
+      const targetDom = domPointAtTextLayerOffset(targetLayer, targetCharOffset);
+      if (!targetDom) return;
+
+      let startDom: { node: Node; offset: number } | null = null;
+      let endDom: { node: Node; offset: number } | null = null;
+
+      if (anchor.pageIndex === targetPageIndex) {
+        const anchorDom = domPointAtTextLayerOffset(targetLayer, anchor.charOffset);
+        if (!anchorDom) return;
+        if (anchor.charOffset <= targetCharOffset) {
+          startDom = anchorDom;
+          endDom = targetDom;
+        } else {
+          startDom = targetDom;
+          endDom = anchorDom;
+        }
+      } else if (anchor.pageIndex < targetPageIndex) {
+        const mountedIndices = [...mountedPages.keys()]
+          .filter((idx) => idx >= anchor.pageIndex && idx <= targetPageIndex)
+          .sort((a, b) => a - b);
+        for (const idx of mountedIndices) {
+          const el = mountedPages.get(idx);
+          const layer = el?.querySelector('.textLayer');
+          if (!layer) continue;
+          if (idx === anchor.pageIndex) {
+            startDom = domPointAtTextLayerOffset(layer, anchor.charOffset);
+          } else {
+            startDom = firstAndLastTextLayerPoints(layer)?.first ?? null;
+          }
+          if (startDom) break;
+        }
+        endDom = targetDom;
+      } else {
+        startDom = targetDom;
+        const mountedIndices = [...mountedPages.keys()]
+          .filter((idx) => idx >= targetPageIndex && idx <= anchor.pageIndex)
+          .sort((a, b) => b - a);
+        for (const idx of mountedIndices) {
+          const el = mountedPages.get(idx);
+          const layer = el?.querySelector('.textLayer');
+          if (!layer) continue;
+          if (idx === anchor.pageIndex) {
+            endDom = domPointAtTextLayerOffset(layer, anchor.charOffset);
+          } else {
+            endDom = firstAndLastTextLayerPoints(layer)?.last ?? null;
+          }
+          if (endDom) break;
+        }
+      }
+
+      if (!startDom || !endDom) return;
+      applyingDomSelectionRef.current = true;
+      try {
+        const range = view.createRange();
+        range.setStart(startDom.node, startDom.offset);
+        range.setEnd(endDom.node, endDom.offset);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      } finally {
+        applyingDomSelectionRef.current = false;
+      }
+    };
+
+    const onMouseDown = (event: MouseEvent) => {
+      if (captureMode || event.button !== 0 || event.defaultPrevented) return;
+      const target = event.target as Element | null;
+      if (target?.closest('[data-reader-popover], button, a[href]')) return;
+      const pageElement = target?.closest<HTMLElement>('[data-page-index]');
+      if (!pageElement || !root.contains(pageElement)) return;
+
+      if (!event.shiftKey) {
+        extendedSelectionRef.current = false;
+        shiftSelectSeqRef.current += 1;
+        lastShiftRectRef.current = null;
+        const point = caretPointFromClient(view, event.clientX, event.clientY);
+        if (point && pageElement.contains(point.node)) {
+          const captured = capturePdfCaretAnchor(pageElement, point.node, point.offset, rotation);
+          if (captured) caretAnchorRef.current = captured;
+        }
+        return;
+      }
+
+      // Shift-click: extend from the stored reader-coordinate anchor rather than
+      // accepting a silently truncated browser selection starting at a mounted page (#238).
+      const mountedPages = new Map<number, HTMLElement>();
+      for (const el of root.querySelectorAll<HTMLElement>('[data-page-index]')) {
+        const idx = Number(el.dataset.pageIndex);
+        if (Number.isInteger(idx)) mountedPages.set(idx, el);
+      }
+      const anchor = caretAnchorRef.current;
+      const targetPageIndex = Number(pageElement.dataset.pageIndex);
+      if (
+        !anchor ||
+        !Number.isInteger(targetPageIndex) ||
+        (paged && !mountedPages.has(anchor.pageIndex))
+      ) {
+        event.preventDefault();
+        applyingDomSelectionRef.current = true;
+        try {
+          view.getSelection()?.removeAllRanges();
+        } finally {
+          applyingDomSelectionRef.current = false;
+        }
+        shiftSelectSeqRef.current += 1;
+        clear();
+        return;
+      }
+
+      const point = caretPointFromClient(view, event.clientX, event.clientY);
+      if (!point || !pageElement.contains(point.node)) {
+        event.preventDefault();
+        applyingDomSelectionRef.current = true;
+        try {
+          view.getSelection()?.removeAllRanges();
+        } finally {
+          applyingDomSelectionRef.current = false;
+        }
+        shiftSelectSeqRef.current += 1;
+        clear();
+        return;
+      }
+
+      event.preventDefault();
+      paintVisibleShiftSelection(mountedPages, anchor, pageElement, targetPageIndex, point);
+      extendedSelectionRef.current = true;
+      lastShiftRectRef.current = {
+        top: event.clientY - 12,
+        bottom: event.clientY + 12,
+        left: event.clientX - 4,
+        right: event.clientX + 4,
+      };
+
+      const seq = ++shiftSelectSeqRef.current;
+      const loadPageText = engine.getPageSearchText
+        ? (pageIndex: number) => engine.getPageSearchText!(pageIndex)
+        : engine.getPageText
+          ? (pageIndex: number) => engine.getPageText!(pageIndex)
+          : undefined;
+
+      void buildMultiPagePdfSelection({
+        anchor,
+        targetPageElement: pageElement,
+        targetPageIndex,
+        targetPoint: point,
+        rotation,
+        mountedPages,
+        loadPageText,
+      }).then((result) => {
+        if (seq !== shiftSelectSeqRef.current) return;
+        if (!result) {
+          extendedSelectionRef.current = false;
+          applyingDomSelectionRef.current = true;
+          try {
+            view.getSelection()?.removeAllRanges();
+          } finally {
+            applyingDomSelectionRef.current = false;
+          }
+          clear();
+          return;
+        }
+        const firstSpan = result.spans[0];
+        if (!firstSpan) {
+          clear();
+          return;
+        }
+        const lastSpan = result.spans.at(-1) ?? firstSpan;
+        const nextAnchor: PdfAnchor = {
+          format: 'pdf',
+          pageIndex: firstSpan.pageIndex,
+          rects: firstSpan.rects,
+          ...(result.spans.length > 1 ? { pageSpans: result.spans } : {}),
+        };
+        const nextSelection: ReaderSelection = {
+          documentId,
+          anchor: nextAnchor,
+          text: result.text,
+          imagePng: null,
+          locationLabel: formatPdfLocationLabel(
+            firstSpan.pageIndex,
+            lastSpan.pageIndex,
+            pageLabels,
+            outlineNodes,
+          ),
+          sourceFileHash,
+        };
+        hasSelection.current = true;
+        setCapture(null);
+        // Keep canvas memory bounded: only pin short mounted selections.
+        setPinnedPages(result.spans.length <= 2 ? result.spans.map((span) => span.pageIndex) : []);
+        publishSelection(nextSelection);
+      });
+    };
+
+    const onMouseUp = (event: MouseEvent) => {
+      if (!captureMode && event.button === 0 && !event.shiftKey) {
+        const current = view.getSelection();
+        if (current?.anchorNode && root.contains(current.anchorNode)) {
+          const anchorEl =
+            current.anchorNode.nodeType === Node.ELEMENT_NODE
+              ? (current.anchorNode as Element)
+              : current.anchorNode.parentElement;
+          const pageElement = anchorEl?.closest('.textLayer')
+            ? anchorEl.closest<HTMLElement>('[data-page-index]')
+            : null;
+          if (pageElement) {
+            const captured = capturePdfCaretAnchor(
+              pageElement,
+              current.anchorNode,
+              current.anchorOffset,
+              rotation,
+            );
+            if (captured) caretAnchorRef.current = captured;
+          }
+        }
+      }
+      onChange();
+    };
+
     const onChange = () => {
+      if (applyingDomSelectionRef.current) return;
+      if (extendedSelectionRef.current) {
+        // Keep the full multi-page Shift-click selection intact while mounted pages
+        // scroll or popover interactions occur; only drop if the user selects text
+        // outside the PDF surface (and not inside a reader popover).
+        const current = view.getSelection();
+        const range = current && current.rangeCount > 0 ? current.getRangeAt(0) : null;
+        if (
+          range &&
+          !range.collapsed &&
+          !root.contains(range.commonAncestorContainer) &&
+          !focusInReaderPopover(view)
+        ) {
+          clear();
+        }
+        return;
+      }
       const current = view.getSelection();
       const range = current && current.rangeCount > 0 ? current.getRangeAt(0) : null;
       if (!range || range.collapsed || !root.contains(range.commonAncestorContainer)) {
@@ -1643,15 +1880,18 @@ function PdfPages({
         sourceFileHash,
       };
       hasSelection.current = true;
+      lastShiftRectRef.current = null;
       setCapture(null);
       setPinnedPages(spans.map((span) => span.pageIndex));
       publishSelection(nextSelection);
     };
+    root.addEventListener('mousedown', onMouseDown);
     view.addEventListener('selectionchange', onChange);
-    view.addEventListener('mouseup', onChange);
+    view.addEventListener('mouseup', onMouseUp);
     return () => {
+      root.removeEventListener('mousedown', onMouseDown);
       view.removeEventListener('selectionchange', onChange);
-      view.removeEventListener('mouseup', onChange);
+      view.removeEventListener('mouseup', onMouseUp);
     };
   }, [
     isActive,
@@ -1660,6 +1900,9 @@ function PdfPages({
     publishSelection,
     dropSelection,
     capture,
+    captureMode,
+    engine,
+    paged,
     rotation,
     pageLabels,
     outlineNodes,
@@ -3025,6 +3268,10 @@ function PdfPages({
   const clearSelectionAfterAnnotate = useCallback(() => {
     scrollRef.current?.ownerDocument.getSelection()?.removeAllRanges();
     hasSelection.current = false;
+    caretAnchorRef.current = null;
+    extendedSelectionRef.current = false;
+    shiftSelectSeqRef.current += 1;
+    lastShiftRectRef.current = null;
     setPinnedPages([]);
     setCapture(null);
     dropSelection(true);
@@ -3266,7 +3513,10 @@ function PdfPages({
   }, [annotations, annotationsController.annotations, highlights, annotationStatusById]);
 
   // Captures are excerpted from the toolbar; the popover is for selected text.
-  const getSelectionRect = useCallback(() => selectionViewportRect(scrollRef.current), []);
+  const getSelectionRect = useCallback(
+    () => selectionViewportRect(scrollRef.current) ?? lastShiftRectRef.current,
+    [],
+  );
   const popover = useSelectionPopover({
     isActive,
     selection: activeSelection,

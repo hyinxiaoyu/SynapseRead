@@ -5433,4 +5433,101 @@ describe('PdfViewer', () => {
     await waitFor(() => expect(screen.queryByTestId('external-link-card')).toBeNull());
     expect(document.activeElement).toBe(extLink);
   });
+
+  it('extends a PDF Continuous selection across unmounted pages via Shift-click (#238)', async () => {
+    engineState.pageCount = 8;
+    engineState.useFastSearchText = true;
+    const { store, documentId } = await setup();
+    render(<Harness store={store} documentId={documentId} />);
+
+    // Page 0 is mounted at the top in Continuous mode.
+    const page0 = await pageElement(0);
+    const page0Text = textNode(page0, 0);
+
+    const origCaretPosition = (
+      document as Document & {
+        caretPositionFromPoint?: (
+          x: number,
+          y: number,
+        ) => { offsetNode: Node; offset: number } | null;
+      }
+    ).caretPositionFromPoint;
+    let mockCaret: { offsetNode: Node; offset: number } | null = {
+      offsetNode: page0Text,
+      offset: 0,
+    };
+    Object.defineProperty(document, 'caretPositionFromPoint', {
+      configurable: true,
+      value: () => mockCaret,
+    });
+
+    try {
+      // 1. Plain click at the start of page 0.
+      fireEvent.mouseDown(page0Text.parentElement!, { button: 0, clientX: 80, clientY: 100 });
+      fireEvent.mouseUp(page0Text.parentElement!, { button: 0, clientX: 80, clientY: 100 });
+
+      // 2. Scroll to page 6 so page 0..4 unmount (OVERSCAN_PAGES = 1).
+      const scrollerEl = screen.getByTestId('pdf-scroll');
+      scrollerEl.scrollTop = (PAGE_PX + GAP_PX) * 6;
+      act(() => void scrollerEl.dispatchEvent(new Event('scroll')));
+
+      const page6 = await pageElement(6);
+      await waitFor(() => expect(document.querySelector('[data-page-index="0"]')).toBeNull());
+
+      // 3. Shift-click at the end of line 1 on page 6.
+      const page6Text = textNode(page6, 0);
+      mockCaret = {
+        offsetNode: page6Text,
+        offset: page6Text.data.length,
+      };
+      fireEvent.mouseDown(page6Text.parentElement!, {
+        button: 0,
+        shiftKey: true,
+        clientX: 200,
+        clientY: 120,
+      });
+      fireEvent.mouseUp(page6Text.parentElement!, {
+        button: 0,
+        shiftKey: true,
+        clientX: 200,
+        clientY: 120,
+      });
+
+      await waitFor(() => expect(store.getState().selection).not.toBeNull());
+      const sel = store.getState().selection!;
+      const anchor = sel.anchor as PdfAnchor;
+      expect(anchor.pageIndex).toBe(0);
+      expect(anchor.pageSpans?.map((span) => span.pageIndex)).toEqual([0, 1, 2, 3, 4, 5, 6]);
+      expect(sel.text).toContain('First line of page 0');
+      expect(sel.text).toContain('First line of page 3');
+      expect(sel.text).toContain('First line of page 6');
+
+      // Popover opens and saving a highlight persists all 7 pageSpans.
+      const highlightBtn = await screen.findByRole('button', { name: 'Yellow highlight' });
+      fireEvent.click(highlightBtn);
+      await waitFor(() => expect(store.getState().annotations).toHaveLength(1));
+      const savedAnchor = store.getState().annotations[0]?.anchor as PdfAnchor;
+      expect(savedAnchor.pageSpans?.map((span) => span.pageIndex)).toEqual([0, 1, 2, 3, 4, 5, 6]);
+
+      // 4. Bare Shift-click without a recorded anchor selects nothing.
+      fireEvent.mouseDown(page6Text.parentElement!, {
+        button: 0,
+        shiftKey: true,
+        clientX: 200,
+        clientY: 120,
+      });
+      fireEvent.mouseUp(page6Text.parentElement!, {
+        button: 0,
+        shiftKey: true,
+        clientX: 200,
+        clientY: 120,
+      });
+      expect(store.getState().selection).toBeNull();
+    } finally {
+      Object.defineProperty(document, 'caretPositionFromPoint', {
+        configurable: true,
+        value: origCaretPosition,
+      });
+    }
+  });
 });

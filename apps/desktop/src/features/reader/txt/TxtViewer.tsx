@@ -36,6 +36,7 @@ import {
   annotationAtPoint,
   focusInReaderPopover,
   selectionViewportRect,
+  type ViewportRect,
 } from '@/features/reader/markup/geometry';
 import { MarkupBar, MarkupToggleButton } from '@/features/reader/markup/MarkupBar';
 import { SelectionPopover } from '@/features/reader/markup/SelectionPopover';
@@ -118,7 +119,21 @@ import {
   type TxtAnchor,
 } from '@/types/domain';
 
-import { UNIT_ATTRIBUTE, unitAtBoundary } from './selectionMapping';
+import {
+  blockIndexForRow,
+  buildTxtDisplayBlocks,
+  detectHardWrappedText,
+  joinerTextBetween,
+  rangeCoveringBreak,
+  type TxtDisplayBlock,
+} from './hardWrap';
+import {
+  caretPointFromClient,
+  domBoundaryAtUnit,
+  UNIT_ATTRIBUTE,
+  UNIT_END_ATTRIBUTE,
+  unitAtBoundary,
+} from './selectionMapping';
 import { type TxtSearchMatch, TxtTextModel } from './textModel';
 import {
   TXT_WINDOW_EDGE_MARGIN,
@@ -372,6 +387,54 @@ function useTextDocument(
   };
 }
 
+const TxtJoiner = memo(function TxtJoiner({
+  unit,
+  unitEnd,
+  text,
+  range,
+  pulsingAnnotationId,
+}: {
+  unit: number;
+  unitEnd: number;
+  text: string;
+  range: PaintedRange | null;
+  pulsingAnnotationId: string | null;
+}) {
+  if (text.length === 0) return null;
+  const attrs = {
+    [UNIT_ATTRIBUTE]: unit,
+    [UNIT_END_ATTRIBUTE]: unitEnd,
+  };
+  if (!range) {
+    return <span {...attrs}>{text}</span>;
+  }
+  const style: CSSProperties & Record<'--anchor-pulse-color', string> =
+    range.style === 'underline'
+      ? {
+          textDecorationLine: 'underline',
+          textDecorationColor: range.color,
+          textDecorationThickness: '0.18em',
+          textUnderlineOffset: '0.2em',
+          '--anchor-pulse-color': range.color,
+        }
+      : {
+          backgroundColor: range.color,
+          color: '#000',
+          '--anchor-pulse-color': range.color,
+        };
+  return (
+    <span
+      {...attrs}
+      data-annotation-id={range.annotationId}
+      data-annotation-style={range.style}
+      style={style}
+      className={cn(pulsingAnnotationId === range.annotationId && 'anchor-pulse')}
+    >
+      {text}
+    </span>
+  );
+});
+
 const TxtRow = memo(function TxtRow({
   segments,
   pulsingAnnotationId,
@@ -539,6 +602,78 @@ export function TxtViewer({
   // another encoding is a new decode, and its malformed bytes deserve a new warning.
   const loadKey = `${document.id}\u0000${document.encoding}`;
   const [replacementsClosedFor, setReplacementsClosedFor] = useState<string | null>(null);
+  const [joinWrappedOverride, setJoinWrappedOverride] = useState<{
+    key: string;
+    value: boolean;
+  } | null>(null);
+
+  // The model's headings list only grows; its length stands in for its contents.
+  const headingCount = model.headings.length;
+  const headings = useMemo(
+    () => model.headings.slice(),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [model, headingCount],
+  );
+  const headingRowSet = useMemo(() => new Set(headings.map((h) => h.row)), [headings]);
+
+  // Detect hard-wrapped prose (e.g. Gutenberg ~70-char lines) so lines reflow
+  // smoothly at any text size without comb-like stubs (#259).
+  const hardWrap = useMemo(() => {
+    if (windowLength === 0) return { isHardWrapped: false, wrapColumn: 70 };
+    return detectHardWrappedText(windowLength, (row) => model.rowText(row), windowStartRow);
+    // `rowCount` and `complete` stand in for the mutable stream model's loaded length.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [model, rowCount, complete, windowStartRow, windowLength]);
+
+  const joinWrappedLines =
+    joinWrappedOverride?.key === loadKey ? joinWrappedOverride.value : hardWrap.isHardWrapped;
+
+  const displayBlocks: readonly TxtDisplayBlock[] | null = useMemo(() => {
+    if (!joinWrappedLines) return null;
+    return buildTxtDisplayBlocks(windowStartRow, windowLength, (row) => model.rowText(row), {
+      wrapColumn: hardWrap.wrapColumn,
+      headingRows: headingRowSet,
+    });
+    // `rowCount` and `complete` stand in for the mutable stream model's loaded length.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    joinWrappedLines,
+    model,
+    rowCount,
+    complete,
+    windowStartRow,
+    windowLength,
+    hardWrap.wrapColumn,
+    headingRowSet,
+  ]);
+
+  const virtualItemCount = displayBlocks ? displayBlocks.length : windowLength;
+  const blockForGlobalRow = useCallback(
+    (globalRow: number): number => {
+      if (displayBlocks) return blockIndexForRow(displayBlocks, globalRow);
+      return Math.max(0, Math.min(globalRow - windowStartRow, Math.max(0, windowLength - 1)));
+    },
+    [displayBlocks, windowStartRow, windowLength],
+  );
+  const globalRowOfBlock = useCallback(
+    (blockIndex: number): number => {
+      if (displayBlocks) {
+        return displayBlocks[blockIndex]?.startRow ?? windowStartRow;
+      }
+      return windowStartRow + blockIndex;
+    },
+    [displayBlocks, windowStartRow],
+  );
+  const lastGlobalRowOfBlock = useCallback(
+    (blockIndex: number): number => {
+      if (displayBlocks) {
+        return displayBlocks[blockIndex]?.endRow ?? windowStartRow;
+      }
+      return windowStartRow + blockIndex;
+    },
+    [displayBlocks, windowStartRow],
+  );
+
   const history = useJumpHistory<{ scrollTop: number; row: number }>();
   const pushHistory = history.push;
   const searchTrip = useSearchTrip(pushHistory);
@@ -546,6 +681,10 @@ export function TxtViewer({
   const offerBackChip = backChip.offer;
   const markup = useMarkupToolbar();
   const [currentRow, setCurrentRow] = useState(0);
+  const currentRowRef = useRef(0);
+  useEffect(() => {
+    currentRowRef.current = currentRow;
+  }, [currentRow]);
   /** Scrolled to the very end, where the last rows can never reach the top. */
   const [atEnd, setAtEnd] = useState(false);
   /**
@@ -566,14 +705,15 @@ export function TxtViewer({
 
   // eslint-disable-next-line react-hooks/incompatible-library -- used only in this component, never memoized across renders.
   const virtualizer = useVirtualizer({
-    count: windowLength,
+    count: virtualItemCount,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => ROW_ESTIMATE_PX,
     overscan: OVERSCAN_ROWS,
     rangeExtractor: (range) => {
       const rows = new Set(defaultRangeExtractor(range));
       for (const row of pinnedRows) {
-        const local = row - windowStartRow;
+        if (row < windowStartRow || row >= windowStartRow + windowLength) continue;
+        const local = blockForGlobalRow(row);
         if (local >= 0 && local < range.count) rows.add(local);
       }
       return [...rows].sort((a, b) => a - b);
@@ -614,7 +754,7 @@ export function TxtViewer({
       return;
     }
     pendingWindowScrollRef.current = null;
-    const localIndex = pending.globalRow - windowStartRow;
+    const localIndex = blockForGlobalRow(pending.globalRow);
     if (pending.kind === 'jump') {
       if (pending.pin) pinnedRow.current = pending.globalRow;
       setCurrentRow(pending.globalRow);
@@ -627,7 +767,7 @@ export function TxtViewer({
         scroller.scrollTop += pending.offsetDelta;
       }
     }
-  }, [windowStartRow, windowLength, virtualizer]);
+  }, [windowStartRow, windowLength, blockForGlobalRow, virtualizer]);
 
   const scrollToGlobalRow = useCallback(
     (
@@ -670,7 +810,7 @@ export function TxtViewer({
         if (pin) pinnedRow.current = target;
         setCurrentRow(target);
         setAtEnd(false);
-        virtualizer.scrollToIndex(target - windowStartRow, { align });
+        virtualizer.scrollToIndex(blockForGlobalRow(target), { align });
         onSettled?.(true);
         return;
       }
@@ -703,6 +843,7 @@ export function TxtViewer({
       windowLength,
       beginNavigation,
       cancelWindowLoad,
+      blockForGlobalRow,
       virtualizer,
       loadWindow,
     ],
@@ -711,6 +852,21 @@ export function TxtViewer({
   // ---- Selection -----------------------------------------------------------
 
   const hasSelection = useRef(false);
+  /**
+   * Model-coordinate caret anchor recorded on explicit pointer placement so
+   * Shift-click still extends from the exact clicked position even after that
+   * row has scrolled out of the virtualized DOM (#238).
+   */
+  const caretAnchorRef = useRef<{ unit: number; byteOffset: number; row: number } | null>(null);
+  const pendingShiftSelectionRef = useRef<{
+    anchorUnit: number;
+    focusUnit: number;
+    startUnit: number;
+    endUnit: number;
+  } | null>(null);
+  const applyingDomSelectionRef = useRef(false);
+  const lastShiftRectRef = useRef<ViewportRect | null>(null);
+
   // A layout effect, so the listener swaps to a new model in the same commit that
   // renders its rows. With a passive effect, a selection in between reads an empty model.
   useLayoutEffect(() => {
@@ -723,38 +879,28 @@ export function TxtViewer({
       // The store drops the selection on a tab switch; keep the DOM in step.
       if (selection?.anchorNode && root.contains(selection.anchorNode)) selection.removeAllRanges();
       hasSelection.current = false;
+      caretAnchorRef.current = null;
+      pendingShiftSelectionRef.current = null;
+      lastShiftRectRef.current = null;
       setActiveSelection(null);
       return;
     }
 
     const clear = () => {
+      pendingShiftSelectionRef.current = null;
+      lastShiftRectRef.current = null;
       if (!hasSelection.current) return;
       hasSelection.current = false;
       setPinnedRows([]);
       setActiveSelection(null);
       onSelectionChange(null);
     };
-    const onChange = () => {
-      const current = view.getSelection();
-      const range = current && current.rangeCount > 0 ? current.getRangeAt(0) : null;
-      if (
-        !range ||
-        range.collapsed ||
-        !root.contains(range.startContainer) ||
-        !root.contains(range.endContainer)
-      ) {
-        // Typing a note for the selection moves the document's selection into the field.
-        if (focusInReaderPopover(view)) return;
+
+    const publishUnitRange = (startUnit: number, endUnit: number): boolean => {
+      const selected = model.selectionFor(startUnit, endUnit);
+      if (!selected) {
         clear();
-        return;
-      }
-      const startUnit = unitAtBoundary(range.startContainer, range.startOffset);
-      const endUnit = unitAtBoundary(range.endContainer, range.endOffset);
-      const selected =
-        startUnit === null || endUnit === null ? null : model.selectionFor(startUnit, endUnit);
-      if (!selected || startUnit === null || endUnit === null) {
-        clear();
-        return;
+        return false;
       }
       hasSelection.current = true;
       setPinnedRows([model.rowAtUnit(startUnit), model.rowAtUnit(endUnit)]);
@@ -773,14 +919,156 @@ export function TxtViewer({
       };
       setActiveSelection(nextSelection);
       onSelectionChange(nextSelection);
+      return true;
     };
+
+    const recordCaretFromUnit = (unit: number | null) => {
+      if (unit === null) return;
+      const byteOffset = model.sourceOffsetAt(unit);
+      if (byteOffset === null) return;
+      caretAnchorRef.current = { unit, byteOffset, row: model.rowAtUnit(unit) };
+    };
+
+    const onMouseDown = (event: MouseEvent) => {
+      if (event.button !== 0 || event.defaultPrevented) return;
+      const target = event.target as Element | null;
+      if (target?.closest('[data-reader-popover]')) return;
+      const page = pageRef.current;
+      if (!page || !page.contains(target)) return;
+
+      if (!event.shiftKey) {
+        pendingShiftSelectionRef.current = null;
+        lastShiftRectRef.current = null;
+        const point = caretPointFromClient(view, event.clientX, event.clientY);
+        if (point && page.contains(point.node)) {
+          recordCaretFromUnit(unitAtBoundary(point.node, point.offset));
+        }
+        return;
+      }
+
+      // Shift-click: extend from the stored reader-model anchor rather than letting
+      // the browser fabricate a selection from an unmounted/re-anchored DOM caret (#238).
+      const anchor = caretAnchorRef.current;
+      const point = caretPointFromClient(view, event.clientX, event.clientY);
+      if (!point || !page.contains(point.node)) return;
+      const focusUnit = unitAtBoundary(point.node, point.offset);
+      if (!anchor || focusUnit === null) {
+        event.preventDefault();
+        view.getSelection()?.removeAllRanges();
+        clear();
+        return;
+      }
+
+      const anchorUnit =
+        model.kind === 'windowed'
+          ? model.unitAtSourceOffset(anchor.byteOffset, 'down')
+          : anchor.unit;
+      if (anchorUnit === null) {
+        // Anchor is outside the currently loaded windowed slice: never accept a shortened range.
+        event.preventDefault();
+        view.getSelection()?.removeAllRanges();
+        clear();
+        return;
+      }
+
+      event.preventDefault();
+      const startUnit = Math.min(anchorUnit, focusUnit);
+      const endUnit = Math.max(anchorUnit, focusUnit);
+      lastShiftRectRef.current = {
+        top: event.clientY - 12,
+        bottom: event.clientY + 12,
+        left: event.clientX - 4,
+        right: event.clientX + 4,
+      };
+      if (!publishUnitRange(startUnit, endUnit)) {
+        view.getSelection()?.removeAllRanges();
+        return;
+      }
+      pendingShiftSelectionRef.current = { anchorUnit, focusUnit, startUnit, endUnit };
+    };
+
+    const onMouseUp = (event: MouseEvent) => {
+      if (event.shiftKey) return;
+      if (event.button === 0) {
+        const current = view.getSelection();
+        if (current?.anchorNode && root.contains(current.anchorNode)) {
+          const anchorEl =
+            current.anchorNode.nodeType === Node.ELEMENT_NODE
+              ? (current.anchorNode as Element)
+              : current.anchorNode.parentElement;
+          if (anchorEl?.closest(`[${UNIT_ATTRIBUTE}]`)) {
+            recordCaretFromUnit(unitAtBoundary(current.anchorNode, current.anchorOffset));
+          }
+        }
+      }
+      onChange();
+    };
+
+    const onChange = () => {
+      if (applyingDomSelectionRef.current || pendingShiftSelectionRef.current !== null) return;
+      const current = view.getSelection();
+      const range = current && current.rangeCount > 0 ? current.getRangeAt(0) : null;
+      if (
+        !range ||
+        range.collapsed ||
+        !root.contains(range.startContainer) ||
+        !root.contains(range.endContainer)
+      ) {
+        // Typing a note for the selection moves the document's selection into the field.
+        if (focusInReaderPopover(view)) return;
+        clear();
+        return;
+      }
+      const startUnit = unitAtBoundary(range.startContainer, range.startOffset);
+      const endUnit = unitAtBoundary(range.endContainer, range.endOffset);
+      if (startUnit === null || endUnit === null) {
+        clear();
+        return;
+      }
+      lastShiftRectRef.current = null;
+      publishUnitRange(startUnit, endUnit);
+    };
+    root.addEventListener('mousedown', onMouseDown);
     view.addEventListener('selectionchange', onChange);
-    view.addEventListener('mouseup', onChange);
+    view.addEventListener('mouseup', onMouseUp);
     return () => {
+      root.removeEventListener('mousedown', onMouseDown);
       view.removeEventListener('selectionchange', onChange);
-      view.removeEventListener('mouseup', onChange);
+      view.removeEventListener('mouseup', onMouseUp);
     };
   }, [isActive, sessionInvalidated, model, documentId, sourceFileHash, onSelectionChange]);
+
+  // Paint the DOM selection once `pinnedRows` has mounted both endpoints of a
+  // cross-window Shift-click selection (#238).
+  useLayoutEffect(() => {
+    const pending = pendingShiftSelectionRef.current;
+    const root = scrollRef.current;
+    if (!pending || !root || !isActive || sessionInvalidated) return;
+    const anchorDom = domBoundaryAtUnit(root, pending.anchorUnit);
+    const focusDom = domBoundaryAtUnit(root, pending.focusUnit);
+    if (!anchorDom || !focusDom) return;
+    const sel = root.ownerDocument.getSelection();
+    if (!sel) return;
+    applyingDomSelectionRef.current = true;
+    try {
+      if (typeof sel.setBaseAndExtent === 'function') {
+        sel.setBaseAndExtent(anchorDom.node, anchorDom.offset, focusDom.node, focusDom.offset);
+      } else {
+        const startDom = domBoundaryAtUnit(root, pending.startUnit);
+        const endDom = domBoundaryAtUnit(root, pending.endUnit);
+        if (startDom && endDom) {
+          const range = root.ownerDocument.createRange();
+          range.setStart(startDom.node, startDom.offset);
+          range.setEnd(endDom.node, endDom.offset);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+      }
+    } finally {
+      applyingDomSelectionRef.current = false;
+    }
+    pendingShiftSelectionRef.current = null;
+  }, [pinnedRows, isActive, sessionInvalidated, activeSelection]);
 
   // ---- Reopen at the last reading position ---------------------------------
 
@@ -796,12 +1084,12 @@ export function TxtViewer({
     if (range) {
       const targetRow = model.rowAtUnit(range.startUnit);
       setCurrentRow(targetRow);
-      virtualizer.scrollToIndex(targetRow - windowStartRow, { align: 'start' });
+      virtualizer.scrollToIndex(blockForGlobalRow(targetRow), { align: 'start' });
       restored.current = true;
     } else if (complete) {
       restored.current = true;
     }
-  }, [model, rowCount, complete, initialCursor, virtualizer, windowStartRow]);
+  }, [model, rowCount, complete, initialCursor, blockForGlobalRow, virtualizer, windowStartRow]);
 
   // ---- Reporting the reading position --------------------------------------
 
@@ -814,6 +1102,7 @@ export function TxtViewer({
     margins: effectivePreferences.margins,
     pageWidth: effectivePreferences.pageWidth,
     justify: effectivePreferences.justify,
+    joinWrappedLines,
   });
 
   useLayoutEffect(() => {
@@ -824,7 +1113,8 @@ export function TxtViewer({
       prev.lineSpacing !== effectivePreferences.lineSpacing ||
       prev.margins !== effectivePreferences.margins ||
       prev.pageWidth !== effectivePreferences.pageWidth ||
-      prev.justify !== effectivePreferences.justify;
+      prev.justify !== effectivePreferences.justify ||
+      prev.joinWrappedLines !== joinWrappedLines;
     if (!changed) return;
     layoutSnapshot.current = {
       fontFamily: effectivePreferences.fontFamily,
@@ -833,12 +1123,14 @@ export function TxtViewer({
       margins: effectivePreferences.margins,
       pageWidth: effectivePreferences.pageWidth,
       justify: effectivePreferences.justify,
+      joinWrappedLines,
     };
-    const anchorRow = virtualizer.getVirtualItemForOffset(lastScrollTop.current)?.index ?? 0;
+    const anchorGlobalRow = currentRowRef.current;
+    const targetBlock = blockForGlobalRow(anchorGlobalRow);
     const frame = window.requestAnimationFrame(() => {
       virtualizer.measure();
-      if (anchorRow > 0) {
-        virtualizer.scrollToIndex(anchorRow, { align: 'start' });
+      if (targetBlock > 0) {
+        virtualizer.scrollToIndex(targetBlock, { align: 'start' });
       }
     });
     return () => window.cancelAnimationFrame(frame);
@@ -849,18 +1141,20 @@ export function TxtViewer({
     effectivePreferences.margins,
     effectivePreferences.pageWidth,
     effectivePreferences.justify,
+    joinWrappedLines,
+    blockForGlobalRow,
     virtualizer,
   ]);
   const reportCursor = useCallback(() => {
     if (!restored.current || sessionInvalidated) return;
     if (pendingWindowScrollRef.current?.kind === 'jump') return;
-    const localRow = virtualizer.getVirtualItemForOffset(lastScrollTop.current)?.index ?? 0;
-    const globalRow = windowStartRow + localRow;
+    const blockIdx = virtualizer.getVirtualItemForOffset(lastScrollTop.current)?.index ?? 0;
+    const globalRow = globalRowOfBlock(blockIdx);
     const anchor = model.cursorAnchorForRow(globalRow);
     if (!anchor || anchor.startByteOffset === lastReportedByte.current) return;
     lastReportedByte.current = anchor.startByteOffset;
     onCursorChange(anchor);
-  }, [virtualizer, windowStartRow, model, onCursorChange, sessionInvalidated]);
+  }, [virtualizer, globalRowOfBlock, model, onCursorChange, sessionInvalidated]);
 
   const pendingCursor = useRef<number | null>(null);
   const pendingCursorSeqRef = useRef<number | null>(null);
@@ -873,13 +1167,14 @@ export function TxtViewer({
   const readPosition = (scroller: HTMLElement) => {
     lastScrollTop.current = scroller.scrollTop;
     const topItem = virtualizer.getVirtualItemForOffset(lastScrollTop.current);
-    const localRow = topItem?.index ?? 0;
-    const row = windowStartRow + localRow;
+    const topBlock = topItem?.index ?? 0;
+    const row = globalRowOfBlock(topBlock);
+    const localRow = row - windowStartRow;
     const pinned = pinnedRow.current;
-    const bottomLocal =
+    const bottomBlock =
       virtualizer.getVirtualItemForOffset(scroller.scrollTop + scroller.clientHeight - 1)?.index ??
-      localRow;
-    const bottomRow = windowStartRow + bottomLocal;
+      topBlock;
+    const bottomRow = lastGlobalRowOfBlock(bottomBlock);
     if (pinned !== null && pinned >= row && pinned <= bottomRow) {
       setCurrentRow(pinned);
       setAtEnd(false);
@@ -1355,8 +1650,8 @@ export function TxtViewer({
 
   /** The global row at the top of the viewport, which is where the reader is. */
   const readingRow = useCallback(
-    () => windowStartRow + (virtualizer.getVirtualItemForOffset(lastScrollTop.current)?.index ?? 0),
-    [virtualizer, windowStartRow],
+    () => globalRowOfBlock(virtualizer.getVirtualItemForOffset(lastScrollTop.current)?.index ?? 0),
+    [virtualizer, globalRowOfBlock],
   );
 
   /** A search starts at the first match at or after the reading position. */
@@ -1373,15 +1668,15 @@ export function TxtViewer({
     (row: number): boolean => {
       const scroller = scrollRef.current;
       if (!scroller) return false;
-      const local = row - windowStartRow;
-      if (local < 0 || local >= windowLength) return false;
+      if (row < windowStartRow || row >= windowStartRow + windowLength) return false;
+      const local = blockForGlobalRow(row);
       const element = scroller.querySelector(`[data-index="${local}"]`);
       if (!element) return false;
       const box = element.getBoundingClientRect();
       const viewport = scroller.getBoundingClientRect();
       return box.top >= viewport.top && box.bottom <= viewport.bottom;
     },
-    [windowStartRow, windowLength],
+    [windowStartRow, windowLength, blockForGlobalRow],
   );
 
   const navigateToSearchMatch = useCallback(
@@ -1456,8 +1751,8 @@ export function TxtViewer({
   });
 
   const getCurrentLocation = useCallback(() => {
-    const localRow = virtualizer.getVirtualItemForOffset(lastScrollTop.current)?.index ?? 0;
-    const row = model.kind === 'windowed' ? windowStartRow + localRow : currentRow;
+    const blockIdx = virtualizer.getVirtualItemForOffset(lastScrollTop.current)?.index ?? 0;
+    const row = model.kind === 'windowed' ? globalRowOfBlock(blockIdx) : currentRow;
     const anchor = model.cursorAnchorForRow(row);
     if (!anchor) return null;
     const snippet = model.rowText(row).trim();
@@ -1465,7 +1760,7 @@ export function TxtViewer({
       ? `Line ${row + 1} · ${snippet.length > 48 ? `${snippet.slice(0, 48)}…` : snippet}`
       : `Line ${row + 1}`;
     return { anchor, label };
-  }, [virtualizer, windowStartRow, currentRow, model]);
+  }, [virtualizer, globalRowOfBlock, currentRow, model]);
 
   const isActiveBookmark = useCallback(
     (bookmark: Bookmark) => {
@@ -1473,11 +1768,11 @@ export function TxtViewer({
       if (!txtAnchor) return false;
       const range = model.rangeFor(txtAnchor);
       if (!range) return false;
-      const localRow = virtualizer.getVirtualItemForOffset(lastScrollTop.current)?.index ?? 0;
-      const row = model.kind === 'windowed' ? windowStartRow + localRow : currentRow;
+      const blockIdx = virtualizer.getVirtualItemForOffset(lastScrollTop.current)?.index ?? 0;
+      const row = model.kind === 'windowed' ? globalRowOfBlock(blockIdx) : currentRow;
       return model.rowAtUnit(range.startUnit) === row;
     },
-    [model, virtualizer, windowStartRow, currentRow],
+    [model, virtualizer, globalRowOfBlock, currentRow],
   );
 
   const isStaleBookmark = useCallback(
@@ -1640,6 +1935,9 @@ export function TxtViewer({
   const clearSelectionAfterAnnotate = useCallback(() => {
     scrollRef.current?.ownerDocument.getSelection()?.removeAllRanges();
     hasSelection.current = false;
+    caretAnchorRef.current = null;
+    pendingShiftSelectionRef.current = null;
+    lastShiftRectRef.current = null;
     setPinnedRows([]);
     setActiveSelection(null);
     onSelectionChange(null);
@@ -1700,7 +1998,10 @@ export function TxtViewer({
     onSelectAnnotation: handleSelectAnnotation,
   });
 
-  const getSelectionRect = useCallback(() => selectionViewportRect(scrollRef.current), []);
+  const getSelectionRect = useCallback(
+    () => selectionViewportRect(scrollRef.current) ?? lastShiftRectRef.current,
+    [],
+  );
   const popover = useSelectionPopover({
     isActive,
     selection: activeSelection,
@@ -1772,11 +2073,13 @@ export function TxtViewer({
       const previousTop = scrollRef.current?.scrollTop ?? lastScrollTop.current;
       pushHistory({ scrollTop: previousTop, row: currentRow });
     }
-    scrollUnpinned(() => virtualizer.scrollToIndex(jumpRow - windowStartRow, { align: 'center' }));
+    scrollUnpinned(() =>
+      virtualizer.scrollToIndex(blockForGlobalRow(jumpRow), { align: 'center' }),
+    );
     // `scrollUnpinned` reads only refs and the virtualizer; re-running on its identity
     // would repeat the jump on every render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pushHistory, jumpNonce, jumpRow, windowStartRow, virtualizer]);
+  }, [pushHistory, jumpNonce, jumpRow, blockForGlobalRow, virtualizer]);
 
   const resolveWindowedJumpRef = useRef({
     resolveWindowedAnchor,
@@ -1929,13 +2232,6 @@ export function TxtViewer({
 
   // ---- Chapters: headings found in the text ---------------------------------
 
-  // The model's list only grows; its length stands in for its contents.
-  const headingCount = model.headings.length;
-  const headings = useMemo(
-    () => model.headings.slice(),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [model, headingCount],
-  );
   const outline = useMemo(() => headingOutline(headings), [headings]);
   const chapterStarts = useMemo(() => chapterStartRows(headings), [headings]);
   const hasChapters = headings.length > 0;
@@ -2261,6 +2557,7 @@ export function TxtViewer({
       data-reading-theme={effectivePreferences.theme}
       data-resolved-theme={theme}
       data-reading-margins={effectivePreferences.margins}
+      data-join-wrapped={joinWrappedLines ? 'on' : 'off'}
     >
       <ReaderToolbar
         isActive={isActive}
@@ -2299,6 +2596,11 @@ export function TxtViewer({
               preferences={effectivePreferences}
               onChange={updatePreferences}
               format="txt"
+              txtJoinWrappedLines={{
+                checked: joinWrappedLines,
+                detected: hardWrap.isHardWrapped,
+                onChange: (checked) => setJoinWrappedOverride({ key: loadKey, value: checked }),
+              }}
             />
             <MarkupToggleButton
               visible={markup.visible}
@@ -2457,11 +2759,22 @@ export function TxtViewer({
                 }}
               >
                 {virtualizer.getVirtualItems().map((item) => {
-                  const globalRow = windowStartRow + item.index;
+                  const block: TxtDisplayBlock = displayBlocks
+                    ? (displayBlocks[item.index] ?? {
+                        startRow: windowStartRow + item.index,
+                        endRow: windowStartRow + item.index,
+                      })
+                    : {
+                        startRow: windowStartRow + item.index,
+                        endRow: windowStartRow + item.index,
+                      };
+                  const joined = block.endRow > block.startRow;
                   return (
                     <div
                       key={item.key}
                       data-index={item.index}
+                      data-start-row={block.startRow}
+                      data-end-row={block.endRow}
                       dir="auto"
                       ref={virtualizer.measureElement}
                       className="absolute top-0 left-0 min-h-[1lh] w-full break-words whitespace-pre-wrap"
@@ -2473,15 +2786,48 @@ export function TxtViewer({
                           : { textAlign: 'start', hyphens: 'manual' }),
                       }}
                     >
-                      <TxtRow
-                        segments={segmentRow(
-                          model.rowStart(globalRow),
-                          model.rowStart(globalRow + 1),
-                          model.rowText(globalRow),
-                          ranges,
-                        )}
-                        pulsingAnnotationId={pulsingAnnotationId}
-                      />
+                      {!joined ? (
+                        <TxtRow
+                          segments={segmentRow(
+                            model.rowStart(block.startRow),
+                            model.rowStart(block.startRow + 1),
+                            model.rowText(block.startRow),
+                            ranges,
+                          )}
+                          pulsingAnnotationId={pulsingAnnotationId}
+                        />
+                      ) : (
+                        Array.from(
+                          { length: block.endRow - block.startRow + 1 },
+                          (_, offset) => block.startRow + offset,
+                        ).map((globalRow) => {
+                          const rowStart = model.rowStart(globalRow);
+                          const nextRowStart = model.rowStart(globalRow + 1);
+                          const text = model.rowText(globalRow);
+                          const hasNext = globalRow < block.endRow;
+                          const rowEndUnit = rowStart + text.length;
+                          const joiner = hasNext
+                            ? joinerTextBetween(text, model.rowText(globalRow + 1))
+                            : '';
+                          return (
+                            <span key={globalRow}>
+                              <TxtRow
+                                segments={segmentRow(rowStart, nextRowStart, text, ranges)}
+                                pulsingAnnotationId={pulsingAnnotationId}
+                              />
+                              {hasNext && joiner.length > 0 && (
+                                <TxtJoiner
+                                  unit={rowEndUnit}
+                                  unitEnd={nextRowStart}
+                                  text={joiner}
+                                  range={rangeCoveringBreak(rowEndUnit, ranges)}
+                                  pulsingAnnotationId={pulsingAnnotationId}
+                                />
+                              )}
+                            </span>
+                          );
+                        })
+                      )}
                     </div>
                   );
                 })}

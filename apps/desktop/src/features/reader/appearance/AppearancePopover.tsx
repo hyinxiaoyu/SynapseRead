@@ -371,15 +371,23 @@ function ThemeChoices({
   );
 }
 
+export interface TxtJoinWrappedLinesControl {
+  checked: boolean;
+  detected: boolean;
+  onChange: (checked: boolean) => void;
+}
+
 function AppearancePanel({
   preferences,
   format,
   scrolled,
+  txtJoinWrappedLines,
   onChange,
 }: {
   preferences: ReadingPreferences;
   format: 'epub' | 'txt' | 'pdf';
   scrolled?: boolean | undefined;
+  txtJoinWrappedLines?: TxtJoinWrappedLinesControl | undefined;
   onChange: (patch: Partial<ReadingPreferences>) => void;
 }) {
   const ids = { fontSize: useId(), font: useId(), customize: useId() };
@@ -607,6 +615,19 @@ function AppearancePanel({
                     onChange={(dimImages) => onChange({ dimImages })}
                   />
                 )}
+                {format === 'txt' && txtJoinWrappedLines && (
+                  <Switch
+                    label="Join wrapped lines"
+                    description={
+                      txtJoinWrappedLines.detected
+                        ? 'Reflows hard-wrapped paragraphs automatically'
+                        : 'Reflows lines within each paragraph'
+                    }
+                    checked={txtJoinWrappedLines.checked}
+                    testId="join-wrapped-lines-switch"
+                    onChange={txtJoinWrappedLines.onChange}
+                  />
+                )}
                 {focusModeSwitch}
               </div>
             </div>
@@ -630,6 +651,7 @@ export function AppearanceMenu({
   onChange,
   format,
   scrolled,
+  txtJoinWrappedLines,
   disabled = false,
 }: {
   open: boolean;
@@ -639,6 +661,7 @@ export function AppearanceMenu({
   onChange: (patch: Partial<ReadingPreferences>) => void;
   format: 'epub' | 'txt' | 'pdf';
   scrolled?: boolean | undefined;
+  txtJoinWrappedLines?: TxtJoinWrappedLinesControl | undefined;
   disabled?: boolean;
 }) {
   const rootRef = useRef<HTMLDivElement>(null);
@@ -706,6 +729,7 @@ export function AppearanceMenu({
             preferences={preferences}
             format={format}
             scrolled={scrolled}
+            txtJoinWrappedLines={txtJoinWrappedLines}
             onChange={onChange}
           />
         </div>

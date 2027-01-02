@@ -3901,4 +3901,163 @@ describe('TxtViewer', () => {
       expect(row).toHaveAttribute('dir', 'auto');
     }
   });
+
+  it('auto-joins hard-wrapped TXT paragraphs, preserves verse/tables, and keeps exact CRLF anchors (#259)', async () => {
+    const gutenberg = [
+      'CHAPTER I',
+      '',
+      'It is a truth universally acknowledged, that a single man in',
+      'possession of a good fortune, must be in want of a wife. However',
+      'little known the feelings or views of such a man may be on his',
+      'first entering a neighbourhood, this truth is well fixed.',
+      '',
+      'My dear Mr. Bennet, said his lady to him one day, have you heard',
+      'that Netherfield Park is let at last? Mr. Bennet replied that he',
+      'had not. But it is, returned she, for Mrs. Long has just been',
+      'here, and she told me all about it in great detail.',
+      '',
+      'Why, my dear, you must know, Mrs. Long says that Netherfield is',
+      'taken by a young man of large fortune from the north of England;',
+      'that he came down on Monday in a chaise and four to see the',
+      'place, and was so much delighted with it immediately.',
+      '',
+      '    Whose woods these are I think I know.',
+      '    His house is in the village though;',
+      '',
+      '| Item  | Cost |',
+      '| ----- | ---- |',
+      '| Book  | 10   |',
+    ].join('\r\n');
+    const encoded = new TextEncoder().encode(gutenberg);
+    const { store, documentId } = await setup(encoded);
+    render(<Harness store={store} documentId={documentId} />);
+    await segmentWith('truth universally acknowledged');
+
+    const viewer = screen.getByTestId('txt-viewer');
+    expect(viewer).toHaveAttribute('data-join-wrapped', 'on');
+
+    // First paragraph (rows 2..5) is rendered as one joined display block.
+    const joinedBlock = document.querySelector<HTMLElement>(
+      '[data-testid="txt-scroll"] [data-start-row="2"][data-end-row="5"]',
+    );
+    expect(joinedBlock).not.toBeNull();
+    expect(joinedBlock?.textContent).toContain('single man in possession of a good fortune');
+
+    // Indented verse lines and table rows stay on separate blocks.
+    expect(
+      document.querySelector('[data-testid="txt-scroll"] [data-start-row="17"][data-end-row="17"]'),
+    ).not.toBeNull();
+    expect(
+      document.querySelector('[data-testid="txt-scroll"] [data-start-row="18"][data-end-row="18"]'),
+    ).not.toBeNull();
+    expect(
+      document.querySelector('[data-testid="txt-scroll"] [data-start-row="20"][data-end-row="20"]'),
+    ).not.toBeNull();
+
+    // Selecting across the CRLF joiner preserves exact source bytes with no migration.
+    const startSeg = await segmentWith('single man in');
+    const endSeg = await segmentWith('possession of a good fortune');
+    const startText = startSeg.firstChild as Text;
+    const endText = endSeg.firstChild as Text;
+    const range = document.createRange();
+    range.setStart(startText, startText.data.indexOf('single man in'));
+    range.setEnd(endText, endText.data.indexOf('possession') + 'possession'.length);
+    const selection = window.getSelection() as Selection;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    act(() => void document.dispatchEvent(new Event('selectionchange')));
+
+    const sel = store.getState().selection;
+    expect(sel).not.toBeNull();
+    const anchor = sel!.anchor as TxtAnchor;
+    expect(new TextDecoder().decode(sourceSlice(encoded, anchor))).toBe(
+      'single man in\r\npossession',
+    );
+
+    // Toggling "Join wrapped lines" off in Aa restores one-block-per-source-line layout.
+    fireEvent.click(screen.getByRole('button', { name: 'Reading appearance' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Customize' }));
+    const toggle = screen.getByTestId('join-wrapped-lines-switch');
+    expect(toggle).toHaveAttribute('aria-checked', 'true');
+    fireEvent.click(toggle);
+    expect(viewer).toHaveAttribute('data-join-wrapped', 'off');
+    expect(
+      document.querySelector('[data-testid="txt-scroll"] [data-start-row="2"][data-end-row="2"]'),
+    ).not.toBeNull();
+  });
+
+  it('extends a TXT selection via Shift-click after the start row scrolls out of view (#238)', async () => {
+    const bytes = documentFixture('sample.txt');
+    const { store, documentId } = await setup(bytes);
+    render(<Harness store={store} documentId={documentId} />);
+
+    const startSeg = await segmentWith('The quick brown fox');
+    const startText = startSeg.firstChild as Text;
+    const startOffset = startText.data.indexOf('quick brown fox');
+
+    const origCaretPosition = (
+      document as Document & {
+        caretPositionFromPoint?: (
+          x: number,
+          y: number,
+        ) => { offsetNode: Node; offset: number } | null;
+      }
+    ).caretPositionFromPoint;
+    let mockCaret: { offsetNode: Node; offset: number } | null = {
+      offsetNode: startText,
+      offset: startOffset,
+    };
+    Object.defineProperty(document, 'caretPositionFromPoint', {
+      configurable: true,
+      value: () => mockCaret,
+    });
+
+    try {
+      // 1. Plain click at "quick brown fox" (row 5).
+      fireEvent.mouseDown(startSeg, { button: 0, clientX: 50, clientY: 50 });
+      fireEvent.mouseUp(startSeg, { button: 0, clientX: 50, clientY: 50 });
+
+      // 2. Scroll far down so row 5 unmounts completely from the virtualizer.
+      scrollTo(ROW_PX * 95);
+      const endSeg = await segmentWith('Filler line 090');
+      expect(
+        [...scroller().querySelectorAll('[data-unit]')].some((el) =>
+          el.textContent?.includes('quick brown fox'),
+        ),
+      ).toBe(false);
+
+      // 3. Shift-click on "Filler line 090".
+      const endText = endSeg.firstChild as Text;
+      mockCaret = {
+        offsetNode: endText,
+        offset: 'Filler line 090'.length,
+      };
+      fireEvent.mouseDown(endSeg, { button: 0, shiftKey: true, clientX: 120, clientY: 160 });
+      fireEvent.mouseUp(endSeg, { button: 0, shiftKey: true, clientX: 120, clientY: 160 });
+
+      await waitFor(() => expect(store.getState().selection).not.toBeNull());
+      const active = store.getState().selection!;
+      expect(active.text?.slice(0, 40)).toMatch(/^quick brown fox/);
+      expect(active.text?.slice(-40)).toMatch(/Filler line 090$/);
+      expect(active.text).toContain('Filler line 050');
+      const anchor = active.anchor as TxtAnchor;
+      expect(new TextDecoder().decode(sourceSlice(bytes, anchor))).toBe(active.text);
+
+      // 4. Excerpting persists the full A..B passage.
+      await store.getState().excerptSelection();
+      expect(store.getState().annotations).toHaveLength(1);
+      expect(store.getState().annotations[0]?.excerptText).toBe(active.text);
+
+      // 5. After annotating clears the anchor, a bare Shift-click without a prior click
+      // must select nothing instead of fabricating a wrong start.
+      fireEvent.mouseDown(endSeg, { button: 0, shiftKey: true, clientX: 120, clientY: 160 });
+      fireEvent.mouseUp(endSeg, { button: 0, shiftKey: true, clientX: 120, clientY: 160 });
+      expect(store.getState().selection).toBeNull();
+    } finally {
+      Object.defineProperty(document, 'caretPositionFromPoint', {
+        configurable: true,
+        value: origCaretPosition,
+      });
+    }
+  });
 });
